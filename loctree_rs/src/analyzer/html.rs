@@ -86,7 +86,7 @@ fn write_js_assets(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::render_html_report;
-    use crate::analyzer::report::{AiInsight, RankedDup, ReportSection};
+    use crate::analyzer::report::{AiInsight, DupSeverity, RankedDup, ReportSection};
     use std::fs;
     use tempfile::tempdir;
 
@@ -105,6 +105,10 @@ mod tests {
             canonical: "a.ts".into(),
             canonical_line: None,
             refactors: vec!["b.ts".into()],
+            severity: DupSeverity::SamePackage,
+            is_cross_lang: false,
+            packages: vec![],
+            reason: String::new(),
         };
 
         let section = ReportSection {
@@ -116,6 +120,7 @@ mod tests {
             ranked_dups: vec![dup],
             cascades: vec![("a.ts".into(), "b.ts".into())],
             circular_imports: vec![],
+            lazy_circular_imports: vec![],
             dynamic: vec![("dyn.ts".into(), vec!["./lazy".into()])],
             analyze_limit: 5,
             missing_handlers: Vec::new(),
@@ -134,6 +139,9 @@ mod tests {
             }],
             git_branch: None,
             git_commit: None,
+            crowds: Vec::new(),
+            dead_exports: Vec::new(),
+            twins_data: None,
         };
 
         render_html_report(&out_path, &[section]).expect("render html");
@@ -141,7 +149,7 @@ mod tests {
 
         // Verify key parts exist in the Leptos-rendered output
         assert!(html.contains("<!DOCTYPE html>"));
-        assert!(html.contains("loctree report")); // Title in new Demo design
+        assert!(html.contains("loctree report")); // Title in HTML
 
         // The output format might differ slightly from legacy, check for content
         assert!(html.contains("Hint"));
@@ -163,6 +171,7 @@ mod tests {
             ranked_dups: Vec::new(),
             cascades: Vec::new(),
             circular_imports: Vec::new(),
+            lazy_circular_imports: Vec::new(),
             dynamic: Vec::new(),
             analyze_limit: 1,
             missing_handlers: Vec::new(),
@@ -177,6 +186,9 @@ mod tests {
             insights: Vec::new(),
             git_branch: None,
             git_commit: None,
+            crowds: Vec::new(),
+            dead_exports: Vec::new(),
+            twins_data: None,
         };
 
         render_html_report(&out_path, &[section]).expect("render html");
