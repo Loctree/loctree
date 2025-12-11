@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.loctree.mcp-mux.general-memory</string>
+
+  <!-- Adjust paths below to your environment -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/tmp/workspace/.cargo/bin/rmcp-mux</string>
+    <string>--config</string>
+    <string>/tmp/workspace/.codex/mcp.json</string>
+    <string>--service</string>
+    <string>general-memory</string>
+    <string>--tray</string>
+  </array>
+
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/rmcp-mux.general-memory.out</string>
+  <key>StandardErrorPath</key><string>/tmp/rmcp-mux.general-memory.err</string>
+</dict>
+</plist>
