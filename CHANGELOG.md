@@ -4,6 +4,340 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.8.4] - 2026-01-10
+
+### Added
+- add sys.modules monkey-patch detection
+- Add loctree-lsp crate and VSCode extension scaffold
+- Add health score gauge, audit tab & style unification
+- add clickable file links to Pipelines tab
+- v0.8.0 - auto-snapshot + dual license MIT/Apache-2.0
+- Add rmcp-mux launcher, configs, and documentation
+- Embedded blog system with markdown rendering
+- Add micro-animation to loct startup + rebrand to loct
+- add batch index CLI command
+
+### Fixed
+- respect suppressions in loct twins command
+- handle async def for route detection
+- multiline imports and __all__ duplicate detection
+- refactor Pipelines to vanilla JS for expand/filter/search
+- critical path rebasing + file existence validation
+- add Pipelines nav tab + remove memex from scripts and hooks
+- Add SLED_PATH env for multi-instance support
+- Use ASCII characters in deprecation warning
+
+## [0.8.4] - 2026-01-09
+
+### Added
+- **Function parameter indexing**: `ExportSymbol` now includes `params: Vec<ParamInfo>` with name, type annotation, and default value info
+- **Parameter search in `loct find`**: New `=== Parameter Matches ===` section shows matches in function parameters
+  - JS/TS: Full type extraction via OXC parser (e.g., `props: ExportDialogProps`)
+  - Python: Regex-based with support for `*args`, `**kwargs`, type hints, defaults
+  - Rust: Generic param extraction, filters out `self`/`&self`/`&mut self`
+- **`ParamInfo` struct**: `{name, type_annotation, has_default}` stored in snapshot
+- **Backwards-compatible snapshots**: Old snapshots work via `#[serde(default)]`
+- **Multi-query support**: `loct find foo bar baz` combines terms with OR regex (`foo|bar|baz`)
+- **Zero-latency search**: `loct find` now loads snapshot first instead of rescanning (15x speedup: 13.7s → 0.9s)
+- **Cross-match results**: Multi-query shows `=== Cross-Match Files ===` for files containing 2+ different terms
+- **loctree-mcp find improvements**:
+  - Case-insensitive regex matching (consistent with CLI)
+  - Parameter search in MCP tool output
+  - Multi-query support via `foo|bar` syntax
+
+### Changed
+- Rust analyzer now correctly sets `kind` field (was hardcoded to "const" for all items)
+
+### Example
+```bash
+# Single query with param search
+$ loct find request
+=== Symbol Matches (10) ===
+  ...
+=== Parameter Matches (34) ===
+  api-router/app/main.py:342 - request: Request in playground_gated()
+  api-router/app/routers/auth.py:51 - request: LoginRequest in login()
+
+# Multi-query with cross-match
+$ loct find recording_finalize_session transcription_finalize_stream session_not_found
+=== Symbol Matches (3) ===
+  src/routers/recordings.rs:120 - recording_finalize_session
+  src/routers/transcription.rs:88 - transcription_finalize_stream
+  src/errors.rs:45 - session_not_found
+=== Cross-Match Files (1) ===
+  Files containing 2+ different query terms:
+  src/handlers/session.rs (2 terms)
+    ├─ recording_finalize_session (line 234) - function recording_finalize_session
+    ├─ session_not_found (line 45) - function session_not_found
+```
+
+### Metrics (validated on 4 repos)
+| Repo | Indexed Params |
+|------|----------------|
+| mlx-omni-server | 225 |
+| Benchmark A | 899 |
+| Development repository | 862 |
+| Benchmark B | 2362 |
+
+## [0.8.3] - 2026-01-05
+
+### Added
+- Add loctree-lsp crate and VSCode extension scaffold
+- Add health score gauge, audit tab & style unification
+- add clickable file links to Pipelines tab
+- v0.8.0 - auto-snapshot + dual license MIT/Apache-2.0
+- Add rmcp-mux launcher, configs, and documentation
+- Embedded blog system with markdown rendering
+- Add micro-animation to loct startup + rebrand to loct
+- add batch index CLI command
+
+### Fixed
+- multiline imports and __all__ duplicate detection
+- refactor Pipelines to vanilla JS for expand/filter/search
+- critical path rebasing + file existence validation
+- add Pipelines nav tab + remove memex from scripts and hooks
+- Add SLED_PATH env for multi-instance support
+- Use ASCII characters in deprecation warning
+
+## [0.8.0] - 2026-01-03
+
+### Added
+- **Dual licensing**: MIT OR Apache-2.0 (standard for Rust ecosystem)
+- **Auto-snapshot for all commands**: CLI commands now auto-scan if no snapshot exists
+  - Fixes agent adoption gap where commands failed without explicit `loct` first
+  - `loct i <file>`, `loct jq`, `loct trace` now work immediately in any repo
+
+### Fixed
+- **Critical path rebasing bug**: Running `loct` from directory A targeting files in directory B now uses B's git context
+  - Previously: `loct i /other/repo/file.tsx` scanned CWD instead of target's repo
+  - Now: Correctly finds and uses target file's repository root
+- **File existence validation**: Non-existent files now return error instead of misleading "Safe to remove"
+- **Git context per-root**: `get_git_info()` now accepts root parameter and uses `.current_dir(root)` for all git commands
+
+### Changed
+- `candidate_snapshot_paths()` uses root-specific git context via `git_context_for(root)`
+- Tests updated to verify new path rebasing behavior
+
+## [0.7.4] - 2025-12-18
+
+### Added
+- Universal loctree-mcp, rmcp-mux half-close fix, python exec fixtures
+- Deprecation warning for loctree binary, make version targets, .loctignore
+- add doctor command with --help and short aliases
+- add short aliases and doctor command
+- add deprecation warnings for 0.7.0 command migration
+
+### Changed
+- Split rust.rs monolith into modular structure
+
+### Fixed
+- version-bump.sh changelog generation - fix awk pattern and add git log limit
+- remove unused AutoOptions import in help.rs
+- Apply rustfmt to extract_plugin_identifier
+- replace unstable floor_char_boundary with stable impl
+- add serial_test + bump(0.7.1): release version
+- resolve collapsed if statement warnings
+
+## [0.7.3] - 2025-12-17
+
+### Changed
+- **Refactor**: Split `rust.rs` monolith into modular structure (`imports.rs`, `naming.rs`, `preprocess.rs`, `tauri.rs`, `usages.rs`)
+- **Refactor**: Split analyzer and CLI modules into submodules for maintainability
+
+### Fixed
+- Improved plugin identifier inference for Tauri plugins
+- Removed unused `AutoOptions` import in help.rs
+
+## [0.7.2] - 2025-12-17
+
+### Added
+- Framework-aware twins detection (distinguishes intentional patterns from actual duplicates)
+- Dynamic exec tracking for Node.js runtime API detection
+- Rust module fixtures and analyzer options
+
+### Fixed
+- `floor_char_boundary` compatibility - replaced unstable API with stable implementation
+- Rust module detection improvements
+- `rustfmt` applied to `extract_plugin_identifier`
+
+## [0.7.1] - 2025-12-17
+
+### Fixed
+- Added `serial_test` for test isolation (fixes flaky parallel tests)
+
+### Documentation
+- Added v0.7.0 comparative benchmarks analysis
+
+## [0.7.0] - 2025-12-16
+
+### Added
+- **Artifact-first architecture** - Major refactor introducing persistent artifacts:
+  - `findings.json` - All analysis results in structured format
+  - `manifest.json` - Codebase metadata and configuration
+- **`loct doctor` command** - Diagnose loctree setup and environment issues
+- **Short aliases** - `loct a` for analyze, `loct s` for slice, etc.
+- Deprecation warnings for commands migrating in 0.7.0
+
+### Changed
+- CLI help output updated for artifact-first workflow
+
+### Documentation
+- Updated all docs for v0.7.0 artifact-first architecture
+- Enhanced AI/CLI guidance
+
+## [0.6.23] - 2025-12-15
+
+### Added
+- **`loct audit` command** — Full codebase audit with actionable findings in one command
+  - Combines ALL structural analyses: cycles + dead + twins + orphans + shadows + crowds
+  - Perfect for getting a complete picture of codebase health on day one
+  - Shows summary with counts and top findings for each category
+  - Supports `--json` for CI integration and `--include-tests` for test files
+  - Usage: `loct audit`, `loct audit --json`, `loct audit src/`
+  - Designed for agents and developers who want actionable feedback immediately
+
+### Technical
+- Added `Audit` command variant and `AuditOptions` struct
+- Implemented `handle_audit_command` in analysis handlers
+- Aggregates: cycles, dead exports, twins, orphan files, shadow exports, crowds
+
+## [0.6.22] - 2025-12-15
+
+### Added
+- **`loct health` command** — Quick health check summary in one command
+  - Combines cycles + dead exports + twins analysis into a single summary
+  - Shows: cycle count (hard/structural), dead exports (high/low confidence), twins count
+  - Supports `--json` for CI integration
+  - Usage: `loct health`, `loct health --json`, `loct health src/`
+  - Designed for quick sanity checks before commits or in CI pipelines
+
+### Technical
+- Added `Health` command variant and `HealthOptions` struct
+- Implemented `handle_health_command` in analysis handlers
+
+## [0.6.15] - 2025-12-13
+
+### Added
+- **jq-style query mode** — Query snapshot data directly with jq syntax
+  - `loct '.metadata'` — Extract metadata from snapshot
+  - `loct '.files | length'` — Count files in codebase
+  - `loct '.edges[] | select(.from | contains("api"))'` — Filter edges
+  - Uses jaq (Rust-native jq implementation) for zero external dependencies
+  - Flags: `-r` (raw), `-c` (compact), `-e` (exit status), `--arg`, `--argjson`
+  - Auto-discovers latest snapshot from `.loctree/*/snapshot.json`
+  - Explicit snapshot: `loct '.files' --snapshot path/to/snapshot.json`
+  - Usage: `loct '<filter>' [flags]` — filter must come before flags
+
+- **Progress spinners** — Visual feedback during `loct auto`:
+  - "Building snapshot..." spinner after scanning completes
+  - "Generating artifacts..." spinner before writing reports
+  - Eliminates "dead time" between scan and output
+
+- **`find_latest_snapshot_in(root)` API** — Thread-safe snapshot discovery
+  - Allows passing explicit root directory instead of relying on `cwd`
+  - Fixes flaky tests in parallel execution environments
+
+### Changed
+- **Dirty worktree now allows fresh scans** — Previously, dirty worktree would skip scanning even when files changed. Now only clean worktree + same commit skips (actual no-change scenario). Users can scan during refactoring without committing first.
+
+- **Updated "Next steps" output** — Now shows modern commands:
+  - `loct --for-ai` (project overview for AI agents)
+  - `loct slice <file> --json` (context extraction)
+  - `loct twins` (dead parrots + duplicates)
+  - `loct '.files | length'` (jq queries)
+  - `loct query who-imports <f>` (quick graph queries)
+
+### Fixed
+- **Thread-safe snapshot tests** — Removed `set_current_dir` calls that caused race conditions in parallel test execution
+
+### Technical
+- Added version requirement (`0.6.15`) to `loctree_server` dependency for crates.io publishing
+
+## [0.6.9] - 2025-12-11
+
+### Added
+- **Test coverage analysis (`loct coverage`)**: Structural test coverage for Tauri apps
+  - Cross-references production usage (FE invoke/emit) with test imports
+  - CRITICAL: Handlers called from production but not tested
+  - HIGH: Events emitted but not tested
+  - MEDIUM: Exports without test imports
+  - LOW: Tested but unused (potential dead test code)
+  - Usage: `loct coverage`, `loct coverage --handlers`, `loct coverage --json`
+
+- **`--limit` option for commands**: Control output size for large codebases
+  - `loct commands --limit 10 --json` - First 10 command bridges
+
+### Improved
+- **Duplicate detection accuracy**: Dramatically reduced false positives
+  - Re-exports (`pub use`) no longer counted as duplicates (was ~80% noise)
+  - Generic method names (`new`, `from`, `clone`, etc.) filtered out
+  - Test fixtures excluded from analysis reports
+  - Cross-crate duplicates now surfaced first (real issues)
+
+- **Agent bundle (`loct agent`)**: Fixed `files_analyzed: 0` bug
+  - ReportSection now built for `--for-agent-feed` mode
+  - Summary stats correctly populated
+
+### Fixed
+- **JS assets pollution**: Fixed cytoscape.min.js files being written to repo root
+  - Now only writes to actual report directory, not current directory
+
+## [0.6.7] - 2025-12-10
+
+### Added
+- **Bundle distribution analysis (`loct dist`)**: Analyze production bundles using source maps to find truly dead exports
+  - Symbol-level detection via VLQ Base64 decoding of source map mappings
+  - File-level fallback when source maps lack `names` array
+  - Compare source exports vs bundled symbols to verify tree-shaking effectiveness
+  - Usage: `loct dist dist/bundle.js.map src/`
+
+### Technical
+- Full VLQ (Variable Length Quantity) Base64 decoder for source map v3 format
+- Delta-encoded position parsing for accurate symbol mapping
+- 11 new unit tests for dist module
+
+## [0.6.3-dev] - 2025-12-08
+
+### Added
+- **Python stdlib/library mode**: Exports in `__all__` are now recognized as public API
+  - `is_python_stdlib_export()` heuristic for CPython stdlib detection
+  - Reduces false positives from 100% → <20% on python/cpython repository
+- **WeakMap/WeakSet registry pattern detection**: React-style codebases using weak collections now tracked
+  - Added `has_weak_collections` flag in FileAnalysis
+  - Improves React dead export detection accuracy
+- **TypeScript .d.ts re-export tracking**: When .d.ts files re-export from .js/.ts, implementation exports are marked as used
+  - Prevents false positives for type definition files
+- **Dart/Flutter language support**: Full support for Dart projects
+  - Detects pubspec.yaml for project identification
+  - Analyzes Dart-specific import/export patterns
+- **Go language support**: Full support for Go projects
+  - Analyzes Go import/export patterns
+  - Detects Go modules and packages
+
+### Improved
+- **Python library mode**: False positive rate reduced from 100% → <20% on cpython stdlib
+- **React dead export detection**: False positive rate reduced from 40% → ~20%
+  - Better handling of component registries and dynamic patterns
+- **Svelte dead export detection**: False positive rate reduced from 70% → <15%
+  - Enhanced template analysis and component resolution
+- **Flow type annotation handling**: Better parsing of Flow types in .js files
+  - Removed unused `is_flow_file` field from JsVisitor
+
+### Fixed
+- **Python UTF-8 crash**: Fixed crashes on emoji characters in Python files (py.rs)
+- **Python UTF-8 crash**: Fixed crashes on Devanagari numerals and other non-ASCII characters
+- **Binary file detection**: Improved detection to prevent UTF-8 parsing crashes on binary files
+
+### Performance
+Verified against major open-source repositories:
+- **rust-lang/rust**: 35,387 files, 0% FP (EXCEPTIONAL)
+- **golang/go**: 17,182 files, ~0% FP (PERFECT)
+- **facebook/react**: 3,951 files, ~20% FP (improved from 40%)
+- **sveltejs/svelte**: 405 files, <15% FP (improved from 70%)
+- **python/cpython**: 842 files, <20% FP (improved from 100%)
+
+---
+
 ## [Released]
 
 ## [0.5.18] - 2025-12-06
