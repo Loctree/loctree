@@ -1,0 +1,19 @@
+# Loctree ignore patterns
+# Created by M&K (c)2026 VetCoders
+# Note: Only literal paths supported, no globs
+
+# Test fixtures - intentional patterns (cycles, dead code, etc)
+loctree_rs/tests/fixtures/
+
+# VS Code extension depends on loctree-lsp in the development repository.
+editors/vscode/
+
+# Build outputs - not source code
+reports/wasm/assets/
+
+# External API declarations (used by npm consumers, not internally)
+distribution/npm/index.d.ts
+
+# Tools fixtures and test files
+tools/fixtures/
+tools/test_ts/
