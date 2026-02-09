@@ -11,10 +11,8 @@
 class Loctree < Formula
   desc "Fast, language-aware codebase analyzer for detecting dead exports and circular imports"
   homepage "https://loctree.io"
-  # NOTE: Update URL and SHA256 before submitting to homebrew-core
-  # Use: curl -sL "https://crates.io/api/v1/crates/loctree/0.8.4/download" | shasum -a 256
-  url "https://crates.io/api/v1/crates/loctree/0.8.4/download"
-  sha256 "UPDATE_SHA256_BEFORE_RELEASE"
+  url "https://crates.io/api/v1/crates/loctree/0.6.10/download"
+  sha256 "b97228ccf82ed224c2ccdf43010baab280cb0cc7a29004928bcf430472727d7e"
   license "MIT"
   head "https://github.com/Loctree/loctree.git", branch: "main"
 
