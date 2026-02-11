@@ -11,9 +11,10 @@
 class Loctree < Formula
   desc "Fast, language-aware codebase analyzer for detecting dead exports and circular imports"
   homepage "https://loctree.io"
-  url "https://crates.io/api/v1/crates/loctree/0.6.10/download"
-  sha256 "b97228ccf82ed224c2ccdf43010baab280cb0cc7a29004928bcf430472727d7e"
-  license "MIT"
+  # Update sha256 before release: curl -sL "https://crates.io/api/v1/crates/loctree/0.8.11/download" | shasum -a 256
+  url "https://crates.io/api/v1/crates/loctree/0.8.11/download"
+  sha256 "UPDATE_SHA256_BEFORE_RELEASE"
+  license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/Loctree/loctree.git", branch: "main"
 
   # Binary name is 'loctree' and 'loct' (alias)
