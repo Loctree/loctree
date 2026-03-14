@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 
 /**
- * Postinstall script for platform-specific packages
- * Downloads the loctree binary from GitHub releases
+ * Postinstall script for platform-specific packages.
+ * Downloads the current release asset from GitHub releases and extracts it in place.
  */
 
 const https = require('https');
-const { createWriteStream, chmodSync, existsSync, mkdirSync } = require('fs');
+const { createWriteStream, chmodSync, existsSync, unlinkSync } = require('fs');
 const { join } = require('path');
 const { pipeline } = require('stream');
 const { promisify } = require('util');
+const { execSync } = require('child_process');
 
 const streamPipeline = promisify(pipeline);
 
@@ -17,38 +18,18 @@ const streamPipeline = promisify(pipeline);
 const GITHUB_REPO = 'Loctree/Loctree';
 const VERSION = require('./package.json').version;
 
-// Platform-specific binary names
+// Platform-specific release assets currently shipped by CI
 const BINARY_MAPPINGS = {
   '@loctree/darwin-arm64': {
-    file: 'loctree-aarch64-apple-darwin',
-    target: 'loctree',
-  },
-  '@loctree/darwin-x64': {
-    file: 'loctree-x86_64-apple-darwin',
-    target: 'loctree',
-  },
-  '@loctree/linux-arm64-gnu': {
-    file: 'loctree-aarch64-unknown-linux-gnu',
-    target: 'loctree',
-  },
-  '@loctree/linux-arm64-musl': {
-    file: 'loctree-aarch64-unknown-linux-musl',
+    file: 'loctree-darwin-aarch64.tar.gz',
     target: 'loctree',
   },
   '@loctree/linux-x64-gnu': {
-    file: 'loctree-x86_64-unknown-linux-gnu',
+    file: 'loctree-linux-x86_64.tar.gz',
     target: 'loctree',
-  },
-  '@loctree/linux-x64-musl': {
-    file: 'loctree-x86_64-unknown-linux-musl',
-    target: 'loctree',
-  },
-  '@loctree/win32-arm64-msvc': {
-    file: 'loctree-aarch64-pc-windows-msvc.exe',
-    target: 'loctree.exe',
   },
   '@loctree/win32-x64-msvc': {
-    file: 'loctree-x86_64-pc-windows-msvc.exe',
+    file: 'loctree-windows-x86_64.exe.zip',
     target: 'loctree.exe',
   },
 };
@@ -89,6 +70,7 @@ async function install() {
   const { file, target } = mapping;
   const downloadUrl = `https://github.com/${GITHUB_REPO}/releases/download/v${VERSION}/${file}`;
   const targetPath = join(__dirname, target);
+  const archivePath = join(__dirname, file);
 
   // Skip if already exists
   if (existsSync(targetPath)) {
@@ -96,10 +78,27 @@ async function install() {
     return;
   }
 
-  console.log(`Downloading loctree binary from ${downloadUrl}...`);
+  console.log(`Downloading loctree release asset from ${downloadUrl}...`);
 
   try {
-    await downloadFile(downloadUrl, targetPath);
+    await downloadFile(downloadUrl, archivePath);
+
+    if (file.endsWith('.tar.gz')) {
+      execSync(`tar -xzf "${archivePath}" -C "${__dirname}"`, { stdio: 'inherit' });
+    } else if (file.endsWith('.zip')) {
+      if (process.platform === 'win32') {
+        execSync(
+          `powershell -Command "Expand-Archive -Path '${archivePath}' -DestinationPath '${__dirname}' -Force"`,
+          { stdio: 'inherit' }
+        );
+      } else {
+        execSync(`unzip -o "${archivePath}" -d "${__dirname}"`, { stdio: 'inherit' });
+      }
+    }
+
+    if (existsSync(archivePath)) {
+      unlinkSync(archivePath);
+    }
 
     // Make executable (Unix-like systems)
     if (process.platform !== 'win32') {

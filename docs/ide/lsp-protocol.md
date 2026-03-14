@@ -1,9 +1,9 @@
 # LSP Protocol Reference
 
 > **Part of [Loctree](https://github.com/Loctree/loctree)**
-> The `loctree-lsp` language server ships with the development repository.
+> The Loctree language server ships with the development repository.
 
-Technical reference for the `loctree-lsp` Language Server Protocol implementation.
+Technical reference for the Loctree Language Server Protocol implementation.
 
 ## Server Capabilities
 
@@ -166,4 +166,4 @@ Executable via `workspace/executeCommand`:
 
 ---
 
-*VibeCrafted with AI Agents (c)2024-2026 VetCoders*
+VibeCrafted with AI Agents (c)2026 Loctree Team

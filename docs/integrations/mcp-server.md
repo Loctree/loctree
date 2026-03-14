@@ -6,6 +6,10 @@
 
 loctree-mcp exposes loctree's analysis capabilities as MCP tools that Claude can invoke directly during conversations.
 
+For default agent operating model in this repository, see:
+- `docs/manifest/context-over-memory.md`
+- `docs/adr/2026-02-17-context-over-memory.md`
+
 ## Architecture
 
 ```
@@ -651,5 +655,4 @@ for_ai({ project: "/tmp/workspace/project-b" })
 
 ---
 
-Vibecrafted with AI Agents by VetCoders (c)2025 The Loctree Team
-Co-Authored-By: Maciej <void@div0.space> & Klaudiusz <the1st@whoai.am>
+VibeCrafted with AI Agents (c)2026 Loctree Team

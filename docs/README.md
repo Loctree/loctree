@@ -2,7 +2,7 @@
 
 AI-oriented codebase analyzer for detecting dead code, circular imports, and generating dependency graphs.
 
-**Current version:** 0.8.3
+**Current version:** 0.8.16
 **CLI command:** `loct` (old `loctree` is deprecated)
 
 ---
@@ -12,6 +12,11 @@ AI-oriented codebase analyzer for detecting dead code, circular imports, and gen
 - [Getting Started](getting-started.md)
 - [CLI Commands](cli/commands.md)
 - [CLI Options](cli/options.md)
+- [Perception over Memory](../PERCEPTION.md)
+- [Perception ADR](perception/adr.md)
+- [Agent Context KPIs](perception/kpis.md)
+- [Perception Research](perception/research.md)
+- [Loctree Map + Vision](research/loctree-codebase-map-and-perception-first-vision-2026-02-17.md)
 - [IDE Integration](#ide-integration)
 - [AI Agent Integration](#ai-agent-integration)
 - [CI/CD Integration](integrations/ci-cd.md)
@@ -95,7 +100,7 @@ loct jq '.metadata'           # Query snapshot.json directly
 
 > **Available in [Loctree](https://github.com/Loctree/loctree)**
 
-Full LSP support for real-time dead code detection, cycle warnings, and code navigation — powered by the `loctree-lsp` language server included in the development repository.
+Full LSP support for real-time dead code detection, cycle warnings, and code navigation is available through the language server included in the development repository.
 
 | Editor | Documentation | Status |
 |--------|---------------|--------|
@@ -115,6 +120,18 @@ Full LSP support for real-time dead code detection, cycle warnings, and code nav
 
 ## AI Agent Integration
 
+### Context Architecture (Default)
+
+For agentic workflows in this repo, the default strategy is **context-over-memory**:
+
+- [Perception over Memory](../PERCEPTION.md)
+- [ADR](perception/adr.md)
+- [KPI definitions](perception/kpis.md)
+- [Research synthesis](perception/research.md)
+
+Guardrail sequence before non-trivial edits:
+`repo-view -> focus -> slice -> impact -> find -> follow`
+
 ### MCP Server
 
 loctree provides an MCP (Model Context Protocol) server for AI agents.
@@ -132,8 +149,8 @@ Add to your MCP config (e.g., Claude Desktop):
 {
   "mcpServers": {
     "loctree": {
-      "command": "path/to/loctree-mcp",
-      "args": ["--project", "/path/to/your/project"]
+      "command": "loctree-mcp",
+      "args": []
     }
   }
 }
@@ -141,10 +158,13 @@ Add to your MCP config (e.g., Claude Desktop):
 
 #### Available Tools
 
-- `loctree_scan` - Full codebase scan
-- `loctree_slice` - Extract focused context
-- `loctree_query` - jq-style queries on snapshot
-- `loctree_health` - Health summary
+- `repo-view` - Repository overview: files, LOC, languages, health, top hubs
+- `slice` - File context: dependencies + consumers in one call
+- `find` - Symbol search with regex and multi-query support
+- `impact` - Blast radius: direct + transitive consumers
+- `focus` - Module deep-dive: files, internal edges, external deps
+- `tree` - Directory structure with LOC counts
+- `follow` - Pursue signals: dead exports, cycles, twins, hotspots
 
 #### Use Cases
 
@@ -176,7 +196,7 @@ Output includes:
 - `loctree_rs/` - Main analyzer (Rust)
 - `loctree-mcp/` - MCP server for AI agents
 - `reports/` - HTML report renderer (Leptos SSR)
-- `loctree_lsp/` - LSP server (in [Loctree](https://github.com/Loctree/loctree))
+- Editor integrations and the LSP server are maintained in [Loctree](https://github.com/Loctree/loctree)
 
 **Analysis flow:**
 1. Auto-detect stack (Rust/TS/Python/Dart)
@@ -296,5 +316,4 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for:
 
 ---
 
-VibeCrafted with AI Agents (c)2024-2026 VetCoders
-Co-Authored-By: [Maciej](mailto:void@div0.space) & [Klaudiusz](mailto:the1st@whoai.am)
+VibeCrafted with AI Agents (c)2026 Loctree Team
