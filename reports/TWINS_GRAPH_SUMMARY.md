@@ -261,7 +261,7 @@ Interactive Graph
    - Add `twins_graph.js` to HTML template
    - Include Cytoscape.js CDN
 
-2. **Add to analyzer (`loctree_rs/src/analyzer/rust.rs`)**:
+2. **Add to analyzer (`loctree-rs/src/analyzer/rust.rs`)**:
    - Track `pub` symbols in `symbol_exports` HashMap
    - Store file path + line number
 
@@ -300,7 +300,7 @@ Interactive Graph
 
 ## Credits
 
-**Created by**: M&K (c)2025 The Loctree Team
+**Created by**: M&K ⓒ 2025-2026 The Loctree Team
 **Technology**: Cytoscape.js v3.28.1
 **Inspired by**: Dead Parrot Spaghetti Protocol
 **Project**: loctree - Code relationship analyzer

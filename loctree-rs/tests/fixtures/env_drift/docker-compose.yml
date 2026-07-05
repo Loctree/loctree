@@ -1,0 +1,8 @@
+services:
+  api:
+    image: demo/api
+    environment:
+      DATABASE_URL: postgres://compose-host:5432/demo
+      LOG_LEVEL: debug
+    env_file:
+      - ./.env
