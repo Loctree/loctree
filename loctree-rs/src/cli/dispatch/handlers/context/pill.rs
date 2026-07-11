@@ -1637,7 +1637,8 @@ mod tests {
     #[test]
     fn pill_aicx_memory_does_not_leak_absolute_aicx_store_paths() {
         let mut pack = fixture_pack();
-        let leaky_path = "/tmp/workspace/.aicx/store/Loctree/loctree/2026_0525/conversations/claude/s1.md";
+        let leaky_path =
+            "/tmp/workspace/.aicx/store/Loctree/loctree/2026_0525/conversations/claude/s1.md";
         pack.memory = MemorySlice {
             entries: vec![MemoryEntry {
                 kind: "decision".to_string(),

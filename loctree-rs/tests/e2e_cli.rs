@@ -4289,12 +4289,9 @@ mod management_commands {
         assert!(
             html.contains("<!DOCTYPE html>"),
             "report must start with DOCTYPE, got first chars: {:?}",
-            &html.chars().take(40).collect::<String>()
+            html.chars().take(40).collect::<String>()
         );
-        assert!(
-            html.contains("Loctree Report"),
-            "missing Demo report title"
-        );
+        assert!(html.contains("Loctree Report"), "missing report title");
         assert!(
             html.contains(env!("CARGO_PKG_VERSION")),
             "missing loctree binary version ({}) in rendered provenance chip",
@@ -4323,7 +4320,7 @@ mod management_commands {
                 html.contains(needle),
                 "fixture-derived fact '{}' missing from HTML; first 500 chars: {:?}",
                 needle,
-                &html.chars().take(500).collect::<String>()
+                html.chars().take(500).collect::<String>()
             );
         }
 
@@ -5667,7 +5664,7 @@ mod env_truth {
 mod occurrences_cli {
     use super::*;
 
-    /// Regression test for local `utterance_id` references.
+    /// regression — the exampleapp `utterance_id` failure class.
     ///
     /// `loct occurrences <ident>` must find LOCAL-variable occurrences buried
     /// inside a large function — exactly the case `find`/`tagmap` missed (they
@@ -6249,7 +6246,7 @@ mod find_literal_cli {
     /// `loct find --literal <ident> --json` must return a `literal_matches`
     /// section whose occurrences are byte-for-byte the same lines `loct
     /// occurrences` surfaces — every result tagged `source: "literal"`, and the
-    /// local variable references (`let mut utterance_id`, `utterance_id += 1`)
+    /// buried-local exampleapp lines (`let mut utterance_id`, `utterance_id += 1`)
     /// present. This is the acceptance: when the mode says literal, the
     /// answer is literal.
     #[test]
@@ -6654,7 +6651,7 @@ mod occurrences_quality_cli {
     }
 
     /// `--whole-token` tightens the boundary so `backdrop` stops matching inside
-    /// hyphenated neighbors (`--demo-z-overlay-backdrop`, `backdrop-filter`),
+    /// hyphenated neighbors (`--sample-z-overlay-backdrop`, `backdrop-filter`),
     /// cutting the z-index noise — while the default boundary is unchanged.
     #[test]
     fn whole_token_cuts_hyphenated_noise() {
@@ -6672,7 +6669,7 @@ mod occurrences_quality_cli {
         assert!(
             tight_occ.iter().all(|o| {
                 let ctx = o["context"].as_str().unwrap_or("");
-                !ctx.contains("--demo-z-overlay-backdrop")
+                !ctx.contains("--sample-z-overlay-backdrop")
             }) || tight_occ.iter().all(|o| o["matched_text"] == "backdrop"),
             "whole_token must not surface a hit *inside* the hyphenated custom property"
         );
@@ -6681,9 +6678,9 @@ mod occurrences_quality_cli {
             !tight_occ.iter().any(|o| o["context"]
                 .as_str()
                 .unwrap_or("")
-                .contains("--demo-z-overlay-backdrop")
+                .contains("--sample-z-overlay-backdrop")
                 && o["occurrence_kind"] == "custom_property"),
-            "the `--demo-z-overlay-backdrop` noise hit must be gone under whole_token"
+            "the `--sample-z-overlay-backdrop` noise hit must be gone under whole_token"
         );
     }
 
@@ -6754,7 +6751,7 @@ mod occurrences_quality_cli {
         fs::create_dir_all(&subdir).unwrap();
         fs::write(
             subdir.join("styles.css"),
-            "/* backdrop */\n.backdrop { --demo-z-overlay-backdrop: 40; }\n",
+            "/* backdrop */\n.backdrop { --sample-z-overlay-backdrop: 40; }\n",
         )
         .unwrap();
         fs::write(
@@ -7410,7 +7407,7 @@ mod dead_truth {
         );
     }
 
-    /// Lazy import: `import('./Steps').then((m) => m.InviteTeamStep)`
+    /// Empiria: example-app lazy-import `import('./Steps').then((m) => m.InviteTeamStep)`
     /// — the named export consumed only through the dynamic-import member
     /// access must not be dead.
     #[test]
