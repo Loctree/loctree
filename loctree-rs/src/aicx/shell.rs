@@ -455,10 +455,10 @@ pub(super) fn parse_steer(stdout: &str) -> Vec<AicxSteerResult> {
         });
 
         // Skip optional blank separator before the next entry.
-        if let Some(peek) = lines.peek() {
-            if peek.trim().is_empty() {
-                lines.next();
-            }
+        if let Some(peek) = lines.peek()
+            && peek.trim().is_empty()
+        {
+            lines.next();
         }
     }
     out

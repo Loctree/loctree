@@ -1,29 +1,29 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: example-app-api
+  name: demo-api
   namespace: production
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: example-app-api
+      app: demo-api
   template:
     metadata:
       labels:
-        app: example-app-api
+        app: demo-api
     spec:
       containers:
         - name: api
-          image: ghcr.io/example-app/api:latest
+          image: ghcr.io/demo/api:latest
           env:
             - name: NODE_ENV
               value: production
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: example-app-credentials
+                  name: demo-credentials
                   key: DATABASE_URL
           envFrom:
             - configMapRef:
-                name: example-app-config
+                name: demo-config

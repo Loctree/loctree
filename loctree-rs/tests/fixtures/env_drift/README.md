@@ -1,6 +1,6 @@
 # env_drift fixture
 
-Synthesises the example-app April-2026 incident pattern.
+Reproduces stale secret precedence in an application configuration.
 
 - `.env` — fresh local credentials (operator just rotated `DATABASE_URL`).
 - `k8s/sealed-secret.yaml` — production SealedSecret with **stale** ciphertext

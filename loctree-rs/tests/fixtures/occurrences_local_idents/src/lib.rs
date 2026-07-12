@@ -1,4 +1,4 @@
-//! Fixture reproducing the exampleapp `utterance_id` failure class.
+//! Fixture for local `utterance_id` references.
 //!
 //! `utterance_id` is a *local* variable initialized and incremented deep
 //! inside a large function body — plus emitted as a struct field. AST/tagmap
