@@ -1,0 +1,106 @@
+{
+  "schema": "loctree.overlay.intent.v1",
+  "repo_id": "Loctree/loctree",
+  "snapshot_commit": "abcd1234",
+  "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
+  "store_revision": "sr1:6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b",
+  "overlay_revision": "ov1:8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d",
+  "producer_version": "0.12.0",
+  "entries": [
+    {
+      "intent_id": "int1:cccc777788889999",
+      "content_hash": "ch1:33aa33aa33aa33aa33aa33aa33aa33aa33aa33aa33aa33aa33aa33aa33aa33aa",
+      "target": {
+        "kind": "path",
+        "path": "loctree-rs/src/snapshot.rs",
+        "language": "rust"
+      },
+      "thesis": "Replace each file atomically.",
+      "status": "superseded",
+      "authority": "agent_derived",
+      "verification_status": "verified",
+      "valid_from": "2026-06-04T14:00:00Z",
+      "valid_to": "2026-06-05T09:05:00Z",
+      "relations": [
+        {
+          "kind": "superseded_by",
+          "intent_id": "int1:bbbb444455556666",
+          "evidence_ref": "chunk:aaaaa123-0007",
+          "confidence": 0.92,
+          "observed_at": "2026-06-05T09:05:00Z"
+        }
+      ],
+      "refs": [
+        {
+          "evidence_event_id": "ev1:claude:22222222-7777-8888-9999-aabbccddeeff:000009:tool_use:a1b2c3d4e5f60718",
+          "ref": "session:22222222#turn-9"
+        }
+      ]
+    },
+    {
+      "intent_id": "int1:bbbb444455556666",
+      "content_hash": "ch1:66dd66dd66dd66dd66dd66dd66dd66dd66dd66dd66dd66dd66dd66dd66dd66dd",
+      "target": {
+        "kind": "symbol",
+        "path": "loctree-rs/src/snapshot.rs",
+        "language": "rust",
+        "qualified_symbol": "loctree_rs::snapshot::Snapshot::write_cache",
+        "signature_hash": "sig1:0123456789abcdef",
+        "anchor_id": "anc1:feed0123abcd4567"
+      },
+      "thesis": "Serialize writes to the same cache.",
+      "status": "current",
+      "authority": "agent_derived",
+      "verification_status": "unverified",
+      "valid_from": "2026-06-05T09:00:00Z",
+      "relations": [
+        {
+          "kind": "supersedes",
+          "intent_id": "int1:cccc777788889999",
+          "evidence_ref": "chunk:aaaaa123-0007",
+          "confidence": 0.92,
+          "observed_at": "2026-06-05T09:05:00Z"
+        }
+      ],
+      "refs": [
+        {
+          "evidence_event_id": "ev1:codex:55555555-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567",
+          "ref": "chunk:aaaaa123-0007"
+        },
+        {
+          "evidence_event_id": "ev1:claude:77777777-aaaa-bbbb-cccc-ddddeeeeffff:000203:text:1122334455667788",
+          "ref": "session:77777777#turn-203"
+        }
+      ]
+    },
+    {
+      "intent_id": "int1:ffff666677778888",
+      "content_hash": "ch1:77ee77ee77ee77ee77ee77ee77ee77ee77ee77ee77ee77ee77ee77ee77ee77ee",
+      "target": {
+        "kind": "path",
+        "path": "loctree-rs/src/cli/dispatch/handlers/watch.rs",
+        "language": "rust"
+      },
+      "thesis": "Check the example configuration.",
+      "status": "current",
+      "authority": "agent_derived",
+      "verification_status": "unverified",
+      "valid_from": "2026-07-11T12:00:00Z",
+      "relations": [
+        {
+          "kind": "refines",
+          "intent_id": "int1:bbbb444455556666",
+          "evidence_ref": "session:77777777#turn-207",
+          "confidence": 0.88,
+          "observed_at": "2026-07-11T12:05:00Z"
+        }
+      ],
+      "refs": [
+        {
+          "evidence_event_id": "ev1:claude:77777777-aaaa-bbbb-cccc-ddddeeeeffff:000207:text:99aabbccddeeff00",
+          "ref": "session:77777777#turn-207"
+        }
+      ]
+    }
+  ]
+}
