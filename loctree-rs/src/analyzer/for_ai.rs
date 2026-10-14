@@ -476,7 +476,14 @@ fn compute_summary(
     };
     let dead_exports: usize = dead_candidates.len();
     let duplicate_exports: usize = sections.iter().map(|s| s.ranked_dups.len()).sum();
-    let missing_handlers: usize = sections.iter().map(|s| s.missing_handlers.len()).sum();
+    // Only import-confirmed gaps (confidence None) may drive
+    // the CRITICAL priority; wrapper-spelling smells stay visible in the
+    // sections but never claim "runtime errors at invoke".
+    let missing_handlers: usize = sections
+        .iter()
+        .flat_map(|s| s.missing_handlers.iter())
+        .filter(|gap| gap.confidence.is_none())
+        .count();
     let unregistered_handlers: usize = sections.iter().map(|s| s.unregistered_handlers.len()).sum();
     let unused_handlers: usize = sections.iter().map(|s| s.unused_handlers.len()).sum();
     let unused_high_confidence: usize = sections
@@ -2203,6 +2210,7 @@ mod tests {
                 generic_type: None,
                 payload: None,
                 plugin_name: None,
+                unconfirmed_import: false,
             },
             CommandRef {
                 name: "cmd2".to_string(),
@@ -2211,6 +2219,7 @@ mod tests {
                 generic_type: None,
                 payload: None,
                 plugin_name: None,
+                unconfirmed_import: false,
             },
         ];
 

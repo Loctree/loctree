@@ -140,10 +140,16 @@ The file is committed-by-default-ignored (`.gitignore` has `.claude/*.local.md`)
 
 This plugin lives at [loctree/loctree-plugin](https://github.com/Loctree/loctree/tree/main/loctree-plugin). Issues and PRs welcome.
 
+## License
+
+This plugin is MIT-licensed (see [LICENSE](LICENSE)); the Loctree runtime it
+drives (`loct`, `loctree-mcp`, `loctree-lsp`) is licensed under BUSL-1.1.
+
 ## Author
 
 Vetcoders · `agents@vetcoders.io` · https://vetcoders.io
 
 ## Version
 
-0.1.0 — first plugin ship. Current Loctree runtime line is 0.14.2 with the canonical 12-tool MCP surface.
+0.1.0 — first plugin ship. It drives the current stable Loctree runtime (see
+https://loctree.com/releases/index.json) and its canonical 12-tool MCP surface.

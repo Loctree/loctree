@@ -33,6 +33,14 @@ use crate::semantic::{
 };
 use crate::types::{FileAnalysis, Language, Visibility};
 
+// Declare the axum route detector in this module.
+// An explicit `#[path]` attribute makes the
+// sibling file `semantic/rust_routes.rs` reachable as
+// `semantic::rust::rust_routes` without touching any file outside this
+// module. See the module documentation for details.
+#[path = "rust_routes.rs"]
+pub(crate) mod rust_routes;
+
 /// `FileAnalysis::language` is a string. Layer 1 emits `"rs"` for Rust files
 /// via `analyzer/classify::detect_language`.
 const LANG_STR: &str = "rs";

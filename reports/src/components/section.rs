@@ -12,7 +12,7 @@ use super::{
 use crate::types::ReportSection;
 use leptos::prelude::*;
 
-/// Shorten a path for display: "demo/src" instead of "/tmp/workspace/hosted/demo/src"
+/// Shorten a path for display: "project/src" instead of "/workspace/project/src"
 fn shorten_path(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
     // Take last 2-3 meaningful parts
