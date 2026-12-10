@@ -11,7 +11,8 @@ Loctree monorepo.
 |----------|---------|---------|--------|
 | **release-bundles.yml** | Manual dispatch / tag push (`v*`) | Build combined Loctree + AICX tarballs for macOS ARM64, Linux X64 GNU, and Windows X64 MSVC, plus core tarballs for macOS X64 and Linux musl | ✅ Active |
 | **publish.yml** | **Manual dispatch** (`workflow_dispatch`, input `tag`) | Publish crates, build binaries, push active-line assets into thin repos, publish one runtime wrapper as `@loctree/loctree`, `@loctree/loct`, and `loctree` via npm trusted publishing, then create the monorepo release | ✅ Active |
-| **homebrew-release.yml** | Monorepo release published / manual dispatch | Render formulas and sync active-line formulas into `Loctree/homebrew-cli` + `Loctree/homebrew-mcp` | ✅ Active |
+| **publish-crates.yml** | **Manual dispatch** (`workflow_dispatch`, input `tag`) | Verify the GPG-signed release tag, then publish `report-leptos` → `loctree-ast` → `loctree` → `loctree-mcp` to crates.io via trusted publishing (OIDC, no stored registry token) | ✅ Active |
+| **homebrew-release.yml** | **Manual dispatch** (`workflow_dispatch`, input `tag`) | Verify the GPG-signed release tag and signed SHA256SUMS manifest, then render Prebuilt-First formulas and sync `Loctree/homebrew-tap`, `Loctree/homebrew-tools`, `Loctree/homebrew-cli`, `Loctree/homebrew-mcp` (needs `TAP_SYNC_TOKEN`) | ✅ Active |
 
 ### CI & Quality
 

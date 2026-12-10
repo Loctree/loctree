@@ -1,0 +1,166 @@
+name: Publish crates.io from signed release
+
+# Publishes the four public crates from a GPG-signed release tag, using
+# crates.io Trusted Publishing (OIDC) — no long-lived registry token is
+# stored in this repository's secrets.
+#
+# ONE-TIME SETUP (owner: Maciej) — required before the first run, for EACH
+# of the four crates (report-leptos, loctree-ast, loctree, loctree-mcp):
+#   crates.io → crate → Settings → Trusted Publishing → Add GitHub config:
+#     Repository owner:  Loctree
+#     Repository name:   loctree
+#     Workflow filename: publish-crates.yml
+#     Environment:       crates-publish
+# Without that config the OIDC token exchange fails and nothing is published.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Signed public release tag (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-trusted-publish
+  cancel-in-progress: false
+
+jobs:
+  publish-crates:
+    runs-on: ubuntu-latest
+    environment: crates-publish
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: release-src
+    steps:
+      - name: Checkout publisher control
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: release-control
+      - name: Checkout signed release source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          path: release-src
+      - name: Verify signed release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "expected a stable release tag" >&2
+            exit 2
+          fi
+          echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+          export GNUPGHOME
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          curl -fsSL https://loctree.com/loctree-signing.asc -o "$GNUPGHOME/signing.asc"
+          gpg --batch --import "$GNUPGHOME/signing.asc"
+          fingerprint="$(gpg --batch --with-colons --fingerprint | awk -F: '$1=="pub" {primary=1; next} primary && $1=="fpr" {print $10; primary=0}')"
+          if [[ "$fingerprint" != 8868139E8A9A2291D067135FB979B60C7079E4D4 ]]; then
+            echo "release key bundle must contain exactly the pinned primary key" >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "$RELEASE_TAG^{commit}")" ]]; then
+            echo "release checkout differs from the signed tag" >&2
+            exit 1
+          fi
+          git verify-tag "$RELEASE_TAG" || exit 1
+          rm -rf "$GNUPGHOME"
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: stable
+      - name: Check manifest version matches the tag
+        run: |
+          set -euo pipefail
+          manifest_version="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "loctree") | .version')"
+          if [[ "$manifest_version" != "$RELEASE_VERSION" ]]; then
+            echo "workspace version $manifest_version != tag version $RELEASE_VERSION" >&2
+            exit 1
+          fi
+
+      # Dependency order (verified against the workspace manifests):
+      #   report-leptos and loctree-ast have no internal deps,
+      #   loctree depends on both, loctree-mcp depends on loctree.
+      # A fresh 30-minute OIDC token is minted immediately before each
+      # publish so slow verification builds cannot outlive the credential.
+      # Each publish is idempotent: a version already on crates.io is
+      # treated as success so a partial run can be re-dispatched safely.
+
+      - name: Mint trusted-publishing token (report-leptos)
+        id: auth-report-leptos
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish report-leptos
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-report-leptos.outputs.token }}
+        run: |
+          cargo publish -p report-leptos --locked 2>&1 || {
+            if (cd "$RUNNER_TEMP" && cargo info --registry crates-io "report-leptos@$RELEASE_VERSION" >/dev/null 2>&1); then
+              echo "report-leptos already at $RELEASE_VERSION, continuing"
+            else
+              exit 1
+            fi
+          }
+      - name: Wait for crates.io index (report-leptos)
+        run: ../release-control/scripts/wait-for-crates-io-version.sh report-leptos "$RELEASE_VERSION"
+
+      - name: Mint trusted-publishing token (loctree-ast)
+        id: auth-loctree-ast
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish loctree-ast
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-loctree-ast.outputs.token }}
+        run: |
+          cargo publish -p loctree-ast --locked 2>&1 || {
+            if (cd "$RUNNER_TEMP" && cargo info --registry crates-io "loctree-ast@$RELEASE_VERSION" >/dev/null 2>&1); then
+              echo "loctree-ast already at $RELEASE_VERSION, continuing"
+            else
+              exit 1
+            fi
+          }
+      - name: Wait for crates.io index (loctree-ast)
+        run: ../release-control/scripts/wait-for-crates-io-version.sh loctree-ast "$RELEASE_VERSION"
+
+      - name: Mint trusted-publishing token (loctree)
+        id: auth-loctree
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish loctree
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-loctree.outputs.token }}
+        run: |
+          cargo publish -p loctree --locked 2>&1 || {
+            if (cd "$RUNNER_TEMP" && cargo info --registry crates-io "loctree@$RELEASE_VERSION" >/dev/null 2>&1); then
+              echo "loctree already at $RELEASE_VERSION, continuing"
+            else
+              exit 1
+            fi
+          }
+      - name: Wait for crates.io index (loctree)
+        run: ../release-control/scripts/wait-for-crates-io-version.sh loctree "$RELEASE_VERSION"
+
+      - name: Mint trusted-publishing token (loctree-mcp)
+        id: auth-loctree-mcp
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish loctree-mcp
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-loctree-mcp.outputs.token }}
+        run: |
+          cargo publish -p loctree-mcp --locked 2>&1 || {
+            if (cd "$RUNNER_TEMP" && cargo info --registry crates-io "loctree-mcp@$RELEASE_VERSION" >/dev/null 2>&1); then
+              echo "loctree-mcp already at $RELEASE_VERSION, continuing"
+            else
+              exit 1
+            fi
+          }
+      - name: Wait for crates.io index (loctree-mcp)
+        run: ../release-control/scripts/wait-for-crates-io-version.sh loctree-mcp "$RELEASE_VERSION"
