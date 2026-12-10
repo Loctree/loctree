@@ -21,10 +21,10 @@ A directory tree rendered with:
 
 ## Argument routing
 
-- No args → full repo tree from root, default depth (usually 3-4 levels)
-- Path arg → tree from that subdirectory
-- `depth=N` → limit nesting to N levels
-- `loc_threshold=N` → mark/summarize items at or above N lines
+- No args → full repo tree from root (`depth` optional).
+- `paths[]` → restrict tree to directory prefixes; `path_filter` / CLI `--match` → regex filter on paths.
+- `depth=N` → limit directory nesting to N levels.
+- `loc_threshold=N` → mark items at or above N lines (`is_large`); `files_only`, `top`, `summary`, `show_hidden`, `show_ignored`, `find_artifacts` also exposed. See [references/flags.md](references/flags.md).
 
 ## When to use this vs focus
 

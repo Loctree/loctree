@@ -167,10 +167,7 @@ fn entry_matches_kinds(entry: &MemoryEntry, allowed: &HashSet<&str>) -> bool {
     if allowed.contains(entry.kind.as_str()) {
         return true;
     }
-    if allowed.contains("failure") && entry.authority == AuthorityLabel::AicxFailure {
-        return true;
-    }
-    false
+    allowed.contains("failure") && entry.authority == AuthorityLabel::AicxFailure
 }
 
 /// Project a [`MemoryEntry`] (canonical pack shape) onto the wire

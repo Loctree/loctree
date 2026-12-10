@@ -58,7 +58,7 @@ runtime evidence. Use the action keyword to choose the next step.
 
 ## Schema contract
 
-JSON output is pinned to `loctree.prism.v1` (see `schemas/loctree.prism.v1.schema.json`). Schema bump requires a new version string and an updated golden fixture in `loctree-rs/tests/fixtures/`. Consumers should fail closed if they see an unknown `schema_version`.
+JSON output is pinned to `loctree.prism.v1` (see `schemas/loctree.prism.v1.schema.json`). Schema bump requires a new version string and an updated golden fixture in `loctree-rs/tests/fixtures/`. Consumers should fail closed if they see an unknown `schema_version`. See [references/flags.md](references/flags.md) for `with_aicx`, `no_aicx`, `aicx_project`, and `limit`.
 
 ## Anti-patterns
 

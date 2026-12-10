@@ -22,7 +22,9 @@ Call `mcp__loctree-mcp__follow` with the scope from `$ARGUMENTS`. Default scope 
 | `commands` | Tauri command bridge / explicit dispatch tables | Tauri / IPC apps |
 | `events` | Event emitters and subscribers across modules | Pub-sub maturity check |
 | `pipelines` | Multi-stage pipeline graphs (build / data / CI) | DevOps / data pipeline audit |
-| `all` | Compact omnibus — top 3 from each scope | Cold-start audit overview |
+| `all` | Combined omnibus — `dead` + `cycles` + `twins` (incl. `route_twins`) + `hotspots` (full results by default; pass `limit` to cap) | Cold-start audit overview |
+
+See [references/flags.md](references/flags.md) for `class`, `limit`, `offset`, `handler`, and CLI equivalents (`loct body`, `loct diff`, `loct suppressions`, `loct env-truth`).
 
 ## Reporting
 

@@ -77,13 +77,15 @@ fn swift_module(path: &str) -> String {
 }
 
 /// Target kinds a bare-name candidate may bind to. Everything except `Var` /
-/// `Field` / `Module` / `Namespace`: locals and members bound by name alone
-/// are too noisy even for a labeled heuristic.
+/// `Field` / `Module` / `Namespace`, and except a Swift `extension`: the
+/// extension node keeps the extended type's name and must not become the
+/// binding target for that name. Method nodes inside the extension stay
+/// resolvable under their own names.
 fn resolvable_target(kind: &SymbolKind) -> bool {
     !matches!(
         kind,
         SymbolKind::Var | SymbolKind::Field | SymbolKind::Module | SymbolKind::Namespace
-    )
+    ) && !kind.is_extension()
 }
 
 /// Resolve cross-file usage candidates and synthesize heuristic edges.
@@ -185,7 +187,7 @@ pub fn resolve_cross_file(graph: &mut SymbolGraph, file_imports: &HashMap<String
                     | SymbolKind::Enum
                     | SymbolKind::Protocol
                     | SymbolKind::Type
-            ) || matches!(&node.kind, SymbolKind::Other(tag) if tag == "extension")
+            ) || node.kind.is_extension()
         })
         .filter_map(|(idx, node)| {
             let sig = node.signature.as_deref()?;

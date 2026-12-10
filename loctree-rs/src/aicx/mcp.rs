@@ -5,6 +5,11 @@
 //! persistent rmcp client session to `aicx-mcp --transport stdio`, then maps MCP
 //! tool output back into the same typed records produced by the shell transport.
 
+#[cfg(test)]
+use crate::test_env as env;
+#[cfg(not(test))]
+use std::env;
+
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -84,6 +89,8 @@ impl AicxMcpClient {
         let service = run_blocking_on(&runtime, async {
             let mut command = tokio::process::Command::new(aicx_mcp_binary());
             command.arg("--transport").arg("stdio");
+            #[cfg(test)]
+            crate::test_env::apply(command.as_std_mut());
             let (transport, _stderr) = TokioChildProcess::builder(command)
                 .stderr(Stdio::null())
                 .spawn()
@@ -195,6 +202,71 @@ impl AicxMcpClient {
         Ok(shell::parse_search(&text))
     }
 
+    /// Contract-preserving search. RPC error.data is parsed before display
+    /// formatting can erase its typed fields. `deep` is deliberately absent.
+    pub(super) fn search_outcome(
+        &self,
+        project: &str,
+        query: &str,
+        cap: Option<Duration>,
+    ) -> super::AicxSearchOutcome {
+        use super::AicxSearchOutcome;
+        let service = match self.service.lock() {
+            Ok(service) => service,
+            Err(_) => {
+                return AicxSearchOutcome::Unavailable {
+                    reason: "MCP service mutex poisoned".into(),
+                };
+            }
+        };
+        let params = CallToolRequestParams::new("aicx_search").with_arguments(json_object([
+            ("query", json!(query)),
+            ("project", json!(project)),
+            ("hours", json!(0)),
+            ("limit", json!(10)),
+            ("evidence", json!(true)),
+        ]));
+        let timeout = effective_timeout(cap);
+        let result = run_blocking_on(&self.runtime, async {
+            tokio::time::timeout(timeout, service.call_tool(params)).await
+        });
+        match result {
+            Err(_) | Ok(Err(rmcp::service::ServiceError::Timeout { .. })) => {
+                AicxSearchOutcome::TimedOut { timeout }
+            }
+            Ok(Err(rmcp::service::ServiceError::McpError(error))) => error
+                .data
+                .map(|data| AicxSearchOutcome::from_json(data, "mcp"))
+                .unwrap_or_else(|| AicxSearchOutcome::Unavailable {
+                    reason: "MCP error without typed data".into(),
+                }),
+            Ok(Err(_)) => AicxSearchOutcome::Unavailable {
+                reason: "MCP search transport failed".into(),
+            },
+            Ok(Ok(result)) => {
+                let is_error = result.is_error.unwrap_or(false);
+                let value: Result<Value, _> = result.into_typed();
+                let value = match value {
+                    Ok(Value::String(text)) => serde_json::from_str(&text).ok(),
+                    Ok(value) => Some(value),
+                    Err(_) => None,
+                };
+                let outcome = value
+                    .map(|v| AicxSearchOutcome::from_json(v, "mcp"))
+                    .unwrap_or_else(|| AicxSearchOutcome::Unavailable {
+                        reason: "invalid MCP search envelope".into(),
+                    });
+                if is_error && matches!(outcome, AicxSearchOutcome::Success { .. }) {
+                    AicxSearchOutcome::Unavailable {
+                        reason: "MCP tool reported failure".into(),
+                    }
+                } else {
+                    outcome
+                }
+            }
+        }
+    }
+
     pub(super) fn steer(
         &self,
         project: Option<&str>,
@@ -240,13 +312,13 @@ impl AicxMcpClient {
 }
 
 fn aicx_mcp_binary() -> PathBuf {
-    std::env::var(AICX_MCP_BINARY_ENV)
+    env::var(AICX_MCP_BINARY_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("aicx-mcp"))
 }
 
 fn mcp_call_timeout() -> Duration {
-    std::env::var(shell::AICX_TIMEOUT_ENV)
+    env::var(shell::AICX_TIMEOUT_ENV)
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
@@ -401,7 +473,7 @@ mod tests {
     #[test]
     #[serial_test::serial(aicx_env)]
     fn mcp_call_timeout_honors_aicx_timeout_env() {
-        let old_value = std::env::var(shell::AICX_TIMEOUT_ENV).ok();
+        let old_value = env::var(shell::AICX_TIMEOUT_ENV).ok();
         {
             crate::test_env::set_var(shell::AICX_TIMEOUT_ENV, "60");
         }

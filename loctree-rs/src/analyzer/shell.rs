@@ -200,10 +200,7 @@ fn is_case_arm_label(label: &str) -> bool {
     } else {
         trimmed
     };
-    if pat.is_empty() || pat.contains('(') {
-        return false;
-    }
-    true
+    !pat.is_empty() && !pat.contains('(')
 }
 
 fn collect_shell_command_uses_from_line(line: &str, uses: &mut Vec<String>) {

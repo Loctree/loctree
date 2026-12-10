@@ -197,8 +197,14 @@ fn build_sarif(inputs: SarifInputs) -> serde_json::Value {
                 results.push(json!({
                     "ruleId": "ghost-event",
                     "level": "warning",
+                    "properties": {
+                        "action": "REVIEW",
+                        "evidence": "no indexed listener found",
+                        "confidence": conf,
+                        "recommendation": ghost["recommendation"],
+                    },
                     "message": {
-                        "text": format!("Ghost event '{}' (emitted but not listened, confidence: {})", name, conf)
+                        "text": format!("Event '{}': no indexed listener found (confidence: {}); REVIEW runtime consumers", name, conf)
                     },
                     "locations": [{
                         "physicalLocation": {
@@ -219,8 +225,13 @@ fn build_sarif(inputs: SarifInputs) -> serde_json::Value {
                 results.push(json!({
                     "ruleId": "orphan-listener",
                     "level": "warning",
+                    "properties": {
+                        "action": "REVIEW",
+                        "evidence": "no indexed emitter found",
+                        "recommendation": "verify_runtime_emitters",
+                    },
                     "message": {
-                        "text": format!("Orphan listener for '{}' (no emitter found)", name)
+                        "text": format!("Listener for '{}': no indexed emitter found; REVIEW runtime emitters", name)
                     },
                     "locations": [{
                         "physicalLocation": {
@@ -244,8 +255,8 @@ fn build_sarif(inputs: SarifInputs) -> serde_json::Value {
                 { "id": "unused-handler", "shortDescription": { "text": "Unused backend handler" } },
                 { "id": "dead-export", "shortDescription": { "text": "Export defined but never imported" } },
                 { "id": "circular-import", "shortDescription": { "text": "Circular import dependency detected" } },
-                { "id": "ghost-event", "shortDescription": { "text": "Event emitted but not listened to" } },
-                { "id": "orphan-listener", "shortDescription": { "text": "Event listener without emitter" } }
+                { "id": "ghost-event", "shortDescription": { "text": "Event has no indexed listener; runtime review required" } },
+                { "id": "orphan-listener", "shortDescription": { "text": "Listener has no indexed emitter; runtime review required" } }
             ]
         }
     });
@@ -526,6 +537,7 @@ mod tests {
 
         // Create a simple test snapshot with edges
         let snapshot = Snapshot {
+            cache_lease: Default::default(),
             metadata: SnapshotMetadata::default(),
             files: vec![],
             edges: vec![

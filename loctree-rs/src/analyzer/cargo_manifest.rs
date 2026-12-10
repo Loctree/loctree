@@ -34,6 +34,9 @@ pub fn parse_workspace_root(path: &Path) -> Result<WorkspaceManifest, String> {
             members.extend(resolve_member_pattern(root, item));
         }
     }
+    if value.get("package").is_some() && !members.iter().any(|m| m == root) {
+        members.push(root.to_path_buf());
+    }
 
     let mut resolved_pairs = Vec::new();
     for member in &members {
@@ -93,7 +96,13 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
             .get("path")
             .and_then(toml::Value::as_str)
             .map(|p| root.join(p))
-            .unwrap_or_else(|| root.join("src/lib.rs"));
+            .unwrap_or_else(|| {
+                if !root.join("src/lib.rs").exists() && root.join("lib.rs").exists() {
+                    root.join("lib.rs")
+                } else {
+                    root.join("src/lib.rs")
+                }
+            });
         targets.push(CargoTarget {
             name: name.clone(),
             kind: TargetKind::Lib,
@@ -103,13 +112,22 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
         name
     });
 
-    if lib_name.is_none() && root.join("src/lib.rs").exists() {
-        targets.push(CargoTarget {
-            name: package_name.replace('-', "_"),
-            kind: TargetKind::Lib,
-            path: root.join("src/lib.rs"),
-            crate_root: root.to_path_buf(),
-        });
+    if lib_name.is_none() {
+        let default_lib = if root.join("src/lib.rs").exists() {
+            Some(root.join("src/lib.rs"))
+        } else if root.join("lib.rs").exists() {
+            Some(root.join("lib.rs"))
+        } else {
+            None
+        };
+        if let Some(path) = default_lib {
+            targets.push(CargoTarget {
+                name: package_name.replace('-', "_"),
+                kind: TargetKind::Lib,
+                path,
+                crate_root: root.to_path_buf(),
+            });
+        }
     }
 
     push_targets(

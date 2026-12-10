@@ -103,7 +103,7 @@ pub(crate) fn regex_rust_mod_decl() -> &'static Regex {
         // Match optional #[path = "..."] attribute followed by mod declaration
         // Group 1: optional path from #[path = "..."]
         // Group 2: module name
-        regex(r#"(?m)^\s*(?:#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]\s*)?(?:pub\s*(?:\([^)]*\)\s*)?)?\s*mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;"#)
+        regex(r#"(?m)^\s*(?:#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*)?(?:pub\s*(?:\([^)]*\)\s*)?)?\s*mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;"#)
     })
 }
 
@@ -186,23 +186,6 @@ pub(crate) fn regex_rust_async_main_attr() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     // Match #[tokio::main] or #[async_std::main] attributes
     RE.get_or_init(|| regex(r#"(?m)^#\[(tokio|async_std)::main\]"#))
-}
-
-/// H3(a): matches axum-style `.route("/path", method(handler))`
-/// registrations (`Router::new().route("/api/x", get(handler))`).
-/// Captures: (1) route path literal, (2) HTTP method combinator name
-/// (get/post/put/delete/patch/head/options/trace/any/get_service),
-/// (3) handler function/expression name. Deliberately regex-based, not a
-/// full chain parse — a `.route("/x", get(a).post(b))` combo only matches
-/// the first bound method, matching this crate's existing Rust
-/// route/command detectors' level of precision.
-pub(crate) fn regex_axum_route() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex(
-            r#"(?m)\.\s*route\s*\(\s*"([^"]+)"\s*,\s*(get|post|put|delete|patch|head|options|trace|any|get_service)\s*\(\s*([A-Za-z_][A-Za-z0-9_:]*)\s*\)"#,
-        )
-    })
 }
 
 // --- CSS Regexes ---
@@ -319,27 +302,28 @@ mod tests {
 
 #[test]
 fn test_axum_route_matches_get_handler() {
-    let re = regex_axum_route();
     let content = r#"
 let app = Router::new()
     .route("/api/x", get(handler));
 "#;
-    let caps = re.captures(content).expect("axum .route() must match");
-    assert_eq!(caps.get(1).map(|m| m.as_str()), Some("/api/x"));
-    assert_eq!(caps.get(2).map(|m| m.as_str()), Some("get"));
-    assert_eq!(caps.get(3).map(|m| m.as_str()), Some("handler"));
+    let routes = crate::semantic::rust::rust_routes::detect_axum_routes(content);
+    assert_eq!(routes.len(), 1, "axum .route() must match");
+    assert_eq!(routes[0].path.as_deref(), Some("/api/x"));
+    assert_eq!(routes[0].method, "GET");
+    assert_eq!(routes[0].name.as_deref(), Some("handler"));
 }
 
 #[test]
 fn test_axum_route_matches_multiple_in_chain() {
-    let re = regex_axum_route();
     let content = r#"
 Router::new()
     .route("/api/x", get(get_x))
     .route("/api/y", post(create_y))
 "#;
-    let matches: Vec<_> = re.captures_iter(content).collect();
-    assert_eq!(matches.len(), 2, "expected two .route() matches");
+    let routes = crate::semantic::rust::rust_routes::detect_axum_routes(content);
+    assert_eq!(routes.len(), 2, "expected two .route() matches");
+    assert_eq!(routes[0].name.as_deref(), Some("get_x"));
+    assert_eq!(routes[1].name.as_deref(), Some("create_y"));
 }
 
 #[test]

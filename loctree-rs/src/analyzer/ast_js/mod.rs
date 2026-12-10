@@ -214,6 +214,24 @@ pub(crate) fn analyze_js_file_ast(
         visitor.analysis.event_listens.retain(keep);
     }
 
+    // Classify at the script boundary, before HTML merges inline blocks. An
+    // authored script beside a bundled dependency retains its own provenance.
+    let source_class =
+        crate::analyzer::classify::artifact_class(&visitor.analysis.path, Some(content_to_parse));
+    if source_class.is_artifact() {
+        let qualifier = format!("{source_class:?}").to_ascii_lowercase();
+        for event in visitor
+            .analysis
+            .event_emits
+            .iter_mut()
+            .chain(visitor.analysis.event_listens.iter_mut())
+        {
+            event.kind = event
+                .kind
+                .replacen('_', &format!("_artifact-{qualifier}_"), 1);
+        }
+    }
+
     if is_svelte_file || is_svelte_rune_module {
         add_svelte_rune_exports(&mut visitor.analysis, content_to_parse);
     }
@@ -251,8 +269,6 @@ pub(crate) fn analyze_js_file_ast(
         let mut symbol_usages = Vec::new();
         let mut seen_defs: HashSet<(String, usize)> = HashSet::new();
         let mut seen_uses: HashSet<(String, usize)> = HashSet::new();
-
-        const MAX_USAGES_PER_FILE: usize = 1500;
 
         // Check each symbol - record local defs/usages and exported local uses
         for symbol_id in semantic.scoping().symbol_ids() {
@@ -299,24 +315,19 @@ pub(crate) fn analyze_js_file_ast(
             }
 
             // Record usage sites (identifier references)
-            if symbol_usages.len() < MAX_USAGES_PER_FILE {
-                for reference in semantic.symbol_references(symbol_id) {
-                    if symbol_usages.len() >= MAX_USAGES_PER_FILE {
-                        break;
-                    }
-                    let ref_span = semantic.reference_span(reference);
-                    let ref_line = visitor.get_line(ref_span);
-                    if ref_line == 0 {
-                        continue;
-                    }
-                    if seen_uses.insert((name.to_string(), ref_line)) {
-                        let ref_context = visitor.line_context(ref_line);
-                        symbol_usages.push(SymbolUsage {
-                            name: name.to_string(),
-                            line: ref_line,
-                            context: ref_context,
-                        });
-                    }
+            for reference in semantic.symbol_references(symbol_id) {
+                let ref_span = semantic.reference_span(reference);
+                let ref_line = visitor.get_line(ref_span);
+                if ref_line == 0 {
+                    continue;
+                }
+                if seen_uses.insert((name.to_string(), ref_line)) {
+                    let ref_context = visitor.line_context(ref_line);
+                    symbol_usages.push(SymbolUsage {
+                        name: name.to_string(),
+                        line: ref_line,
+                        context: ref_context,
+                    });
                 }
             }
         }

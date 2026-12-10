@@ -97,6 +97,8 @@ pub trait RuntimeSemanticAnalyzer: Send + Sync {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SemanticFacts {
+    /// Object keys are lexicographic. Each tag list stays analyzer push order.
+    #[serde(serialize_with = "crate::wire_order::serialize_string_map")]
     pub idiom_tags: HashMap<SymbolId, Vec<IdiomTag>>,
     pub reachability: ReachabilityClaims,
     pub dispatch_edges: Vec<DispatchEdge>,
@@ -148,8 +150,11 @@ pub enum TagSource {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReachabilityClaims {
+    #[serde(serialize_with = "crate::wire_order::serialize_string_set")]
     pub reached_symbols: HashSet<SymbolId>,
+    #[serde(serialize_with = "crate::wire_order::serialize_string_set")]
     pub unreached_symbols: HashSet<SymbolId>,
+    #[serde(serialize_with = "crate::wire_order::serialize_string_map")]
     pub reasons: HashMap<SymbolId, ReachReason>,
 }
 

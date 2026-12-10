@@ -84,11 +84,15 @@ pub struct ParsedArgs {
     pub slice_consumers: bool,
     /// Force rescan before slicing (for uncommitted files)
     pub slice_rescan: bool,
+    /// Shared snapshot policy carried through the legacy slice entrypoint.
+    pub slice_acquire_options: crate::snapshot::AcquireOptions,
     /// Slice/find: scan untracked files in-memory without mutating the snapshot.
     pub include_untracked: bool,
     pub trace_handler: Option<String>,
     /// Unified search query
     pub search_query: Option<String>,
+    pub search_with_aicx: bool,
+    pub search_aicx_project: Option<String>,
     /// Multi-query terms (used when `search_query_mode != Single`).
     pub search_queries: Vec<String>,
     /// How to interpret multi-term queries.
@@ -105,6 +109,8 @@ pub struct ParsedArgs {
     pub search_exported_only: bool,
     /// Language filter for search
     pub search_lang: Option<String>,
+    pub search_exclude_tests: bool,
+    pub search_preset: Option<crate::analyzer::cursor_surface::FindPreset>,
     /// Limit search results
     pub search_limit: Option<usize>,
     /// Command name regex filter (commands subcommand)
@@ -212,9 +218,12 @@ impl Default for ParsedArgs {
             slice_target: None,
             slice_consumers: true,
             slice_rescan: false,
+            slice_acquire_options: Default::default(),
             include_untracked: false,
             trace_handler: None,
             search_query: None,
+            search_with_aicx: false,
+            search_aicx_project: None,
             search_queries: Vec::new(),
             search_query_mode: SearchQueryMode::Single,
             search_symbol_only: false,
@@ -223,6 +232,8 @@ impl Default for ParsedArgs {
             auto_outputs: false,
             search_exported_only: false,
             search_lang: None,
+            search_exclude_tests: false,
+            search_preset: None,
             search_limit: None,
             commands_name_filter: None,
             commands_missing_only: false,

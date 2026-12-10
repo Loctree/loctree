@@ -102,7 +102,6 @@ internal object LoctreeQueryRouter {
             )
             QueryMode.Body -> mutableMapOf(
                 "symbol" to query,
-                "max_lines" to 80,
             )
             QueryMode.Follow -> mutableMapOf(
                 "scope" to query.ifBlank { "dead" },

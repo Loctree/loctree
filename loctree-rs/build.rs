@@ -4,7 +4,14 @@ mod build_support;
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+    // The build-script executable itself can be reused across worktrees. Read
+    // Cargo's per-invocation root at runtime, never through a cached env! value.
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    let output = Command::new("git")
+        .current_dir(manifest_dir)
+        .args(args)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -34,6 +41,18 @@ fn main() {
     if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) {
         println!("cargo:rerun-if-changed={git_dir}/HEAD");
         println!("cargo:rerun-if-changed={git_dir}/index");
+        // Git dirtiness can change through a NEW untracked path, without a
+        // HEAD/index change or an existing source dependency changing. Auto
+        // stamping therefore rechecks Git on each Cargo invocation. This
+        // deliberately absent dependency is never created; no state is stored.
+        // Pinned packaging inputs remain supported and need no forced refresh.
+        let automatic_identity = ["LOCTREE_GIT_COMMIT", "LOCTREE_GIT_DIRTY"]
+            .iter()
+            .any(|name| std::env::var(name).ok().is_none_or(|v| v.trim().is_empty()));
+        if automatic_identity && let Some(out) = std::env::var_os("OUT_DIR") {
+            let refresh = std::path::PathBuf::from(out).join("automatic-git-identity-refresh");
+            println!("cargo:rerun-if-changed={}", refresh.display());
+        }
     }
     if let Some(common_dir) = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
         println!("cargo:rerun-if-changed={common_dir}/packed-refs");

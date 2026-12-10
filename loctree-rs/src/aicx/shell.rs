@@ -6,6 +6,11 @@
 //! falls back to the published 3-line text block format because that
 //! subcommand does not yet emit JSON.
 
+#[cfg(test)]
+use crate::test_env as env;
+#[cfg(not(test))]
+use std::env;
+
 use serde::Deserialize;
 use std::io::Read;
 use std::path::PathBuf;
@@ -35,18 +40,19 @@ pub const AICX_TIMEOUT_ENV: &str = "LOCT_AICX_TIMEOUT_SECS";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-fn invocation_timeout() -> Duration {
-    std::env::var(AICX_TIMEOUT_ENV)
+pub fn invocation_timeout() -> Duration {
+    env::var(AICX_TIMEOUT_ENV)
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|n| *n > 0)
         .map(Duration::from_secs)
+        .filter(|timeout| Instant::now().checked_add(*timeout).is_some())
         .unwrap_or(DEFAULT_TIMEOUT)
 }
 
 /// Resolve which binary to invoke for `aicx`.
 pub(super) fn aicx_binary() -> PathBuf {
-    std::env::var(AICX_BINARY_ENV)
+    env::var(AICX_BINARY_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("aicx"))
 }
@@ -68,7 +74,10 @@ pub fn is_aicx_available() -> bool {
 
 fn is_aicx_available_uncached() -> bool {
     let bin = aicx_binary();
-    let mut child = match Command::new(&bin)
+    let mut probe = Command::new(&bin);
+    #[cfg(test)]
+    crate::test_env::apply(&mut probe);
+    let mut child = match probe
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -103,7 +112,7 @@ fn is_aicx_available_uncached() -> bool {
 
 /// Emit a single debug line on stderr, gated by `LOCT_DEBUG`.
 pub(super) fn debug_log(msg: impl AsRef<str>) {
-    if std::env::var("LOCT_DEBUG")
+    if env::var("LOCT_DEBUG")
         .ok()
         .filter(|v| !v.is_empty())
         .is_some()
@@ -122,7 +131,9 @@ pub(super) fn debug_log(msg: impl AsRef<str>) {
 pub(super) enum AicxRunFailure {
     /// The child outlived [`invocation_timeout`] and was killed.
     Timeout,
-    /// Spawn failure, wait failure, or non-zero exit.
+    /// The configured executable could not be found.
+    Missing,
+    /// Other spawn failure, wait failure, or non-zero exit.
     Failed,
 }
 
@@ -146,8 +157,27 @@ pub(super) fn run_aicx_outcome(
     args: &[&str],
     timeout_cap: Option<Duration>,
 ) -> Result<String, AicxRunFailure> {
+    let output = run_aicx_captured(args, timeout_cap)?;
+    if output.success {
+        Ok(output.stdout)
+    } else {
+        Err(AicxRunFailure::Failed)
+    }
+}
+
+struct CapturedOutput {
+    success: bool,
+    stdout: String,
+}
+
+fn run_aicx_captured(
+    args: &[&str],
+    timeout_cap: Option<Duration>,
+) -> Result<CapturedOutput, AicxRunFailure> {
     let bin = aicx_binary();
     let mut cmd = Command::new(&bin);
+    #[cfg(test)]
+    crate::test_env::apply(&mut cmd);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -168,7 +198,11 @@ pub(super) fn run_aicx_outcome(
                 args,
                 e
             ));
-            return Err(AicxRunFailure::Failed);
+            return Err(if e.kind() == std::io::ErrorKind::NotFound {
+                AicxRunFailure::Missing
+            } else {
+                AicxRunFailure::Failed
+            });
         }
     };
 
@@ -252,17 +286,67 @@ pub(super) fn run_aicx_outcome(
     let stdout_buf = receive(&rx_out, "stdout")?;
     let stderr_buf = receive(&rx_err, "stderr")?;
 
-    if !exit_status.success() {
-        debug_log(format!(
-            "aicx exited with {:?} (args={:?}): stderr={}",
-            exit_status,
-            args,
-            String::from_utf8_lossy(&stderr_buf).trim()
-        ));
-        return Err(AicxRunFailure::Failed);
-    }
+    // Do not echo private producer diagnostics into debug logs.
+    let _ = stderr_buf;
+    Ok(CapturedOutput {
+        success: exit_status.success(),
+        stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+    })
+}
 
-    Ok(String::from_utf8_lossy(&stdout_buf).into_owned())
+pub(super) fn search_outcome(
+    project: &str,
+    query: &str,
+    cap: Option<Duration>,
+) -> super::AicxSearchOutcome {
+    use super::AicxSearchOutcome;
+    let timeout = cap
+        .map(|c| c.min(invocation_timeout()))
+        .unwrap_or_else(invocation_timeout);
+    let output = match run_aicx_captured(
+        &[
+            "search",
+            query,
+            "-p",
+            project,
+            "-H",
+            "0",
+            "--limit",
+            "10",
+            "--evidence",
+            "-j",
+        ],
+        cap,
+    ) {
+        Ok(output) => output,
+        Err(AicxRunFailure::Timeout) => return AicxSearchOutcome::TimedOut { timeout },
+        Err(AicxRunFailure::Missing) => {
+            return AicxSearchOutcome::Unavailable {
+                reason: "AICX executable not found".into(),
+            };
+        }
+        Err(AicxRunFailure::Failed) => {
+            return AicxSearchOutcome::Unavailable {
+                reason: "AICX CLI transport failed".into(),
+            };
+        }
+    };
+    let value = match serde_json::from_str(&output.stdout) {
+        Ok(value) => value,
+        Err(_) => {
+            return AicxSearchOutcome::Unavailable {
+                reason: "AICX CLI returned no valid JSON envelope".into(),
+            };
+        }
+    };
+    let outcome = AicxSearchOutcome::from_json(value, "cli");
+    if !output.success && matches!(outcome, AicxSearchOutcome::Success { .. }) {
+        AicxSearchOutcome::Unavailable {
+            reason: "AICX CLI exited unsuccessfully".into(),
+        }
+    } else {
+        outcome
+    }
 }
 
 // ---- intents ----------------------------------------------------------------

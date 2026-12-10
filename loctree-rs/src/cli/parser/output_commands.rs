@@ -59,20 +59,8 @@ pub(super) fn parse_anchors_command(args: &[String]) -> Result<Command, String> 
 pub(super) fn parse_info_command(args: &[String]) -> Result<Command, String> {
     // Check for help flag first
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err("loct info - Show snapshot metadata and project info
-
-USAGE:
-    loct info [PATH]
-
-ARGUMENTS:
-    [PATH]     Root directory to analyze (default: current directory)
-
-OPTIONS:
-    --help, -h   Show this help message
-
-EXAMPLES:
-    loct info
-    loct info src/"
+        return Err(Command::format_command_help("info")
+            .expect("info help topic")
             .to_string());
     }
 
@@ -462,6 +450,8 @@ OPTIONS:
     --to <SNAPSHOT>       Target snapshot to compare to (default: current working tree)
     --auto-scan-base      Export the --since ref tree and scan it (no git worktree)
     --changed-files       Show only the changed-file summary for <ref>..HEAD
+    --with-aicx                         Attach corroborated AICX decision memory
+    --aicx-project <owner/repo>          Override snapshot AICX project identity
     --jsonl               Output in JSONL format (one change per line)
     --problems-only       Show only regressions (new dead code, new cycles)
     --include-artifacts   Disable the artifact fence (include exports from
@@ -480,6 +470,21 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--with-aicx" => {
+                opts.with_aicx = true;
+                i += 1;
+            }
+            "--aicx-project" => {
+                let value = args
+                    .get(i + 1)
+                    .filter(|value| !value.starts_with('-') && !value.trim().is_empty())
+                    .ok_or_else(|| "--aicx-project requires owner/repo".to_string())?;
+                opts.aicx_project = Some(value.clone());
+                i += 2;
+            }
+            "--semantic" => {
+                return Err("--semantic is not an AICX alias; use --with-aicx".to_string());
+            }
             "--since" => {
                 let value = args
                     .get(i + 1)
@@ -537,6 +542,13 @@ EXAMPLES:
     if opts.since.is_none() {
         return Err(
             "'diff' command requires a snapshot ID to compare from.\nUsage: loct diff --since <snapshot-id> [--to <snapshot-id>]"
+                .to_string(),
+        );
+    }
+
+    if opts.with_aicx && (opts.changed_files || opts.problems_only) {
+        return Err(
+            "--with-aicx requires full diff output; omit --changed-files/--problems-only"
                 .to_string(),
         );
     }
@@ -718,9 +730,49 @@ pub(super) fn parse_jq_query_command(
 // Tests
 // ============================================================================
 
+pub(super) fn parse_history_command(args: &[String]) -> Result<Command, String> {
+    let mut opts = crate::cli::command::HistoryOptions::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--at" => opts.at = args.next().ok_or("--at requires a Git revision")?.clone(),
+            "--limit" => {
+                opts.limit = args
+                    .next()
+                    .ok_or("--limit requires a number")?
+                    .parse()
+                    .map_err(|_| "--limit must be 1..1000")?;
+                if !(1..=1000).contains(&opts.limit) {
+                    return Err("--limit must be 1..1000".to_owned());
+                }
+            }
+            "--help" | "-h" => {
+                return Ok(Command::Help(HelpOptions {
+                    command: Some("history".to_owned()),
+                    ..Default::default()
+                }));
+            }
+            value if value.starts_with('-') => {
+                return Err(format!("Unknown history option: {value}"));
+            }
+            value if opts.file.is_none() => opts.file = Some(value.to_owned()),
+            value => return Err(format!("Unexpected history argument: {value}")),
+        }
+    }
+    Ok(Command::History(opts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_info_help_matches_catalog() {
+        let err = parse_info_command(&["--help".into()]).unwrap_err();
+        let catalog = Command::format_command_help("info").expect("info help");
+        assert_eq!(err, catalog);
+        assert!(catalog.contains("common freshness authority"));
+    }
 
     #[test]
     fn test_parse_info_command() {

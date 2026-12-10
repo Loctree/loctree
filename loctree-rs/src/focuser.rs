@@ -339,6 +339,19 @@ impl HolographicFocus {
         let deps_loc: usize = deps.iter().map(|f| f.loc).sum();
         let consumers_loc: usize = consumers.iter().map(|f| f.loc).sum();
 
+        // A path may be both a dependency and a consumer. Totals count each
+        // indexed path once; the per-layer arrays keep both roles.
+        let mut union_loc: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for file in &core {
+            union_loc.entry(file.path.as_str()).or_insert(file.loc);
+        }
+        for file in &deps {
+            union_loc.entry(file.path.as_str()).or_insert(file.loc);
+        }
+        for file in &consumers {
+            union_loc.entry(file.path.as_str()).or_insert(file.loc);
+        }
         let stats = FocusStats {
             core_files: core.len(),
             core_loc,
@@ -347,8 +360,8 @@ impl HolographicFocus {
             deps_loc,
             consumers_files: consumers.len(),
             consumers_loc,
-            total_files: core.len() + deps.len() + consumers.len(),
-            total_loc: core_loc + deps_loc + consumers_loc,
+            total_files: union_loc.len(),
+            total_loc: union_loc.values().sum(),
         };
 
         // Sort for consistent output
@@ -373,10 +386,16 @@ impl HolographicFocus {
         } else {
             normalized_target.clone()
         };
-        let suggested_next = suggested_next_for_symbols(
-            format!("loct focus {}", shell_quote(&display_target)),
+        // Move from module context to a concrete file instead of repeating this focus.
+        let first_core = core.first().expect("non-empty core checked above");
+        let mut suggested_next = suggested_next_for_symbols(
+            format!("loct slice {}", shell_quote(&first_core.path)),
             &core_symbols,
         );
+        if let Some(step) = suggested_next.last_mut() {
+            step.reason =
+                "inspect one core file's dependencies and consumers within this module".to_string();
+        }
 
         Some(Self {
             target: display_target,
@@ -402,16 +421,7 @@ impl HolographicFocus {
             self.stats.core_files, self.stats.core_loc
         );
 
-        const DISPLAY_LIMIT: usize = 25;
-
-        for (i, f) in self.core.iter().enumerate() {
-            if i >= DISPLAY_LIMIT {
-                println!(
-                    "  ... and {} more (use --json for full list)",
-                    self.core.len() - DISPLAY_LIMIT
-                );
-                break;
-            }
+        for f in &self.core {
             println!("  {} ({} LOC, {})", f.path, f.loc, f.descriptor());
         }
 
@@ -423,7 +433,7 @@ impl HolographicFocus {
 
         if !self.core_symbols.is_empty() {
             println!("\nCore symbols ({}):", self.core_symbols.len());
-            for symbol in self.core_symbols.iter().take(DISPLAY_LIMIT) {
+            for symbol in &self.core_symbols {
                 let line = symbol
                     .line
                     .map(|line| line.to_string())
@@ -431,12 +441,6 @@ impl HolographicFocus {
                 println!(
                     "  {}:{} {} {} [{}]",
                     symbol.file, line, symbol.kind, symbol.name, symbol.authority
-                );
-            }
-            if self.core_symbols.len() > DISPLAY_LIMIT {
-                println!(
-                    "  ... and {} more (use --json for full list)",
-                    self.core_symbols.len() - DISPLAY_LIMIT
                 );
             }
         }
@@ -447,14 +451,7 @@ impl HolographicFocus {
                 self.stats.deps_files, self.stats.deps_loc
             );
 
-            for (i, f) in self.deps.iter().enumerate() {
-                if i >= DISPLAY_LIMIT {
-                    println!(
-                        "  ... and {} more (use --json for full list)",
-                        self.deps.len() - DISPLAY_LIMIT
-                    );
-                    break;
-                }
+            for f in &self.deps {
                 let indent = "  ".repeat(f.depth.min(3));
                 println!(
                     "{}[d{}] {} ({} LOC, {})",
@@ -473,14 +470,7 @@ impl HolographicFocus {
                 self.stats.consumers_files, self.stats.consumers_loc
             );
 
-            for (i, f) in self.consumers.iter().enumerate() {
-                if i >= DISPLAY_LIMIT {
-                    println!(
-                        "  ... and {} more (use --json for full list)",
-                        self.consumers.len() - DISPLAY_LIMIT
-                    );
-                    break;
-                }
+            for f in &self.consumers {
                 println!("  {} ({} LOC, {})", f.path, f.loc, f.descriptor());
             }
         }
@@ -531,8 +521,11 @@ mod tests {
 
     fn create_test_snapshot() -> Snapshot {
         Snapshot {
+            cache_lease: Default::default(),
             metadata: SnapshotMetadata {
                 schema_version: crate::snapshot::SNAPSHOT_SCHEMA_VERSION.to_string(),
+                analysis_generation: crate::snapshot::ANALYSIS_GENERATION.to_string(),
+                analysis_profile: String::new(),
                 generated_at: "2025-01-01T00:00:00Z".to_string(),
                 roots: vec!["/test".to_string()],
                 languages: ["typescript".to_string()].into_iter().collect(),
@@ -640,6 +633,18 @@ mod tests {
         assert_eq!(focus.target, "src/features/settings");
         assert_eq!(focus.stats.core_files, 3);
         assert_eq!(focus.stats.core_loc, 250); // 20 + 150 + 80
+        assert!(
+            focus.suggested_next.iter().any(|step| {
+                step.command == "loct slice 'src/features/settings/SettingsList.tsx'"
+            })
+        );
+        assert!(
+            !focus
+                .suggested_next
+                .iter()
+                .any(|step| { step.command.starts_with("loct focus ") }),
+            "focus must advance exploration instead of suggesting itself"
+        );
     }
 
     #[test]
@@ -684,6 +689,7 @@ mod tests {
             line: Some(3),
             params: Vec::new(),
             symbol_id: Default::default(),
+            access: String::new(),
         });
 
         let focus = HolographicFocus::from_path(

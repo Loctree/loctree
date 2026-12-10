@@ -56,6 +56,10 @@ pub fn run(opts: &EntryOptions) -> std::io::Result<()> {
                     println!("{}", Command::format_legacy_help());
                     return Ok(());
                 }
+                DispatchResult::ShowFullHelp => {
+                    println!("{}", Command::format_help_full());
+                    return Ok(());
+                }
                 DispatchResult::ShowVersion => {
                     println!(
                         "{}",
@@ -228,8 +232,8 @@ fn print_animated_banner() {
     use std::thread;
     use std::time::Duration;
 
-    // Skip in non-TTY (CI, pipes)
-    if !console::Term::stderr().is_term() {
+    // Skip in non-TTY (CI, pipes, agent harnesses)
+    if !crate::cli::stderr_is_interactive_human() {
         return;
     }
 
@@ -833,15 +837,49 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
     // when the content fence proves indexed source bytes did not change, a
     // live `loct watch` short-circuits re-hashing entirely, and any internal
     // rescan rebuilds the same unified file universe as the initial scan.
-    let analyses = snapshot::acquire_snapshot(
+    let snapshot = snapshot::acquire_snapshot(
         root_list,
         snapshot::SnapshotReusePolicy::ReuseFence,
         &snapshot::AcquireOptions {
             verbose: parsed.verbose,
             ..Default::default()
         },
-    )?
-    .files;
+    )?;
+
+    let search_files =
+        analyzer::occurrences::search_files(&snapshot.files, parsed.search_exclude_tests);
+    let analyses = search_files.as_ref();
+    let memory = parsed.search_with_aicx.then(|| {
+        let query = parsed
+            .search_query
+            .clone()
+            .unwrap_or_else(|| parsed.search_queries.join(" "));
+        analyzer::search::resolve_find_memory(
+            parsed
+                .search_preset
+                .map_or(query.as_str(), |preset| preset.history_query()),
+            &snapshot,
+            parsed.search_aicx_project.clone(),
+            &[],
+        )
+        .map_err(|error| analyzer::search::aicx_memory_error(&error))
+    });
+    let surface = parsed
+        .search_preset
+        .map(|_| analyzer::cursor_surface::cursor_surface_authority(&snapshot));
+    let with_memory = |mut value: Value| {
+        analyzer::search::attach_find_memory(&mut value, memory.as_ref());
+        if let Some(surface) = &surface {
+            value["surface_authority"] = surface.clone();
+        }
+        value
+    };
+    if matches!(parsed.output, OutputMode::Human) {
+        analyzer::search::print_find_memory(memory.as_ref());
+        if let Some(surface) = &surface {
+            println!("\nSwift surface authority: {surface:#}");
+        }
+    }
 
     let symbol_only = parsed.search_symbol_only;
     let dead_only = parsed.search_dead_only;
@@ -856,7 +894,7 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                 )
             })?;
 
-            let mut results = do_search(query, &analyses, root_list.first().map(|p| p.as_path()));
+            let mut results = do_search(query, analyses, root_list.first().map(|p| p.as_path()));
             let total = result_count(&results, symbol_only, dead_only, semantic_only);
             if let Some(limit) = parsed.search_limit {
                 let mut remaining = limit;
@@ -899,7 +937,10 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                         );
                         attach_accounting(&mut out, total, returned, Some(limit));
                         out["page"] = page;
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&with_memory(out)).unwrap()
+                        );
                     }
                     OutputMode::Jsonl => {
                         let mut data = search_results_to_json_value(
@@ -913,7 +954,7 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                             "{}",
                             json!({
                                 "type": "search.results",
-                                "data": data,
+                                "data": with_memory(data),
                                 "page": page,
                             })
                         )
@@ -943,7 +984,10 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                             semantic_only,
                         );
                         attach_accounting(&mut out, total, total, None);
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&with_memory(out)).unwrap()
+                        );
                     }
                     OutputMode::Jsonl => {
                         let mut data = search_results_to_json_value(
@@ -953,7 +997,10 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                             semantic_only,
                         );
                         attach_accounting(&mut data, total, total, None);
-                        println!("{}", json!({"type": "search.results", "data": data}));
+                        println!(
+                            "{}",
+                            json!({"type": "search.results", "data": with_memory(data)})
+                        );
                     }
                 }
             }
@@ -969,7 +1016,7 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
             let mut results: Vec<(String, SearchResults)> = Vec::new();
             let mut per_query_files: Vec<(String, HashSet<String>)> = Vec::new();
             for q in &parsed.search_queries {
-                let r = do_search(q, &analyses, root_list.first().map(|p| p.as_path()));
+                let r = do_search(q, analyses, root_list.first().map(|p| p.as_path()));
                 per_query_files.push((
                     q.clone(),
                     file_set_for_search_results(&r, symbol_only, dead_only, semantic_only),
@@ -1047,7 +1094,7 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                     println!(
                         "{}",
                         IndexedUniverse::from_analyses(
-                            &analyses,
+                            analyses,
                             root_list.first().map(|p| p.as_path())
                         )
                         .summary_line()
@@ -1070,28 +1117,31 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                         out["page"] = page;
                     }
                     out["universe"] = json!(IndexedUniverse::from_analyses(
-                        &analyses,
+                        analyses,
                         root_list.first().map(|p| p.as_path())
                     ));
                     attach_accounting(&mut out, total, returned, parsed.search_limit);
-                    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&with_memory(out)).unwrap()
+                    );
                 }
                 OutputMode::Jsonl => {
                     println!(
                         "{}",
-                        json!({
+                        with_memory(json!({
                             "type": "search.summary",
                             "mode": "split",
                             "queries": parsed.search_queries,
                             "cross_files": cross_files.iter().map(|(file, qs)| json!({"file": file, "matched_queries": qs})).collect::<Vec<_>>(),
                             "page": page,
-                            "universe": IndexedUniverse::from_analyses(&analyses, root_list.first().map(|p| p.as_path())),
+                            "universe": IndexedUniverse::from_analyses(analyses, root_list.first().map(|p| p.as_path())),
                             "total": total,
                             "emitted": returned,
                             "offset": 0,
                             "truncated": returned < total,
                             "has_more": returned < total,
-                        })
+                        }))
                     );
                     for (q, r) in &results {
                         println!(
@@ -1118,7 +1168,7 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
             let mut per_term_files: Vec<(String, HashSet<String>)> = Vec::new();
 
             for term in &parsed.search_queries {
-                let r = do_search(term, &analyses, root_list.first().map(|p| p.as_path()));
+                let r = do_search(term, analyses, root_list.first().map(|p| p.as_path()));
                 per_term_files.push((
                     term.clone(),
                     file_set_for_search_results(&r, symbol_only, dead_only, semantic_only),
@@ -1184,7 +1234,7 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                     println!(
                         "{}",
                         IndexedUniverse::from_analyses(
-                            &analyses,
+                            analyses,
                             root_list.first().map(|p| p.as_path())
                         )
                         .summary_line()
@@ -1207,28 +1257,31 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                         out["page"] = page;
                     }
                     out["universe"] = json!(IndexedUniverse::from_analyses(
-                        &analyses,
+                        analyses,
                         root_list.first().map(|p| p.as_path())
                     ));
                     attach_accounting(&mut out, total, returned, parsed.search_limit);
-                    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&with_memory(out)).unwrap()
+                    );
                 }
                 OutputMode::Jsonl => {
                     println!(
                         "{}",
-                        json!({
+                        with_memory(json!({
                             "type": "search.summary",
                             "mode": "and",
                             "terms": parsed.search_queries,
                             "intersection_files": intersect_files,
                             "page": page,
-                            "universe": IndexedUniverse::from_analyses(&analyses, root_list.first().map(|p| p.as_path())),
+                            "universe": IndexedUniverse::from_analyses(analyses, root_list.first().map(|p| p.as_path())),
                             "total": total,
                             "emitted": returned,
                             "offset": 0,
                             "truncated": returned < total,
                             "has_more": returned < total,
-                        })
+                        }))
                     );
                     for (term, r) in &term_results {
                         println!(

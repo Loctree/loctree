@@ -15,13 +15,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tree_sitter::{Node, Tree};
 
-/// Cap on usage occurrences per file to keep snapshots bounded.
-const MAX_USAGES_PER_FILE: usize = 2000;
-
-/// Cap on distinct unresolved candidates per file: one occurrence per
-/// `(name, role)` pair is all the cross-file resolver needs.
-const MAX_UNRESOLVED_PER_FILE: usize = 512;
-
 /// Names that are never useful cross-file candidates.
 const CANDIDATE_BLOCKLIST: &[&str] = &["self", "super", "Self", "init", "_"];
 
@@ -47,9 +40,6 @@ pub(super) fn collect_usages(
 
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if out.len() >= MAX_USAGES_PER_FILE {
-            break;
-        }
         if is_identifier(node) {
             let range = (node.start_byte(), node.end_byte());
             if !definition_name_ranges.contains(&range)
@@ -67,7 +57,6 @@ pub(super) fn collect_usages(
                     });
                 } else if text.len() >= 2
                     && !CANDIDATE_BLOCKLIST.contains(&text)
-                    && candidate_seen.len() < MAX_UNRESOLVED_PER_FILE
                     && candidate_seen.insert((text.to_string(), role))
                 {
                     out.push(SymbolOccurrence {

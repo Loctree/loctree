@@ -256,6 +256,7 @@ mod tests {
             DispatchResult::Exit(c) => format!("Exit({})", c),
             DispatchResult::ShowHelp => "ShowHelp".to_string(),
             DispatchResult::ShowLegacyHelp => "ShowLegacyHelp".to_string(),
+            DispatchResult::ShowFullHelp => "ShowFullHelp".to_string(),
             DispatchResult::ShowVersion => "ShowVersion".to_string(),
             DispatchResult::Continue(_) => "Continue".to_string(),
         }

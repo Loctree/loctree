@@ -130,6 +130,14 @@ pub enum SymbolKind {
     Other(String),
 }
 
+impl SymbolKind {
+    /// Swift `extension T`. The node keeps the extended type's name, but it
+    /// does not declare that type, so name binding must not target it.
+    pub fn is_extension(&self) -> bool {
+        matches!(self, SymbolKind::Other(tag) if tag == "extension")
+    }
+}
+
 /// Which engine asserted a symbol or edge. Doubles as the engine identity for
 /// occurrences (`SymbolOccurrence::engine`) so there is one provenance space,
 /// not two overlapping ones.

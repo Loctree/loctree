@@ -191,6 +191,7 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             parsed.slice_target = Some(opts.target.clone());
             parsed.slice_consumers = opts.consumers;
             parsed.slice_rescan = opts.rescan;
+            parsed.slice_acquire_options = acquire_options_from_global(global);
             parsed.include_untracked = opts.include_untracked;
             parsed.root_list = if let Some(ref root) = opts.root {
                 vec![root.clone()]
@@ -219,6 +220,8 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
 
         Command::Find(opts) => {
             parsed.mode = Mode::Search;
+            parsed.search_with_aicx = opts.with_aicx;
+            parsed.search_aicx_project = opts.aicx_project.clone();
             parsed.search_query_mode = SearchQueryMode::Single;
             parsed.search_queries.clear();
 
@@ -263,12 +266,22 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
                         }
                     }
                 });
+            parsed.search_preset = opts.preset;
+            if let Some(preset) = opts.preset {
+                let query = parsed
+                    .search_query
+                    .take()
+                    .unwrap_or_else(|| parsed.search_queries.join("|"));
+                parsed.search_query = Some(preset.expand(&query, false));
+                parsed.search_query_mode = SearchQueryMode::Single;
+            }
             parsed.symbol = opts.symbol.clone();
             parsed.impact = opts.impact.clone();
             parsed.check_sim = opts.similar.clone();
             parsed.search_dead_only = opts.dead_only;
             parsed.search_exported_only = opts.exported_only;
             parsed.search_lang = opts.lang.clone();
+            parsed.search_exclude_tests = opts.exclude_tests;
             parsed.search_limit = opts.limit;
             parsed.include_untracked = opts.include_untracked;
             // Discover / Mode::Search must honor find --root/--project (same as
@@ -391,11 +404,9 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             parsed.use_gitignore = true;
         }
 
-        Command::Info(_opts) => {
-            // Info command - show snapshot metadata
-            // For now, map to Init which will show info if snapshot exists
-            parsed.mode = Mode::Init;
-            parsed.root_list = vec![PathBuf::from(".")];
+        Command::Info(_) => {
+            // Info is intercepted in `dispatch_command` and reports the
+            // snapshot from `acquire_snapshot`. It must not become a scan.
         }
 
         Command::Anchors(_) => {
@@ -485,6 +496,7 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             // as it doesn't go through ParsedArgs
         }
 
+        Command::History(_) => {}
         Command::Diff(_) => {
             // Diff is handled specially in dispatch_command
             // as it doesn't go through ParsedArgs
@@ -615,6 +627,8 @@ pub enum DispatchResult {
     ShowHelp,
     /// Show legacy help
     ShowLegacyHelp,
+    /// Show the live full command catalog (`loct help --full`)
+    ShowFullHelp,
     /// Show version
     ShowVersion,
     /// Continue with normal execution using ParsedArgs (boxed to reduce enum size)
@@ -644,7 +658,7 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
             return DispatchResult::ShowLegacyHelp;
         }
         Command::Help(opts) if opts.full => {
-            return DispatchResult::ShowLegacyHelp; // Full help shows legacy too
+            return DispatchResult::ShowFullHelp;
         }
         Command::Help(opts) if opts.command.is_some() => {
             let cmd_name = opts.command.clone().unwrap();
@@ -677,6 +691,9 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
         Command::Anchors(opts) => {
             return handlers::anchors::handle_anchors_command(opts, &parsed_cmd.global);
         }
+        Command::Info(opts) => {
+            return handlers::info::handle_info_command(opts, &parsed_cmd.global);
+        }
         // `find --literal` is the truth-layer mode of find: intercept it BEFORE
         // the ParsedArgs/Mode::Search path so the fuzzy/semantic search engine
         // never touches the literal result set. Default `find` (no --literal)
@@ -695,6 +712,7 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
         }
         Command::Find(opts)
             if opts.file.is_some()
+                && opts.preset.is_none()
                 && opts.query.is_none()
                 && opts.queries.is_empty()
                 && opts.symbol.is_none()
@@ -708,6 +726,9 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
         Command::Impact(opts) => {
             // Execute impact analysis and return result
             return handlers::diff::handle_impact_command(opts, &parsed_cmd.global);
+        }
+        Command::History(opts) => {
+            return handlers::history::handle_history_command(opts, &parsed_cmd.global);
         }
         Command::Diff(opts) => {
             // Execute diff and return result
@@ -816,7 +837,7 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
             return handlers::inventory::handle_snapshot_path(opts, &parsed_cmd.global);
         }
         Command::Inventory(opts) => {
-            return handlers::inventory::handle_inventory(opts);
+            return handlers::inventory::handle_inventory(opts, &parsed_cmd.global);
         }
         Command::Atlas(opts) => {
             return handlers::inventory::handle_atlas(opts, &parsed_cmd.global);
@@ -1186,6 +1207,30 @@ mod tests {
         );
         let result = dispatch_command(&parsed_cmd);
         assert!(matches!(result, DispatchResult::ShowLegacyHelp));
+    }
+
+    #[test]
+    fn test_dispatch_full_help_is_the_live_catalog() {
+        let parsed_cmd = ParsedCommand::new(
+            Command::Help(HelpOptions {
+                full: true,
+                ..Default::default()
+            }),
+            GlobalOptions::default(),
+        );
+        let result = dispatch_command(&parsed_cmd);
+        assert!(matches!(result, DispatchResult::ShowFullHelp));
+        let live = Command::format_help_full();
+        let legacy = Command::format_legacy_help();
+        assert!(live.contains("Where are the Rust channels?"));
+        assert!(live.contains("loct pipelines --json"));
+        assert!(!live.contains("Legacy Flag Reference"));
+        assert!(legacy.contains("Legacy Flag Reference"));
+        assert_ne!(live, legacy);
+        let pipelines = Command::format_command_help("pipelines").expect("pipelines help");
+        assert!(pipelines.contains("endpoint inventory"));
+        assert!(pipelines.contains("object envelope"));
+        assert!(!pipelines.contains("stays a bare event array"));
     }
 
     #[test]

@@ -11,10 +11,6 @@ use crate::symbols::{
 use std::path::PathBuf;
 use tree_sitter::{Node, Parser, Tree};
 
-/// Hard cap on extracted definitions per file — degenerate generated sources
-/// should not balloon the snapshot.
-const MAX_SYMBOLS_PER_FILE: usize = 4000;
-
 /// Identifier-ish node kinds across the four grammars, used for name
 /// resolution fallback.
 const IDENT_KINDS: &[&str] = &[
@@ -84,9 +80,6 @@ pub(super) fn extract(content: &str, relative: &str, lang: LanguageId) -> Extrac
 
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if out.nodes.len() >= MAX_SYMBOLS_PER_FILE {
-            break;
-        }
         if let Some((kind, role)) = classify(node, lang)
             && let Some((name, name_node)) = resolve_name(node, src, lang, &kind)
         {

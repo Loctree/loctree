@@ -56,12 +56,14 @@
 //! - [`command`] - Command enum and option types (source of truth)
 //! - [`parser`] - New subcommand parser
 //! - [`dispatch`] - Command dispatcher and ParsedArgs converter
+//! - [`tty`] - Interactive human terminal vs agent/CI harness detection
 //! - `legacy` (future) - Legacy flag adapter
 
 pub mod command;
 pub mod dispatch;
 pub mod entrypoint;
 pub mod parser;
+pub mod tty;
 
 // Re-export main types for convenience
 pub use command::{
@@ -93,3 +95,9 @@ pub use parser::{is_subcommand, parse_command, uses_new_syntax};
 
 // Re-export dispatch functions
 pub use dispatch::{DispatchResult, command_to_parsed_args, dispatch_command};
+
+// Re-export TTY environment helpers
+pub use tty::{
+    is_non_interactive_env, is_non_interactive_env_with, stderr_is_interactive_human,
+    stdin_is_interactive_human, stdout_and_stderr_are_interactive_human,
+};

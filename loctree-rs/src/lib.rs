@@ -68,7 +68,7 @@
 //! exist for backward compatibility, but new non-CLI code should not depend on
 //! them.
 
-#![doc(html_root_url = "https://docs.rs/loctree/0.15.2")]
+#![doc(html_root_url = "https://docs.rs/loctree/0.15.3")]
 #![doc(html_favicon_url = "https://loct.io/assets/loctree-logo.png")]
 #![doc(html_logo_url = "https://loct.io/assets/loctree-logo.png")]
 
@@ -154,6 +154,9 @@ pub mod args;
 /// Loads `.loctree/config.toml` for project-specific settings like custom Tauri command macros.
 pub mod config;
 
+/// Shared literal tagmap evidence collection and ranking for CLI and MCP.
+pub mod tagmap;
+
 /// Suppression system for false positives.
 ///
 /// Allows marking findings as "reviewed and OK" so they don't appear in subsequent runs.
@@ -236,6 +239,9 @@ pub mod layoutmap;
 /// - [`SnapshotMetadata`](snapshot::SnapshotMetadata) - Version and timestamp info
 /// - [`GraphEdge`](snapshot::GraphEdge) - Import relationship
 /// - [`CommandBridge`](snapshot::CommandBridge) - FE→BE command mapping
+/// Sorted JSON order for snapshot hash collections. See [`wire_order`].
+pub(crate) mod wire_order;
+
 pub mod snapshot;
 
 /// Directory tree with LOC counts.
@@ -291,6 +297,7 @@ pub mod colors;
 /// println!("HEAD: {}", head);
 /// ```
 pub mod git;
+pub mod git_snapshot;
 
 /// Snapshot comparison engine for temporal analysis.
 ///
@@ -387,8 +394,7 @@ pub mod symbols;
 /// to empty results when the binary is missing — see [`aicx::AicxClient`].
 pub mod aicx;
 
-/// Test-only environment mutation, consolidated so the crate carries a single
-/// audited `unsafe` for `std::env::set_var` / `remove_var`.
+/// Test-scoped configuration overrides; never mutates the process environment.
 #[cfg(test)]
 pub(crate) mod test_env;
 

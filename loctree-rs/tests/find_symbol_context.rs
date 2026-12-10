@@ -115,7 +115,7 @@ fn same_name_definitions_stay_distinct_and_file_scope_excludes_other_bodies() {
 }
 
 #[test]
-fn previews_are_bounded_and_do_not_replace_count_only_contract() {
+fn definitions_emit_full_bodies_without_truncating_fields_or_count_only_contract() {
     let project = Project::new();
     let fields = (0..30)
         .map(|i| format!("    field_{i}: u64,\n"))
@@ -126,8 +126,8 @@ fn previews_are_bounded_and_do_not_replace_count_only_contract() {
     )
     .unwrap();
     let out = project.run(&["find", "StopCanvasRequest"]);
-    assert!(out.contains("preview; truncated"), "{out}");
-    assert!(!out.contains("field_29"));
+    assert!(!out.contains("preview; truncated"), "{out}");
+    assert!(out.contains("field_29"), "{out}");
     let counts: Value = serde_json::from_str(&project.run(&[
         "find",
         "StopCanvasRequest",
@@ -140,7 +140,7 @@ fn previews_are_bounded_and_do_not_replace_count_only_contract() {
 }
 
 #[test]
-fn many_definitions_are_counted_without_dumping_every_body() {
+fn many_definitions_are_all_returned_without_truncation() {
     let project = Project::new();
     for i in 0..5 {
         std::fs::write(
@@ -157,9 +157,9 @@ fn many_definitions_are_counted_without_dumping_every_body() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        6
     );
-    assert_eq!(result["symbol_context"]["definitions_truncated"], true);
+    assert_eq!(result["symbol_context"]["definitions_truncated"], false);
     let miss: Value = serde_json::from_str(&project.run(&[
         "find",
         "StopCanvasRequest",

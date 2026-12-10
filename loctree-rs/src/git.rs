@@ -115,6 +115,17 @@ pub struct GitRepo {
     path: PathBuf,
 }
 
+/// A zero-context diff hunk. Line numbers are one-based; a zero-length side
+/// denotes an insertion/deletion boundary rather than a source line.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangedHunk {
+    pub path: PathBuf,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+}
+
 impl GitRepo {
     /// Discover a git repository from the given path
     /// Searches upward from the path to find .git directory
@@ -166,6 +177,13 @@ impl GitRepo {
         Ok(commit.id().to_string())
     }
 
+    /// Ordered, frozen parent hashes; the first parent defines a commit's net change.
+    pub fn parent_ids(&self, reference: &str) -> Result<Vec<String>, GitError> {
+        let sha = self.resolve_ref(reference)?;
+        let commit = self.repo.find_commit(Oid::from_str(&sha)?)?;
+        Ok(commit.parent_ids().map(|oid| oid.to_string()).collect())
+    }
+
     /// Get commit information for a given reference
     pub fn get_commit_info(&self, reference: &str) -> Result<CommitInfo, GitError> {
         let oid_str = self.resolve_ref(reference)?;
@@ -196,8 +214,19 @@ impl GitRepo {
 
     /// Get commit log for a file or the entire repository
     pub fn log(&self, file_path: Option<&Path>, limit: usize) -> Result<Vec<CommitInfo>, GitError> {
+        self.log_at("HEAD", file_path, limit)
+    }
+
+    /// Read a bounded timeline rooted at a selected immutable commit.
+    pub fn log_at(
+        &self,
+        at: &str,
+        file_path: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<CommitInfo>, GitError> {
+        let sha = self.resolve_ref(at)?;
         let mut revwalk = self.repo.revwalk()?;
-        revwalk.push_head()?;
+        revwalk.push(Oid::from_str(&sha)?)?;
         revwalk.set_sorting(git2::Sort::TIME)?;
 
         let mut commits = Vec::new();
@@ -256,7 +285,7 @@ impl GitRepo {
         };
 
         let mut opts = DiffOptions::new();
-        opts.pathspec(file_path);
+        opts.pathspec(file_path).disable_pathspec_match(true);
 
         let diff =
             self.repo
@@ -303,6 +332,86 @@ impl GitRepo {
         }
 
         Ok(files)
+    }
+
+    /// Compare a frozen commit to index plus working files, including untracked files.
+    pub fn changed_files_in_worktree(&self, from: &str) -> Result<Vec<ChangedFile>, GitError> {
+        let oid = Oid::from_str(&self.resolve_ref(from)?)?;
+        let tree = self.repo.find_commit(oid)?.tree()?;
+        let mut options = git2::DiffOptions::new();
+        options.include_untracked(true).recurse_untracked_dirs(true);
+        let diff = self
+            .repo
+            .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?;
+        Ok(diff
+            .deltas()
+            .map(|delta| ChangedFile {
+                old_path: delta.old_file().path().map(Path::to_path_buf),
+                new_path: delta.new_file().path().map(Path::to_path_buf),
+                status: match delta.status() {
+                    git2::Delta::Added | git2::Delta::Untracked => ChangeStatus::Added,
+                    git2::Delta::Deleted => ChangeStatus::Deleted,
+                    git2::Delta::Renamed => ChangeStatus::Renamed,
+                    git2::Delta::Copied => ChangeStatus::Copied,
+                    _ => ChangeStatus::Modified,
+                },
+            })
+            .collect())
+    }
+
+    /// Extract changed line ranges between commits, or against index + worktree.
+    /// Keep rename detection off: separate deletion/addition paths preserve the
+    /// base/target identity without adding a second path to the public hunk DTO.
+    pub fn changed_hunks(
+        &self,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<Vec<ChangedHunk>, GitError> {
+        let from_commit = self
+            .repo
+            .find_commit(Oid::from_str(&self.resolve_ref(from)?)?)?;
+        let from_tree = from_commit.tree()?;
+        let mut options = DiffOptions::new();
+        options
+            .context_lines(0)
+            .interhunk_lines(0)
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true);
+        let diff = match to {
+            Some(target) => {
+                let commit = self
+                    .repo
+                    .find_commit(Oid::from_str(&self.resolve_ref(target)?)?)?;
+                self.repo.diff_tree_to_tree(
+                    Some(&from_tree),
+                    Some(&commit.tree()?),
+                    Some(&mut options),
+                )?
+            }
+            None => self
+                .repo
+                .diff_tree_to_workdir_with_index(Some(&from_tree), Some(&mut options))?,
+        };
+        let mut hunks = Vec::new();
+        diff.foreach(
+            &mut |_, _| true,
+            None,
+            Some(&mut |delta, hunk| {
+                if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) {
+                    hunks.push(ChangedHunk {
+                        path: path.to_path_buf(),
+                        old_start: hunk.old_start(),
+                        old_lines: hunk.old_lines(),
+                        new_start: hunk.new_start(),
+                        new_lines: hunk.new_lines(),
+                    });
+                }
+                true
+            }),
+            None,
+        )?;
+        Ok(hunks)
     }
 
     /// Get file content at a specific commit

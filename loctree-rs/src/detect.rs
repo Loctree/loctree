@@ -492,7 +492,7 @@ fn is_npm_library(root: &Path) -> bool {
 
     // Check for monorepo packages/ directory
     let packages_dir = root.join("packages");
-    if packages_dir.is_dir()
+    packages_dir.is_dir()
         && std::fs::read_dir(&packages_dir)
             .map(|entries| {
                 entries
@@ -501,11 +501,6 @@ fn is_npm_library(root: &Path) -> bool {
                     .any(|e| e.path().join("package.json").exists())
             })
             .unwrap_or(false)
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Apply detected stack to parsed args if no explicit config provided

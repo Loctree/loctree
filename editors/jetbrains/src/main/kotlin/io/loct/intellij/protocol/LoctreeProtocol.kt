@@ -89,6 +89,8 @@ data class FileQueryParams(
 data class BodyParams(
     @SerializedName("symbol") val symbol: String,
     @SerializedName("max_lines") val maxLines: Int? = null,
+    @SerializedName("max_chars") val maxChars: Int? = null,
+    @SerializedName("no_limit") val noLimit: Boolean = false,
     @SerializedName("file") val file: String? = null,
     @SerializedName("project") val project: String? = null,
 )

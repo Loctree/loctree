@@ -27,15 +27,17 @@ discipline.
   does not answer the question cleanly.
 - If Loctree misses, is stale, too slow, awkward, blind to a language,
   fails to capture an important surface, or you have an improvement idea,
-  append a short note to the central feedback log.
+  report it through the public feedback route below.
 
-**Central Loctree feedback log:**
+**Public Loctree feedback:**
 
-- Append at the end of `~/internal-artifacts/loctree/loctree-feedback.md`.
-- Never create the file from scratch and never overwrite it.
-- An entry can be a bug, a missing feature, a UX suggestion, or a note on
-  the spot where an agent had to drop to a fallback. Repeats are a
-  priority signal, not a problem.
+- Report bugs, missing features, slow or misleading answers, and fallback cases
+  at https://github.com/Loctree/loctree/issues (search existing issues first).
+- Include `loct --version`, OS and installation method, the exact command or
+  MCP request, a minimal reproducer, expected versus actual output, and the
+  reported snapshot scope/coverage. Remove secrets and private source data.
+- Public users do not need a local feedback ledger. Contributor-only intake
+  is private infrastructure and is not shipped with this plugin.
 
 **Why:** Loctree turns agent work from text rummaging into map-first
 engineering. The goal is not obedience theatre — it is fewer wrong edits,

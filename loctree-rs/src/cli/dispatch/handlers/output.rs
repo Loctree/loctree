@@ -92,63 +92,38 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
     // Check for problematic event bridges if requested
     let run_event_checks = opts.fail || sarif_mode;
     if run_event_checks {
-        // Count events with no emitters or no listeners
-        let orphan_events = snapshot
-            .event_bridges
-            .iter()
-            .filter(|e| e.emits.is_empty() || e.listens.is_empty())
-            .collect::<Vec<_>>();
-
-        if opts.fail && !orphan_events.is_empty() {
-            issues_found += orphan_events.len();
-
+        let scan = crate::analyzer::root_scan::scan_results_from_snapshot(&snapshot);
+        pipeline_summary = crate::analyzer::pipelines::build_pipeline_summary(
+            &scan.global_analyses,
+            &None,
+            &None,
+            &scan.global_fe_commands,
+            &scan.global_be_commands,
+            &scan.global_fe_payloads,
+            &scan.global_be_payloads,
+        );
+        let events = &pipeline_summary["events"];
+        let gaps: Vec<_> = events["ghostEmits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(events["orphanListeners"].as_array().into_iter().flatten())
+            .collect();
+        if opts.fail && !gaps.is_empty() {
+            issues_found += gaps.len();
             if show_output {
-                eprintln!("[loct][lint] {} orphan events:", orphan_events.len());
-                for event in orphan_events.iter().take(5) {
-                    if event.emits.is_empty() {
-                        eprintln!("  - {} (no emitters)", event.name);
-                    } else {
-                        eprintln!("  - {} (no listeners)", event.name);
-                    }
-                }
-                if orphan_events.len() > 5 {
-                    eprintln!("  ... and {} more", orphan_events.len() - 5);
-                }
-            }
-        }
-
-        if sarif_mode {
-            let mut ghost_emits = Vec::new();
-            let mut orphan_listeners = Vec::new();
-
-            for event in &snapshot.event_bridges {
-                if event.listens.is_empty() {
-                    for (file, line, _kind) in &event.emits {
-                        ghost_emits.push(serde_json::json!({
-                            "name": event.name,
-                            "path": file,
-                            "line": line,
-                            "confidence": "high",
-                        }));
-                    }
-                }
-                if event.emits.is_empty() {
-                    for (file, line) in &event.listens {
-                        orphan_listeners.push(serde_json::json!({
-                            "name": event.name,
-                            "path": file,
-                            "line": line,
-                        }));
-                    }
+                eprintln!(
+                    "[loct][lint] {} event gaps require runtime review:",
+                    gaps.len()
+                );
+                for gap in gaps.iter().take(5) {
+                    eprintln!(
+                        "  - {} ({})",
+                        gap["name"].as_str().unwrap_or("?"),
+                        gap["evidence"].as_str().unwrap_or("indexed gap")
+                    );
                 }
             }
-
-            pipeline_summary = serde_json::json!({
-                "events": {
-                    "ghostEmits": ghost_emits,
-                    "orphanListeners": orphan_listeners,
-                }
-            });
         }
     }
 
@@ -382,8 +357,13 @@ pub fn handle_dist_command(opts: &DistOptions, global: &GlobalOptions) -> Dispat
                 None
             };
 
-            let snapshot_root =
-                crate::snapshot::resolve_snapshot_root(std::slice::from_ref(&src_path));
+            // Artifact writes use the same Exact `--src` root as the scan.
+            // Walking up to the project root would overwrite the parent atlas
+            // with a child-scoped snapshot tagged as the parent repo.
+            let snapshot_root = crate::snapshot::resolve_snapshot_root_with_strategy(
+                std::slice::from_ref(&src_path),
+                crate::snapshot::SnapshotRootStrategy::Exact,
+            );
             let scan_results = scan_results_from_snapshot(&snapshot);
             let artifact_args = crate::args::ParsedArgs {
                 verbose: global.verbose,
@@ -517,6 +497,382 @@ pub fn handle_dist_command(opts: &DistOptions, global: &GlobalOptions) -> Dispat
                 eprintln!("[loct][error] {}", e);
             }
             DispatchResult::Exit(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// `loct dist --src <child>` already writes the atlas under the selected
+    /// child. This regression pins the remaining coordinate defect: the child
+    /// manifest and canonical root must name that same child, and every
+    /// repo-verified path must exist there. The parent atlas is a real context
+    /// atlas, and it plus the parent source stay byte-for-byte. Relative and
+    /// absolute `--src` each use a fresh fixture. Project resolution of the
+    /// Git parent stays on the parent.
+    #[test]
+    #[serial_test::serial]
+    fn dist_selected_src_keeps_exact_canonical_root() {
+        exercise_selected_src(false);
+        exercise_selected_src(true);
+    }
+
+    fn exercise_selected_src(absolute_src: bool) {
+        let fixture = tempfile::TempDir::new().expect("owned dist fixture");
+        let parent = fixture.path();
+        let src = parent.join("src");
+        std::fs::create_dir_all(parent.join("dist")).expect("dist dir");
+        std::fs::create_dir_all(&src).expect("src dir");
+        std::fs::write(parent.join(".gitignore"), ".loctree/\n").expect("gitignore");
+        std::fs::write(
+            parent.join("tsconfig.json"),
+            "{\n  \"compilerOptions\": { \"target\": \"ES2020\", \"module\": \"ESNext\" }\n}\n",
+        )
+        .expect("tsconfig");
+        std::fs::write(parent.join("sibling.ts"), b"export const parentOnly = 7;\n")
+            .expect("sibling");
+        std::fs::write(
+            src.join("index.ts"),
+            "export const shared = 1;\nexport const clientOnly = 2;\nexport const adminOnly = 3;\nexport const dead = 4;\n",
+        )
+        .expect("index");
+        let map = |file: &str, names: &str| {
+            format!(
+                "{{\"version\":3,\"file\":\"{file}\",\"sources\":[\"src/index.ts\"],\"names\":{names},\"mappings\":\"AAAAA,CAAAC\"}}\n"
+            )
+        };
+        std::fs::write(
+            parent.join("dist/client.js.map"),
+            map("client.js", "[\"shared\",\"clientOnly\"]"),
+        )
+        .expect("client map");
+        std::fs::write(
+            parent.join("dist/admin.js.map"),
+            map("admin.js", "[\"shared\",\"adminOnly\"]"),
+        )
+        .expect("admin map");
+
+        git(parent, &["init", "-b", "main"]);
+        git(parent, &["add", "."]);
+        git(parent, &["commit", "-m", "seed selected-root fixture"]);
+        let head = git_stdout(parent, &["rev-parse", "HEAD"]);
+        let short_head = git_stdout(parent, &["rev-parse", "--short", "HEAD"]);
+        assert!(!head.is_empty(), "fixture HEAD");
+        assert!(
+            head.starts_with(&short_head),
+            "short HEAD {short_head} is not a prefix of {head}"
+        );
+
+        let _cwd = CurrentDirGuard::set(parent);
+        let (cache, _cache_guard) = crate::snapshot::test_env::isolated_cache();
+        let parent_canon = parent.canonicalize().expect("parent canon");
+        let src_canon = src.canonicalize().expect("src canon");
+        assert!(
+            !parent_canon.join("index.ts").is_file(),
+            "the Git parent must not contain the child source"
+        );
+        assert!(src_canon.join("index.ts").is_file());
+
+        let project_src = crate::snapshot::resolve_snapshot_root(std::slice::from_ref(&src_canon));
+        assert_eq!(
+            project_src.canonicalize().expect("project src"),
+            parent_canon,
+            "Project strategy from a marker-less child still names the Git parent"
+        );
+        let project_dot = crate::snapshot::resolve_snapshot_root(&[PathBuf::from(".")]);
+        assert_eq!(
+            project_dot.canonicalize().expect("project dot"),
+            parent_canon,
+            "default project resolution from the Git parent stays on that parent"
+        );
+
+        let context_opts = crate::pack::ContextOptions {
+            project: Some(parent_canon.clone()),
+            no_aicx: true,
+            root_strategy: crate::snapshot::SnapshotRootStrategy::Project,
+            ..crate::pack::ContextOptions::default()
+        };
+        match super::super::context::run(
+            &context_opts,
+            &GlobalOptions {
+                quiet: true,
+                ..GlobalOptions::default()
+            },
+        ) {
+            DispatchResult::Exit(0) => {}
+            DispatchResult::Exit(code) => panic!("parent context exited {code}"),
+            DispatchResult::ShowHelp
+            | DispatchResult::ShowLegacyHelp
+            | DispatchResult::ShowFullHelp
+            | DispatchResult::ShowVersion
+            | DispatchResult::Continue(_) => panic!("parent context did not exit"),
+        }
+
+        let parent_atlas = parent.join(".loctree/context-atlas");
+        let parent_manifest = read_json(&parent_atlas.join("manifest.json"));
+        let parent_core = read_json(&parent_atlas.join("00-core-map.full.json"));
+        let _parent_structural = read_json(&parent_atlas.join("01-structural-map.full.json"));
+        assert_same_dir(
+            "parent manifest.project",
+            parent_manifest["project"].as_str().unwrap_or(""),
+            &parent_canon,
+        );
+        assert_same_dir(
+            "parent canonical_root",
+            parent_core["project"]["canonical_root"]
+                .as_str()
+                .unwrap_or(""),
+            &parent_canon,
+        );
+        assert!(
+            !src.join(".loctree").exists(),
+            "child atlas must be absent until this dist invocation"
+        );
+        let parent_atlas_before = tree_bytes(&parent_atlas);
+        let source_before = source_bytes(parent);
+
+        let src_arg = if absolute_src {
+            src_canon.clone()
+        } else {
+            PathBuf::from("src")
+        };
+        run_dist(src_arg, &cache);
+        assert!(
+            src.join(".loctree/context-atlas/manifest.json").is_file(),
+            "this dist invocation did not write the child atlas"
+        );
+        assert_selected_identity(&src_canon, &parent_canon, &short_head);
+        assert_eq!(
+            tree_bytes(&parent_atlas),
+            parent_atlas_before,
+            "parent atlas bytes changed"
+        );
+        assert_eq!(
+            source_bytes(parent),
+            source_before,
+            "parent or child source bytes changed"
+        );
+    }
+
+    fn run_dist(src: PathBuf, cache: &tempfile::TempDir) {
+        let report = cache
+            .path()
+            .join(format!("dist-{}.json", src.is_absolute()));
+        let opts = DistOptions {
+            source_maps: vec![
+                PathBuf::from("dist/client.js.map"),
+                PathBuf::from("dist/admin.js.map"),
+            ],
+            src: Some(src),
+            report_path: Some(report.clone()),
+        };
+        let global = GlobalOptions {
+            quiet: true,
+            ..GlobalOptions::default()
+        };
+        match handle_dist_command(&opts, &global) {
+            DispatchResult::Exit(0) => {}
+            DispatchResult::Exit(code) => panic!("dist exited {code}"),
+            DispatchResult::ShowHelp
+            | DispatchResult::ShowLegacyHelp
+            | DispatchResult::ShowFullHelp
+            | DispatchResult::ShowVersion
+            | DispatchResult::Continue(_) => panic!("dist did not exit"),
+        }
+        let report_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).expect("dist report"))
+                .expect("report json");
+        let level = report_json["analysisLevel"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            matches!(level.as_str(), "file" | "line" | "symbol" | "mixed"),
+            "dist kept a static analysis level, got {level}"
+        );
+        let maps = report_json["sourceMaps"].as_u64().unwrap_or(0);
+        assert!(maps >= 1, "dist saw source maps");
+    }
+
+    fn assert_selected_identity(src: &Path, parent: &Path, short_head: &str) {
+        let atlas = src.join(".loctree/context-atlas");
+        let manifest: serde_json::Value = read_json(&atlas.join("manifest.json"));
+        let core: serde_json::Value = read_json(&atlas.join("00-core-map.full.json"));
+        let structural: serde_json::Value = read_json(&atlas.join("01-structural-map.full.json"));
+        let receipt: serde_json::Value = read_json(&atlas.join("receipt.json"));
+
+        let manifest_project = manifest["project"].as_str().unwrap_or("");
+        let canonical = core["project"]["canonical_root"].as_str().unwrap_or("");
+        let receipt_project = receipt["project"].as_str().unwrap_or("");
+        assert_same_dir("manifest.project", manifest_project, src);
+        assert_same_dir("canonical_root", canonical, src);
+        assert_same_dir("atlas receipt project", receipt_project, src);
+        assert_ne!(
+            PathBuf::from(canonical)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(canonical)),
+            parent.canonicalize().expect("parent"),
+            "canonical root must not be the Git parent"
+        );
+
+        let commit = core["project"]["commit"].as_str().unwrap_or("");
+        assert_eq!(commit, short_head, "child atlas records the fixture HEAD");
+        assert!(
+            core["project"]["branch"]
+                .as_str()
+                .is_some_and(|b| !b.is_empty()),
+            "child atlas records the fixture branch"
+        );
+
+        let mut verified = Vec::new();
+        collect_repo_verified_paths(&structural["structural"], &mut verified);
+        assert!(
+            verified.iter().any(|path| path == "index.ts"),
+            "structural map omitted index.ts: {verified:?}"
+        );
+        for rel in &verified {
+            assert!(
+                src.join(rel).is_file(),
+                "repo_verified {rel} does not resolve under the selected root {}",
+                src.display()
+            );
+        }
+    }
+
+    fn collect_repo_verified_paths(structural: &serde_json::Value, out: &mut Vec<String>) {
+        if let Some(files) = structural.get("files").and_then(|v| v.as_array()) {
+            for file in files {
+                if file["authority"].as_str() == Some("repo_verified")
+                    && let Some(path) = file["path"].as_str()
+                    && !path.is_empty()
+                {
+                    out.push(path.to_string());
+                }
+            }
+        }
+        if let Some(symbols) = structural.get("symbols").and_then(|v| v.as_array()) {
+            for symbol in symbols {
+                if symbol["authority"].as_str() == Some("repo_verified")
+                    && let Some(path) = symbol["file"].as_str()
+                    && !path.is_empty()
+                {
+                    out.push(path.to_string());
+                }
+            }
+        }
+    }
+
+    fn assert_same_dir(label: &str, declared: &str, selected: &Path) {
+        let declared_path = PathBuf::from(declared);
+        let declared_canon = declared_path
+            .canonicalize()
+            .unwrap_or_else(|_| declared_path.clone());
+        assert_eq!(
+            declared_canon,
+            selected.canonicalize().expect(label),
+            "{label} was {declared}"
+        );
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        let bytes =
+            std::fs::read(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|err| panic!("json {}: {err}", path.display()))
+    }
+
+    fn source_bytes(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+            for entry in entries {
+                let path = entry.expect("dir entry").path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name == ".git" || name == ".loctree" {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).expect("source bytes");
+                    out.push((path, bytes));
+                }
+            }
+        }
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        out
+    }
+
+    fn tree_bytes(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+            for entry in entries {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).expect("file bytes");
+                    out.push((path, bytes));
+                }
+            }
+        }
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        out
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.email=loctree-test@example.com",
+                "-c",
+                "user.name=Loctree Test",
+            ])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn git_stdout(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git output");
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string()
+    }
+
+    struct CurrentDirGuard {
+        original: PathBuf,
+    }
+
+    impl CurrentDirGuard {
+        fn set(dir: &Path) -> Self {
+            let original = std::env::current_dir().expect("cwd");
+            std::env::set_current_dir(dir).expect("set cwd");
+            Self { original }
+        }
+    }
+
+    impl Drop for CurrentDirGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.original);
         }
     }
 }

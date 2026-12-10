@@ -17,11 +17,16 @@ Do not mix literal proof with discovery candidates.
 | Where does this exact identifier occur? | `mode: literal` | `loct find Name` |
 | Where is it defined or re-exported? | `mode: where-symbol` | `loct find Name --where-symbol` |
 | Who imports this file? | `mode: who-imports` | `loct find path/file --who-imports` |
-| What related symbols/params may exist? | discovery/symbol mode | `loct find --discover Terms` |
+| Broad AST / param / fuzzy discovery | `mode: discover` (or `symbols`) | `loct find --discover Terms` |
+| Domain keyword cluster (`files+crowd+dead`) | `mode: tagmap` or `crowd` | `loct tagmap Kw` / `loct crowd Kw` |
+| Raw regex over indexed files | `mode: regex` | `loct find 'Pat' --regex --file Path` |
 
 Plain CLI `find` is exact identifier-boundary literal search; `--literal` is an
-explicit alias. Use `loct occurrences Name --compact` for terse evidence,
-`--count-only`/`--group-by-file` for rollups, and `--limit/--offset` for paging.
+explicit alias. Use `--paths-only`, `--compact`, `-c`/`--count-only`,
+`--group-by-file`, `--all`, or `--limit/--offset` as needed (`whole_token`,
+`no_generated`, `count_only`, `group_by_file`, `with_aicx`, `aicx_project` on MCP).
+Default searches return complete result sets unless `limit` / `--limit` is passed.
+See [references/flags.md](references/flags.md).
 
 ### Multi-literal OR (anti-grep — one engine on every surface)
 

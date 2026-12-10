@@ -1,4 +1,4 @@
-//! Bounded, source-first context for an identifier's default `find` result.
+//! Source-first context for an identifier's default `find` result.
 //! Reuses `body` for live definitions; usage labels describe local syntax,
 //! never a fabricated call graph or a binding across same-name definitions.
 
@@ -10,9 +10,6 @@ use crate::analyzer::occurrences::{
 use crate::body::{SymbolBody, query_symbol_body};
 use crate::snapshot::Snapshot;
 
-const PREVIEW_LINES: usize = 12;
-const MAX_DEFINITIONS: usize = 3;
-
 #[derive(Serialize)]
 pub(super) struct SymbolContext {
     definitions: Vec<SymbolBody>,
@@ -20,6 +17,9 @@ pub(super) struct SymbolContext {
     definitions_truncated: bool,
     /// These are the requested page's lexical sites, not resolved callers.
     uses: Vec<UseSite>,
+    /// Accepted historical context, kept separate from live source definitions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_context: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -35,7 +35,7 @@ struct UseSite {
 
 impl SymbolContext {
     pub(super) fn collect(snapshot: &Snapshot, results: &OccurrenceResults) -> Self {
-        let mut bodies = query_symbol_body(snapshot, &results.query, Some(PREVIEW_LINES)).bodies;
+        let mut bodies = query_symbol_body(snapshot, &results.query, None).bodies;
         if let Some(scope) = &results.file_scope {
             bodies.retain(|body| scope.matched_paths.contains(&body.file));
         }
@@ -46,7 +46,6 @@ impl SymbolContext {
             bodies.retain(|body| results.file_context.iter().any(|ctx| ctx.file == body.file));
         }
         let total_definitions = bodies.len();
-        bodies.truncate(MAX_DEFINITIONS);
         let uses = results
             .occurrences
             .iter()
@@ -64,8 +63,15 @@ impl SymbolContext {
         Self {
             definitions: bodies,
             total_definitions,
-            definitions_truncated: total_definitions > MAX_DEFINITIONS,
+            definitions_truncated: false,
             uses,
+            decision_context: None,
+        }
+    }
+
+    pub(super) fn attach_memory(&mut self, memory: &crate::aicx::memory_link::AicxMemoryPayload) {
+        if !memory.accepted_decisions.is_empty() {
+            self.decision_context = serde_json::to_value(&memory.accepted_decisions).ok();
         }
     }
 
@@ -145,7 +151,7 @@ impl SymbolContext {
         super::print_role_summary(results);
         if !results.file_context.is_empty() {
             println!("  file impact (file importers, not symbol users):");
-            for ctx in results.file_context.iter().take(3) {
+            for ctx in &results.file_context {
                 let fan_in = results
                     .occurrences
                     .iter()
@@ -153,30 +159,16 @@ impl SymbolContext {
                     .and_then(|occ| occ.enclosing_facts.as_ref())
                     .map(|facts| facts.fan_in);
                 println!(
-                    "    {}: file fan-in {}, {} dependency path(s) in the bounded list{}",
+                    "    {}: file fan-in {}, {} dependency path(s)",
                     ctx.file,
                     fan_in
                         .map(|count| count.to_string())
                         .unwrap_or_else(|| "unknown".to_string()),
                     ctx.imports.len(),
-                    if ctx.truncated {
-                        " (bounded lists)"
-                    } else {
-                        ""
-                    }
                 );
-                for importer in ctx.imported_by.iter().take(3) {
+                for importer in &ctx.imported_by {
                     println!("      <- {importer}");
                 }
-                if ctx.imported_by.len() > 3 {
-                    println!(
-                        "      … {} more importers in the bounded list; slice shows the file neighborhood",
-                        ctx.imported_by.len() - 3
-                    );
-                }
-            }
-            if results.file_context.len() > 3 {
-                println!("    … {} more hit files", results.file_context.len() - 3);
             }
         }
         println!("  coverage: {}", results.coverage_line);

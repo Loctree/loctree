@@ -68,9 +68,14 @@ pub fn analyze_c_family_file(content: &str, relative: String, ext: &str) -> File
     fragment.occurrences = extraction.occurrences;
 
     if let Some(tree) = &extraction.tree {
+        // An `extension T` node is named `T` but does not declare `T`.
+        // Leaving it in this map binds every same-file use of `T` to the
+        // extension. Methods stay, under their own names. The extension node
+        // itself remains in the fragment for signature and enclosing lookup.
         let defined: std::collections::HashMap<String, crate::symbols::SymbolId> = extraction
             .nodes
             .iter()
+            .filter(|n| !n.kind.is_extension())
             .map(|n| (n.name.clone(), n.id.clone()))
             .collect();
         fragment.occurrences.extend(usages::collect_usages(

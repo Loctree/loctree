@@ -17,7 +17,9 @@
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,179 @@ pub const DEFAULT_ENABLED: bool = true;
 
 /// Default polling tick when collecting events from the watcher channel.
 pub const POLL_INTERVAL_MS: u64 = 50;
+
+/// Coalesce arbitrarily many notifications into one bit per resident root.
+/// The wake channel carries no paths; edits remain pending during scans and
+/// backoff even when its single slot is already occupied.
+#[derive(Clone, Default)]
+pub struct PendingRescans(Arc<Mutex<BTreeMap<PathBuf, bool>>>);
+
+impl PendingRescans {
+    pub fn mark(&self, root: &Path, fresh: bool) {
+        let mut pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        pending
+            .entry(root.to_path_buf())
+            .and_modify(|value| *value |= fresh)
+            .or_insert(fresh);
+    }
+
+    pub fn take(&self) -> BTreeMap<PathBuf, bool> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+/// The same extension/ignore authority used by a source scan, with explicit
+/// control inputs and cache output boundaries. Rebuilt after each scan so
+/// changes to ignore files and the Git index take effect.
+pub struct WatcherInputs {
+    root: PathBuf,
+    cache_root: PathBuf,
+    options: loctree::types::Options,
+    extensions: Option<HashSet<String>>,
+    gitignore: Option<loctree::fs_utils::GitIgnoreChecker>,
+    pub git_dirs: Vec<PathBuf>,
+}
+
+impl WatcherInputs {
+    pub fn new(root: &Path) -> Self {
+        let parsed = loctree::snapshot::unified_scan_args(root, false);
+        let ignores = loctree::fs_utils::build_ignore_matchers(&parsed.ignore_patterns, root);
+        let cache = loctree::snapshot::cache_base_dir();
+        Self {
+            root: root.to_path_buf(),
+            cache_root: if cache.is_absolute() {
+                cache
+            } else {
+                root.join(cache)
+            },
+            options: loctree::types::Options {
+                ignore_paths: ignores.ignore_paths,
+                ignore_globs: ignores.ignore_globs,
+                use_gitignore: true,
+                ..Default::default()
+            },
+            extensions: parsed.extensions,
+            gitignore: loctree::fs_utils::GitIgnoreChecker::new(root),
+            git_dirs: git_control_dirs(root),
+        }
+    }
+
+    pub fn configuration_input(&self, path: &Path) -> bool {
+        if self.git_dirs.iter().any(|dir| {
+            path.strip_prefix(dir).ok().is_some_and(|relative| {
+                matches!(
+                    relative.to_str(),
+                    Some(
+                        "HEAD" | "index" | "config" | "commondir" | "packed-refs" | "info/exclude"
+                    )
+                ) || relative.starts_with("refs")
+            })
+        }) {
+            return true;
+        }
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        relative == Path::new(".git")
+            || relative == Path::new(".loctree/config.toml")
+            || matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(".gitignore" | ".gitattributes" | ".loctignore" | ".loctreeignore")
+            )
+            || matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("json" | "jsonc" | "json5" | "toml" | "cfg" | "ini" | "yaml" | "yml")
+            )
+    }
+
+    pub fn relevant(&self, path: &Path, structural: bool, config: &WatcherConfig) -> bool {
+        if !should_trigger_rescan(path, config) {
+            return false;
+        }
+        if path == self.root.join(".loctree/config.toml") {
+            return true;
+        }
+        // Cache writes are outputs, even when LOCT_CACHE_DIR is inside a
+        // workspace and even when an artifact has a source-like extension.
+        if self.cache_root != self.root && path.starts_with(&self.cache_root) {
+            return false;
+        }
+        if self.git_dirs.iter().any(|dir| path.starts_with(dir)) {
+            return self.configuration_input(path);
+        }
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        if relative == Path::new(".loctree/config.toml") || relative == Path::new(".git") {
+            return true;
+        }
+        if relative.as_os_str().is_empty() {
+            return false;
+        }
+        if relative.components().any(|part| {
+            let std::path::Component::Normal(name) = part else {
+                return false;
+            };
+            let name = name.to_string_lossy();
+            name.starts_with('.') && !loctree::fs_utils::is_allowed_hidden(&name)
+        }) {
+            return false;
+        }
+        if loctree::fs_utils::should_ignore(path, &self.options, self.gitignore.as_ref()) {
+            return false;
+        }
+        if path.is_dir() {
+            return structural;
+        }
+        loctree::fs_utils::matches_extension(path, self.extensions.as_ref())
+            || loctree::fs_utils::matches_extensionless_source_shebang(path, self.extensions.as_ref())
+            || loctree::fs_utils::matches_extensionless_text(path)
+            // Deleted/renamed extensionless entrypoints cannot be inspected
+            // for a shebang after the event, so preserve that invalidation.
+            || (structural && !path.exists() && path.extension().is_none())
+    }
+}
+
+fn git_control_dirs(root: &Path) -> Vec<PathBuf> {
+    let Some(dotgit) = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|path| path.exists())
+    else {
+        return Vec::new();
+    };
+    let git_dir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let Ok(contents) = std::fs::read_to_string(&dotgit) else {
+            return Vec::new();
+        };
+        let Some(value) = contents.trim().strip_prefix("gitdir: ") else {
+            return Vec::new();
+        };
+        let value = PathBuf::from(value);
+        if value.is_absolute() {
+            value
+        } else {
+            dotgit.parent().unwrap_or(root).join(value)
+        }
+    };
+    let git_dir = git_dir.canonicalize().unwrap_or(git_dir);
+    let mut dirs = vec![git_dir.clone()];
+    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let value = PathBuf::from(common.trim());
+        let common = if value.is_absolute() {
+            value
+        } else {
+            git_dir.join(value)
+        };
+        let common = common.canonicalize().unwrap_or(common);
+        if common != git_dir {
+            dirs.push(common);
+        }
+    }
+    dirs
+}
 
 /// Phase of a scan progress notification.
 ///
@@ -383,6 +558,130 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;
+
+    fn git_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path().canonicalize().expect("canonical workspace");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&root)
+                .status()
+                .expect("git init")
+                .success()
+        );
+        (dir, root)
+    }
+
+    #[test]
+    fn ignored_logs_and_cache_outputs_do_not_trigger_scan_feedback() {
+        let (_dir, root) = git_fixture();
+        std::fs::write(root.join(".gitignore"), "logs/\n").expect("gitignore");
+        std::fs::write(root.join(".loctignore"), "scratch/\n").expect("loctignore");
+        std::fs::create_dir_all(root.join("logs")).expect("logs directory");
+        std::fs::create_dir_all(root.join("scratch")).expect("scratch directory");
+        std::fs::write(root.join("logs/trace.json"), "{}").expect("ignored log");
+        std::fs::write(root.join("scratch/temp.rs"), "fn temporary() {}").expect("ignored source");
+        let mut inputs = WatcherInputs::new(&root);
+        inputs.cache_root = root.join("local-cache");
+        let config = WatcherConfig::default();
+        for path in [
+            "logs/trace.json",
+            "scratch/temp.rs",
+            "internal-artifacts/log.txt",
+            ".loctree/snapshot.json",
+            "local-cache/objects/123/snapshot.json",
+        ] {
+            assert!(
+                !inputs.relevant(&root.join(path), true, &config),
+                "output/noise triggered scan: {path}"
+            );
+        }
+        assert!(inputs.relevant(&root.join("src/new.rs"), true, &config));
+        assert!(inputs.relevant(&root.join("src/deleted.rs"), true, &config));
+        assert!(inputs.relevant(&root.join("scripts/removed-tool"), true, &config));
+    }
+
+    #[test]
+    fn analysis_configuration_and_git_refs_remain_scan_inputs() {
+        let (_dir, root) = git_fixture();
+        let inputs = WatcherInputs::new(&root);
+        let config = WatcherConfig::default();
+        for path in [
+            ".loctree/config.toml",
+            ".gitignore",
+            ".loctignore",
+            "Cargo.toml",
+            "tsconfig.json",
+            ".git/HEAD",
+            ".git/refs/heads/topic",
+            ".git/packed-refs",
+        ] {
+            assert!(
+                inputs.relevant(&root.join(path), false, &config),
+                "lost control input: {path}"
+            );
+            assert!(
+                inputs.configuration_input(&root.join(path)),
+                "not marked fresh: {path}"
+            );
+        }
+        assert!(!inputs.relevant(&root.join(".git/logs/HEAD"), true, &config));
+        assert!(!inputs.relevant(&root.join(".git/objects/ab/123"), true, &config));
+        assert!(!inputs.relevant(&root, false, &config));
+    }
+
+    #[test]
+    fn worktree_control_files_are_found_outside_the_checkout() {
+        let checkout = tempfile::tempdir().expect("checkout");
+        let external = tempfile::tempdir().expect("external git directory");
+        let root = checkout.path().canonicalize().expect("root");
+        let common = external.path().canonicalize().expect("common");
+        let git_dir = common.join("worktrees/topic");
+        std::fs::create_dir_all(&git_dir).expect("worktree gitdir");
+        std::fs::write(git_dir.join("commondir"), "../..\n").expect("commondir");
+        std::fs::write(
+            root.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .expect("gitdir pointer");
+        let inputs = WatcherInputs::new(&root);
+        assert_eq!(inputs.git_dirs, vec![git_dir.clone(), common.clone()]);
+        assert!(inputs.relevant(&git_dir.join("HEAD"), false, &WatcherConfig::default()));
+        assert!(inputs.relevant(
+            &common.join("refs/heads/topic"),
+            false,
+            &WatcherConfig::default()
+        ));
+        assert!(!inputs.relevant(
+            &common.join("logs/refs/heads/topic"),
+            true,
+            &WatcherConfig::default()
+        ));
+    }
+
+    #[test]
+    fn saturated_wake_keeps_all_pending_roots_and_structural_edits() {
+        let pending = PendingRescans::default();
+        let producer = pending.clone();
+        let (wake, mut receiver) = tokio::sync::mpsc::channel::<()>(1);
+        for i in 0..10_000 {
+            producer.mark(Path::new("/workspace/first"), i == 50);
+            producer.mark(Path::new("/workspace/second"), false);
+            let _ = wake.try_send(());
+        }
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+        let batch = pending.take();
+        assert_eq!(batch.len(), 2);
+        assert!(batch[Path::new("/workspace/first")]);
+        assert!(!batch[Path::new("/workspace/second")]);
+        // An edit arriving while the consumer is scanning remains for the
+        // next batch, even though the previous batch has already been taken.
+        producer.mark(Path::new("/workspace/second"), true);
+        assert!(pending.take()[Path::new("/workspace/second")]);
+        assert!(pending.take().is_empty());
+    }
 
     #[test]
     fn config_defaults_when_no_options() {

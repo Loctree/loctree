@@ -20,7 +20,7 @@ pub mod pill;
 pub mod scope;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, IsTerminal};
+use std::io;
 use std::path::Path;
 use std::time::Instant;
 
@@ -141,6 +141,7 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
         snapshot_edges,
         elapsed_start: render_start,
         aicx_status: pill_aicx_status(opts, &pack),
+        bare_orientation: context_request_is_bare(opts),
     };
     let pill_input = pill::build_input(&pack, &auto_scope, metadata);
     print!("{}", pill::render_pill(pill_input));
@@ -152,8 +153,7 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
 
 fn context_human_status_enabled(opts: &ContextOptions, global: &GlobalOptions) -> bool {
     !global.quiet
-        && std::io::stdout().is_terminal()
-        && std::io::stderr().is_terminal()
+        && crate::cli::stdout_and_stderr_are_interactive_human()
         && !opts.json
         && !global.json
 }

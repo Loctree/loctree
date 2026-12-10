@@ -30,6 +30,7 @@ fn snapshot_with_symbol(dir: &std::path::Path) -> Snapshot {
         line: Some(2),
         params: Vec::new(),
         symbol_id: loctree::types::SymbolIdV1::default(),
+        access: String::new(),
     });
     snapshot.files.push(file);
     snapshot

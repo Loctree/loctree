@@ -48,6 +48,7 @@ fn build_export(name: &str, line: usize) -> ExportSymbol {
         params: Vec::new(),
 
         symbol_id: ::loctree::types::SymbolIdV1::default(),
+        access: String::new(),
     }
 }
 
@@ -220,6 +221,7 @@ async fn export_without_line_is_skipped() {
             params: Vec::new(),
 
             symbol_id: ::loctree::types::SymbolIdV1::default(),
+            access: String::new(),
         }],
         ..Default::default()
     }];

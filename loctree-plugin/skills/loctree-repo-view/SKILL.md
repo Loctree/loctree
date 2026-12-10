@@ -14,10 +14,10 @@ Call `mcp__loctree-mcp__repo-view` with the current project (no arguments needed
 
 - **File count** + total LOC
 - **Language distribution** — bytes/LOC per language (TS/JS/Rust/Python/Shell/Make/Astro/Svelte/Vue/Zig/CSS/etc.)
-- **Top hubs** — files by importer count (>10 = high fan-in)
-- **Module structure** — top-level directories with file counts
-- **Health summary** — cycles, dead exports, twin counts (if pre-computed)
-- **Languages list** as a flat array (`ts`, `rs`, `shell`, `make`, …)
+- **Top hubs** — files by importer count (`>10` = high fan-in).
+- **Quick wins (`dead_to_remove`)** — full high-confidence dead-export list (not truncated to 3).
+- **Health summary** — cycles, dead exports, twin counts.
+- **Languages list** — flat array (`ts`, `rs`, `shell`, `make`, …). See [references/flags.md](references/flags.md).
 
 ## When to use this vs context
 

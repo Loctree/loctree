@@ -71,9 +71,11 @@ fi
 SESSION_CWD="$(printf '%s' "$HOOK_INPUT" | jq -r '.session_cwd // .cwd // empty' 2>/dev/null)"
 FILE_DIR="$(dirname "$FILE_PATH")"
 
-# Try to find repo root (with .loctree)
+# Find repo root (nearest .git or .loctree; augment only when it has .loctree)
 REPO_ROOT="$FILE_DIR"
-while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]]; do
+# Stop at the nearest repo boundary (.git dir or worktree/submodule file) or snapshot dir,
+# whichever comes first: a nested checkout never borrows an outer folder's stray .loctree.
+while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]] && [[ ! -e "$REPO_ROOT/.git" ]]; do
   REPO_ROOT="$(dirname "$REPO_ROOT")"
 done
 

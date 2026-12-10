@@ -1,5 +1,8 @@
 //! Bundle distribution analysis using source maps.
 
+#[cfg(test)]
+use crate::test_env as env;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -1339,7 +1342,7 @@ mod tests {
         fn set_path(key: &'static str, value: &Path) -> Self {
             let guard = Self {
                 key,
-                original: std::env::var_os(key),
+                original: env::var_os(key),
             };
             set_env_var(key, value.as_os_str());
             guard
@@ -1439,6 +1442,7 @@ mod tests {
                     params: Vec::new(),
 
                     symbol_id: crate::types::SymbolIdV1::default(),
+                    access: String::new(),
                 },
                 ExportSymbol {
                     name: "bar".to_string(),
@@ -1448,6 +1452,7 @@ mod tests {
                     params: Vec::new(),
 
                     symbol_id: crate::types::SymbolIdV1::default(),
+                    access: String::new(),
                 },
             ],
             ..Default::default()
@@ -1477,6 +1482,7 @@ mod tests {
                     params: Vec::new(),
 
                     symbol_id: crate::types::SymbolIdV1::default(),
+                    access: String::new(),
                 },
                 ExportSymbol {
                     name: "DeadType".to_string(),
@@ -1486,6 +1492,7 @@ mod tests {
                     params: Vec::new(),
 
                     symbol_id: crate::types::SymbolIdV1::default(),
+                    access: String::new(),
                 },
                 ExportSymbol {
                     name: "DeadShape".to_string(),
@@ -1495,6 +1502,7 @@ mod tests {
                     params: Vec::new(),
 
                     symbol_id: crate::types::SymbolIdV1::default(),
+                    access: String::new(),
                 },
             ],
             ..Default::default()
@@ -1525,6 +1533,7 @@ mod tests {
                         params: Vec::new(),
 
                         symbol_id: crate::types::SymbolIdV1::default(),
+                        access: String::new(),
                     },
                     ExportSymbol {
                         name: "bar".to_string(),
@@ -1534,6 +1543,7 @@ mod tests {
                         params: Vec::new(),
 
                         symbol_id: crate::types::SymbolIdV1::default(),
+                        access: String::new(),
                     },
                 ],
                 ..Default::default()
@@ -1548,6 +1558,7 @@ mod tests {
                     params: Vec::new(),
 
                     symbol_id: crate::types::SymbolIdV1::default(),
+                    access: String::new(),
                 }],
                 ..Default::default()
             },
@@ -1587,6 +1598,7 @@ mod tests {
                 params: Vec::new(),
 
                 symbol_id: crate::types::SymbolIdV1::default(),
+                access: String::new(),
             }],
             ..Default::default()
         };
@@ -1614,6 +1626,7 @@ mod tests {
                 params: Vec::new(),
 
                 symbol_id: crate::types::SymbolIdV1::default(),
+                access: String::new(),
             }],
             ..Default::default()
         };
@@ -1640,6 +1653,7 @@ mod tests {
                 params: Vec::new(),
 
                 symbol_id: crate::types::SymbolIdV1::default(),
+                access: String::new(),
             }],
             ..Default::default()
         };

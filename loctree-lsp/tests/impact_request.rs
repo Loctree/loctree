@@ -5,7 +5,9 @@
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
-use loctree::impact::{COVERAGE_INCOMPLETE_DIAGNOSTIC, GraphCoverage, ImpactEntry, ImpactResult};
+use loctree::impact::{
+    COVERAGE_INCOMPLETE_DIAGNOSTIC, GraphCoverage, ImpactEntry, ImpactPropagation, ImpactResult,
+};
 use loctree_lsp::{ImpactParams, ImpactResponse, impact};
 
 fn entry(file: &str, depth: usize, import_type: &str) -> ImpactEntry {
@@ -33,6 +35,7 @@ fn fixture_result(direct: Vec<ImpactEntry>, transitive: Vec<ImpactEntry>) -> Imp
         max_depth,
         target_ignored: false,
         coverage: GraphCoverage::default(),
+        propagation: ImpactPropagation::default(),
     }
 }
 
@@ -206,6 +209,7 @@ fn response_serializes_to_paths_only_entries() {
         [
             "blast_severity",
             "direct",
+            "propagation",
             "total",
             "transitive",
             "warnings"
@@ -223,4 +227,22 @@ fn response_serializes_to_paths_only_entries() {
         entry_keys.sort();
         assert_eq!(entry_keys, ["depth", "path"], "got: {entry_keys:?}");
     }
+}
+
+#[test]
+fn reception_propagation_accounting_survives_lsp_projection() {
+    let mut result = fixture_result(vec![entry("owner.rs", 1, "mod")], vec![]);
+    result.propagation = ImpactPropagation {
+        declaration_consumers: 1,
+        unrestricted_reach: 8,
+        depth_histogram: vec![1],
+    };
+    let response =
+        serde_json::to_value(ImpactResponse::from_impact(&result, true)).expect("serialize impact");
+    assert_eq!(response["propagation"]["declaration_consumers"], 1);
+    assert_eq!(response["propagation"]["unrestricted_reach"], 8);
+    assert_eq!(
+        response["propagation"]["depth_histogram"],
+        serde_json::json!([1])
+    );
 }

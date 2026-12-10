@@ -486,6 +486,7 @@ mod tests {
             params: Vec::new(),
 
             symbol_id: ::loctree::types::SymbolIdV1::default(),
+            access: String::new(),
         }
     }
 
