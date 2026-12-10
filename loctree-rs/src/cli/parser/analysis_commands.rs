@@ -121,7 +121,7 @@ EXAMPLES:
             }
             _ if !arg.starts_with('-') => {
                 // A bare positional is the `--path` display filter, not a
-                // scan-root override (loctree-feedback: `loct dead <subpath>`
+                // scan-root override (private contributor feedback: `loct dead <subpath>`
                 // used to push straight into `opts.roots`, silently
                 // narrowing the SCAN root — producing false-dead results
                 // for symbols whose only reference lived outside that
@@ -227,7 +227,7 @@ EXAMPLES:
 }
 
 /// Build a friendly "unknown option" error for `find`, redirecting the most
-/// common docs/runtime drift mistakes (from loctree-feedback.md) to the real syntax
+/// common docs/runtime drift mistakes (from private contributor feedback (not exported)) to the real syntax
 /// instead of the bare generic message.
 fn find_unknown_option_error(arg: &str) -> String {
     let hint = match arg {
@@ -253,6 +253,13 @@ fn find_unknown_option_error(arg: &str) -> String {
     }
 }
 
+/// Shared refusal for `--paths-only` + `--count-only`/`-c`: one asks for the
+/// file list, the other for counters only; silently picking one would hide
+/// the other request.
+const PATHS_ONLY_COUNT_ONLY_CONFLICT: &str = "--paths-only and --count-only/-c are mutually exclusive: \
+     --paths-only lists matching files, --count-only keeps counters only. \
+     For per-file counts use --group-by-file --count-only.";
+
 /// Parse `loct find [options]` command - semantic search for symbols.
 pub(super) fn parse_find_command(args: &[String]) -> Result<Command, String> {
     // Check for help flag first
@@ -270,6 +277,8 @@ DESCRIPTION:
 
 OPTIONS:
     --literal                           Explicit alias for the default literal mode
+    --preset cursor                     Add cursor terms and a Swift surface audit; query optional
+    --exclude-tests                     Exclude test hits in literal/regex/discovery
     --discover                          Broad AST/parameter/fuzzy discovery (explicit opt-in)
     --regex                             Regex over raw file TEXT (not just identifiers); keeps coverage
                                         accounting + context labels. For secret/privacy audits where
@@ -290,6 +299,8 @@ OPTIONS:
     --file <PATTERN>, -f <PATTERN>      Search for files matching regex; in --literal, exact path/suffix scope
     --similar <SYMBOL>                  Find symbols with similar names (fuzzy)
     --who-imports                       Find files that import QUERY (same graph path as `loct query who-imports`)
+    --with-aicx                         Attach corroborated AICX decision memory
+    --aicx-project <owner/repo>          Override snapshot AICX project identity
     --where-symbol                      Resolve where a symbol is defined/exported (same as `loct query where-symbol`)
     --dead                              Only show dead/unused symbols
     --exported                          Only show exported symbols
@@ -325,6 +336,29 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--preset" => {
+                let name = args
+                    .get(i + 1)
+                    .filter(|name| !name.starts_with('-'))
+                    .ok_or_else(|| "--preset requires a name (cursor)".to_string())?;
+                opts.preset = Some(name.parse()?);
+                i += 2;
+            }
+            "--with-aicx" => {
+                opts.with_aicx = true;
+                i += 1;
+            }
+            "--aicx-project" => {
+                let value = args
+                    .get(i + 1)
+                    .filter(|value| !value.starts_with('-') && !value.trim().is_empty())
+                    .ok_or_else(|| "--aicx-project requires owner/repo".to_string())?;
+                opts.aicx_project = Some(value.clone());
+                i += 2;
+            }
+            "--semantic" => {
+                return Err("--semantic is not an AICX alias; use --with-aicx".to_string());
+            }
             "--or" => {
                 opts.or_mode = true;
                 i += 1;
@@ -344,7 +378,7 @@ EXAMPLES:
                 i += 2;
             }
             "--file" | "-f" | "--path" => {
-                // `--path` is a natural alias for file-scope filtering (loctree-feedback:
+                // `--path` is a natural alias for file-scope filtering (private contributor feedback:
                 // agents type `find --path <dir>` after learning `--path` on dead/routes).
                 let flag = arg.as_str();
                 let value = args
@@ -402,6 +436,10 @@ EXAMPLES:
                 opts.whole_token = true;
                 i += 1;
             }
+            "--exclude-tests" => {
+                opts.exclude_tests = true;
+                i += 1;
+            }
             "--no-generated" => {
                 opts.no_generated = true;
                 i += 1;
@@ -410,8 +448,16 @@ EXAMPLES:
                 opts.group_by_file = true;
                 i += 1;
             }
-            "--count-only" | "--slim" => {
+            // `-c` is the grep reflex (private contributor feedback 2026-10-27: "`-c` is not an
+            // option"); it is the same flag, not a lookalike.
+            "--count-only" | "--slim" | "-c" => {
                 opts.count_only = true;
+                i += 1;
+            }
+            "--paths-only" => {
+                // grep `-l` shape. Long form only: `-l` stays unclaimed so it
+                // cannot be mistaken for grep's exact semantics or `--limit`.
+                opts.paths_only = true;
                 i += 1;
             }
             "--where-symbol" => {
@@ -419,7 +465,7 @@ EXAMPLES:
                 i += 1;
             }
             "--mode" => {
-                // Compat alias for `--mode <x>` muscle memory (loctree-feedback.md: agents
+                // Compat alias for `--mode <x>` muscle memory (private contributor feedback (not exported): agents
                 // repeatedly type `loct find --mode where-symbol` / `--mode literal` and
                 // hit `Unknown option '--mode'`). Dispatch cleanly onto the existing mode
                 // flags where the mapping is 1:1; refuse ambiguous/unknown modes with a
@@ -439,7 +485,7 @@ EXAMPLES:
                     "who-imports" | "who_imports" => who_imports = true,
                     "dead" => opts.dead_only = true,
                     "exported" => opts.exported_only = true,
-                    "discover" | "fuzzy" | "ast" | "symbol" => opts.discover = true,
+                    "discover" | "fuzzy" | "ast" | "symbol" | "symbols" => opts.discover = true,
                     "default" => opts.literal = true,
                     "similar" => {
                         return Err(
@@ -497,7 +543,7 @@ EXAMPLES:
             }
             "--" => {
                 // Support `loct find --literal -- "--config-dir"` and similar for dash-prefixed
-                // literals (REPEAT from loctree-feedback.md 2903,2978,2990,3052). The `--` separator
+                // literals (REPEAT from private contributor feedback (not exported) 2903,2978,2990,3052). The `--` separator
                 // ends option parsing; following tokens (even starting with -) are taken as queries.
                 // This also aids --literal queries that look like flags.
                 i += 1;
@@ -527,6 +573,20 @@ EXAMPLES:
         }
     }
 
+    if opts.with_aicx && (who_imports || opts.where_symbol || opts.impact.is_some()) {
+        return Err("--with-aicx supports literal, regex and discovery searches".to_string());
+    }
+
+    if opts.preset.is_some()
+        && (who_imports || opts.where_symbol || opts.impact.is_some() || opts.similar.is_some())
+    {
+        return Err("--preset supports literal, regex and discovery searches".to_string());
+    }
+
+    if opts.exclude_tests && (who_imports || opts.where_symbol || opts.impact.is_some()) {
+        return Err("--exclude-tests supports literal, regex and discovery searches".to_string());
+    }
+
     // Preserve positional queries as provided; dispatch decides split/AND/OR behavior.
     if !queries.is_empty() {
         opts.queries = queries.clone();
@@ -548,7 +608,7 @@ EXAMPLES:
         || opts.dead_only
         || opts.exported_only
         || opts.lang.is_some()
-        || (opts.file.is_some() && queries.is_empty());
+        || (opts.file.is_some() && queries.is_empty() && opts.preset.is_none());
 
     if opts.discover && (opts.literal || opts.regex) {
         return Err(
@@ -559,6 +619,10 @@ EXAMPLES:
 
     if opts.all && opts.limit.is_some() {
         return Err("--all and --limit are mutually exclusive".to_string());
+    }
+
+    if opts.paths_only && opts.count_only {
+        return Err(PATHS_ONLY_COUNT_ONLY_CONFLICT.to_string());
     }
 
     if !discovery_selected && !opts.regex && !opts.where_symbol && !who_imports {
@@ -572,6 +636,16 @@ EXAMPLES:
         && let Some(err) = positional_dot_query_error(&queries)
     {
         return Err(err.to_string());
+    }
+
+    if opts.paths_only && !opts.literal && !opts.regex {
+        // Discovery / where-symbol / who-imports return candidates, not text
+        // hits; a "matching files" list over them would be a different claim.
+        return Err(
+            "--paths-only shapes the literal/regex truth layer only (default find, --literal, \
+             --regex); it cannot be combined with discovery, --where-symbol or --who-imports."
+                .to_string(),
+        );
     }
 
     if opts.literal && !opts.all && opts.limit.is_none() {
@@ -613,7 +687,7 @@ EXAMPLES:
             limit: None,
             all: false,
             // Preserve find --root/--project so who-imports does not silently
-            // re-home to cwd (loctree-feedback / skeptic: wrong universe).
+            // re-home to cwd (private contributor feedback / skeptic: wrong universe).
             roots: opts.roots.clone(),
         }));
     }
@@ -656,6 +730,7 @@ OPTIONS:
     --include-untracked  Scan fresh untracked files in-memory (does not mutate snapshot)
     --regex              Evaluate <IDENT> as a regular expression over raw file text
                          (same engine, coverage line and paging as 'find --regex')
+    --exclude-tests      Exclude test hits
     --whole-token        Treat '-' as token-internal: 'backdrop' no longer matches inside
                          'overlay-backdrop'/'--sample-z-overlay-backdrop' (opt-in, no default change)
     --no-generated       Filter out generated and minified artifact files from results
@@ -710,6 +785,10 @@ EXAMPLES:
                 opts.whole_token = true;
                 i += 1;
             }
+            "--exclude-tests" => {
+                opts.exclude_tests = true;
+                i += 1;
+            }
             "--no-generated" => {
                 opts.no_generated = true;
                 i += 1;
@@ -718,8 +797,16 @@ EXAMPLES:
                 opts.group_by_file = true;
                 i += 1;
             }
-            "--count-only" | "--slim" => {
+            // `-c` is the grep reflex (private contributor feedback 2026-10-27: "`-c` is not an
+            // option"); it is the same flag, not a lookalike.
+            "--count-only" | "--slim" | "-c" => {
                 opts.count_only = true;
+                i += 1;
+            }
+            "--paths-only" => {
+                // grep `-l` shape. Long form only: `-l` stays unclaimed so it
+                // cannot be mistaken for grep's exact semantics or `--limit`.
+                opts.paths_only = true;
                 i += 1;
             }
             "--compact" => {
@@ -742,7 +829,7 @@ EXAMPLES:
             }
             "--" => {
                 // Support `loct occurrences -- "--config-dir"` (dash-prefixed literal idents).
-                // Mirrors the find --literal -- <str> fix (loctree-feedback.md 2903 et al).
+                // Mirrors the find --literal -- <str> fix (private contributor feedback (not exported) 2903 et al).
                 i += 1;
                 if i < args.len() && opts.ident.is_empty() {
                     opts.ident = args[i].clone();
@@ -769,6 +856,10 @@ EXAMPLES:
         }
     }
 
+    if opts.paths_only && opts.count_only {
+        return Err(PATHS_ONLY_COUNT_ONLY_CONFLICT.to_string());
+    }
+
     if opts.ident.trim().is_empty() {
         return Err(
             "'occurrences' command requires an identifier. Usage: loct occurrences <ident>"
@@ -790,12 +881,12 @@ USAGE:
 
 QUERY KINDS:
     who-imports <FILE>        Find all files that import the specified file
-    where-symbol <SYMBOL>     Find exact definitions (25 results by default)
+    where-symbol <SYMBOL>     Find exact definitions (all results by default; --limit N to cap)
     component-of <FILE>       Show which components/modules contain this file
     swift-types <SWIFT_FILE>  Classify Swift type-position references
 
 OPTIONS:
-    --limit <N>              Cap public results (kind default when omitted)
+    --limit <N>              Cap results (unlimited by default)
     --all                    Emit the complete result set
     --root <PATH>            Project root to scan (default: current directory)
     --project <PATH>         Alias for --root
@@ -890,7 +981,10 @@ DESCRIPTION:
     truncated (extent \"window\").
 
 OPTIONS:
-    --max-lines <N>   Cap source lines returned per body (default: 200)
+    --max-lines <N>   Explicitly cap source lines per body (default: unlimited)
+    --max-chars <N>   Explicitly cap returned characters per body (Unicode safe)
+    --no-limit        Allow full output, including lines of at least 1 MiB
+                      (explicit --max-lines still applies)
     --file <PATH>     Qualify an ambiguous symbol to one defining file
                       (exact repo-relative path or path suffix)
     --root <PATH>     Project root to scan (default: current directory)
@@ -910,6 +1004,8 @@ EXAMPLES:
 
     let mut symbol: Option<String> = None;
     let mut line_cap: Option<usize> = None;
+    let mut max_chars: Option<usize> = None;
+    let mut no_limit = false;
     let mut file: Option<String> = None;
     let mut root: Option<PathBuf> = None;
     let mut i = 0;
@@ -923,6 +1019,23 @@ EXAMPLES:
                     .ok_or_else(|| "--max-lines requires a number".to_string())?;
                 line_cap = Some(value.parse().map_err(|_| "--max-lines requires a number")?);
                 i += 2;
+            }
+            "--max-chars" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or("--max-chars requires a positive number")?;
+                let cap: usize = value
+                    .parse()
+                    .map_err(|_| "--max-chars requires a positive number")?;
+                if cap == 0 {
+                    return Err("--max-chars requires a positive number".into());
+                }
+                max_chars = Some(cap);
+                i += 2;
+            }
+            "--no-limit" => {
+                no_limit = true;
+                i += 1;
             }
             "--file" => {
                 let value = args
@@ -960,9 +1073,15 @@ EXAMPLES:
         "'body' command requires a symbol name. Usage: loct body <symbol>".to_string()
     })?;
 
+    if max_chars.is_some() && no_limit {
+        return Err("Choose --max-chars or --no-limit, not both".into());
+    }
+
     Ok(Command::Body(BodyOptions {
         symbol,
         line_cap,
+        max_chars,
+        no_limit,
         file,
         root,
     }))
@@ -1299,7 +1418,7 @@ mod tests {
         );
     }
 
-    // --mode <x> compat alias (loctree-feedback.md CLI flag drift): agents type
+    // --mode <x> compat alias (private contributor feedback (not exported) CLI flag drift): agents type
     // `loct find --mode where-symbol` / `--mode literal` and used to hit
     // `Unknown option '--mode'`. The alias must dispatch 1:1 onto the mode flags.
     #[test]
@@ -1363,7 +1482,7 @@ mod tests {
         }
     }
 
-    // loctree-feedback 2026-07-27 / 2026-08-11: help advertised --root/--compact while
+    // private contributor feedback 2026-07-27 / 2026-08-11: help advertised --root/--compact while
     // the parser rejected them. Keep help ↔ parser on one contract.
     #[test]
     fn test_parse_find_accepts_root_project_path_and_compact() {
@@ -1401,7 +1520,7 @@ mod tests {
         }
     }
 
-    // loctree-feedback 2026-08-12: `--project` was healed on find but not on
+    // private contributor feedback 2026-08-12: `--project` was healed on find but not on
     // occurrences, so the same spelling worked on one command and errored on the
     // other. Occurrences is the literal oracle agents cross-check find against —
     // an agent that scoped find to a sibling project and then reached for
@@ -1586,7 +1705,7 @@ mod tests {
     }
 
     // Friendly unknown-option error redirects the common docs-drift flags
-    // (loctree-feedback.md: `--format markdown`, `--group-by`, ...) instead of the
+    // (private contributor feedback (not exported): `--format markdown`, `--group-by`, ...) instead of the
     // bare generic message.
     #[test]
     fn test_parse_find_unknown_format_flag_redirects_to_json() {
@@ -1708,7 +1827,7 @@ mod tests {
     }
 
     // Contract: `loct twins` has no `--strict` flag. The `health` summary footer
-    // must not advertise `loct twins --strict` (loctree-feedback 2026-06-14). Pin the
+    // must not advertise `loct twins --strict` (private contributor feedback 2026-06-14). Pin the
     // runtime truth so the hint is never re-added pointing at a rejected option.
     #[test]
     fn test_parse_twins_rejects_strict_flag() {
@@ -1748,6 +1867,33 @@ mod tests {
             assert_eq!(opts.root, Some(PathBuf::from("/other/path")));
         } else {
             panic!("Expected Body command");
+        }
+    }
+
+    #[test]
+    fn body_read_choices_are_explicit_and_exclusive() {
+        let args = ["f".into(), "--max-chars".into(), "80".into()];
+        let Command::Body(opts) = parse_body_command(&args).expect("character cap") else {
+            panic!("body")
+        };
+        assert_eq!(opts.max_chars, Some(80));
+        assert!(!opts.no_limit);
+        let Command::Body(opts) =
+            parse_body_command(&["f".into(), "--no-limit".into()]).expect("full read")
+        else {
+            panic!("body")
+        };
+        assert!(opts.no_limit);
+        for args in [
+            vec!["f".into(), "--max-chars".into(), "0".into()],
+            vec![
+                "f".into(),
+                "--max-chars".into(),
+                "2".into(),
+                "--no-limit".into(),
+            ],
+        ] {
+            assert!(parse_body_command(&args).is_err());
         }
     }
 

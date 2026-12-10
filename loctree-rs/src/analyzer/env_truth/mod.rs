@@ -504,9 +504,7 @@ fn now_rfc3339() -> String {
 /// Rendering knobs for [`render_markdown`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderOptions {
-    /// Full per-declaration dump (`--all`). Default is the "Top problems"
-    /// view: real conflicts + template drift + capped orphan lists — no
-    /// 2026-line walls.
+    /// Full per-declaration dump (`--all`).
     pub all: bool,
     /// Show `sha256:` value hashes (`--hashes`). Hidden by default — the
     /// hash reads like a value at a glance and is only useful when
@@ -514,15 +512,11 @@ pub struct RenderOptions {
     pub show_hashes: bool,
 }
 
-/// Cap for orphan lists in the default (Top-problems) view.
-const TOP_ORPHAN_CAP: usize = 15;
-
 /// Render an [`EnvTruthReport`] as Markdown. Operator runbook-friendly:
 /// h1 / h2 hierarchy, tables, precedence chain shown high-to-low.
 ///
-/// Default view = "Top problems": multi-source conflicts, stale-overrides,
-/// template drift, and capped orphan summaries. `opts.all` restores the
-/// full per-declaration dump.
+/// Default view shows conflicts, template drift, and all orphan code
+/// references. `opts.all` restores the full per-declaration dump.
 pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String {
     let mut md = String::new();
     md.push_str("# loct env-truth report\n\n");
@@ -560,20 +554,9 @@ pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String 
 
     if !report.orphan_reads.is_empty() {
         md.push_str("\n## Orphan code references (read but never declared)\n\n");
-        let cap = if opts.all {
-            report.orphan_reads.len()
-        } else {
-            TOP_ORPHAN_CAP
-        };
-        for o in report.orphan_reads.iter().take(cap) {
+        for o in &report.orphan_reads {
             let sites: Vec<&str> = o.read_sites.iter().map(|r| r.file.as_str()).collect();
             md.push_str(&format!("- `{}` — read in: {}\n", o.name, sites.join(", ")));
-        }
-        if report.orphan_reads.len() > cap {
-            md.push_str(&format!(
-                "- _… and {} more (run with `--all` for the full list)_\n",
-                report.orphan_reads.len() - cap
-            ));
         }
     }
 
@@ -662,19 +645,7 @@ fn render_top_problems(report: &EnvTruthReport, opts: &RenderOptions, md: &mut S
         .collect();
     if !orphan_decl_names.is_empty() {
         md.push_str("\n## Orphan declarations (declared but never read)\n\n");
-        let shown: Vec<&str> = orphan_decl_names
-            .iter()
-            .take(TOP_ORPHAN_CAP)
-            .copied()
-            .collect();
-        md.push_str(&format!("`{}`", shown.join("`, `")));
-        if orphan_decl_names.len() > TOP_ORPHAN_CAP {
-            md.push_str(&format!(
-                " _… and {} more_",
-                orphan_decl_names.len() - TOP_ORPHAN_CAP
-            ));
-        }
-        md.push('\n');
+        md.push_str(&format!("`{}`\n", orphan_decl_names.join("`, `")));
     }
 }
 
@@ -1133,6 +1104,7 @@ spec:
 
     fn make_empty_snapshot() -> Snapshot {
         Snapshot {
+            cache_lease: Default::default(),
             metadata: Default::default(),
             files: vec![],
             edges: vec![],
@@ -1213,7 +1185,7 @@ jobs:
         );
     }
 
-    /// Regression for loctree-feedback entry 22: Makefile variables like
+    /// Regression for private contributor feedback entry 22: Makefile variables like
     /// `CURRENT_VERSION := ...` are make-local symbols, not runtime env reads.
     /// Old cached snapshots may still contain the previous
     /// `required_for = Makefile variable assignment` contract, so env-truth

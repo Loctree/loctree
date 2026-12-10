@@ -29,3 +29,27 @@ def test_compatibility_stub_points_at_canonical_truth() -> None:
     assert "DEPRECATED" in text
     assert "loctree-plugin/" in text
     assert "one canonical plugin" in text
+
+
+def test_all_plugin_skills_respect_size_cap_and_have_references() -> None:
+    skills_dir = PLUGIN_ROOT / "skills"
+    skill_dirs = sorted(p for p in skills_dir.iterdir() if (p / "SKILL.md").is_file())
+    assert len(skill_dirs) == 10
+    for skill_dir in skill_dirs:
+        text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert len(text) <= 12_000, f"{skill_dir.name}/SKILL.md exceeds 12,000 chars ({len(text)})"
+        assert "loct --for-ai" not in text, f"{skill_dir.name}/SKILL.md still cites retired --for-ai"
+        assert "top 3 from each scope" not in text, f"{skill_dir.name}/SKILL.md still cites stale top-3 follow cap"
+        refs_dir = skill_dir / "references"
+        assert refs_dir.is_dir(), f"{skill_dir.name} missing references/ directory"
+        assert any(refs_dir.iterdir()), f"{skill_dir.name}/references/ is empty"
+
+
+def test_main_skill_exposes_all_twelve_mcp_tools() -> None:
+    text = (PLUGIN_ROOT / "skills/loctree/SKILL.md").read_text(encoding="utf-8")
+    for tool_name in (
+        "mcp__loctree-mcp__body",
+        "mcp__loctree-mcp__diff",
+        "mcp__loctree-mcp__suppressions",
+    ):
+        assert tool_name in text, f"loctree/SKILL.md missing {tool_name}"

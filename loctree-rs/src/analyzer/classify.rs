@@ -97,10 +97,30 @@ impl ArtifactFenceStats {
 const MINIFIED_LINE_LEN: usize = 5000;
 
 fn content_head_looks_minified(content_head: &str) -> bool {
-    content_head
-        .lines()
-        .take(10)
-        .any(|line| line.len() > MINIFIED_LINE_LEN)
+    // License banners are not code lines. A bundled inline script can put
+    // its single minified line after an arbitrarily long copyright header.
+    let mut code = content_head.trim_start();
+    loop {
+        if let Some(comment) = code.strip_prefix("/*") {
+            let Some(end) = comment.find("*/") else {
+                break;
+            };
+            code = comment[end + 2..].trim_start();
+        } else if let Some(comment) = code.strip_prefix("//") {
+            let Some(end) = comment.find('\n') else {
+                break;
+            };
+            code = comment[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    // A standard webpack wrapper is bundle evidence even when pretty printed.
+    code.starts_with("(function webpackUniversalModuleDefinition(")
+        || code
+            .lines()
+            .take(10)
+            .any(|line| line.len() > MINIFIED_LINE_LEN)
 }
 
 fn path_segment(lower: &str, segment: &str) -> bool {
@@ -139,6 +159,19 @@ pub fn artifact_class(path: &str, content_head: Option<&str>) -> ArtifactClass {
         || filename.ends_with(".min.cjs")
         || filename.ends_with(".min.css")
         || filename.ends_with(".bundle.js")
+        // Bundled third-party graph libraries also emitted beside HTML reports.
+        // Exact output names/bundled source paths, not a blanket assets/ exclusion.
+        || matches!(filename,
+            "loctree-layout-base.js"
+                | "loctree-cose-base.js"
+                | "loctree-cytoscape-dagre.js"
+                | "loctree-cytoscape-cose-bilkent.js")
+        || ((lower.starts_with("analyzer/assets/") || lower.contains("/analyzer/assets/"))
+            && matches!(filename,
+                "layout-base.js"
+                    | "cose-base.js"
+                    | "cytoscape-dagre.js"
+                    | "cytoscape-cose-bilkent.js"))
     {
         return ArtifactClass::Vendored;
     }
@@ -176,10 +209,136 @@ pub fn artifact_class(path: &str, content_head: Option<&str>) -> ArtifactClass {
     ArtifactClass::Product
 }
 
+/// Event-site provenance uses the existing kind contract so embedded scripts
+/// keep their own artifact boundary after being merged into an HTML file.
+/// Raw EventRefs remain in the index, including those outside actionable scope.
+pub fn event_source_class(
+    file: &crate::types::FileAnalysis,
+    event: &crate::types::EventRef,
+) -> ArtifactClass {
+    let path_class = artifact_class(&file.path, None);
+    if path_class.is_artifact() {
+        return path_class;
+    }
+    for part in event.kind.split('_') {
+        match part {
+            "artifact-vendored" => return ArtifactClass::Vendored,
+            "artifact-fixture" => return ArtifactClass::Fixture,
+            "artifact-generated" => return ArtifactClass::Generated,
+            "artifact-template" => return ArtifactClass::Template,
+            _ => {}
+        }
+    }
+    if file.is_generated {
+        return ArtifactClass::Generated;
+    }
+    if file.is_test || resource_kind(&file.path) == Some("doc") {
+        return ArtifactClass::Fixture;
+    }
+    ArtifactClass::Product
+}
+
+/// Unknown expressions are never exact event identities. Literal `"?"` remains
+/// valid; only unresolved evidence kinds are rejected, not event spelling.
+pub fn event_is_indexed(event: &crate::types::EventRef) -> bool {
+    !event.kind.split('_').any(|part| part == "unknown")
+}
+
+/// Apply the event evidence fence per location, including mixed product/vendor
+/// buckets. CLI events and MCP events share this with pipeline site provenance.
+pub fn filter_event_bridges(
+    bridges: &mut Vec<crate::snapshot::EventBridge>,
+    files: &[crate::types::FileAnalysis],
+) -> ArtifactFenceStats {
+    let mut excluded = ArtifactFenceStats::default();
+    // A physical line can contain multiple scripts and multiple sites of the
+    // same name, with different provenance. Emits retain their kind; listener
+    // tuples omit it, so preserve the authored quota among identical tuples.
+    // Never let the last event overwrite every site's class at a coordinate.
+    let mut classes: std::collections::HashMap<_, std::collections::VecDeque<_>> =
+        std::collections::HashMap::new();
+    for file in files {
+        for (emit_kind, event) in file
+            .event_emits
+            .iter()
+            .map(|event| (Some(event.kind.clone()), event))
+            .chain(file.event_listens.iter().map(|event| (None, event)))
+        {
+            if event_is_indexed(event) {
+                let bucket = classes
+                    .entry((file.path.clone(), event.line, event.name.clone(), emit_kind))
+                    .or_default();
+                let class = event_source_class(file, event);
+                if class.is_artifact() {
+                    bucket.push_back(class);
+                } else {
+                    // Identical listener tuples are interchangeable. Retain
+                    // the product count first, also making repeated fencing safe.
+                    bucket.push_front(class);
+                }
+            }
+        }
+    }
+    for bridge in bridges.iter_mut() {
+        let mut keep = |path: &str, line: usize, emit_kind: Option<&str>| {
+            let class = classes
+                .get_mut(&(
+                    path.to_string(),
+                    line,
+                    bridge.name.clone(),
+                    emit_kind.map(str::to_string),
+                ))
+                .and_then(std::collections::VecDeque::pop_front)
+                .unwrap_or_else(|| artifact_class(path, None));
+            if class.is_artifact() {
+                excluded.record(class);
+                false
+            } else {
+                true
+            }
+        };
+        bridge
+            .emits
+            .retain(|(path, line, kind)| keep(path, *line, Some(kind)));
+        bridge
+            .listens
+            .retain(|(path, line)| keep(path, *line, None));
+        bridge.is_fe_sync &= !bridge.emits.is_empty() && !bridge.listens.is_empty();
+        bridge.same_file_sync &= bridge.is_fe_sync;
+    }
+    bridges.retain(|b| !b.emits.is_empty() || !b.listens.is_empty());
+    excluded
+}
+
+/// Swift/Xcode test targets and standalone test files.
+pub(crate) fn is_swift_test_path(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let (dirs, file) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+    file.ends_with(".swift")
+        && (["Tests.swift", "Test.swift", "Spec.swift"]
+            .iter()
+            .any(|suffix| file.ends_with(suffix))
+            || dirs.split('/').any(|dir| dir.ends_with("Tests")))
+}
+
 /// Canonical test-file predicate (single definition; both
 /// `analyzer::is_test_file` and `cli::dispatch::is_test_file` delegate here).
 pub fn is_test_file(path: &str) -> bool {
-    let p = path.replace('\\', "/").to_lowercase();
+    let normalized = path.replace('\\', "/");
+    let mut segments = normalized.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        // Directory segments only (anything before the final filename).
+        if segments.peek().is_some()
+            && (seg.ends_with("Tests")
+                || seg.ends_with("UITests")
+                || seg.ends_with("_tests")
+                || seg.ends_with("-tests"))
+        {
+            return true;
+        }
+    }
+
+    let p = normalized.to_lowercase();
     let filename = p.rsplit('/').next().unwrap_or(p.as_str());
 
     // Directory patterns: tests/, __tests__/, test/, spec/, fixtures/, mocks/
@@ -200,15 +359,19 @@ pub fn is_test_file(path: &str) -> bool {
         return true;
     }
 
-    // File patterns: *_test.*, *.test.*, *_spec.*, *.spec.*, test_*, tests.*
-    filename.contains("_test.")
+    // File patterns: *_test.*, *.test.*, *_spec.*, *.spec.*, test_*, tests.*, *Tests.swift
+    // `test_*.py` is a Python test module. A Rust file whose name starts with
+    // `test_` (`test_coverage.rs`) is production unless a real test suffix,
+    // directory, or `#[cfg(test)] mod` says otherwise.
+    is_swift_test_path(&normalized)
+        || filename.contains("_test.")
         || filename.contains(".test.")
         || filename.contains("_spec.")
         || filename.contains(".spec.")
         || filename.contains("_tests.")
-        || filename.starts_with("test_")
+        || (filename.starts_with("test_") && !filename.ends_with(".rs"))
         || filename.starts_with("spec_")
-        || filename.starts_with("tests.")
+        || (filename.starts_with("tests.") && !filename.ends_with(".rs"))
         || filename == "conftest.py"
         || p.ends_with("setup.ts")
         || p.ends_with("setup.tsx")
@@ -406,6 +569,16 @@ pub fn is_semantic_code_language(lang: &str) -> bool {
     )
 }
 
+/// Python `test_*.py` / `tests.*`, not a Rust module that happens to be
+/// named `test_coverage.rs`.
+fn non_rust_test_prefix(lower_path: &str) -> bool {
+    if lower_path.ends_with(".rs") {
+        return false;
+    }
+    let file = lower_path.rsplit('/').next().unwrap_or(lower_path);
+    file.starts_with("test_") || file.starts_with("tests.")
+}
+
 pub fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("__tests__")
@@ -415,10 +588,9 @@ pub fn is_test_path(path: &str) -> bool {
         || lower.ends_with("_tests.rs")
         || lower.ends_with("_test.go")
         || lower.ends_with("_test.dart")
-        || lower.starts_with("test_")
         || lower.contains("/tests/")
         || lower.starts_with("tests/")
-        || lower.contains("/test_")
+        || non_rust_test_prefix(&lower)
 }
 
 /// Check if a path should be excluded from production analysis reports.
@@ -533,8 +705,7 @@ pub fn classify_test_path(path: &Path) -> TestClassification {
         || lower.ends_with("_tests.rs")
         || lower.ends_with("_test.go")
         || lower.ends_with("_test.dart")
-        || filename_lower.starts_with("test_") // Python test_*.py files
-        || lower.contains("/test_")
+        || non_rust_test_prefix(&lower)
     {
         return TestClassification::UnitTest;
     }
@@ -1134,6 +1305,53 @@ mod tests {
     }
 
     #[test]
+    fn artifact_class_loctree_graph_libraries_are_vendored_not_product_source() {
+        for name in [
+            "loctree-layout-base.js",
+            "loctree-cose-base.js",
+            "loctree-cytoscape-dagre.js",
+            "loctree-cytoscape-cose-bilkent.js",
+            "loctree-cytoscape.min.js",
+            "loctree-dagre.min.js",
+        ] {
+            assert_eq!(artifact_class(name, None), ArtifactClass::Vendored);
+            assert_eq!(
+                artifact_class(&format!("reports/{name}"), None),
+                ArtifactClass::Vendored
+            );
+            assert_eq!(
+                artifact_class(&format!("tests/fixtures/{name}"), None),
+                ArtifactClass::Fixture
+            );
+        }
+        for name in [
+            "layout-base.js",
+            "cose-base.js",
+            "cytoscape-dagre.js",
+            "cytoscape-cose-bilkent.js",
+        ] {
+            for prefix in ["loctree-rs/src/analyzer/assets", "src/analyzer/assets"] {
+                assert_eq!(
+                    artifact_class(&format!("{prefix}/{name}"), None),
+                    ArtifactClass::Vendored
+                );
+            }
+            assert_eq!(
+                artifact_class(&format!("src/{name}"), None),
+                ArtifactClass::Product
+            );
+        }
+        assert_eq!(
+            artifact_class("src/analyzer/assets/own-layout.js", None),
+            ArtifactClass::Product
+        );
+        assert_eq!(
+            artifact_class("src/loctree-layout.js", None),
+            ArtifactClass::Product
+        );
+    }
+
+    #[test]
     fn artifact_class_generated_lockfiles_and_dist() {
         assert_eq!(
             artifact_class("public_dist/index.html", None),
@@ -1235,6 +1453,23 @@ mod tests {
         assert!(!is_test_file("src/main.rs"));
         assert!(!is_test_file("src/components/Button.tsx"));
         assert!(!is_test_file("attestation.rs"));
+        assert!(!is_test_file("src/analyzer/test_coverage.rs"));
+        assert!(!is_test_path("src/analyzer/test_coverage.rs"));
+        assert!(is_test_path("test_parser.py"));
+    }
+
+    #[test]
+    fn swift_xcode_test_targets_are_classified_as_tests() {
+        assert!(is_test_file("macos/CodescribeTests/SuiteFixtures.swift"));
+        assert!(is_test_file(
+            "macos/CodescribeTests/OverlayAutoCollapseTests.swift"
+        ));
+        assert!(is_test_file("AppUITests/Smoke.swift"));
+        assert!(!is_test_file("core/test_coverage.rs"));
+        assert!(!is_test_file(
+            "macos/Codescribe/Screens/Overlay/OverlayState.swift"
+        ));
+        assert!(!is_test_file("src/attestation.swift"));
     }
 
     #[test]
@@ -1264,5 +1499,43 @@ mod tests {
         // Unknown language
         let unknown_patterns = test_patterns("unknown");
         assert!(unknown_patterns.is_empty());
+    }
+    #[test]
+    fn d30_webpack_bundle_signature_is_not_authored_source() {
+        assert_eq!(
+            artifact_class(
+                "assets/graph.js",
+                Some(
+                    "(function webpackUniversalModuleDefinition(root, factory) { /* bundled dependency */ }"
+                )
+            ),
+            ArtifactClass::Vendored
+        );
+        assert_eq!(
+            artifact_class(
+                "src/app.js",
+                Some("export function factory() { return 1; }")
+            ),
+            ArtifactClass::Product
+        );
+    }
+    #[test]
+    fn d30_license_banner_does_not_hide_inline_minification() {
+        let script = format!(
+            "/*!\n{}*/\n{}",
+            "license line\n".repeat(20),
+            "x".repeat(6000)
+        );
+        assert_eq!(
+            artifact_class("page.html", Some(&script)),
+            ArtifactClass::Vendored
+        );
+        assert_eq!(
+            artifact_class(
+                "src/own.js",
+                Some("const example = '(function webpackUniversalModuleDefinition(';")
+            ),
+            ArtifactClass::Product
+        );
     }
 }

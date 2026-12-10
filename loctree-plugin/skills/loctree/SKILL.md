@@ -1,6 +1,6 @@
 ---
 name: loctree
-description: Structural and literal repository perception before edits, deletes, refactors, or unfamiliar-code work. Use context/repo-view/focus/slice/impact/find/follow to establish scope, dependencies, blast radius, exact occurrences, and analyzer coverage before acting.
+description: Structural and literal repository perception before edits, deletes, refactors, or unfamiliar-code work. Use context/repo-view/focus/slice/body/impact/find/diff/follow/suppressions/prism to map scope, dependencies, blast radius, exact occurrences, and analyzer coverage before acting.
 argument-hint: "[task, file, directory, or symbol]"
 allowed-tools:
   - Read
@@ -10,92 +10,64 @@ allowed-tools:
   - mcp__loctree-mcp__context
   - mcp__loctree-mcp__repo-view
   - mcp__loctree-mcp__slice
+  - mcp__loctree-mcp__body
   - mcp__loctree-mcp__impact
   - mcp__loctree-mcp__find
+  - mcp__loctree-mcp__diff
   - mcp__loctree-mcp__focus
   - mcp__loctree-mcp__follow
+  - mcp__loctree-mcp__suppressions
   - mcp__loctree-mcp__tree
   - mcp__loctree-mcp__prism
 ---
 
 # Loctree: map before the cut
 
-Loctree is a structural map and an indexed literal truth surface. It is strongest
-when it answers questions that plain text alone cannot: what a file imports, who
-consumes it, where an identifier is defined or re-exported, which runtime bridge
-connects two layers, and what scope the answer actually covers.
+Loctree is a structural map and an indexed literal truth surface. It answers questions plain text cannot: what a file imports, who consumes it, where an identifier is defined or re-exported, which runtime bridge connects layers, and what scope the answer covers.
 
-It is evidence, not an oracle. Snapshot scope, analyzer coverage, generated code,
-manifests, reflection, and dynamic loading can all bound what it sees. Use direct
-file reads, tests, manifests, and runtime probes as independent witnesses when a
-decision is destructive or user-visible.
+It is evidence, not an oracle. Snapshot scope, analyzer coverage, generated code, manifests, reflection, and dynamic loading bound what static graphs see. Pair Loctree with direct reads, tests, manifests, and runtime probes for destructive or user-visible changes.
 
-## Start from the question
+## Route by question (12 MCP tools ↔ `loct` CLI)
 
-| Need | MCP route | CLI route |
+| Need | MCP tool | CLI command |
 |---|---|---|
-| Broad task/repo orientation | `context` | `loct context --task "..."` |
-| Quick repository overview | `repo-view` | `loct repo-view` |
-| Directory wiring | `focus` | `loct focus path/` |
-| File dependencies and consumers | `slice` | `loct slice path/file` |
-| Rename/delete blast radius | `impact` | `loct impact path/file` |
-| Exact identifier occurrences | `find` with `mode: literal` | `loct find Identifier` |
-| Definition/re-export sites | `find` with `mode: where-symbol` | `loct find Identifier --where-symbol` |
-| Broad symbol/parameter candidates | `find` with discovery mode | `loct find --discover Terms` |
-| Bounded definition source | use body surface if exposed | `loct body Symbol` |
-| Dead/cycles/twins/hotspots/runtime flow | `follow` | `loct follow <scope>` |
+| Full repo/task Context Atlas (`00..05` cards + AICX) | `context(project, scope?, scope_mode?, task?, format?, section?)` | `loct context --task "..." [--scope ... --scope-mode all\|any]` |
+| Compact repository overview | `repo-view(project)` | `loct repo-view` |
+| Directory physical layout + LOC | `tree(project, depth?, loc_threshold?)` | `loct tree [--files --match 'pat']` |
+| Directory coupling & exports | `focus(project, directory, depth?, no_consumers?, rescan?)` | `loct focus <dir> [--depth N] [--no-consumers]` |
+| File deps + consumers | `slice(project, file, depth?, no_consumers?, rescan?)` | `loct slice <file> [--depth N] [--no-consumers] [--rescan]` |
+| Symbol / range source body | `body(project, symbol, file?, line_cap?, max_chars?, no_limit?)` | `loct body <Symbol\|F:A-B> [--max-lines N] [--max-chars N]` |
+| Exact literal occurrences | `find(project, name, mode="literal", file?, whole_token?, no_generated?, group_by_file?, count_only?)` | `loct find <Ident>` (default `--literal`) |
+| Definition / re-export sites | `find(project, name, mode="where-symbol", file?)` | `loct find <Ident> --where-symbol` / `loct query where-symbol <Ident>` |
+| Broad AST / param / fuzzy candidates | `find(project, name, mode="discover", lang?, exported_only?, similar?)` | `loct find --discover <Terms>` |
+| Rename / delete blast radius | `impact(project, file, depth?)` | `loct impact <file> [--depth N]` |
+| Dead / cycles / twins / hotspots / IPC traces | `follow(project, scope, handler?, class?, limit?, offset?)` | `loct follow <scope>` / `loct twins` / `loct dead` |
+| Structural delta vs Git ref | `diff(project, since, to?, with_aicx?, aicx_project?)` | `loct diff --since <REF> [--with-aicx]` |
+| Source-side silencer inventory (literal) | `suppressions(project, kinds?, include_fixtures?)` | `loct suppressions` |
+| Conceptual smear gate (`0..15`) before `vc-polarize` | `prism(project, task=["a", "b"], aicx_project?)` | `loct prism --task "a" --task "b"` |
 
-Plain `loct find QUERY` is exact identifier-boundary literal search. `--literal`
-is an explicit alias. Broad AST, parameter, regex, and fuzzy discovery is opt-in
-through `--discover`; candidates from discovery are not literal proof.
+CLI-only surfaces: `loct env-truth`, `loct findings`, `loct audit`, `loct coverage`, `loct doctor`, `loct routes`, `loct hotspots`, `loct occurrences`, `loct query`.
 
-For large literal result sets use `loct occurrences` with `--compact`,
-`--count-only`, `--group-by-file`, or `--limit/--offset`. Read the returned scope,
-counts, truncation, and freshness metadata before interpreting absence.
+## Lossless defaults & mode traps
+
+- Plain `loct find QUERY` is exact identifier-boundary search; `--literal` is an explicit alias. `--discover` opts into broad AST/parameter/regex/fuzzy candidates, which are never literal proof.
+- Over MCP, `find` defaults to `mode="symbols"` for wire parity — pass `mode="literal"` for exact identifier truth.
+- `context`, `body`, `env-truth`, `query where-symbol`, `crowd`, `focus`, `impact`, `find`, and `follow` emit complete results by default; caps (`--limit`, `--max-lines`, `--max-chars`, `LOCT_CONTEXT_LIKELY_TESTS_LIMIT`, `LOCT_CONTEXT_MEMORY_LIMIT`) are strictly opt-in.
+- Large MCP responses spill intact to `.loctree/mcp-response-payloads/*.full.json` rather than dropping data; `context(format="markdown")` paginates on whole `## ` sections via `next_section`.
 
 ## Working sequence
 
-1. Establish repo identity, branch/HEAD, dirty state, snapshot scope, and freshness.
-2. Use `context` for a broad task or route directly to `focus`, `slice`, `find`, or
-   `impact` when the question is already bounded.
-3. Before editing a file, inspect its slice. Before delete/rename, inspect impact
-   and then verify manifests, runtime entrypoints, generated wiring, and tests.
-4. Before creating a symbol, run literal find plus where-symbol to detect existing
-   definitions and re-exports.
-5. Read the exact files and run the nearest real product gate before claiming.
-
-Do not interpret empty runtime/structural cards as automatically healthy or as
-automatically broken. Treat them as a result that needs a coverage check: confirm
-the requested scope, language support, snapshot freshness, and known entrypoints.
-
-## Proven strengths
-
-- Identifier boundaries avoid substring noise: `LOCT_OPEN_BROWSER` stays distinct
-  from `LOCT_OPEN_BROWSER_ENV`; `hotspot` stays distinct from `hotspots`.
-- Indexed tracked files can remain visible even when default ignore rules hide them
-  from a recursive text search; the response still states its indexed universe.
-- In live AICX and Vibecrafted checks, plain `find` matched independent exact-word
-  counts (38/38 and 22/22), while `where-symbol` reduced those occurrences to the
-  two meaningful definition/re-export sites.
-- On ScreenScribe, `slice` separated dependencies from consumers, `impact` exposed
-  5 direct and 12 transitive dependents, and `follow trace` connected the
-  frontend/backend handler path.
-
-These are examples of the contract, not universal performance promises.
+1. Confirm repo root, branch/HEAD, dirty state, snapshot scope, and freshness.
+2. Run `context` for broad tasks, or `repo-view` → `focus` / `slice` / `find` when bounded.
+3. Before editing a file, inspect `slice`. Before deleting or renaming, run `impact` and verify manifests, runtime entrypoints, generated wiring, and tests.
+4. Before creating a symbol, run literal `find` + `where-symbol`, then read definitions with `body`.
+5. Read exact source and run real project gates before claiming.
 
 ## Honest boundaries
 
 - A zero-consumer or dead-code result is a candidate, never deletion permission.
-- `impact` covers edges represented in the current snapshot graph.
-- Literal absence applies to the stated indexed universe, not every byte on disk.
-- AICX memory is historical intent, not code truth.
-- Warm-cache speed is not a promise about cold scans after tree drift.
-- `--discover --limit` and JSON truncation must be checked in the installed version;
-  do not advertise a globally bounded discovery response unless the receipt proves it.
+- `impact` covers represented edges in the snapshot graph; `follow trace` covers Tauri/IPC bridges; `routes` covers Python FastAPI/Flask and narrow Rust Axum.
+- Empty structural/runtime cards require a freshness/coverage check (`--fresh` / `rescan` / `loct doctor`).
+- AICX memory is historical intent, not current code truth.
 
-If Loctree is stale, wrong, noisy, unsupported, or forces a fallback, record a
-reproducible note in the repository's `.loctree/loctree-feedback.md` (contributors) or
-append to `~/internal-artifacts/loctree/loctree-feedback.md` (external/operator workflow).
-
-Finish orientation with: snapshot/HEAD, scope and coverage, decisive evidence,
-remaining uncertainty, and the next safe command.
+See [commands-and-flags.md](references/commands-and-flags.md) and [mcp-parity.md](references/mcp-parity.md) for full flag matrices and anti-pipe recipes. Report bugs, missing features, slow/misleading output, or fallback cases at `https://github.com/Loctree/loctree/issues` with `loct --version`, OS/install method, the exact CLI/MCP call, a minimal reproducer, expected vs actual output, and snapshot scope/coverage (redacting secrets and private code).

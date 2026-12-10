@@ -431,7 +431,9 @@ elif [[ -n "$SESSION_CWD" && -d "$SESSION_CWD" ]]; then
 fi
 
 REPO_ROOT="$(pwd)"
-while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]]; do
+# Stop at the nearest repo boundary (.git dir or worktree/submodule file) or snapshot dir,
+# whichever comes first: a nested checkout never borrows an outer folder's stray .loctree.
+while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]] && [[ ! -e "$REPO_ROOT/.git" ]]; do
   REPO_ROOT="$(dirname "$REPO_ROOT")"
 done
 

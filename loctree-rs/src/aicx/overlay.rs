@@ -48,9 +48,6 @@ const OVERLAY_TTL_DEFAULT: Duration = Duration::from_secs(300);
 /// are treated as leftovers from a crashed refresh and are overwritten.
 const REFRESH_LOCK_TTL: Duration = Duration::from_secs(120);
 
-const THESES_CAP: usize = 12;
-const SCOPE_PATHS_CAP: usize = 5;
-
 // ---------------------------------------------------------------------------
 // Wire types — loctree.overlay.intent.v1 (docs/contracts/, C0-01)
 // ---------------------------------------------------------------------------
@@ -597,11 +594,7 @@ pub fn compose_overlay_state(root: &Path, local: &LocalTruth) -> OverlayRenderSt
             .then_with(|| a.intent_id.cmp(&b.intent_id))
     });
 
-    let theses: Vec<String> = entries
-        .iter()
-        .take(THESES_CAP)
-        .map(|e| thesis_line(e))
-        .collect();
+    let theses: Vec<String> = entries.iter().map(|e| thesis_line(e)).collect();
 
     let mut scope_paths: Vec<String> = Vec::new();
     for entry in &entries {
@@ -616,9 +609,6 @@ pub fn compose_overlay_state(root: &Path, local: &LocalTruth) -> OverlayRenderSt
             && !scope_paths.iter().any(|seen| seen == path)
         {
             scope_paths.push(path.clone());
-            if scope_paths.len() >= SCOPE_PATHS_CAP {
-                break;
-            }
         }
     }
 

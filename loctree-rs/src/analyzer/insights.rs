@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::classify::{artifact_class, file_kind, is_semantic_code_language, resource_kind};
 use super::for_ai::has_tauri_stack;
 use super::{AiInsight, CommandGap, RankedDup};
 use crate::types::FileAnalysis;
@@ -131,25 +132,41 @@ pub fn collect_ai_insights(
         });
     }
 
-    let huge_files: Vec<_> = files.iter().filter(|f| f.loc > 2000).collect();
+    // LOC alone includes docs, lockfiles and generated/vendor/fixture inputs.
+    // Reuse the source-role and artifact fences before recommending a code cut.
+    let huge_files: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            f.loc > 2000
+                && !f.is_generated
+                && !artifact_class(&f.path, None).is_artifact()
+                && is_semantic_code_language(&f.language)
+                && f.resource_kind.is_none()
+                && resource_kind(&f.path).is_none()
+                && matches!(f.kind.as_str(), "" | "code" | "test" | "story")
+                && matches!(file_kind(&f.path).0.as_str(), "code" | "test" | "story")
+        })
+        .collect();
     if !huge_files.is_empty() {
         insights.push(AiInsight {
-            title: "Huge files detected".to_string(),
+            title: "Huge source files detected".to_string(),
             severity: "medium".to_string(),
             message: format!(
-                "Found {} files with > 2000 LOC (e.g. {}). Consider splitting them.",
+                "Found {} source files with > 2000 LOC (e.g. {}). Review cohesion before splitting them.",
                 huge_files.len(),
-                huge_files[0].path
+                huge_files.iter().take(5)
+                    .map(|f| format!("{} ({} LOC)", f.path, f.loc))
+                    .collect::<Vec<_>>().join(", ")
             ),
         });
     }
 
     if dups.len() > 10 {
         insights.push(AiInsight {
-            title: "High number of duplicate exports".to_string(),
-            severity: "medium".to_string(),
+            title: "Repeated export names (observational)".to_string(),
+            severity: "info".to_string(),
             message: format!(
-                "Found {} duplicate export groups. Consider refactoring.",
+                "Found {} raw repeated export-name groups. Same-name exports are not proof of duplicate implementations. Use `loct twins` for canonical source/shape evidence and review bodies before refactoring.",
                 dups.len()
             ),
         });
@@ -173,7 +190,7 @@ pub fn collect_ai_insights(
     }
 
     // Gate Tauri-specific insight on actual Tauri stack presence.
-    // loctree-feedback hak 2026-05-18 Screenscribe HAK 2: pure Python/JS
+    // private contributor feedback hak 2026-05-18 Screenscribe HAK 2: pure Python/JS
     // projects with custom JS event dispatch were getting false HIGH
     // severity "Missing Tauri Handlers" because the gap-detector picks
     // up any `invoke('foo')`-like call. Reuse the `has_tauri_stack`
@@ -350,7 +367,11 @@ mod tests {
 
         let insights = collect_ai_insights(&files, &[], &[], &[], &[]);
 
-        assert!(insights.iter().any(|i| i.title.contains("Huge files")));
+        assert!(
+            insights
+                .iter()
+                .any(|i| i.title.contains("Huge source files"))
+        );
     }
 
     #[test]
@@ -380,7 +401,7 @@ mod tests {
         assert!(
             insights
                 .iter()
-                .any(|i| i.title.contains("duplicate exports"))
+                .any(|i| i.title.contains("Repeated export names"))
         );
     }
 
@@ -443,7 +464,7 @@ mod tests {
 
     #[test]
     fn test_collect_ai_insights_skips_missing_handlers_when_no_tauri_stack() {
-        // loctree-feedback hak 2026-05-18 Screenscribe HAK 2 regression
+        // private contributor feedback hak 2026-05-18 Screenscribe HAK 2 regression
         // guard: pure Python/JS repo with custom JS event dispatch
         // produces non-empty `gap_missing`, but no `tauri.conf.json`,
         // no `src-tauri/`, no `@tauri-apps/` imports. The insight must

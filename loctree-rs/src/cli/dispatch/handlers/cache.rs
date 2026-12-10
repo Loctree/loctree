@@ -1,7 +1,7 @@
 //! Handler for `loct cache` commands (list, clean).
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
@@ -21,7 +21,7 @@ use super::context::atlas::{
 use super::resource_limits::{
     CACHE_ENUM_TIME_CEILING, DirSizeSample, EnumerationBudget, MAX_LIST_ROWS,
     MAX_SNAPSHOT_METADATA_PARSE_BYTES, MAX_WALK_ENTRIES_PER_BUCKET, SnapshotMetadataRead,
-    bounded_dir_size, read_snapshot_metadata_bounded,
+    read_snapshot_metadata_bounded,
 };
 
 pub fn handle_cache_command(opts: &CacheOptions) -> DispatchResult {
@@ -148,11 +148,13 @@ fn handle_list_global(projects_dir: &Path) -> DispatchResult {
     let mut measured_bucket_count: usize = 0;
     let mut any_size_lower_bound = false;
     let mut rows: Vec<CacheBucketRow> = Vec::with_capacity(MAX_LIST_ROWS);
+    let mut seen_files = HashSet::new();
 
     let inventory = visit_cache_bucket_entries(entries, Some(&budget), |entry| {
         let path = entry.path();
         let bucket_id = entry.file_name().to_string_lossy().to_string();
-        let row = collect_cache_bucket_row(&bucket_id, &path, Some(&budget));
+        let row =
+            collect_cache_bucket_row_shared(&bucket_id, &path, Some(&budget), &mut seen_files);
         measured_bucket_count = measured_bucket_count.saturating_add(1);
         total_size = total_size.saturating_add(row.size_bytes);
         any_size_lower_bound |= row.truncated;
@@ -191,6 +193,7 @@ fn handle_list_global(projects_dir: &Path) -> DispatchResult {
         if total_size_is_lower_bound { "≥" } else { "" },
         size_in_mb(total_size),
     );
+    println!("Shared hardlinked payloads are counted once across the inventory.");
     if omitted_rows > 0 {
         println!(
             "note: output truncated to {} rows ({} measured row(s) omitted) — narrow with --project <DIR>.",
@@ -431,6 +434,9 @@ fn handle_clean(
     }
 
     if !projects_dir.exists() {
+        if force {
+            return clean_orphans_only(&base);
+        }
         println!("Nothing to clean.");
         return DispatchResult::Exit(0);
     }
@@ -458,6 +464,9 @@ fn handle_clean(
     };
 
     if entries.is_empty() {
+        if force {
+            return clean_orphans_only(&base);
+        }
         println!("Nothing to clean.");
         return DispatchResult::Exit(0);
     }
@@ -466,7 +475,11 @@ fn handle_clean(
     // measurement and hold the guards through preview or deletion. Without
     // this, a concurrent Snapshot::save can rewrite a bucket after mtime/size
     // were sampled and make a successful --max-size report false.
-    let _bucket_locks = match try_lock_global_cache_buckets(&entries) {
+    let _bucket_locks = match if force {
+        try_lock_global_cache_buckets(&entries)
+    } else {
+        Ok(Vec::new())
+    } {
         Ok(locks) => locks,
         Err((bucket_id, err)) => {
             eprintln!(
@@ -530,8 +543,18 @@ fn handle_clean(
     }
 
     if to_remove.is_empty() {
+        if force {
+            return clean_orphans_only(&base);
+        }
         println!("Nothing to clean (no entries match criteria).");
         return DispatchResult::Exit(0);
+    }
+
+    for (path, _) in &to_remove {
+        if let Err(err) = ensure_inactive_bucket(path) {
+            eprintln!("Cannot safely clean cache: {err}. No cache entries were removed.");
+            return DispatchResult::Exit(2);
+        }
     }
 
     let total_size = summarize_sizes(&to_remove);
@@ -546,7 +569,17 @@ fn handle_clean(
         return DispatchResult::Exit(1);
     }
 
-    let summary = remove_candidates(&to_remove);
+    let mut summary = remove_candidates(&to_remove);
+    let mut sweep_failed = false;
+    if summary.removed > 0 {
+        match sweep_removed_objects(&base) {
+            Ok(bytes) => summary.freed.bytes = summary.freed.bytes.saturating_add(bytes),
+            Err(err) => {
+                eprintln!("Shared snapshot cleanup failed after removing views: {err}");
+                sweep_failed = true;
+            }
+        }
+    }
 
     println!(
         "Cleaned {} project(s), freed {}.",
@@ -554,10 +587,12 @@ fn handle_clean(
         format_size_sample(summary.freed)
     );
 
-    if summary.failed == 0 {
+    if summary.failed == 0 && !sweep_failed {
         DispatchResult::Exit(0)
     } else {
-        eprintln!("Failed to remove {} project(s).", summary.failed);
+        if summary.failed > 0 {
+            eprintln!("Failed to remove {} project(s).", summary.failed);
+        }
         DispatchResult::Exit(1)
     }
 }
@@ -628,7 +663,7 @@ fn handle_clean_project(
     }
     // Hold the same exclusive lock Snapshot::save/load use so a concurrent
     // writer cannot mutate the bucket between measurement and deletion.
-    let _cache_lock = if cache_exists {
+    let _cache_lock = if cache_exists && force {
         match try_acquire_snapshot_cache_lock(&proj_path) {
             Ok(lock) => Some(lock),
             Err(err) => {
@@ -643,6 +678,13 @@ fn handle_clean_project(
     } else {
         None
     };
+    if cache_exists && let Err(err) = ensure_inactive_bucket(&cache_dir) {
+        eprintln!(
+            "Cannot safely clean cache for {}: {err}. No cache entries were removed.",
+            proj_path.display()
+        );
+        return DispatchResult::Exit(2);
+    }
     let task_keep = if all { 0 } else { TASK_ATLAS_KEEP_LAST };
     if !force {
         if cache_exists {
@@ -670,15 +712,45 @@ fn handle_clean_project(
         return DispatchResult::Exit(1);
     }
     if cache_exists {
-        let size = dir_size(&cache_dir);
-        if let Err(err) = fs::remove_dir_all(&cache_dir) {
-            eprintln!("Failed to remove {}: {}", cache_dir.display(), err);
+        // Relative overrides are their own namespace, possibly `.loctree`
+        // beside authored config. Retire derived views, never the whole
+        // namespace (which also owns independently leased object payloads).
+        let relative_namespace = cache_base_dir().is_relative();
+        let summary = if relative_namespace {
+            match remove_relative_cache_views(&cache_dir, &proj_path) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("Cannot safely enumerate relative cache views: {error}");
+                    return DispatchResult::Exit(1);
+                }
+            }
+        } else {
+            remove_candidates(&[(cache_dir.clone(), dir_size(&cache_dir))])
+        };
+        if summary.failed > 0 {
             return DispatchResult::Exit(1);
         }
+        let mut freed = summary.freed;
+        let base = if relative_namespace {
+            Some(cache_dir.as_path())
+        } else {
+            cache_dir.parent().and_then(Path::parent)
+        };
+        let Some(base) = base else {
+            eprintln!("Cannot locate shared snapshot cache namespace.");
+            return DispatchResult::Exit(1);
+        };
+        match sweep_removed_objects(base) {
+            Ok(bytes) => freed.bytes = freed.bytes.saturating_add(bytes),
+            Err(err) => {
+                eprintln!("Shared snapshot cleanup failed after removing views: {err}");
+                return DispatchResult::Exit(1);
+            }
+        }
         println!(
-            "Removed cache for {} ({})",
+            "Removed cache for {} (freed {})",
             proj_path.display(),
-            format_size_sample(size)
+            format_size_sample(freed)
         );
     }
     if atlas_runs_exist {
@@ -702,6 +774,60 @@ fn handle_clean_project(
         }
     }
     DispatchResult::Exit(0)
+}
+
+/// Only remove names produced by snapshot publication. In particular,
+/// config.toml, suppressions, feedback and unknown user files survive when
+/// `LOCT_CACHE_DIR=.loctree` places derived data beside project configuration.
+fn remove_relative_cache_views(
+    namespace: &Path,
+    project: &Path,
+) -> std::io::Result<RemovalSummary> {
+    let current_scan = Snapshot::git_context_for(project).scan_id;
+    let mut candidates = Vec::new();
+    // Enumerate the CLI project's own relative snapshot-cache directory.
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    for (count, entry) in fs::read_dir(namespace)?.enumerate() {
+        if count as u64 >= MAX_WALK_ENTRIES_PER_BUCKET {
+            return Err(std::io::Error::other(
+                "relative cache enumeration budget exceeded",
+            ));
+        }
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let owned_file = matches!(
+            name,
+            "snapshot.json"
+                | "snapshot.view.json"
+                | "snapshot.reuse-fence"
+                | "snapshot.used"
+                | "analysis.json"
+                | "findings.json"
+                | "agent.json"
+                | "manifest.json"
+                | "report.sarif"
+                | "dead.json"
+                | "handlers.json"
+                | "circular.json"
+                | "py_races.json"
+                | "report.html"
+        );
+        let historical_scan = name.rsplit_once('@').is_some_and(|(_, sha)| {
+            sha.len() >= 7 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        let owned_dir =
+            name == "latest" || current_scan.as_deref() == Some(name) || historical_scan;
+        if (file_type.is_file() && owned_file) || (file_type.is_dir() && owned_dir) {
+            let path = entry.path();
+            candidates.push((path.clone(), dir_size(&path)));
+        }
+    }
+    // Enumeration must finish before the first mutation.
+    Ok(remove_candidates(&candidates))
 }
 
 /// Acquire non-blocking exclusive locks for every global cache bucket, in
@@ -754,7 +880,21 @@ fn collect_cache_bucket_row(
     bucket_dir: &Path,
     budget: Option<&EnumerationBudget>,
 ) -> CacheBucketRow {
-    let stats = collect_cache_bucket_stats(bucket_dir, budget);
+    collect_cache_bucket_row_shared(bucket_id, bucket_dir, budget, &mut HashSet::new())
+}
+
+fn collect_cache_bucket_row_shared(
+    bucket_id: &str,
+    bucket_dir: &Path,
+    budget: Option<&EnumerationBudget>,
+    seen: &mut HashSet<FileIdentity>,
+) -> CacheBucketRow {
+    let stats = collect_cache_bucket_stats_entries_shared(
+        walkdir::WalkDir::new(bucket_dir),
+        bucket_dir,
+        budget,
+        seen,
+    );
     let snapshots = effective_bucket_snapshots(&stats.snapshots);
     let project_path =
         select_project_path(&snapshots).unwrap_or_else(|| "(unknown path)".to_string());
@@ -770,20 +910,21 @@ fn collect_cache_bucket_row(
     }
 }
 
-/// Walk one bucket with an entry cap and the pass-wide time budget. Snapshot
-/// metadata comes from the streaming bounded reader — never a whole-file
-/// `fs::read` (audit class H root cause).
-fn collect_cache_bucket_stats(
-    bucket_dir: &Path,
-    budget: Option<&EnumerationBudget>,
-) -> CacheBucketStats {
-    collect_cache_bucket_stats_entries(walkdir::WalkDir::new(bucket_dir), bucket_dir, budget)
-}
-
+/// Test entry-point for injecting traversal/metadata failures.
+#[cfg(test)]
 fn collect_cache_bucket_stats_entries(
     entries: impl IntoIterator<Item = walkdir::Result<walkdir::DirEntry>>,
     bucket_dir: &Path,
     budget: Option<&EnumerationBudget>,
+) -> CacheBucketStats {
+    collect_cache_bucket_stats_entries_shared(entries, bucket_dir, budget, &mut HashSet::new())
+}
+
+fn collect_cache_bucket_stats_entries_shared(
+    entries: impl IntoIterator<Item = walkdir::Result<walkdir::DirEntry>>,
+    bucket_dir: &Path,
+    budget: Option<&EnumerationBudget>,
+    seen: &mut HashSet<FileIdentity>,
 ) -> CacheBucketStats {
     let mut size_bytes: u64 = 0;
     let mut walked: u64 = 0;
@@ -816,7 +957,14 @@ fn collect_cache_bucket_stats_entries(
             continue;
         }
 
-        size_bytes = size_bytes.saturating_add(metadata.len());
+        let identity = file_identity(entry.path(), &metadata);
+        if seen.len() as u64 >= MAX_WALK_ENTRIES_PER_BUCKET && !seen.contains(&identity) {
+            truncated = true;
+            break;
+        }
+        if seen.insert(identity) {
+            size_bytes = size_bytes.saturating_add(metadata.len());
+        }
 
         if entry.file_name().to_str() != Some("snapshot.json") {
             continue;
@@ -1076,7 +1224,108 @@ fn compare_option_str(left: &str, right: &str) -> Ordering {
 
 /// Calculate the size of a directory with an explicit lower-bound marker.
 fn dir_size(path: &std::path::Path) -> DirSizeSample {
-    bounded_dir_size(path, MAX_WALK_ENTRIES_PER_BUCKET, None)
+    dir_size_shared(path, &mut HashSet::new())
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = std::path::PathBuf;
+
+#[cfg(unix)]
+fn file_identity(_path: &Path, metadata: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path, _metadata: &fs::Metadata) -> FileIdentity {
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+fn file_link_count(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink()
+}
+
+#[cfg(not(unix))]
+fn file_link_count(_metadata: &fs::Metadata) -> u64 {
+    1
+}
+
+fn walk_bucket_files(path: &Path, mut visit: impl FnMut(&Path, &fs::Metadata)) -> bool {
+    let mut truncated = false;
+    for (walked, entry) in walkdir::WalkDir::new(path).into_iter().enumerate() {
+        if walked as u64 >= MAX_WALK_ENTRIES_PER_BUCKET {
+            truncated = true;
+            break;
+        }
+        match entry {
+            Ok(entry) if entry.file_type().is_symlink() => {}
+            Ok(entry) => match entry.metadata() {
+                Ok(metadata) if metadata.is_file() => visit(entry.path(), &metadata),
+                Ok(_) => {}
+                Err(_) => truncated = true,
+            },
+            Err(_) => truncated = true,
+        }
+    }
+    truncated
+}
+
+fn dir_size_shared(path: &Path, seen: &mut HashSet<FileIdentity>) -> DirSizeSample {
+    let mut bytes = 0u64;
+    let mut identity_ceiling = false;
+    let truncated = walk_bucket_files(path, |path, metadata| {
+        let identity = file_identity(path, metadata);
+        if seen.len() as u64 >= MAX_WALK_ENTRIES_PER_BUCKET && !seen.contains(&identity) {
+            identity_ceiling = true;
+            return;
+        }
+        if seen.insert(identity) {
+            bytes = bytes.saturating_add(metadata.len());
+        }
+    });
+    DirSizeSample {
+        bytes,
+        truncated: truncated || identity_ceiling,
+    }
+}
+
+fn ensure_inactive_bucket(path: &Path) -> std::io::Result<()> {
+    if crate::snapshot::store::bucket_is_active(path)? {
+        Err(std::io::Error::other(format!(
+            "snapshot generation in {} is held by active work",
+            path.display()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn sweep_removed_objects(base: &Path) -> std::io::Result<u64> {
+    crate::snapshot::store::sweep_orphan_objects(base)
+}
+
+fn clean_orphans_only(base: &Path) -> DispatchResult {
+    match sweep_removed_objects(base) {
+        Ok(bytes) => {
+            if bytes == 0 {
+                println!("Nothing to clean (no entries match criteria).");
+            } else {
+                println!(
+                    "No project views to clean; freed {} of unreferenced snapshot payloads.",
+                    format_size(bytes)
+                );
+            }
+            DispatchResult::Exit(0)
+        }
+        Err(error) => {
+            eprintln!("Shared snapshot cleanup failed: {error}");
+            DispatchResult::Exit(1)
+        }
+    }
 }
 
 fn size_in_mb(bytes: u64) -> f64 {
@@ -1102,14 +1351,18 @@ fn format_size_sample(sample: DirSizeSample) -> String {
 }
 
 fn summarize_sizes(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> DirSizeSample {
+    let mut seen = HashSet::new();
     candidates.iter().fold(
         DirSizeSample {
             bytes: 0,
             truncated: false,
         },
-        |summary, (_, sample)| DirSizeSample {
-            bytes: summary.bytes.saturating_add(sample.bytes),
-            truncated: summary.truncated || sample.truncated,
+        |summary, (path, sample)| {
+            let size = dir_size_shared(path, &mut seen);
+            DirSizeSample {
+                bytes: summary.bytes.saturating_add(size.bytes),
+                truncated: summary.truncated || sample.truncated || size.truncated,
+            }
         },
     )
 }
@@ -1131,14 +1384,40 @@ fn remove_candidates(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> Remo
         },
     };
 
+    // Unlinking a payload alias does not free its object (or another view).
+    // Count bytes only when this batch removed every known hardlink.
+    let mut removed_files: HashMap<FileIdentity, (u64, u64, u64)> = HashMap::new();
     for (path, size) in candidates {
-        if let Err(err) = fs::remove_dir_all(path) {
+        if path.is_dir()
+            && let Err(err) = ensure_inactive_bucket(path)
+        {
+            summary.failed += 1;
+            eprintln!("Refusing to remove {}: {err}", path.display());
+            continue;
+        }
+        let mut files = Vec::new();
+        let truncated = walk_bucket_files(path, |path, metadata| {
+            files.push((
+                file_identity(path, metadata),
+                metadata.len(),
+                file_link_count(metadata),
+            ));
+        });
+        let removed = match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+            Ok(_) => fs::remove_file(path),
+            Err(error) => Err(error),
+        };
+        if let Err(err) = removed {
             summary.failed += 1;
             eprintln!("Failed to remove {}: {}", path.display(), err);
         } else {
             summary.removed += 1;
-            summary.freed.bytes = summary.freed.bytes.saturating_add(size.bytes);
-            summary.freed.truncated |= size.truncated;
+            summary.freed.truncated |= size.truncated || truncated;
+            for (identity, bytes, links) in files {
+                let record = removed_files.entry(identity).or_insert((bytes, links, 0));
+                record.2 = record.2.saturating_add(1);
+            }
             if let Some(name) = path.file_name() {
                 eprintln!(
                     "  removed {} ({})",
@@ -1149,67 +1428,19 @@ fn remove_candidates(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> Remo
         }
     }
 
+    for (_, (bytes, links, removed)) in removed_files {
+        if removed >= links {
+            summary.freed.bytes = summary.freed.bytes.saturating_add(bytes);
+        }
+    }
+
     summary
 }
 
 /// Parse "7d" or "30d" into seconds.
-fn parse_duration_days(s: &str) -> Option<u64> {
-    let trimmed = s.trim().to_lowercase();
-    let days = if let Some(days_str) = trimmed.strip_suffix('d') {
-        days_str.parse::<u64>().ok()?
-    } else {
-        // Try plain number as days
-        trimmed.parse::<u64>().ok()?
-    };
-    days.checked_mul(86400)
-}
-
-/// Parse a size budget like `1GB`, `500MB`, `250M`, `123456` into bytes.
-///
-/// Accepts decimal multipliers (1 GB = 1_000_000_000) because operators
-/// reading vendor docs (Apple, OS reports) overwhelmingly speak in
-/// SI-prefixed sizes. Internally cache sizes are byte counts so the SI
-/// definition is preferred over the binary one — the user wrote `1GB`
-/// because they want ~1 billion bytes, not 1_073_741_824. Whitespace
-/// is stripped; case is folded.
-///
-/// Source hak: 2026-05-23 div0 system-cleanup (~16.6 GB cache without
-/// retention policy; operator could not free disk). See loctree-feedback.md.
-fn parse_size_budget(s: &str) -> Option<u64> {
-    let trimmed: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let lower = trimmed.to_lowercase();
-    let (digits, multiplier): (&str, u64) = if let Some(rest) = lower.strip_suffix("gb") {
-        (rest, 1_000_000_000)
-    } else if let Some(rest) = lower.strip_suffix("mb") {
-        (rest, 1_000_000)
-    } else if let Some(rest) = lower.strip_suffix("kb") {
-        (rest, 1_000)
-    } else if let Some(rest) = lower.strip_suffix('g') {
-        (rest, 1_000_000_000)
-    } else if let Some(rest) = lower.strip_suffix('m') {
-        (rest, 1_000_000)
-    } else if let Some(rest) = lower.strip_suffix('k') {
-        (rest, 1_000)
-    } else if let Some(rest) = lower.strip_suffix('b') {
-        (rest, 1)
-    } else {
-        (lower.as_str(), 1)
-    };
-
-    let number: f64 = digits.parse().ok()?;
-    if number < 0.0 || !number.is_finite() {
-        return None;
-    }
-    let bytes = (number * multiplier as f64).round();
-    if bytes < 0.0 || bytes > u64::MAX as f64 {
-        return None;
-    }
-    Some(bytes as u64)
-}
+use crate::config::{
+    parse_cache_age as parse_duration_days, parse_cache_size as parse_size_budget,
+};
 
 /// Given a list of bucket directory entries and a byte budget, return the
 /// list of buckets (path, size) that must be evicted to fit. Newest buckets
@@ -1221,20 +1452,28 @@ fn evict_to_budget(
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let buckets: Result<Vec<(std::path::PathBuf, SystemTime, DirSizeSample)>, std::path::PathBuf> =
-        entries
-            .iter()
-            .map(|entry| {
-                let path = entry.path();
-                let mtime = path
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .map_err(|_| path.clone())?;
-                let size = dir_size(&path);
-                Ok((path, mtime, size))
-            })
-            .collect();
-    evict_measured_to_budget(buckets?, budget_bytes)
+    let buckets: Result<Vec<(std::path::PathBuf, SystemTime)>, std::path::PathBuf> = entries
+        .iter()
+        .map(|entry| {
+            let path = entry.path();
+            let mtime = path
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .map_err(|_| path.clone())?;
+            Ok((path, mtime))
+        })
+        .collect();
+    let mut buckets = buckets?;
+    buckets.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let mut seen = HashSet::new();
+    let measured = buckets
+        .into_iter()
+        .map(|(path, mtime)| {
+            let size = dir_size_shared(&path, &mut seen);
+            (path, mtime, size)
+        })
+        .collect();
+    evict_measured_to_budget(measured, budget_bytes)
 }
 
 fn evict_measured_to_budget(
@@ -1543,6 +1782,7 @@ mod tests {
         let present = temp.path().join("present");
         let missing = temp.path().join("missing");
         fs::create_dir(&present).expect("create removable bucket");
+        fs::write(present.join("payload"), [1_u8; 4]).expect("write actual bytes");
 
         let summary = remove_candidates(&[
             (
@@ -1565,6 +1805,219 @@ mod tests {
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.freed.bytes, 4);
         assert!(!summary.freed.truncated);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hardlinked_payloads_count_once_and_unlinking_aliases_does_not_claim_freed_bytes() {
+        let temp = TempDir::new().expect("cache fixture");
+        let object = temp.path().join("object.json");
+        fs::write(&object, [1_u8; 128]).expect("object");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir(&first).expect("first bucket");
+        fs::create_dir(&second).expect("second bucket");
+        fs::hard_link(&object, first.join("snapshot.json")).expect("first alias");
+        fs::hard_link(&object, first.join("latest.json")).expect("latest alias");
+        fs::hard_link(&object, second.join("snapshot.json")).expect("second alias");
+        assert_eq!(dir_size(&first).bytes, 128);
+        let mut seen = HashSet::new();
+        assert_eq!(dir_size_shared(&first, &mut seen).bytes, 128);
+        assert_eq!(dir_size_shared(&second, &mut seen).bytes, 0);
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .expect("entries")
+            .map(|entry| entry.expect("entry"))
+            .filter(|entry| entry.path().is_dir())
+            .collect();
+        let borrowed: Vec<_> = entries.iter().collect();
+        assert!(
+            evict_to_budget(&borrowed, 128)
+                .expect("exact physical budget")
+                .is_empty()
+        );
+        let summary = remove_candidates(&[
+            (first.clone(), dir_size(&first)),
+            (second.clone(), dir_size(&second)),
+        ]);
+        assert_eq!(summary.removed, 2);
+        assert_eq!(
+            summary.freed.bytes, 0,
+            "the shared object still owns the bytes"
+        );
+        assert_eq!(fs::read(&object).expect("retained payload").len(), 128);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn clean_preserves_active_snapshot_then_retires_orphan_after_release() {
+        let (cache, _guard) = crate::snapshot::test_env::isolated_cache();
+        let project = TempDir::new().expect("project");
+        let root = project.path().canonicalize().expect("root");
+        let snapshot = Snapshot::new(vec![root.display().to_string()]);
+        snapshot.save(&root).expect("publish snapshot");
+        let bucket = project_cache_dir(&root);
+        let projects = cache.path().join("projects");
+        assert!(matches!(
+            handle_clean_project(&root, &projects, false, true),
+            DispatchResult::Exit(2)
+        ));
+        assert!(bucket.exists(), "active snapshot view must remain");
+        drop(snapshot);
+        assert!(matches!(
+            handle_clean_project(&root, &projects, false, true),
+            DispatchResult::Exit(0)
+        ));
+        assert!(!bucket.exists());
+        assert!(
+            !fs::read_dir(cache.path().join("objects"))
+                .expect("objects")
+                .any(|entry| entry.expect("entry").path().is_dir()),
+            "released orphan payload must be retired"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn clean_preview_does_not_create_locks_or_retire_objects() {
+        let (cache, _guard) = crate::snapshot::test_env::isolated_cache();
+        let project = TempDir::new().expect("project");
+        let root = project.path().canonicalize().expect("root");
+        let snapshot = Snapshot::new(vec![root.display().to_string()]);
+        snapshot.save(&root).expect("publish snapshot");
+        drop(snapshot);
+        let lock_dir = cache.path().join("locks");
+        if lock_dir.exists() {
+            fs::remove_dir_all(&lock_dir).expect("remove owned fixture lock files");
+        }
+        let before = walkdir::WalkDir::new(cache.path())
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.expect("entry");
+                (
+                    entry.path().to_path_buf(),
+                    entry.metadata().expect("metadata").len(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(matches!(
+            handle_clean(true, None, None, None, false),
+            DispatchResult::Exit(1)
+        ));
+        let after = walkdir::WalkDir::new(cache.path())
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.expect("entry");
+                (
+                    entry.path().to_path_buf(),
+                    entry.metadata().expect("metadata").len(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            after, before,
+            "preview must leave cache paths and payload bytes unchanged"
+        );
+        assert!(!lock_dir.exists(), "preview must not create lock files");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn relative_cache_clean_preserves_active_generation_and_authored_config() {
+        let project = TempDir::new().expect("project");
+        let root = project.path().canonicalize().expect("root");
+        let _guard = crate::snapshot::test_env::EnvVarGuard::set_path(
+            "LOCT_CACHE_DIR",
+            Path::new(".loctree"),
+        );
+        let namespace = root.join(".loctree");
+        fs::create_dir(&namespace).expect("config directory");
+        let config = "[cache]\nauto_clean=false\nmax_size='1GB'\n";
+        fs::write(namespace.join("config.toml"), config).expect("authored config");
+        fs::write(namespace.join("suppressions.toml"), "# user suppressions\n")
+            .expect("suppressions");
+        fs::write(namespace.join("private contributor feedback (not exported)"), "# retained feedback\n").expect("feedback");
+        fs::write(namespace.join("notes.json"), "{\"authored\":true}").expect("authored notes");
+        let snapshot = Snapshot::new(vec![root.display().to_string()]);
+        snapshot.save(&root).expect("publish relative snapshot");
+        assert!(matches!(
+            handle_clean_project(&root, &namespace.join("projects"), false, true),
+            DispatchResult::Exit(2)
+        ));
+        assert!(Snapshot::snapshot_path(&root).exists());
+        drop(snapshot);
+        assert!(matches!(
+            handle_clean_project(&root, &namespace.join("projects"), false, true),
+            DispatchResult::Exit(0)
+        ));
+        assert!(!Snapshot::snapshot_path(&root).exists());
+        assert_eq!(
+            fs::read_to_string(namespace.join("config.toml")).expect("retained config"),
+            config
+        );
+        assert_eq!(
+            fs::read_to_string(namespace.join("suppressions.toml")).expect("retained suppressions"),
+            "# user suppressions\n"
+        );
+        assert_eq!(
+            fs::read_to_string(namespace.join("private contributor feedback (not exported)")).expect("retained feedback"),
+            "# retained feedback\n"
+        );
+        assert!(namespace.join("notes.json").exists());
+        assert!(
+            !fs::read_dir(namespace.join("objects"))
+                .expect("objects")
+                .any(|entry| entry.expect("entry").path().is_dir()),
+            "released relative payload must be swept in its own namespace"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn relative_cache_clean_keeps_unreferenced_active_baseline_object() {
+        let project = TempDir::new().expect("project");
+        let root = project.path().canonicalize().expect("root");
+        let _guard = crate::snapshot::test_env::EnvVarGuard::set_path(
+            "LOCT_CACHE_DIR",
+            Path::new(".loctree"),
+        );
+        let namespace = root.join(".loctree");
+        fs::create_dir(&namespace).expect("config directory");
+        fs::write(namespace.join("config.toml"), "[cache]\nauto_clean=false\n").expect("config");
+        let mut baseline = Snapshot::new(vec![root.display().to_string()]);
+        baseline
+            .files
+            .push(crate::types::FileAnalysis::new("baseline.ts".into()));
+        baseline.save(&root).expect("baseline");
+        let mut current = Snapshot::new(vec![root.display().to_string()]);
+        current
+            .files
+            .push(crate::types::FileAnalysis::new("current.ts".into()));
+        current.save(&root).expect("current");
+        drop(current);
+        assert!(matches!(
+            handle_clean_project(&root, &namespace.join("projects"), false, true),
+            DispatchResult::Exit(0)
+        ));
+        let objects = fs::read_dir(namespace.join("objects"))
+            .expect("objects")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .count();
+        assert_eq!(
+            objects, 1,
+            "an active baseline survives after its old view was replaced"
+        );
+        drop(baseline);
+        assert!(matches!(
+            handle_clean_project(&root, &namespace.join("projects"), false, true),
+            DispatchResult::Exit(0)
+        ));
+        assert!(
+            !fs::read_dir(namespace.join("objects"))
+                .expect("objects")
+                .any(|entry| entry.expect("entry").path().is_dir())
+        );
+        assert!(namespace.join("config.toml").exists());
     }
 
     #[test]
@@ -1621,6 +2074,7 @@ mod tests {
             }
             DispatchResult::ShowHelp
             | DispatchResult::ShowLegacyHelp
+            | DispatchResult::ShowFullHelp
             | DispatchResult::ShowVersion
             | DispatchResult::Continue(_) => {
                 panic!("expected fail-closed exit 2, got non-exit dispatch result")
@@ -1812,6 +2266,7 @@ mod tests {
             DispatchResult::Exit(code) => assert_eq!(code, expected, "expected exit {expected}"),
             DispatchResult::ShowHelp
             | DispatchResult::ShowLegacyHelp
+            | DispatchResult::ShowFullHelp
             | DispatchResult::ShowVersion
             | DispatchResult::Continue(_) => {
                 panic!("expected exit {expected}, got non-exit dispatch result")

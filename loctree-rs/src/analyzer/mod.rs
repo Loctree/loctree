@@ -33,6 +33,7 @@ pub mod coverage;
 pub mod coverage_gaps;
 pub mod crowd;
 mod css;
+pub mod cursor_surface;
 pub mod cycles;
 pub mod dart;
 pub mod dead_parrots;
@@ -84,7 +85,84 @@ mod tsconfig;
 pub mod twins;
 pub mod zig;
 
+/// One newline index for a borrowed source buffer.
+///
+/// `offset_to_line` used to count `content[..offset]` on every call. A file
+/// with N items then paid O(N²) because each item asked for its own line.
+/// Indexing the buffer once makes each later lookup O(log N). The guard
+/// removes that index before the buffer can be freed, including on unwind.
+struct ActiveLineIndex {
+    id: u64,
+    ptr: *const u8,
+    len: usize,
+    newlines: Vec<usize>,
+}
+
+std::thread_local! {
+    static LINE_INDEX_STACK: std::cell::RefCell<Vec<ActiveLineIndex>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[must_use = "hold the guard while offset_to_line runs on this buffer"]
+pub(super) struct LineIndexGuard<'a> {
+    id: u64,
+    _content: std::marker::PhantomData<&'a str>,
+}
+
+impl Drop for LineIndexGuard<'_> {
+    fn drop(&mut self) {
+        LINE_INDEX_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|idx| idx.id == self.id) {
+                stack.swap_remove(pos);
+            }
+        });
+    }
+}
+
+/// Remember newline positions in `content` for later `offset_to_line` calls
+/// on this same buffer. The returned guard must be held while those calls run.
+pub(super) fn index_lines(content: &str) -> LineIndexGuard<'_> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut newlines = Vec::new();
+    for (i, byte) in content.bytes().enumerate() {
+        if byte == b'\n' {
+            newlines.push(i);
+        }
+    }
+    LINE_INDEX_STACK.with(|stack| {
+        stack.borrow_mut().push(ActiveLineIndex {
+            id,
+            ptr: content.as_ptr(),
+            len: content.len(),
+            newlines,
+        });
+    });
+    LineIndexGuard {
+        id,
+        _content: std::marker::PhantomData,
+    }
+}
+
+fn indexed_line(content: &str, offset: usize) -> Option<usize> {
+    LINE_INDEX_STACK.with(|stack| {
+        let stack = stack.borrow();
+        let idx = stack
+            .iter()
+            .rev()
+            .find(|idx| idx.ptr == content.as_ptr() && idx.len == content.len())?;
+        Some(idx.newlines.partition_point(|&pos| pos < offset) + 1)
+    })
+}
+
 pub(super) fn offset_to_line(content: &str, offset: usize) -> usize {
+    if offset <= content.len()
+        && let Some(line) = indexed_line(content, offset)
+    {
+        return line;
+    }
     content[..offset].bytes().filter(|b| *b == b'\n').count() + 1
 }
 

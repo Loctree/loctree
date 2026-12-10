@@ -630,6 +630,7 @@ mod tests {
         // Helper to create a snapshot with given files
         fn make_snapshot(file_paths: Vec<&str>) -> Snapshot {
             Snapshot {
+                cache_lease: Default::default(),
                 metadata: SnapshotMetadata {
                     ..Default::default()
                 },
@@ -679,6 +680,7 @@ mod tests {
 
         // Pure Rust project should return empty analysis
         let rust_snapshot = Snapshot {
+            cache_lease: Default::default(),
             metadata: SnapshotMetadata {
                 ..Default::default()
             },
@@ -728,6 +730,7 @@ mod tests {
         edges: Vec<crate::snapshot::GraphEdge>,
     ) -> Snapshot {
         Snapshot {
+            cache_lease: Default::default(),
             metadata: crate::snapshot::SnapshotMetadata {
                 ..Default::default()
             },

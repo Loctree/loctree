@@ -11,6 +11,8 @@ use super::resolvers::TsPathResolver;
 pub struct ScriptBlock {
     pub content: String,
     pub src: Option<String>,
+    /// Original 1-based line containing the first byte of inline content
+    /// (or the opening tag for an external script). JS line 1 maps here.
     pub line_offset: usize,
 }
 
@@ -68,7 +70,11 @@ pub fn extract_script_blocks(html: &str) -> Vec<ScriptBlock> {
                             blocks.push(ScriptBlock {
                                 content: content.to_string(),
                                 src: None,
-                                line_offset: current_line,
+                                // Opening tags may span several physical lines.
+                                // The skip loop remains the sole owner of advancing
+                                // current_line; this only locates the body start.
+                                line_offset: current_line
+                                    + tag.bytes().filter(|b| *b == b'\n').count(),
                             });
                         }
 
@@ -196,8 +202,12 @@ pub(crate) fn analyze_html_file(
 /// Merge script analysis into the combined HTML analysis
 /// Adjusts line numbers based on the script block's position in the HTML
 fn merge_analysis(target: &mut FileAnalysis, source: FileAnalysis, line_offset: usize) {
+    // Both the content-start coordinate and JS facts are 1-based. Leading
+    // newlines in the body are already counted by the JS position owner.
+    let line_offset = line_offset - 1;
     // Merge imports
-    for imp in source.imports {
+    for mut imp in source.imports {
+        imp.line = imp.line.map(|line| line + line_offset);
         target.imports.push(imp);
     }
 
@@ -251,6 +261,20 @@ fn merge_analysis(target: &mut FileAnalysis, source: FileAnalysis, line_offset: 
         target.string_literals.push(lit);
     }
 
+    // Preserve the JS symbol and usage facts as physical HTML locations too.
+    for mut symbol in source.local_symbols {
+        symbol.line = symbol.line.map(|line| line + line_offset);
+        target.local_symbols.push(symbol);
+    }
+    for mut usage in source.symbol_usages {
+        usage.line += line_offset;
+        target.symbol_usages.push(usage);
+    }
+    for mut casing in source.command_payload_casing {
+        casing.line += line_offset;
+        target.command_payload_casing.push(casing);
+    }
+
     // Merge local uses (critical for dead code detection)
     for usage in source.local_uses {
         if !target.local_uses.contains(&usage) {
@@ -262,6 +286,164 @@ fn merge_analysis(target: &mut FileAnalysis, source: FileAnalysis, line_offset: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d33_same_line_artifact_sites_do_not_replace_authored_sites() {
+        let bundle = format!(
+            "const padding = '{}'; emit('shared'); listen('shared', () => {{}});",
+            "x".repeat(6000)
+        );
+        let authored = "emit('shared'); listen('shared', () => {});";
+        for (first, second) in [(authored, bundle.as_str()), (bundle.as_str(), authored)] {
+            let html = format!("<script>{first}</script><script>{second}</script>");
+            let file = analyze_html_file(
+                &html,
+                Path::new("page.html"),
+                Path::new("."),
+                None,
+                None,
+                "page.html".into(),
+                &ast_js::CommandDetectionConfig::default(),
+            );
+            assert_eq!(file.event_emits.len(), 2);
+            assert_eq!(
+                file.event_listens.len(),
+                2,
+                "bare listen is a supported AST call"
+            );
+            let mut bridges = vec![crate::snapshot::EventBridge {
+                name: "shared".into(),
+                emits: file
+                    .event_emits
+                    .iter()
+                    .map(|e| (file.path.clone(), e.line, e.kind.clone()))
+                    .collect(),
+                listens: file
+                    .event_listens
+                    .iter()
+                    .map(|e| (file.path.clone(), e.line))
+                    .collect(),
+                is_fe_sync: false,
+                same_file_sync: false,
+            }];
+            let files = [file];
+            let excluded = crate::analyzer::classify::filter_event_bridges(&mut bridges, &files);
+            assert_eq!(excluded.vendored, 2);
+            assert_eq!(bridges.len(), 1);
+            assert_eq!(bridges[0].emits.len(), 1);
+            assert_eq!(bridges[0].listens.len(), 1);
+            assert!(!bridges[0].emits[0].2.contains("artifact"));
+            crate::analyzer::classify::filter_event_bridges(&mut bridges, &files);
+            assert_eq!(bridges[0].emits.len(), 1);
+            assert_eq!(bridges[0].listens.len(), 1);
+        }
+    }
+
+    #[test]
+    fn d33_inline_coordinates_are_physical_source_lines() {
+        let script = "import { value } from './dep.js';\n\
+export { value as forwarded } from './dep.js';\n\
+export function transform(input: Payload): Payload { return input; }\n\
+const local = transform(value);\n\
+invoke('load_data');\n\
+emit('zażółć🚀');\n\
+listen('zażółć🚀', () => {});\n\
+import('./lazy.js');";
+        let path = Path::new("page.html");
+        let cfg = ast_js::CommandDetectionConfig::default();
+        let analyze = |html: &str| {
+            analyze_html_file(
+                html,
+                path,
+                Path::new("."),
+                None,
+                None,
+                "page.html".into(),
+                &cfg,
+            )
+        };
+        let direct = ast_js::analyze_js_file_ast(
+            script,
+            path,
+            Path::new("."),
+            None,
+            None,
+            "page.html".into(),
+            &cfg,
+        );
+        assert_eq!(direct.imports.len(), 2);
+        assert_eq!(direct.reexports.len(), 1);
+        assert!(!direct.dynamic_imports.is_empty());
+        assert!(!direct.exports.is_empty());
+        assert!(!direct.local_symbols.is_empty());
+        assert!(!direct.symbol_usages.is_empty());
+        assert_eq!(direct.command_calls.len(), 1);
+        assert_eq!(direct.event_emits.len(), 1);
+        assert_eq!(direct.event_listens.len(), 1);
+        assert_eq!(direct.signature_uses.len(), 2);
+        assert!(!direct.string_literals.is_empty());
+
+        for (prefix, suffix) in [
+            ("<script>", "</script>"),
+            ("<!doctype html>\n<script>\n", "\n</script>"),
+            ("<script\n type=\"module\"\n>", "</script>"),
+            (
+                "żółw🚀\r\n<script\r\n type=\"module\"\r\n>\r\n",
+                "\r\n</script>",
+            ),
+        ] {
+            let html = format!("{prefix}{script}{suffix}");
+            let mapped = analyze(&html);
+            let offset = prefix.bytes().filter(|b| *b == b'\n').count();
+            // All populated line fields must shift by the exact physical prefix.
+            // This also asserts nonzero facts and preservation of unknown lines.
+            for field in [
+                "imports",
+                "exports",
+                "local_symbols",
+                "symbol_usages",
+                "command_calls",
+                "event_emits",
+                "event_listens",
+                "signature_uses",
+                "string_literals",
+            ] {
+                let raw = serde_json::to_value(&direct).expect("direct JS facts");
+                let got = serde_json::to_value(&mapped).expect("mapped HTML facts");
+                let raw = raw[field].as_array().expect("fact array");
+                let got = got[field].as_array().expect("fact array");
+                assert_eq!(got.len(), raw.len(), "{field}: {prefix:?}");
+                for (raw, got) in raw.iter().zip(got) {
+                    let expected = raw["line"].as_u64().map(|l| l + offset as u64);
+                    assert_eq!(got["line"].as_u64(), expected, "{field}: {prefix:?}: {got}");
+                    if let Some(line) = expected {
+                        assert!((1..=html.lines().count() as u64).contains(&line));
+                    }
+                }
+            }
+            assert_eq!(mapped.reexports.len(), 1);
+            assert_eq!(mapped.dynamic_imports, direct.dynamic_imports);
+        }
+
+        for html in [
+            "<script>emit('first');</script><script>emit('second');</script>",
+            "zażółć🚀<script>emit('first');</script><script>emit('second');</script>",
+        ] {
+            let mapped = analyze(html);
+            assert_eq!(mapped.event_emits.len(), 2);
+            assert!(mapped.event_emits.iter().all(|e| e.line == 1));
+        }
+        let mapped =
+            analyze("<script>emit('first');</script>\r\n<script\r\n>emit('second');</script>");
+        assert_eq!(
+            mapped
+                .event_emits
+                .iter()
+                .map(|e| e.line)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+    }
 
     #[test]
     fn test_extract_basic_script() {

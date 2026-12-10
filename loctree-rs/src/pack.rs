@@ -17,6 +17,11 @@
 //! dispatch edges, reachability, env contracts, Tauri bridges, framework
 //! hints). The `AuthorityLabel` enum was introduced by T1 and is reused here.
 
+#[cfg(test)]
+use crate::test_env as env;
+#[cfg(not(test))]
+use std::env;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,21 +56,113 @@ use crate::semantic::{
 };
 use crate::slicer::{HolographicSlice, SliceConfig};
 use crate::snapshot::{
-    CommandBridge, EventBridge, Snapshot, normalize_roots_for_scope_compare, resolve_snapshot_root,
+    CommandBridge, EventBridge, Snapshot, SnapshotRootStrategy, normalize_roots_for_scope_compare,
+    resolve_snapshot_root, resolve_snapshot_root_with_strategy,
 };
 use crate::types::{ImportKind, ImportResolutionKind, OutputMode};
 
 // 1.1: additive `receipt` field (loctree.receipt.v1 identity binding, W1-A).
 pub const CONTEXT_SCHEMA_VERSION: &str = "1.1";
 const MAKE_RUNTIME_TARGET_LIMIT: usize = 6;
-/// Bare/default context keeps at most this many target files. The pack must
-/// declare how many were kept vs the indexed universe so agents never read a
-/// truncated slice as the whole repo (G-FULL-SCOPE).
-const DEFAULT_SCOPE_TARGET_LIMIT: usize = 8;
 /// `--task` ranker: a file named verbatim in the task outranks substring
 /// token hits (path +5 / export +3) so `launch.sh` is not buried by recency
 /// hotspots that merely share a word (G-TASK-RANKING).
 const EXACT_NAME_TASK_BOOST: usize = 50;
+/// Task prose that carries no structural signal. Matched as substrings
+/// (`the` → `theme`, `for` → `format`) these words buried the files a task
+/// actually named under every file with a long export list
+/// (G-TASK-RANKING, private contributor feedback (not exported) 2026-10-16).
+const TASK_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "into", "that", "this", "when", "then", "than", "not",
+    "are", "was", "were", "has", "have", "had", "add", "fix", "make", "use", "using", "via", "per",
+    "all", "any", "our", "its", "out", "off", "how", "why", "what", "where", "which", "who",
+    "will", "can", "should", "must", "may", "new", "old", "one", "two", "run", "also", "only",
+    "just", "more", "most", "less", "each", "both", "some", "such", "too", "very", "after",
+    "before", "over", "under", "about", "between", "during", "without", "within", "onto", "upon",
+    "does", "did", "done", "doing", "get", "set", "let", "but", "yet", "still", "while", "you",
+    "your", "they", "them", "their", "here", "there", "now", "again", "same", "other", "another",
+    "need", "needs", "want", "wants", "like", "see", "look", "code", "bug", "issue", "task",
+    "work", "please", "dla", "nie", "jest", "oraz", "przy", "pod", "nad", "bez", "jak", "czy",
+    "ale", "lub", "albo", "tak", "tego", "tej", "ten", "sie", "już", "juz", "też", "tez", "przez",
+    "które", "ktore", "który", "ktory", "która", "ktora", "jako", "jego", "jej", "ich", "aby",
+    "żeby", "zeby", "więc", "wiec", "być", "byc", "był", "byl", "była", "byla", "było", "bylo",
+    "mam", "mamy", "masz", "tym", "tych", "tam", "tutaj", "coś", "cos", "nic", "wszystko",
+    "napraw", "popraw", "dodaj", "zrób", "zrob", "zmień", "zmien", "sprawdź", "sprawdz",
+];
+
+/// Split an identifier or path into lowercase words: `stop_drain_budget`,
+/// `StopDrainBudget`, `app/stt/apple_live_session.rs` all yield
+/// `[stop, drain, budget]`-style word lists.
+fn split_identifier_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in ident.chars() {
+        if ch.is_alphanumeric() {
+            if ch.is_uppercase() && prev_lower && !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            current.extend(ch.to_lowercase());
+            prev_lower = ch.is_lowercase();
+        } else {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Whole-word match with a bounded inflection allowance: `drain` matches
+/// `draining`, `budget` matches `budgets`; a short token stays exact so
+/// `stt` never matches `settings`.
+fn task_word_matches(word: &str, token: &str) -> bool {
+    if word == token {
+        return true;
+    }
+    (token.len() >= 5 && word.starts_with(token) && word.len() - token.len() <= 3)
+        || (word.len() >= 5 && token.starts_with(word) && token.len() - word.len() <= 3)
+}
+
+fn words_hit(words: &[String], token: &str) -> bool {
+    words.iter().any(|word| task_word_matches(word, token))
+}
+
+/// `(raw, words)`: raw tokens keep `.`, `_`, `-` and `/` so a file named
+/// verbatim (`apple_live_session.rs`, `core/stt/mod.rs`) can claim the exact
+/// name boost; word tokens are the raw tokens split into identifier words,
+/// minus stopwords and digits.
+fn task_tokens(task: &str) -> (Vec<String>, Vec<String>) {
+    // Split identifier case before normalization: lowercasing first erases
+    // the word boundaries in an exact CamelCase task target.
+    let raw: Vec<String> = task
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')))
+        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | '_' | '-' | '/')))
+        .filter(|t| t.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    let mut words: Vec<String> = Vec::new();
+    for token in &raw {
+        for word in split_identifier_words(token) {
+            if word.len() < 3
+                || word.chars().all(|c| c.is_ascii_digit())
+                || TASK_STOPWORDS.contains(&word.as_str())
+                || words.contains(&word)
+            {
+                continue;
+            }
+            words.push(word);
+        }
+    }
+    (
+        raw.into_iter().map(|token| token.to_lowercase()).collect(),
+        words,
+    )
+}
 
 /// Options for composing a ContextPack.
 #[derive(Debug, Clone, Default)]
@@ -125,6 +222,15 @@ pub struct ContextOptions {
     /// Explicit cap on memory-slice entries. `None` falls back to
     /// `LOCT_CONTEXT_MEMORY_LIMIT`, then 50.
     pub memory_limit: Option<usize>,
+
+    /// How [`Self::project`] becomes the canonical root.
+    ///
+    /// [`SnapshotRootStrategy::Project`] is the normal Git and marker walk.
+    /// [`SnapshotRootStrategy::Exact`] keeps a root the caller already
+    /// selected. Dist artifact composition sets Exact so child coordinates
+    /// stay on `--src`. This is not a CLI flag and it is not part of the
+    /// ContextPack JSON schema.
+    pub root_strategy: SnapshotRootStrategy,
 }
 
 /// Provenance label attached to every fact in the ContextPack.
@@ -281,6 +387,9 @@ pub struct StructuralSlice {
     pub symbols: Vec<StructuralSymbol>,
     pub imports: Vec<StructuralImport>,
     pub consumers: Vec<StructuralConsumer>,
+    /// Per-target qualifications; do not sum snapshot-global counts across targets.
+    #[serde(default)]
+    pub consumer_coverage: std::collections::BTreeMap<String, crate::slicer::ConsumerCoverage>,
     pub entrypoints: Vec<StructuralEntrypoint>,
 }
 
@@ -495,11 +604,49 @@ pub struct SuggestedCommand {
     pub reason: String,
 }
 
+/// Provenance of `ActionSlice::likely_tests`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LikelyTestsSource {
+    /// No candidates were produced.
+    #[default]
+    None,
+    /// Tests that import scope files, or are themselves in scope.
+    ScopeEvidence,
+    /// The scope produced no scoring test; tests of the top hubs were listed
+    /// instead. This says nothing about the scope.
+    TopHubsFallback,
+    /// A merged pack combined scope evidence with a hub fallback.
+    Mixed,
+}
+
+impl LikelyTestsSource {
+    /// True when the list is not evidence about the scope.
+    pub fn is_fallback(self) -> bool {
+        matches!(self, Self::TopHubsFallback | Self::Mixed)
+    }
+
+    /// Short label for renderers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ScopeEvidence => "scope_evidence",
+            Self::TopHubsFallback => "top_hubs_fallback",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActionSlice {
     pub next_safe_commands: Vec<String>,
     pub verification_gates: Vec<String>,
     pub likely_tests: Vec<String>,
+    /// Where `likely_tests` came from. The hub fallback lists the same
+    /// tests for every scope; readers (prism, atlas, pills) must not read
+    /// it as evidence about the scope.
+    #[serde(default)]
+    pub likely_tests_source: LikelyTestsSource,
     #[serde(skip)]
     pub next_safe_command_authorities: Vec<ActionAuthorityClaim>,
     #[serde(skip)]
@@ -696,6 +843,9 @@ pub enum ContextLoadError {
         current: String,
         snapshot: String,
     },
+    StaleAnalysisProfile {
+        root: PathBuf,
+    },
     /// Wrong-commit class (audit LCT-D/E/L): a snapshot loaded right after a
     /// scan — including `--fresh` — names a different commit than live git.
     /// Fail closed: no receipt may claim fresh authority over that answer.
@@ -724,6 +874,11 @@ impl std::fmt::Display for ContextLoadError {
             ContextLoadError::StaleInCiMode { current, snapshot } => write!(
                 f,
                 "snapshot is stale (current git {current}, snapshot {snapshot}) and --fail-stale in effect"
+            ),
+            ContextLoadError::StaleAnalysisProfile { root } => write!(
+                f,
+                "snapshot analysis configuration differs in {} and --fail-stale prevents a rebuild",
+                root.display()
             ),
             ContextLoadError::PostScanIdentityMismatch {
                 live_head,
@@ -760,6 +915,7 @@ impl std::error::Error for ContextLoadError {
             | ContextLoadError::LatestSnapshotLoadFailed(err) => Some(err),
             ContextLoadError::NoSnapshotNoScanMode { .. }
             | ContextLoadError::StaleInCiMode { .. }
+            | ContextLoadError::StaleAnalysisProfile { .. }
             | ContextLoadError::PostScanIdentityMismatch { .. }
             | ContextLoadError::Scope(_) => None,
         }
@@ -900,6 +1056,10 @@ pub(crate) fn compose_context_pack_with_global(
         dedup_authority(&mut pack.authority);
     }
     pack.memory.overlay = overlay_state;
+    if let Some(overlay) = &pack.memory.overlay {
+        merge_overlay_into_authority(overlay, &mut pack.authority);
+        dedup_authority(&mut pack.authority);
+    }
     scrub_context_pack(&mut pack);
     apply_scope_cache_marker(&mut pack);
 
@@ -1026,6 +1186,10 @@ pub fn compose_context_pack_from_snapshot(
         dedup_authority(&mut pack.authority);
     }
     pack.memory.overlay = overlay_state;
+    if let Some(overlay) = &pack.memory.overlay {
+        merge_overlay_into_authority(overlay, &mut pack.authority);
+        dedup_authority(&mut pack.authority);
+    }
     scrub_context_pack(&mut pack);
     apply_scope_cache_marker(&mut pack);
 
@@ -1072,6 +1236,10 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
                 short_sha(&current),
                 short_sha(&snapshot)
             );
+            return DispatchResult::Exit(3);
+        }
+        Err(err @ ContextLoadError::StaleAnalysisProfile { .. }) => {
+            eprintln!("[loct][context] {err}; run `loct scan` to refresh.");
             return DispatchResult::Exit(3);
         }
         Err(ContextLoadError::PostScanIdentityMismatch {
@@ -1126,6 +1294,13 @@ fn try_load_snapshot_with_auto_scan(
     let roots = context_roots(opts);
     let root = context_snapshot_root(opts);
 
+    if global.fresh && (global.no_scan || global.fail_stale) {
+        return Err(ContextLoadError::ScanFailed(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--fresh conflicts with read-only --no-scan/--fail-stale",
+        )));
+    }
+
     if global.fresh {
         if global.verbose && !global.quiet {
             eprintln!(
@@ -1133,18 +1308,27 @@ fn try_load_snapshot_with_auto_scan(
                 root.display()
             );
         }
-        run_context_scan(&root, &roots, true, ScanKind::Fresh, global)?;
+        let _lease = run_context_scan(&root, &roots, true, ScanKind::Fresh, global)?;
         return load_snapshot_after_scan(&root);
     }
 
-    let cached = match Snapshot::load(&root) {
-        Ok(snapshot) => Ok(Some(snapshot)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => load_latest_snapshot(&root),
-        Err(err) => Err(err),
-    };
+    let cached =
+        match Snapshot::load_with_options(&root, false, global.no_scan || global.fail_stale) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                load_latest_snapshot(&root, global.no_scan || global.fail_stale)
+            }
+            Err(err) => Err(err),
+        };
     match cached {
         Ok(Some(snapshot)) => ensure_fresh_with_mtime_check(snapshot, &root, &roots, global),
         Ok(None) => {
+            if global.fail_stale {
+                return Err(ContextLoadError::StaleInCiMode {
+                    current: current_git_head(&root).unwrap_or_default(),
+                    snapshot: "missing".into(),
+                });
+            }
             if global.no_scan {
                 return Err(ContextLoadError::NoSnapshotNoScanMode { root });
             }
@@ -1154,7 +1338,7 @@ fn try_load_snapshot_with_auto_scan(
                     root.display()
                 );
             }
-            run_context_scan(&root, &roots, false, ScanKind::Initial, global)?;
+            let _lease = run_context_scan(&root, &roots, false, ScanKind::Initial, global)?;
             load_snapshot_after_scan(&root)
         }
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
@@ -1169,7 +1353,7 @@ fn try_load_snapshot_with_auto_scan(
             if global.verbose && !global.quiet {
                 eprintln!("[loct][context] incompatible snapshot cache; rebuilding from source...");
             }
-            run_context_scan(&root, &roots, true, ScanKind::Fresh, global)?;
+            let _lease = run_context_scan(&root, &roots, true, ScanKind::Full, global)?;
             load_snapshot_after_scan(&root)
         }
         Err(err) => Err(ContextLoadError::LatestSnapshotLoadFailed(err)),
@@ -1182,6 +1366,28 @@ fn ensure_fresh_with_mtime_check(
     roots: &[PathBuf],
     global: &GlobalOptions,
 ) -> Result<Snapshot, ContextLoadError> {
+    if !snapshot.analysis_profile_matches(roots) {
+        if global.fail_stale {
+            return Err(ContextLoadError::StaleAnalysisProfile {
+                root: root.to_path_buf(),
+            });
+        }
+        if global.no_scan {
+            eprintln!(
+                "[loct][context] snapshot analysis configuration differs, but --no-scan is in effect - using stale data. Surfaces may be inaccurate."
+            );
+            return Ok(snapshot);
+        }
+        if global.verbose && !global.quiet {
+            eprintln!(
+                "[loct][context] snapshot analysis configuration differs; rebuilding the full analysis..."
+            );
+        }
+        let _prior_lease = snapshot.cache_lease.clone();
+        drop(snapshot);
+        let _lease = run_context_scan(root, roots, true, ScanKind::Full, global)?;
+        return load_snapshot_after_scan(root);
+    }
     let current_head = current_git_head(root).unwrap_or_default();
     let snapshot_head = snapshot.metadata.git_commit.clone().unwrap_or_default();
     let branch_stale = !(current_head.is_empty()
@@ -1212,14 +1418,17 @@ fn ensure_fresh_with_mtime_check(
                 short_sha(&current_head)
             );
         }
-        run_context_scan(root, roots, true, ScanKind::Full, global)?;
+        let _prior_lease = snapshot.cache_lease.clone();
+        drop(snapshot);
+        let _lease = run_context_scan(root, roots, true, ScanKind::Full, global)?;
         return load_snapshot_after_scan(root);
     }
 
     let changed_files = snapshot.files_changed_since_scan(root, 100).unwrap_or(0);
     let max_age = loct_cache_max_age();
     let age_stale = snapshot.is_older_than(max_age);
-    if changed_files == 0 && !age_stale {
+    let content_stale = snapshot.is_stale(root);
+    if changed_files == 0 && !age_stale && !content_stale {
         return Ok(snapshot);
     }
 
@@ -1230,7 +1439,11 @@ fn ensure_fresh_with_mtime_check(
         });
     }
     if global.no_scan {
-        if changed_files > 0 {
+        if content_stale {
+            eprintln!(
+                "[loct][context] snapshot content differs from current source, but --no-scan is in effect - using stale data. Surfaces may be inaccurate."
+            );
+        } else if changed_files > 0 {
             eprintln!(
                 "[loct][context] snapshot has {changed_files} file(s) changed since last scan, but --no-scan in effect - using stale data. Surfaces may be inaccurate."
             );
@@ -1244,7 +1457,11 @@ fn ensure_fresh_with_mtime_check(
     }
 
     if global.verbose && !global.quiet {
-        if changed_files > 0 {
+        if content_stale {
+            eprintln!(
+                "[loct][context] snapshot content differs from current source; incremental rescan..."
+            );
+        } else if changed_files > 0 {
             eprintln!(
                 "[loct][context] {changed_files} file(s) changed since last scan, incremental rescan..."
             );
@@ -1255,18 +1472,22 @@ fn ensure_fresh_with_mtime_check(
             );
         }
     }
-    run_context_scan(root, roots, false, ScanKind::Incremental, global)?;
+    let _prior_lease = snapshot.cache_lease.clone();
+    drop(snapshot);
+    let _lease = run_context_scan(root, roots, false, ScanKind::Incremental, global)?;
     load_snapshot_after_scan(root)
 }
 
 fn load_snapshot_after_scan(root: &Path) -> Result<Snapshot, ContextLoadError> {
     let snapshot = match Snapshot::load(root) {
         Ok(snapshot) => snapshot,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => match load_latest_snapshot(root) {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => return Err(ContextLoadError::PostScanLoadFailed(err)),
-            Err(latest_err) => return Err(ContextLoadError::PostScanLoadFailed(latest_err)),
-        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match load_latest_snapshot(root, false) {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return Err(ContextLoadError::PostScanLoadFailed(err)),
+                Err(latest_err) => return Err(ContextLoadError::PostScanLoadFailed(latest_err)),
+            }
+        }
         Err(err) => return Err(ContextLoadError::PostScanLoadFailed(err)),
     };
     verify_post_scan_identity(&snapshot, root)?;
@@ -1303,7 +1524,7 @@ fn run_context_scan(
     full_scan: bool,
     kind: ScanKind,
     global: &GlobalOptions,
-) -> Result<(), ContextLoadError> {
+) -> Result<crate::snapshot::store::LeaseHandle, ContextLoadError> {
     let scan_roots = if roots.is_empty() {
         vec![root.to_path_buf()]
     } else {
@@ -1312,6 +1533,23 @@ fn run_context_scan(
     // Unified file universe: internal rescans must cover the same file set as
     // the initial `loct` scan (detect-applied extensions + .loctignore).
     let verbose = global.verbose && !global.quiet;
+    if kind != ScanKind::Fresh && scan_roots.len() == 1 {
+        match crate::snapshot::store::reuse_input(root, &scan_roots[0]) {
+            Ok(Some(snapshot)) => {
+                if verbose {
+                    eprintln!(
+                        "[loct][context] selected a shared snapshot for identical analysis inputs"
+                    );
+                }
+                return Ok(snapshot.cache_lease.clone());
+            }
+            Ok(None) => {}
+            Err(error) if verbose => {
+                eprintln!("[loct][context] shared snapshot unavailable: {error}; scanning source")
+            }
+            Err(_) => {}
+        }
+    }
     let mut parsed = crate::snapshot::unified_scan_args(
         scan_roots.first().map_or(root, |r| r.as_path()),
         verbose,
@@ -1322,14 +1560,19 @@ fn run_context_scan(
     parsed.force_non_git = global.force_non_git;
 
     let scan_start = Instant::now();
-    crate::snapshot::run_init_with_options(&scan_roots, &parsed, true).map_err(
-        |err| match kind {
-            ScanKind::Incremental => ContextLoadError::IncrementalRescanFailed(err),
-            ScanKind::Initial | ScanKind::Full | ScanKind::Fresh => {
-                ContextLoadError::ScanFailed(err)
-            }
-        },
-    )?;
+    let snapshot = crate::snapshot::build_snapshot_for_strategy(
+        &scan_roots,
+        &parsed,
+        true,
+        SnapshotRootStrategy::Project,
+        true,
+    )
+    .map_err(|err| match kind {
+        ScanKind::Incremental => ContextLoadError::IncrementalRescanFailed(err),
+        ScanKind::Initial | ScanKind::Full | ScanKind::Fresh => ContextLoadError::ScanFailed(err),
+    })?;
+    let lease = snapshot.cache_lease.clone();
+    drop(snapshot);
     let scan_duration = scan_start.elapsed();
     if verbose {
         eprintln!(
@@ -1342,25 +1585,20 @@ fn run_context_scan(
             "[loct][context] scan exceeded 30s; consider `loct scan --watch` during long development sessions"
         );
     }
-    Ok(())
+    Ok(lease)
 }
 
-fn load_latest_snapshot(root: &Path) -> io::Result<Option<Snapshot>> {
-    let path = match Snapshot::find_latest_snapshot_in(root) {
+fn load_latest_snapshot(root: &Path, read_only: bool) -> io::Result<Option<Snapshot>> {
+    let path = match Snapshot::find_latest_snapshot_in_with_options(root, read_only) {
         Ok(path) => path,
-        Err(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
-    let content = std::fs::read_to_string(path)?;
-    serde_json::from_str(&content).map(Some).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("failed to parse latest snapshot: {err}"),
-        )
-    })
+    Snapshot::load_file_with_options(root, &path, false, read_only).map(Some)
 }
 
 fn loct_cache_max_age() -> Duration {
-    std::env::var("LOCT_CACHE_MAX_AGE")
+    env::var("LOCT_CACHE_MAX_AGE")
         .ok()
         .and_then(|raw| parse_duration_env(&raw))
         .unwrap_or_else(|| Duration::from_secs(24 * 60 * 60))
@@ -1584,6 +1822,9 @@ pub fn compose_structural_slice(opts: &ContextOptions, snapshot: &Snapshot) -> S
         symbols,
         imports,
         consumers,
+        consumer_coverage: [(target_path, slice.consumer_coverage)]
+            .into_iter()
+            .collect(),
         entrypoints,
     }
 }
@@ -2543,7 +2784,7 @@ fn import_resolution_label(res: &ImportResolutionKind) -> &'static str {
 
 fn project_identity(opts: &ContextOptions) -> ProjectIdentity {
     let roots = context_roots(opts);
-    let root = resolve_snapshot_root(&roots);
+    let root = resolve_snapshot_root_with_strategy(&roots, opts.root_strategy);
     let canonical_root = root.canonicalize().unwrap_or(root);
     let git = Snapshot::git_context_for(&canonical_root);
 
@@ -2595,7 +2836,9 @@ pub fn compose_risk_slice(
     let current_head = current_git_head(&snapshot_root);
     let git_dirty = git_worktree_dirty(&snapshot_root);
     let git_unknown = git_dirty.is_none();
-    let stale_snapshot = snapshot_commit_is_stale(snapshot, current_head.as_deref());
+    let stale_snapshot = !snapshot.analysis_is_compatible()
+        || !snapshot.analysis_profile_matches(&context_roots(opts))
+        || snapshot_commit_is_stale(snapshot, current_head.as_deref());
     let dirty_worktree = git_dirty.unwrap_or(false);
     let cache_scope = cache_scope_for(
         snapshot,
@@ -2639,7 +2882,7 @@ pub fn compose_risk_slice(
 
     // Successful zero-file corpus is not `missing_snapshot` and not a normal
     // populated `fresh` tree — consumers need an explicit empty state
-    // (loctree-feedback 2026-08-11 empty-directory scan).
+    // (private contributor feedback 2026-08-11 empty-directory scan).
     let empty_corpus = snapshot.files.is_empty();
 
     RiskSlice {
@@ -2810,7 +3053,8 @@ pub fn compose_action_slice(
     let stack = detect_project_stack(&project_root);
     let gates = verification_gates_for(&scope, &stack, &project_root);
     let next_safe_commands = next_safe_commands_for(opts, structural, runtime, risk, snapshot);
-    let likely_tests = likely_tests_for(&scope, snapshot, likely_tests_limit());
+    let (likely_tests, likely_tests_source) =
+        likely_tests_with_source(&scope, snapshot, likely_tests_limit());
     let power_path = compute_power_path(opts, structural, runtime, risk, snapshot);
 
     ActionSlice {
@@ -2831,6 +3075,7 @@ pub fn compose_action_slice(
         next_safe_commands,
         verification_gates: gates.into_iter().map(|gate| gate.command).collect(),
         likely_tests,
+        likely_tests_source,
         power_path,
     }
 }
@@ -2920,7 +3165,7 @@ pub fn compose_memory_slice(
     };
 
     let keywords = build_scope_keywords(structural, runtime);
-    let limit = opts.memory_limit.unwrap_or_else(memory_limit);
+    let limit = opts.memory_limit.or_else(memory_limit);
     let hours = opts.memory_hours.unwrap_or_else(memory_hours);
     // Plan L04 / Finding #17 — raw_limit now scales with the time
     // window so a wider `LOCT_CONTEXT_MEMORY_HOURS` actually reaches
@@ -2929,7 +3174,7 @@ pub fn compose_memory_slice(
     // clamped to [50, 1000]: 7 d → 84 → 50 (close to legacy 100), 30 d
     // → 360, 90 d → 1000 (cap). Keeps aicx wrapper timeout in mind on
     // busy stores while no longer throwing away forensic context.
-    let raw_limit = memory_raw_limit(hours, limit);
+    let raw_limit = memory_raw_limit(hours, limit.unwrap_or(50));
 
     let raw_intents = client.intents(hours, raw_limit);
     let candidates_considered = raw_intents.len();
@@ -2979,10 +3224,11 @@ pub fn compose_memory_slice(
     // without this guard duplicates eat the limit and mask older but
     // distinct decisions.
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut entries: Vec<MemoryEntry> = Vec::with_capacity(ranked.len().min(limit));
+    let mut entries: Vec<MemoryEntry> =
+        Vec::with_capacity(limit.map_or(ranked.len(), |cap| ranked.len().min(cap)));
     let mut chunks: HashSet<String> = HashSet::new();
     for (relevance, intent, low_lex) in ranked {
-        if entries.len() >= limit {
+        if limit.is_some_and(|cap| entries.len() >= cap) {
             break;
         }
         let summary = summarize_entry(&intent.text);
@@ -3154,12 +3400,11 @@ pub(crate) fn gate_authority_on_oracle(
     }
 }
 
-fn memory_limit() -> usize {
-    std::env::var("LOCT_CONTEXT_MEMORY_LIMIT")
+fn memory_limit() -> Option<usize> {
+    env::var("LOCT_CONTEXT_MEMORY_LIMIT")
         .ok()
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(50)
 }
 
 fn memory_hours() -> u64 {
@@ -3169,7 +3414,7 @@ fn memory_hours() -> u64 {
     // default 5 s timeout on busy stores. Operators can widen with
     // `LOCT_CONTEXT_MEMORY_HOURS=720` (or higher) when forensic context
     // is more important than freshness.
-    std::env::var("LOCT_CONTEXT_MEMORY_HOURS")
+    env::var("LOCT_CONTEXT_MEMORY_HOURS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|n| *n > 0)
@@ -3186,7 +3431,7 @@ fn memory_hours() -> u64 {
 ///    `limit.saturating_mul(2)` so the relevance filter still has
 ///    headroom over the final `--limit`.
 fn memory_raw_limit(hours: u64, limit: usize) -> usize {
-    if let Some(override_n) = std::env::var("LOCT_CONTEXT_MEMORY_RAW_LIMIT")
+    if let Some(override_n) = env::var("LOCT_CONTEXT_MEMORY_RAW_LIMIT")
         .ok()
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|n| *n > 0)
@@ -3225,6 +3470,9 @@ pub fn aicx_project_bucket(opts: &ContextOptions) -> String {
 
 pub(crate) fn context_snapshot_root(opts: &ContextOptions) -> PathBuf {
     let roots = context_roots(opts);
+    if opts.root_strategy == SnapshotRootStrategy::Exact {
+        return resolve_snapshot_root_with_strategy(&roots, SnapshotRootStrategy::Exact);
+    }
     let primary = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     Snapshot::find_loctree_root(&primary).unwrap_or_else(|| resolve_snapshot_root(&roots))
 }
@@ -3770,12 +4018,36 @@ fn first_runtime_handler_symbol(runtime: &RuntimeSlice) -> Option<String> {
 /// so calls with multiple targets favour tests of the primary one. Ties
 /// break alphabetically. Falls back to the previous "tests of top hubs"
 /// behaviour when scope is empty.
+#[cfg(test)]
 fn likely_tests_for(scope: &[String], snapshot: &Snapshot, top_n: usize) -> Vec<String> {
-    if top_n == 0 {
-        return Vec::new();
+    likely_tests_with_source(scope, snapshot, Some(top_n)).0
+}
+
+/// Hub fallback with its provenance: empty → `None`, else `TopHubsFallback`.
+fn hub_fallback_tests(
+    snapshot: &Snapshot,
+    top_n: Option<usize>,
+) -> (Vec<String>, LikelyTestsSource) {
+    let tests = relevant_tests_for_top_hubs(snapshot, top_n);
+    let source = if tests.is_empty() {
+        LikelyTestsSource::None
+    } else {
+        LikelyTestsSource::TopHubsFallback
+    };
+    (tests, source)
+}
+
+/// `likely_tests_for` plus the provenance of the list.
+fn likely_tests_with_source(
+    scope: &[String],
+    snapshot: &Snapshot,
+    top_n: Option<usize>,
+) -> (Vec<String>, LikelyTestsSource) {
+    if top_n == Some(0) {
+        return (Vec::new(), LikelyTestsSource::None);
     }
     if scope.is_empty() {
-        return relevant_tests_for_top_hubs(snapshot, top_n);
+        return hub_fallback_tests(snapshot, top_n);
     }
 
     // scope_file → (path, exports). Keep `path` cloned for ergonomics later.
@@ -3841,21 +4113,26 @@ fn likely_tests_for(scope: &[String], snapshot: &Snapshot, top_n: usize) -> Vec<
     }
 
     // Fallback: when the scope yielded no scoring tests, fall back to the
-    // legacy "tests of top hubs" ranking — better than silently empty.
+    // legacy "tests of top hubs" ranking — better than silently empty, but
+    // labelled as the fallback it is.
     if scores.is_empty() {
-        return relevant_tests_for_top_hubs(snapshot, top_n);
+        return hub_fallback_tests(snapshot, top_n);
     }
 
     let mut ranked: Vec<(String, usize)> = scores.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked
-        .into_iter()
-        .take(top_n)
-        .map(|(path, _)| path)
-        .collect()
+    let tests = match top_n {
+        Some(limit) => ranked
+            .into_iter()
+            .take(limit)
+            .map(|(path, _)| path)
+            .collect(),
+        None => ranked.into_iter().map(|(path, _)| path).collect(),
+    };
+    (tests, LikelyTestsSource::ScopeEvidence)
 }
 
-fn relevant_tests_for_top_hubs(snapshot: &Snapshot, top_n: usize) -> Vec<String> {
+fn relevant_tests_for_top_hubs(snapshot: &Snapshot, top_n: Option<usize>) -> Vec<String> {
     let top_hubs = top_hub_files(snapshot, 3);
     let mut seen = HashSet::new();
     let mut tests = Vec::new();
@@ -3866,7 +4143,7 @@ fn relevant_tests_for_top_hubs(snapshot: &Snapshot, top_n: usize) -> Vec<String>
             };
             if is_likely_test_file(file) && seen.insert(importer.file.clone()) {
                 tests.push(importer.file);
-                if tests.len() >= top_n {
+                if top_n.is_some_and(|limit| tests.len() >= limit) {
                     return tests;
                 }
             }
@@ -3875,12 +4152,11 @@ fn relevant_tests_for_top_hubs(snapshot: &Snapshot, top_n: usize) -> Vec<String>
     tests
 }
 
-fn likely_tests_limit() -> usize {
-    std::env::var("LOCT_CONTEXT_LIKELY_TESTS_LIMIT")
+fn likely_tests_limit() -> Option<usize> {
+    env::var("LOCT_CONTEXT_LIKELY_TESTS_LIMIT")
         .ok()
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|limit| *limit > 0)
-        .unwrap_or(10)
 }
 
 fn is_test_path(path: &str) -> bool {
@@ -4164,7 +4440,6 @@ pub fn compose_default_scope(
     }
 
     stable_dedup_strings(&mut targets);
-    targets.truncate(DEFAULT_SCOPE_TARGET_LIMIT);
     targets
 }
 
@@ -4297,7 +4572,7 @@ fn aicx_intent_scope_files(
     // seeding view only grows (168 h ⊇ 72 h), never shrinks.
     let hours = memory_hours();
     let tokens: HashSet<String> = client
-        .intents(hours, memory_raw_limit(hours, memory_limit()))
+        .intents(hours, memory_raw_limit(hours, memory_limit().unwrap_or(50)))
         .into_iter()
         .flat_map(|intent| tokenize_scope_text(&intent.text))
         .collect();
@@ -4380,53 +4655,118 @@ fn get_changed_targets(opts: &ContextOptions, snapshot: &Snapshot) -> Vec<String
 }
 
 fn get_task_targets(task: &str, snapshot: &Snapshot) -> Vec<String> {
-    // Keep dots so `launch.sh` is one token, not `launch` + discarded `sh`.
-    let tokens: Vec<String> = task
-        .to_lowercase()
-        .split(|c: char| !(c.is_alphanumeric() || c == '.'))
-        .map(|t| t.trim_matches('.'))
-        .filter(|t| t.len() >= 3)
-        .map(|t| t.to_string())
-        .collect();
-
-    if tokens.is_empty() {
+    let (raw_tokens, word_tokens) = task_tokens(task);
+    if raw_tokens.is_empty() {
         return Vec::new();
     }
 
-    let mut scores: HashMap<String, usize> = HashMap::new();
+    // (anchor tier, score): a file the task names verbatim — by file name or
+    // by a declared identifier — sits above every word-coverage match, and a
+    // file that calls the named identifier above the rest. Word coverage only
+    // orders files within a tier; it can never outvote a verbatim name.
+    let mut scores: HashMap<String, (u8, usize)> = HashMap::new();
 
     for file in &snapshot.files {
-        let mut score = 0;
+        // Machine-written and vendored files are never what a task names.
+        if file.is_generated || artifact_class(&file.path, None).is_artifact() {
+            continue;
+        }
         let file_lower = file.path.to_lowercase();
         let basename = Path::new(&file.path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(file.path.as_str())
             .to_lowercase();
+        let path_words = split_identifier_words(&file.path);
+        let export_words: Vec<Vec<String>> = file
+            .exports
+            .iter()
+            .map(|exp| split_identifier_words(&exp.name))
+            .collect();
+        let local_words: Vec<Vec<String>> = file
+            .local_symbols
+            .iter()
+            .filter(|sym| !sym.is_exported)
+            .map(|sym| split_identifier_words(&sym.name))
+            .collect();
+        let usage_words: Vec<Vec<String>> = file
+            .symbol_usages
+            .iter()
+            .map(|usage| split_identifier_words(&usage.name))
+            .collect();
+        let import_words: Vec<Vec<String>> = file
+            .imports
+            .iter()
+            .flat_map(|imp| imp.symbols.iter())
+            .map(|sym| split_identifier_words(&sym.name))
+            .collect();
 
-        for token in &tokens {
-            if file_lower.contains(token) {
-                score += 5;
+        let mut score = 0usize;
+        let mut matched_tokens = 0usize;
+        let mut anchor = 0u8;
+        for token in &word_tokens {
+            let mut token_score = 0usize;
+            if words_hit(&path_words, token) {
+                token_score += 5;
             }
-            for exp in &file.exports {
-                if exp.name.to_lowercase().contains(token) {
-                    score += 3;
-                }
-            }
-            for imp in &file.imports {
-                for sym in &imp.symbols {
-                    if sym.name.to_lowercase().contains(token) {
-                        score += 1;
-                    }
-                }
+            let exports = export_words.iter().filter(|w| words_hit(w, token)).count();
+            token_score += exports.min(3) * 2;
+            let locals = local_words.iter().filter(|w| words_hit(w, token)).count();
+            token_score += locals.min(3);
+            let usages = usage_words.iter().filter(|w| words_hit(w, token)).count();
+            token_score += usages.min(4);
+            let imports = import_words.iter().filter(|w| words_hit(w, token)).count();
+            token_score += imports.min(2);
+            if token_score > 0 {
+                matched_tokens += 1;
+                score += token_score;
             }
         }
-        if tokens.iter().any(|token| token == &basename) {
+        // A file named verbatim in the task (basename or path suffix) wins.
+        if raw_tokens
+            .iter()
+            .any(|token| *token == basename || (token.contains('/') && file_lower.ends_with(token)))
+        {
             score += EXACT_NAME_TASK_BOOST;
+            matched_tokens += 1;
+            anchor = anchor.max(2);
         }
-        if score > 0 {
-            scores.insert(file.path.clone(), score);
+        // A code identifier named verbatim in the task (`begin_drain`) anchors
+        // the file that declares it; a file that only calls it earns half.
+        // Plain words never anchor: `stop` names a hundred things.
+        let names_symbol = |name: &str| {
+            raw_tokens
+                .iter()
+                .any(|token| token.contains('_') && name.eq_ignore_ascii_case(token))
+        };
+        if file.exports.iter().any(|exp| names_symbol(&exp.name))
+            || file.local_symbols.iter().any(|sym| names_symbol(&sym.name))
+        {
+            score += EXACT_NAME_TASK_BOOST;
+            matched_tokens += 1;
+            anchor = anchor.max(2);
+        } else if file
+            .symbol_usages
+            .iter()
+            .any(|usage| names_symbol(&usage.name))
+        {
+            score += EXACT_NAME_TASK_BOOST / 2;
+            matched_tokens += 1;
+            anchor = anchor.max(1);
         }
+        if matched_tokens == 0 {
+            continue;
+        }
+        // Coverage counts more than repetition: a file touching three task
+        // words outranks one that repeats a single word in many exports.
+        score += matched_tokens * matched_tokens * 4;
+        if matches!(
+            file.kind.as_str(),
+            "doc" | "config" | "locale" | "resource" | "workflow"
+        ) {
+            score /= 2;
+        }
+        scores.insert(file.path.clone(), (anchor, score));
     }
 
     if let Some(facts) = &snapshot.semantic_facts {
@@ -4434,30 +4774,30 @@ fn get_task_targets(task: &str, snapshot: &Snapshot) -> Vec<String> {
             if let Some((file_path, _)) = symbol_id.split_once("::") {
                 let mut score = 0;
                 for tag in tags {
-                    let name_lower = tag.name.to_lowercase();
+                    let name_words = split_identifier_words(&tag.name);
                     let reason_lower = tag.reasoning.to_lowercase();
-                    for token in &tokens {
-                        if name_lower.contains(token) {
+                    for token in &word_tokens {
+                        if words_hit(&name_words, token) {
                             score += 2;
                         }
-                        if reason_lower.contains(token) {
+                        if reason_lower.contains(token.as_str()) {
                             score += 1;
                         }
                     }
                 }
                 if score > 0 {
-                    *scores.entry(file_path.to_string()).or_default() += score;
+                    scores.entry(file_path.to_string()).or_default().1 += score;
                 }
             }
         }
     }
 
-    let mut scored: Vec<(String, usize)> = scores.into_iter().collect();
+    let mut scored: Vec<(String, (u8, usize))> = scores.into_iter().collect();
     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     scored
         .into_iter()
-        .filter(|(_, s)| *s >= 2)
+        .filter(|(_, (_, s))| *s >= 2)
         .take(5)
         .map(|(p, _)| p)
         .collect()
@@ -4468,6 +4808,7 @@ fn merge_structural(dest: &mut StructuralSlice, src: StructuralSlice) {
     dest.symbols.extend(src.symbols);
     dest.imports.extend(src.imports);
     dest.consumers.extend(src.consumers);
+    dest.consumer_coverage.extend(src.consumer_coverage);
     dest.entrypoints.extend(src.entrypoints);
 }
 
@@ -4619,6 +4960,11 @@ fn dedup_risk(dest: &mut RiskSlice) {
 fn merge_action(dest: &mut ActionSlice, src: ActionSlice) {
     dest.next_safe_commands.extend(src.next_safe_commands);
     dest.verification_gates.extend(src.verification_gates);
+    dest.likely_tests_source = match (dest.likely_tests_source, src.likely_tests_source) {
+        (LikelyTestsSource::None, other) | (other, LikelyTestsSource::None) => other,
+        (a, b) if a == b => a,
+        _ => LikelyTestsSource::Mixed,
+    };
     dest.likely_tests.extend(src.likely_tests);
     dest.next_safe_command_authorities
         .extend(src.next_safe_command_authorities);
@@ -4629,12 +4975,13 @@ fn merge_action(dest: &mut ActionSlice, src: ActionSlice) {
 
 fn dedup_action(dest: &mut ActionSlice) {
     stable_dedup_strings(&mut dest.next_safe_commands);
-    dest.next_safe_commands.truncate(3);
     dest.verification_gates.sort();
     dest.verification_gates.dedup();
     dest.likely_tests.sort();
     dest.likely_tests.dedup();
-    dest.likely_tests.truncate(likely_tests_limit());
+    if let Some(limit) = likely_tests_limit() {
+        dest.likely_tests.truncate(limit);
+    }
     dedup_action_authority_claims(&mut dest.next_safe_command_authorities);
     dedup_action_authority_claims(&mut dest.verification_gate_authorities);
     let mut seen = HashSet::new();
@@ -4694,13 +5041,11 @@ fn dedup_memory(dest: &mut MemorySlice) {
         .dedup_by(|a, b| a.session_id == b.session_id && a.kind == b.kind && a.text == b.text);
 
     // Multi-target runs (`--changed`, `--task`) compose per-target memory
-    // slices and merge them. Each per-target slice is already capped at
-    // `LOCT_CONTEXT_MEMORY_LIMIT`, but the union after dedup may still
-    // exceed the operator's preferred ceiling — re-truncate here and
-    // rebuild `source_chunks` from the surviving entries so the two stay
-    // consistent.
-    let limit = memory_limit();
-    if dest.entries.len() > limit {
+    // slices and merge them. Preserve the complete union by default; only
+    // apply an upper limit when `LOCT_CONTEXT_MEMORY_LIMIT` is explicitly set.
+    if let Some(limit) = memory_limit()
+        && dest.entries.len() > limit
+    {
         dest.entries.truncate(limit);
     }
     let mut chunks: HashSet<String> = HashSet::new();
@@ -4712,11 +5057,43 @@ fn dedup_memory(dest: &mut MemorySlice) {
     dest.source_chunks = sorted;
 }
 
+fn overlay_thesis_authority(thesis: &str) -> AuthorityLabel {
+    let trimmed = thesis.trim_end();
+    if trimmed.ends_with("(AicxOperator)") {
+        AuthorityLabel::AicxOperator
+    } else if trimmed.ends_with("(AicxFailure)") {
+        AuthorityLabel::AicxFailure
+    } else if trimmed.ends_with("(SemanticGuess)") {
+        AuthorityLabel::SemanticGuess
+    } else {
+        AuthorityLabel::AicxAgent
+    }
+}
+
+fn merge_overlay_into_authority(
+    overlay: &crate::aicx::overlay::OverlayRenderState,
+    authority: &mut AuthoritySlice,
+) {
+    let freshness_label = if overlay.stale_marker().is_some() {
+        AuthorityLabel::StaleOrUnknown
+    } else {
+        AuthorityLabel::RepoVerified
+    };
+    push_authority_claim("memory.overlay.freshness", freshness_label, authority);
+    for (idx, thesis) in overlay.theses.iter().enumerate() {
+        push_authority_claim(
+            &format!("memory.overlay.thesis.{idx}"),
+            overlay_thesis_authority(thesis),
+            authority,
+        );
+    }
+}
+
 /// Append memory-slice claim IDs to the top-level [`AuthoritySlice`].
 ///
-/// Claim IDs are hierarchical (`memory.entries.<session_id>::<kind>`) so an
-/// agent can grep one provenance channel and see every memory-derived fact
-/// bucketed by its AICX authority bucket.
+/// Claim IDs are hierarchical (`memory.entries.<session_id>::<kind>` and
+/// `memory.overlay.*`) so an agent can inspect one provenance channel and see
+/// every memory-derived fact bucketed by its AICX authority bucket.
 fn merge_memory_into_authority(memory: &MemorySlice, authority: &mut AuthoritySlice) {
     for entry in &memory.entries {
         push_authority_claim(
@@ -4724,6 +5101,9 @@ fn merge_memory_into_authority(memory: &MemorySlice, authority: &mut AuthoritySl
             entry.authority,
             authority,
         );
+    }
+    if let Some(overlay) = &memory.overlay {
+        merge_overlay_into_authority(overlay, authority);
     }
 }
 
@@ -4835,11 +5215,16 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
     }
     md.push('\n');
 
-    // W6.4 / loctree-feedback.md 3352: synthesis-first for --full so Risk/Action survive
+    // W6.4 / private contributor feedback (not exported) 3352: synthesis-first for --full so Risk/Action survive
     // read-truncation (Read tool ~450 lines, MCP token caps). Pill is already
     // synthesis-first; --full was enumeration wall first. Move Risk+Action here
     // (after identity, before bulk Files/Symbols/Imports/Consumers tables).
     // Full enumeration follows as drill-down.
+    for (target, coverage) in &pack.structural.consumer_coverage {
+        for note in coverage.notes() {
+            md.push_str(&format!("- `{target}`: {note}\n"));
+        }
+    }
     md.push_str(
         "## Risk Slice (synthesis-first — survives truncation in --full)
 
@@ -4868,6 +5253,12 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
 ",
         pack.risk.dirty_worktree
     ));
+
+    if pack.risk.hotspots.is_empty() && pack.risk.high_fan_in.is_empty() {
+        md.push_str(
+            "Selected neighborhood has no ranked hubs and no above-threshold fan-in. That is not a snapshot-wide census.\n\n",
+        );
+    }
 
     if !pack.risk.hotspots.is_empty() {
         md.push_str(
@@ -4983,6 +5374,12 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
 
 ",
         );
+        if pack.action.likely_tests_source.is_fallback() {
+            md.push_str(&format!(
+                "_source: {} — the scope produced no importing test; this list is not evidence about the scope._\n\n",
+                pack.action.likely_tests_source.label()
+            ));
+        }
         for t in &pack.action.likely_tests {
             md.push_str(&format!("- `{}`\n", t));
         }
@@ -5266,7 +5663,7 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
             );
             for entry in &pack.memory.entries {
                 let text = summarize_entry(&entry.text).text.replace('|', "\\|");
-                // loctree-feedback hak 2026-05-23 #2: never leak raw
+                // private contributor feedback hak 2026-05-23 #2: never leak raw
                 // `~/.aicx/store/...` absolute paths into commitable markdown
                 // output. Use the same opaque `chunk:<hash>` reference the
                 // pill renderer emits.
@@ -6449,7 +6846,7 @@ mod tests {
 
     #[test]
     fn compose_risk_slice_empty_corpus_is_empty_snapshot_not_missing() {
-        // loctree-feedback 2026-08-11: successful zero-file scan must not read as
+        // private contributor feedback 2026-08-11: successful zero-file scan must not read as
         // missing_snapshot — emit empty_snapshot so verified absence is explicit.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
@@ -6466,6 +6863,22 @@ mod tests {
         assert_eq!(risk.snapshot_health.as_deref(), Some("empty_snapshot"));
         assert_ne!(risk.snapshot_health.as_deref(), Some("missing_snapshot"));
         assert!(!risk.stale_snapshot);
+    }
+
+    #[test]
+    fn compose_risk_slice_incompatible_analysis_cannot_claim_freshness() {
+        let tmp = tempfile::tempdir().expect("project");
+        let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
+        snapshot.metadata.analysis_generation.clear();
+        let opts = ContextOptions {
+            project: Some(tmp.path().to_path_buf()),
+            ..ContextOptions::default()
+        };
+        let structural = compose_structural_slice(&opts, &snapshot);
+        let risk = compose_risk_slice(&opts, &snapshot, &structural);
+        assert!(risk.stale_snapshot);
+        assert_ne!(risk.snapshot_health.as_deref(), Some("fresh"));
+        assert_ne!(risk.snapshot_health.as_deref(), Some("empty_snapshot"));
     }
 
     fn twelve_file_universe() -> Snapshot {
@@ -6499,14 +6912,11 @@ mod tests {
             .expect("full pack");
 
         for (label, pack) in [("bare", &bare), ("full", &full)] {
-            assert_eq!(
-                pack.coverage.selected, DEFAULT_SCOPE_TARGET_LIMIT,
-                "{label} selected"
-            );
+            assert_eq!(pack.coverage.selected, 10, "{label} selected");
             assert_eq!(pack.coverage.total, 12, "{label} total");
             assert!(pack.coverage.truncated, "{label} must declare truncation");
             let json = serde_json::to_value(pack).expect("serialize");
-            assert_eq!(json["coverage"]["selected"], 8, "{label} json selected");
+            assert_eq!(json["coverage"]["selected"], 10, "{label} json selected");
             assert_eq!(json["coverage"]["total"], 12, "{label} json total");
             assert_eq!(
                 json["coverage"]["truncated"].as_bool(),
@@ -6517,7 +6927,7 @@ mod tests {
             let md = format_context_pack_markdown(pack);
             assert!(
                 md.contains(
-                    "**Coverage**: 8 of 12 targets selected (truncated — not the whole repo)"
+                    "**Coverage**: 10 of 12 targets selected (truncated — not the whole repo)"
                 ),
                 "{label} markdown must declare coverage, got:\n{md}"
             );
@@ -6621,6 +7031,205 @@ mod tests {
         let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
         snapshot.metadata.git_commit = Some("1cb669d4".to_string());
         verify_post_scan_identity(&snapshot, tmp.path()).expect("no live git — nothing to refuse");
+    }
+
+    #[test]
+    fn context_profile_drift_preserves_read_only_semantics_and_normal_read_rebuilds() {
+        let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
+        let root = tempfile::tempdir().expect("profile root");
+        let roots = vec![root.path().to_path_buf()];
+        std::fs::write(
+            root.path().join("entry.rs"),
+            "pub fn profile_current() {}\n",
+        )
+        .expect("source");
+        let mut snapshot = Snapshot::new(vec![root.path().display().to_string()]);
+        snapshot.metadata.analysis_profile = "different-profile".into();
+        let stale = ensure_fresh_with_mtime_check(
+            snapshot.clone(),
+            root.path(),
+            &roots,
+            &GlobalOptions {
+                no_scan: true,
+                ..Default::default()
+            },
+        )
+        .expect("explicit stale read");
+        assert_eq!(stale.metadata.analysis_profile, "different-profile");
+        assert!(
+            !Snapshot::snapshot_path(root.path()).exists(),
+            "read-only path did not publish"
+        );
+        let error = ensure_fresh_with_mtime_check(
+            snapshot.clone(),
+            root.path(),
+            &roots,
+            &GlobalOptions {
+                fail_stale: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("CI profile refusal");
+        assert!(matches!(
+            error,
+            ContextLoadError::StaleAnalysisProfile { .. }
+        ));
+        let current = ensure_fresh_with_mtime_check(
+            snapshot,
+            root.path(),
+            &roots,
+            &GlobalOptions {
+                force_non_git: true,
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .expect("profile rebuild");
+        assert!(current.analysis_profile_matches(&roots));
+        assert!(current.files.iter().any(|file| {
+            file.exports
+                .iter()
+                .any(|export| export.name == "profile_current")
+        }));
+    }
+
+    fn context_cache_git_fixture() -> (tempfile::TempDir, git2::Repository) {
+        let root = tempfile::tempdir().expect("Git context root");
+        std::fs::write(
+            root.path().join("entry.rs"),
+            "pub fn original_context_symbol() {}\n",
+        )
+        .expect("source");
+        let repo = git2::Repository::init(root.path()).expect("Git repository");
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new("entry.rs")).expect("add source");
+        let id = index.write_tree().expect("tree id");
+        {
+            let tree = repo.find_tree(id).expect("tree");
+            let signature =
+                git2::Signature::now("context test", "context@example.invalid").expect("signature");
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "owned fixture",
+                &tree,
+                &[],
+            )
+            .expect("commit");
+        }
+        (root, repo)
+    }
+
+    #[test]
+    fn context_dirty_content_with_past_mtime_cannot_bypass_refresh() {
+        let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
+        let _ignore = crate::snapshot::test_env::EnvVarGuard::set_str("LOCT_NO_GITIGNORE", "1");
+        let (root, _repo) = context_cache_git_fixture();
+        let roots = vec![root.path().to_path_buf()];
+        let parsed = crate::snapshot::unified_scan_args(root.path(), false);
+        let snapshot = crate::snapshot::build_snapshot_for_strategy(
+            &roots,
+            &parsed,
+            true,
+            SnapshotRootStrategy::Project,
+            true,
+        )
+        .expect("initial snapshot");
+        let source = root.path().join("entry.rs");
+        std::fs::write(&source, "pub fn changed_context_symbol() {}\n").expect("dirty source");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .expect("source handle");
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)),
+        )
+        .expect("past timestamp");
+        assert_eq!(
+            snapshot
+                .files_changed_since_scan(root.path(), 100)
+                .expect("mtime sample"),
+            0
+        );
+        assert!(
+            snapshot.is_stale(root.path()),
+            "content fence detects drift despite old timestamp"
+        );
+        let current = ensure_fresh_with_mtime_check(
+            snapshot,
+            root.path(),
+            &roots,
+            &GlobalOptions {
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .expect("dirty refresh");
+        assert!(current.files.iter().any(|file| {
+            file.exports
+                .iter()
+                .any(|export| export.name == "changed_context_symbol")
+        }));
+        assert!(!current.files.iter().any(|file| {
+            file.exports
+                .iter()
+                .any(|export| export.name == "original_context_symbol")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn context_selects_shared_worktree_payload_and_keeps_baton_through_load() {
+        use std::os::unix::fs::MetadataExt;
+        let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
+        let _ignore = crate::snapshot::test_env::EnvVarGuard::set_str("LOCT_NO_GITIGNORE", "1");
+        let (root, repo) = context_cache_git_fixture();
+        let roots = vec![root.path().to_path_buf()];
+        let parsed = crate::snapshot::unified_scan_args(root.path(), false);
+        let original = crate::snapshot::build_snapshot_for_strategy(
+            &roots,
+            &parsed,
+            true,
+            SnapshotRootStrategy::Project,
+            true,
+        )
+        .expect("original snapshot");
+        let other = tempfile::tempdir().expect("worktree parent");
+        let checkout = other.path().join("parallel");
+        repo.worktree("context-parallel", &checkout, None)
+            .expect("worktree");
+        let _baton = run_context_scan(
+            &checkout,
+            std::slice::from_ref(&checkout),
+            false,
+            ScanKind::Initial,
+            &GlobalOptions {
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .expect("shared selection");
+        let selected = load_snapshot_after_scan(&checkout).expect("bound shared snapshot");
+        assert_eq!(selected.metadata.roots.len(), 1);
+        assert_eq!(
+            Path::new(&selected.metadata.roots[0])
+                .canonicalize()
+                .expect("selected checkout"),
+            checkout.canonicalize().expect("checkout identity"),
+        );
+        assert_eq!(
+            std::fs::metadata(Snapshot::snapshot_path(root.path()))
+                .expect("first payload")
+                .ino(),
+            std::fs::metadata(Snapshot::snapshot_path(&checkout))
+                .expect("shared payload")
+                .ino()
+        );
+        assert_eq!(
+            selected.metadata.generated_at, original.metadata.generated_at,
+            "original analysis reused"
+        );
     }
 
     /// A pack emitted without any snapshot must carry a refused receipt, not
@@ -6731,6 +7340,7 @@ mod tests {
                 authority: AuthorityLabel::RepoVerified,
             }],
             entrypoints: vec![],
+            consumer_coverage: Default::default(),
         };
 
         let opts = ContextOptions {
@@ -7264,6 +7874,37 @@ python_version = "3.12"
     }
 
     #[test]
+    fn task_matcher_keeps_camel_case_identifiers_and_supported_polish_tokens() {
+        let mut snapshot = Snapshot::new(vec![".".into()]);
+        let mut worker = FileAnalysis::new("src/worker.rs".into());
+        worker.exports.push(ExportSymbol::new(
+            "StopDrainBudget".into(),
+            "struct",
+            "named",
+            None,
+        ));
+        worker.exports.push(ExportSymbol::new(
+            "wiadomości".into(),
+            "function",
+            "named",
+            None,
+        ));
+        snapshot.files.push(worker);
+        assert_eq!(
+            get_task_targets("fix StopDrainBudget", &snapshot),
+            vec!["src/worker.rs"]
+        );
+        assert_eq!(
+            get_task_targets("napraw wiadomości", &snapshot),
+            vec!["src/worker.rs"]
+        );
+        assert_eq!(
+            get_task_targets("look at src/worker.rs", &snapshot),
+            vec!["src/worker.rs"]
+        );
+    }
+
+    #[test]
     fn task_matcher_scores_by_token_overlap() {
         let mut snapshot = Snapshot::new(vec![".".to_string()]);
         let mut file1 = FileAnalysis::new("src/server.rs".to_string());
@@ -7288,6 +7929,224 @@ python_version = "3.12"
         let targets = super::get_task_targets("start the server", &snapshot);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0], "src/server.rs");
+    }
+
+    /// Stopwords and word-level matching: `the` must not pull in every
+    /// file whose exports contain `theme`, and coverage of several task
+    /// words outranks one word repeated across many exports.
+    #[test]
+    fn task_matcher_ignores_stopwords_and_rewards_coverage() {
+        let mut snapshot = Snapshot::new(vec![".".to_string()]);
+
+        let mut session = FileAnalysis::new("app/stt/apple_live_session.rs".to_string());
+        session.exports.push(ExportSymbol::new(
+            "begin_drain".to_string(),
+            "function",
+            "named",
+            None,
+        ));
+        session.exports.push(ExportSymbol::new(
+            "stop_budget".to_string(),
+            "function",
+            "named",
+            None,
+        ));
+
+        let mut theme = FileAnalysis::new("ui/theme.rs".to_string());
+        for name in [
+            "the_theme",
+            "theme_forward",
+            "other_theme",
+            "another_theme",
+            "theme_catalog",
+            "theme_loader",
+        ] {
+            theme.exports.push(ExportSymbol::new(
+                name.to_string(),
+                "function",
+                "named",
+                None,
+            ));
+        }
+
+        let mut bridge = FileAnalysis::new("macos/App/Bridge/app_ffi.swift".to_string());
+        bridge.is_generated = true;
+        bridge.exports.push(ExportSymbol::new(
+            "stop_drain_budget_lift".to_string(),
+            "function",
+            "named",
+            None,
+        ));
+
+        snapshot.files.push(theme);
+        snapshot.files.push(session);
+        snapshot.files.push(bridge);
+
+        let targets =
+            super::get_task_targets("fix the stop drain budget for the engine", &snapshot);
+        assert_eq!(
+            targets.first().map(String::as_str),
+            Some("app/stt/apple_live_session.rs"),
+            "the file covering three task words must rank first: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|t| t == "ui/theme.rs"),
+            "`the` is a stopword and must not match `theme`: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|t| t.ends_with("app_ffi.swift")),
+            "generated files are never task targets: {targets:?}"
+        );
+
+        let named = super::get_task_targets("look at apple_live_session.rs", &snapshot);
+        assert_eq!(
+            named.first().map(String::as_str),
+            Some("app/stt/apple_live_session.rs"),
+            "a snake_case file named verbatim claims the exact-name boost: {named:?}"
+        );
+    }
+
+    /// `begin_drain` in a task is a name, not four letters of `begin`: the
+    /// file declaring it outranks a file that merely covers more task words,
+    /// and a file that only calls it sits between the two.
+    #[test]
+    fn task_matcher_anchors_an_identifier_named_verbatim() {
+        let mut snapshot = Snapshot::new(vec![".".to_string()]);
+
+        let mut owner = FileAnalysis::new("core/pipeline/streaming/session.rs".to_string());
+        owner.exports.push(ExportSymbol::new(
+            "begin_drain".to_string(),
+            "function",
+            "named",
+            None,
+        ));
+
+        let mut caller = FileAnalysis::new("core/pipeline/streaming/worker.rs".to_string());
+        caller.symbol_usages.push(crate::types::SymbolUsage {
+            name: "begin_drain".to_string(),
+            line: 12,
+            context: "let deadline = owner.begin_drain(budget);".to_string(),
+        });
+
+        // Dense enough that additive scoring would rank it first: the directory
+        // hits two task words and four usages hit one each.
+        let mut ledger =
+            FileAnalysis::new("core/pipeline/stop_budget/acoustic_ledger.rs".to_string());
+        for name in [
+            "local_stop",
+            "stop_budget_ledger",
+            "budget_local",
+            "stt_local_stop",
+            "stop_ledger",
+        ] {
+            ledger.exports.push(ExportSymbol::new(
+                name.to_string(),
+                "function",
+                "named",
+                None,
+            ));
+        }
+
+        ledger.symbol_usages.push(crate::types::SymbolUsage {
+            name: "stop_clock".to_string(),
+            line: 12,
+            context: "let deadline = owner.begin_drain(budget);".to_string(),
+        });
+        ledger.symbol_usages.push(crate::types::SymbolUsage {
+            name: "budget_window".to_string(),
+            line: 12,
+            context: "let deadline = owner.begin_drain(budget);".to_string(),
+        });
+        ledger.symbol_usages.push(crate::types::SymbolUsage {
+            name: "local_gate".to_string(),
+            line: 12,
+            context: "let deadline = owner.begin_drain(budget);".to_string(),
+        });
+        ledger.symbol_usages.push(crate::types::SymbolUsage {
+            name: "stt_probe".to_string(),
+            line: 12,
+            context: "let deadline = owner.begin_drain(budget);".to_string(),
+        });
+        let mut noise = FileAnalysis::new("core/audio/stop_light.rs".to_string());
+        noise.exports.push(ExportSymbol::new(
+            "stop_once".to_string(),
+            "function",
+            "named",
+            None,
+        ));
+
+        snapshot.files.push(ledger);
+        snapshot.files.push(noise);
+        snapshot.files.push(caller);
+        snapshot.files.push(owner);
+
+        let targets =
+            super::get_task_targets("local STT stop budget before begin_drain", &snapshot);
+        assert_eq!(
+            targets.first().map(String::as_str),
+            Some("core/pipeline/streaming/session.rs"),
+            "the file declaring the named identifier ranks first: {targets:?}"
+        );
+        let position = |path: &str| targets.iter().position(|t| t == path);
+        assert!(
+            position("core/pipeline/streaming/worker.rs")
+                < position("core/pipeline/stop_budget/acoustic_ledger.rs"),
+            "a caller of the named identifier outranks dense word coverage: {targets:?}"
+        );
+
+        let plain = super::get_task_targets("local stop budget", &snapshot);
+        assert_eq!(
+            plain.first().map(String::as_str),
+            Some("core/pipeline/stop_budget/acoustic_ledger.rs"),
+            "plain words never anchor; coverage decides: {plain:?}"
+        );
+    }
+
+    #[test]
+    fn likely_tests_source_names_the_hub_fallback() {
+        let mut snapshot = Snapshot::new(vec![".".to_string()]);
+        let mut hub = FileAnalysis::new("src/hub.rs".to_string());
+        hub.exports.push(ExportSymbol::new(
+            "hub_fn".to_string(),
+            "function",
+            "named",
+            None,
+        ));
+        let mut hub_test = FileAnalysis::new("tests/hub_test.rs".to_string());
+        hub_test.is_test = true;
+        hub_test.language = "rust".to_string();
+        let mut hub_import = crate::types::ImportEntry::new(
+            "src/hub.rs".to_string(),
+            crate::types::ImportKind::Static,
+        );
+        hub_import.resolved_path = Some("src/hub.rs".to_string());
+        hub_import.resolution = crate::types::ImportResolutionKind::Local;
+        hub_import.symbols.push(crate::types::ImportSymbol {
+            name: "hub_fn".to_string(),
+            alias: None,
+            is_default: false,
+        });
+        hub_test.imports.push(hub_import);
+        let leaf = FileAnalysis::new("src/leaf.rs".to_string());
+        snapshot.files.push(hub);
+        snapshot.files.push(hub_test);
+        snapshot.files.push(leaf);
+        snapshot.edges.push(crate::snapshot::GraphEdge {
+            from: "tests/hub_test.rs".to_string(),
+            to: "src/hub.rs".to_string(),
+            label: "import".to_string(),
+        });
+
+        let (scoped, source) =
+            super::likely_tests_with_source(&["src/hub.rs".to_string()], &snapshot, Some(5));
+        assert_eq!(scoped, vec!["tests/hub_test.rs".to_string()]);
+        assert_eq!(source, super::LikelyTestsSource::ScopeEvidence);
+
+        let (fallback, source) =
+            super::likely_tests_with_source(&["src/leaf.rs".to_string()], &snapshot, Some(5));
+        assert_eq!(source, super::LikelyTestsSource::TopHubsFallback);
+        assert!(source.is_fallback());
+        assert_eq!(fallback, vec!["tests/hub_test.rs".to_string()]);
     }
 
     #[test]
@@ -7402,10 +8261,8 @@ python_version = "3.12"
     //
     // The composer integrates with the external `aicx` CLI through the
     // [`AicxClient`] wrapper. Tests fake the binary by writing a small shell
-    // script to a tempdir and pointing `LOCT_AICX_BINARY` at it. They are
-    // serialised via `serial_test::serial(aicx_env)` because they mutate the
-    // process-global env, which would otherwise interleave with the wrapper
-    // tests in `crate::aicx`.
+    // script to a tempdir and injecting `LOCT_AICX_BINARY` for this test
+    // thread. Child-process settings are explicit; the host env is untouched.
     // -----------------------------------------------------------------------
 
     #[cfg(unix)]
@@ -7449,6 +8306,7 @@ python_version = "3.12"
             imports: Vec::new(),
             consumers: Vec::new(),
             entrypoints: Vec::new(),
+            consumer_coverage: Default::default(),
         }
     }
 
@@ -8785,5 +9643,37 @@ python_version = "3.12"
         );
         opts.no_aicx = true;
         assert!(compose_cached_overlay_state(&opts, tmp.path(), &snapshot).is_none());
+    }
+
+    #[test]
+    fn merge_memory_into_authority_counts_overlay_theses_and_freshness() {
+        let memory = MemorySlice {
+            overlay: Some(crate::aicx::overlay::OverlayRenderState {
+                schema_version: "loctree.overlay.intent.v1".to_string(),
+                repo_id: "x9bus".to_string(),
+                store_revision: "sr1:aaa".to_string(),
+                overlay_revision: "ov1:bbb".to_string(),
+                snapshot_commit: "abc1234".to_string(),
+                anchor_catalog_revision: "acr1:ccc".to_string(),
+                producer_version: "aicx 0.12.0".to_string(),
+                freshness: crate::aicx::overlay::OverlayFreshness::Stale {
+                    reason: "store moved".to_string(),
+                },
+                key_transition: None,
+                theses: vec![
+                    "✓[U] 2026-11-24 · agent thesis (AicxAgent)".to_string(),
+                    "✓[V] 2026-11-24 · founder rule (AicxOperator)".to_string(),
+                ],
+                scope_paths: vec![],
+                refresh_command: "aicx overlay".to_string(),
+                refresh_recommended: true,
+            }),
+            ..Default::default()
+        };
+        let mut authority = AuthoritySlice::default();
+        merge_memory_into_authority(&memory, &mut authority);
+        assert_eq!(authority.stale_or_unknown, vec!["memory.overlay.freshness"]);
+        assert_eq!(authority.aicx_agent, vec!["memory.overlay.thesis.0"]);
+        assert_eq!(authority.aicx_operator, vec!["memory.overlay.thesis.1"]);
     }
 }

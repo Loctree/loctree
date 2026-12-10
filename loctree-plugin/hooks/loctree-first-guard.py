@@ -15,7 +15,7 @@ Two modes, selected by LOCTREE_FIRST_GUARD:
   wired by scripts/install-ai-hooks.sh): zero fallback. Any grep/rg whose
   concrete scope lives inside the working repo is denied — including the
   ``command``-prefixed spelling — with the full loct recipe map and the
-  loctree-feedback.md feedback contract. Pipe filters, file listing (rg --files),
+  public GitHub issue feedback contract. Pipe filters, file listing (rg --files),
   stdin filters, and out-of-repo searches stay allowed.
 
 LOCTREE_FIRST_GUARD=0 (or "off") disables the hook entirely. Any parsing
@@ -308,6 +308,7 @@ def grep_scope(head: str, cwd: str):
     if command_name == "rg" and any(token in FILE_LIST_FLAGS for token in tokens[1:]):
         return None
     targets = []
+    unresolved_target = False
     recursive = False
     # The pattern is an argument, never a target: `grep -c . file` counts
     # every character of `file` — its `.` must not be read as "the repo
@@ -338,7 +339,14 @@ def grep_scope(head: str, cwd: str):
         if not pattern_consumed:
             pattern_consumed = True
             continue
-        expanded = os.path.expanduser(token)
+        # 2026-11-01 field false-positive: `$f`, `${VAR}`, `$(...)`, and
+        # backticks are not paths. Expand through the environment, and never
+        # join an unresolved token onto cwd — that mapped every out-of-repo
+        # `$f` onto the working tree, and strict mode blocked it.
+        expanded = os.path.expanduser(os.path.expandvars(token))
+        if "$" in expanded or "`" in expanded:
+            unresolved_target = True
+            continue
         candidate = expanded if os.path.isabs(expanded) else os.path.join(cwd, expanded)
         if any(character in candidate for character in "*?["):
             matches = globmod.glob(candidate)[:8]
@@ -355,6 +363,11 @@ def grep_scope(head: str, cwd: str):
 
     # ripgrep searches cwd by default; classic grep only walks cwd when asked
     # to recurse and otherwise commonly consumes stdin.
+    # Every explicit target was indeterminate. Fail open: an empty list must
+    # not fall through to `concrete = [cwd]` (that re-blocks `rg` / `grep -r`
+    # on a target this guard refused to judge).
+    if not targets and unresolved_target:
+        return None
     if not targets and not recursive and command_name != "rg":
         return None
     return command_name, targets, recursive
@@ -398,19 +411,28 @@ STRICT_MESSAGE = (
     "(dead, cycles, twins, hotspots, trace)\n"
     "  only then, text truth     loct find NAME      "
     "(exact boundary; multi-OR: A B; --where-symbol definition; "
-    "--who-imports importers; -l: --group-by-file)\n"
+    "--who-imports importers; grep -l: --paths-only)\n"
     "                            loct find --regex 'PAT'  "
     "(full metachars, (?i); raw text incl. markdown/comments/configs; "
-    "-c: --count-only; --json · --limit/--offset · --all)\n"
+    "-c/--count-only counts occurrences; --paths-only lists unique files; "
+    "--json · --limit/--offset · --all)\n"
     "Most greps vanish once the question is named; what remains is literal "
     "text, and --regex covers it with a coverage line (scanned X of Y) — "
     "absence is trustworthy, unlike grep silence.\n"
     "Caveats: scan universe = indexed snapshot — 'loct scan' after creating "
-    "files; in --regex mode ignore --lang/--file scoping (unreliable) and "
-    "filter output instead.\n"
+    "files. Regex --file scoping is supported: use "
+    "loct find PAT --file FILE --regex and check the file scope: receipt "
+    "(requested/resolved/matched; resolved=true, indexed=true). Unresolved "
+    "or ambiguous scope is not evidence of absence.\n"
+    "INSTEAD OF PIPES: grep -c -> -c/--count-only (occurrences, not lines); "
+    "grep -l -> --paths-only; sed -n 'A,Bp' F -> loct body F:A-B; "
+    "grep PAT F -> loct find PAT --file F (add --regex for patterns). "
+    "body FILE:START-END refuses paths outside the snapshot boundary.\n"
     "If loct genuinely cannot express the query, do NOT fall back to grep — "
-    "append the gap to ~/internal-artifacts/loctree/loctree-feedback.md and report the "
-    "blocker. Pipe filters (cmd | grep), file listing (rg --files), and "
+    "report the gap at https://github.com/Loctree/loctree/issues with "
+    "loct --version, OS, exact command, minimal reproducer, expected/actual "
+    "output and snapshot scope/coverage (remove secrets). Pipe filters "
+    "(cmd | grep), file listing (rg --files), and "
     "searches outside the working repo remain allowed.\n"
 )
 
@@ -419,11 +441,15 @@ ADVISORY = (
     "sweep often stands in for a structural question loct answers precisely: "
     "symbols: loct find NAME (multi-OR: A B; --where-symbol definition; "
     "--who-imports importers) | raw text/regex: loct find --regex 'PAT' "
-    "(full metachars, (?i); the coverage line makes absence trustworthy) | "
+    "(full metachars, (?i); --file FILE is supported: check file scope: "
+    "resolved=true, indexed=true and coverage before interpreting absence; "
+    "-c/--count-only counts occurrences; --paths-only lists unique files) | "
     "file + orbit before an edit: loct slice FILE | blast radius: "
     "loct impact FILE | module shape: loct focus DIR. When loct cannot "
-    "express a query this search answered, append the gap to "
-    "~/internal-artifacts/loctree/loctree-feedback.md - that ledger drives the roadmap."
+    "express a query this search answered, report it at "
+    "https://github.com/Loctree/loctree/issues with loct --version, OS, "
+    "exact command, minimal reproducer, expected/actual output and snapshot "
+    "scope/coverage (remove secrets)."
 )
 
 

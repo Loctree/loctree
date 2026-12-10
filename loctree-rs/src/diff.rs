@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crate::analyzer::classify::{ArtifactFenceStats, artifact_class};
+use crate::analyzer::classify::{ArtifactClass, ArtifactFenceStats, artifact_class};
 use crate::git::{ChangeStatus, ChangedFile, CommitInfo};
 use crate::snapshot::Snapshot;
 
@@ -26,6 +26,9 @@ pub struct SnapshotDiff {
     pub exports: ExportsDiff,
     /// Impact analysis
     pub impact: ImpactAnalysis,
+    /// Optional decision memory; independent of structural diff counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aicx_memory: Option<crate::aicx::memory_link::AicxMemoryPayload>,
 }
 
 /// Diff of files between snapshots
@@ -137,6 +140,65 @@ pub struct ImpactAnalysis {
     pub summary: String,
 }
 
+/// Bind only proven body spans to actual changed lines. Zero-context hunks
+/// avoid attributing an adjacent unchanged function to a nearby edit.
+fn hunk_symbol_names(
+    file: &crate::types::FileAnalysis,
+    source: &str,
+    start: u32,
+    count: u32,
+) -> Vec<String> {
+    let lines: Vec<_> = source.lines().collect();
+    let first = start as usize;
+    let last = first.saturating_add(count as usize).saturating_sub(1);
+    let is_container = |kind: &str| {
+        matches!(
+            kind,
+            "function"
+                | "method"
+                | "fn"
+                | "def"
+                | "class"
+                | "struct"
+                | "enum"
+                | "trait"
+                | "interface"
+        )
+    };
+    let mut spans: Vec<_> = file
+        .exports
+        .iter()
+        .filter(|symbol| is_container(&symbol.kind))
+        .filter_map(|symbol| symbol.line.map(|line| (&symbol.name, line)))
+        .chain(
+            file.local_symbols
+                .iter()
+                .filter(|symbol| is_container(&symbol.kind))
+                .filter_map(|symbol| symbol.line.map(|line| (&symbol.name, line))),
+        )
+        .filter_map(|(name, line)| {
+            crate::body::proven_body_end_line(&lines, line, &file.language)
+                .filter(|end| line <= last && *end >= first)
+                .map(|end| (name, line, end))
+        })
+        .collect();
+    spans.sort_by_key(|(name, line, end)| (*line, *end, *name));
+    spans.dedup();
+    // Prefer the innermost container for each changed line, while keeping
+    // every function when a single hunk crosses multiple declarations.
+    let mut names = std::collections::BTreeSet::new();
+    for line in first..=last.min(lines.len()) {
+        if let Some((name, _, _)) = spans
+            .iter()
+            .filter(|(_, begin, end)| *begin <= line && line <= *end)
+            .min_by_key(|(_, begin, end)| end - begin)
+        {
+            names.insert((*name).clone());
+        }
+    }
+    names.into_iter().collect()
+}
+
 impl SnapshotDiff {
     /// Compare two snapshots and produce a diff (artifact fence on).
     pub fn compare(
@@ -176,8 +238,28 @@ impl SnapshotDiff {
 
         if !include_artifacts {
             let mut fence = ArtifactFenceStats::default();
-            let keep = |export: &ExportedSymbol, fence: &mut ArtifactFenceStats| {
-                let class = artifact_class(&export.file.to_string_lossy(), None);
+            // Path shape alone misses machine-written files that live in a
+            // product directory (a UniFFI `*_ffi.swift` bridge under
+            // `macos/.../Bridge/`); the scanners mark those `is_generated`
+            // from content, so honor that flag on either side of the diff.
+            let generated_paths = |snapshot: &Snapshot| -> HashSet<String> {
+                snapshot
+                    .files
+                    .iter()
+                    .filter(|file| file.is_generated)
+                    .map(|file| file.path.clone())
+                    .collect()
+            };
+            let generated_from = generated_paths(from_snapshot);
+            let generated_to = generated_paths(to_snapshot);
+            let keep = |export: &ExportedSymbol,
+                        generated_by_content: &HashSet<String>,
+                        fence: &mut ArtifactFenceStats| {
+                let path = export.file.to_string_lossy();
+                let mut class = artifact_class(&path, None);
+                if !class.is_artifact() && generated_by_content.contains(path.as_ref()) {
+                    class = ArtifactClass::Generated;
+                }
                 if class.is_artifact() {
                     fence.record(class);
                     false
@@ -185,8 +267,10 @@ impl SnapshotDiff {
                     true
                 }
             };
-            exports.removed.retain(|e| keep(e, &mut fence));
-            exports.added.retain(|e| keep(e, &mut fence));
+            exports
+                .removed
+                .retain(|e| keep(e, &generated_from, &mut fence));
+            exports.added.retain(|e| keep(e, &generated_to, &mut fence));
             exports.artifact_excluded = fence;
         }
 
@@ -199,7 +283,118 @@ impl SnapshotDiff {
             graph,
             exports,
             impact,
+            aicx_memory: None,
         }
+    }
+
+    /// Attach memory through the shared resolver used by CLI and MCP.
+    /// Snapshot-only inputs cannot establish hunk provenance and are refused.
+    pub fn enrich_aicx_memory(
+        &mut self,
+        repo: &crate::git::GitRepo,
+        from: &Snapshot,
+        to: &Snapshot,
+        cli_project: Option<String>,
+        include_artifacts: bool,
+    ) -> Result<(), serde_json::Value> {
+        use crate::aicx::memory_link::{ChangedSymbol, MemoryLink, SnapshotSide};
+        let base = self.from_commit.as_ref().ok_or_else(|| {
+            serde_json::json!({"error_kind": "invalid_diff_base", "message": "--with-aicx requires a git-backed base snapshot/ref"})
+        })?;
+        let target = self.to_commit.as_ref().map(|commit| commit.hash.as_str());
+        let hunks = repo.changed_hunks(&base.hash, target).map_err(
+            |e| serde_json::json!({"error_kind": "git_error", "message": e.to_string()}),
+        )?;
+        let mut changed = Vec::new();
+        let mut seen = HashSet::new();
+        for hunk in &hunks {
+            let path = hunk.path.to_string_lossy();
+            for (snapshot, reference, start, count, base_side) in [
+                (to, target, hunk.new_start, hunk.new_lines, false),
+                (
+                    from,
+                    Some(base.hash.as_str()),
+                    hunk.old_start,
+                    hunk.old_lines,
+                    true,
+                ),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                let Some(file) = snapshot.files.iter().find(|file| file.path == path) else {
+                    continue;
+                };
+                if !include_artifacts
+                    && (file.is_generated || artifact_class(&file.path, None).is_artifact())
+                {
+                    continue;
+                }
+                let source = match reference {
+                    Some(reference) => repo.file_content_at(reference, &hunk.path),
+                    None => std::fs::read_to_string(repo.path().join(&hunk.path))
+                        .map_err(crate::git::GitError::from),
+                }
+                .map_err(
+                    |e| serde_json::json!({"error_kind": "git_error", "message": e.to_string()}),
+                )?;
+                for name in hunk_symbol_names(file, &source, start, count) {
+                    // A removed line inside a surviving function is a target-side
+                    // modification. Only absent symbols belong to the base side.
+                    let removed = base_side
+                        && !to.files.iter().any(|target_file| {
+                            target_file.path == file.path
+                                && target_file
+                                    .exports
+                                    .iter()
+                                    .map(|s| &s.name)
+                                    .chain(target_file.local_symbols.iter().map(|s| &s.name))
+                                    .any(|symbol| symbol == &name)
+                        });
+                    if seen.insert((file.path.clone(), name.clone(), removed)) {
+                        changed.push(ChangedSymbol {
+                            repo_path: file.path.clone(),
+                            qualified_symbol: name,
+                            side: if removed {
+                                SnapshotSide::Base
+                            } else {
+                                SnapshotSide::Target
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        let project = to
+            .metadata
+            .git_owner_repo
+            .as_deref()
+            .or(from.metadata.git_owner_repo.as_deref());
+        let client_project = cli_project.as_deref().or(project)
+            .map(str::trim).filter(|value| !value.is_empty())
+            .ok_or_else(|| serde_json::json!({
+                "error_kind": "ambiguous_project",
+                "requested_project": "",
+                "candidates": [],
+                "message": "AICX project identity is missing; provide --aicx-project owner/repo",
+            }))?;
+        let client = std::sync::Arc::new(crate::aicx::AicxClient::new_budgeted(
+            client_project,
+            Some(std::time::Duration::from_secs(15)),
+        ));
+        self.aicx_memory = Some(
+            MemoryLink::new(client, cli_project)
+                .resolve_for_diff(
+                    project,
+                    &changed,
+                    Some(from),
+                    to,
+                    Some(repo),
+                    target.is_some(),
+                )
+                .map_err(|e| crate::analyzer::search::aicx_memory_error(&e))?,
+        );
+        Ok(())
     }
 
     /// Compare import graphs between snapshots
@@ -377,6 +572,9 @@ impl SnapshotDiff {
         if !graph.edges_removed.is_empty() {
             parts.push(format!("{} imports removed", graph.edges_removed.len()));
         }
+        if !exports.added.is_empty() {
+            parts.push(format!("{} exports added", exports.added.len()));
+        }
         if !exports.removed.is_empty() {
             parts.push(format!("{} exports removed", exports.removed.len()));
         }
@@ -402,6 +600,24 @@ mod tests {
     use super::*;
     use crate::snapshot::GraphEdge;
     use crate::types::{ExportSymbol, FileAnalysis};
+
+    #[test]
+    fn reception_generated_to_authored_keeps_authored_api_both_directions() {
+        let file = |generated, name: &str| FileAnalysis {
+            path: "src/bridge.swift".into(),
+            is_generated: generated,
+            exports: vec![ExportSymbol::new(name.into(), "function", "named", Some(1))],
+            ..Default::default()
+        };
+        let generated = mock_snapshot_with_files(vec![file(true, "generated_api")]);
+        let authored = mock_snapshot_with_files(vec![file(false, "authored_api")]);
+        let forward = SnapshotDiff::compare_fenced(&generated, &authored, None, None, &[], false);
+        let backward = SnapshotDiff::compare_fenced(&authored, &generated, None, None, &[], false);
+        assert_eq!(forward.exports.added.len(), 1);
+        assert_eq!(backward.exports.removed.len(), 1);
+        assert!(forward.exports.removed.is_empty());
+        assert!(backward.exports.added.is_empty());
+    }
 
     #[test]
     fn test_files_diff_from_changed_files() {
@@ -578,6 +794,8 @@ mod tests {
     fn mock_metadata() -> crate::snapshot::SnapshotMetadata {
         crate::snapshot::SnapshotMetadata {
             schema_version: crate::snapshot::SNAPSHOT_SCHEMA_VERSION.to_string(),
+            analysis_generation: crate::snapshot::ANALYSIS_GENERATION.to_string(),
+            analysis_profile: String::new(),
             generated_at: "2025-01-01T00:00:00Z".to_string(),
             roots: vec![".".to_string()],
             languages: std::collections::HashSet::new(),
@@ -598,6 +816,7 @@ mod tests {
 
     fn mock_snapshot_with_edges(edges: Vec<GraphEdge>) -> Snapshot {
         Snapshot {
+            cache_lease: Default::default(),
             metadata: mock_metadata(),
             files: vec![],
             edges,
@@ -613,6 +832,7 @@ mod tests {
 
     fn mock_snapshot_with_files(files: Vec<FileAnalysis>) -> Snapshot {
         Snapshot {
+            cache_lease: Default::default(),
             metadata: mock_metadata(),
             files,
             edges: vec![],
@@ -728,6 +948,67 @@ mod tests {
         assert!(diff_all.exports.artifact_excluded.is_empty());
     }
 
+    /// A machine-written file whose PATH looks like product code (UniFFI
+    /// `*_ffi.swift` under `macos/.../Bridge/`) is fenced by the scanner's
+    /// content-derived `is_generated` flag, on either side of the diff.
+    #[test]
+    fn compare_fenced_honors_snapshot_generated_flag() {
+        let bridge = FileAnalysis {
+            path: "macos/App/Bridge/app_ffi.swift".to_string(),
+            is_generated: true,
+            exports: vec![ExportSymbol::new(
+                "FfiConverterTypeTake_lift".to_string(),
+                "function",
+                "named",
+                Some(1),
+            )],
+            ..Default::default()
+        };
+        let product = FileAnalysis {
+            path: "macos/App/Take.swift".to_string(),
+            exports: vec![ExportSymbol::new(
+                "TakeView".to_string(),
+                "class",
+                "named",
+                Some(3),
+            )],
+            ..Default::default()
+        };
+        let from = mock_snapshot_with_files(vec![bridge, product]);
+        let to = mock_snapshot_with_files(vec![]);
+
+        let diff = SnapshotDiff::compare_fenced(&from, &to, None, None, &[], false);
+        assert!(
+            diff.exports.removed.iter().all(|e| e.name == "TakeView"),
+            "content-flagged generated export must be fenced: {:?}",
+            diff.exports.removed
+        );
+        assert_eq!(diff.exports.artifact_excluded.generated, 1);
+        assert_eq!(diff.impact.summary, "1 exports removed");
+
+        let diff_all = SnapshotDiff::compare_fenced(&from, &to, None, None, &[], true);
+        assert_eq!(diff_all.exports.removed.len(), 2);
+        assert!(diff_all.exports.artifact_excluded.is_empty());
+    }
+
+    #[test]
+    fn summary_counts_added_exports() {
+        let from = mock_snapshot_with_files(vec![]);
+        let to = mock_snapshot_with_files(vec![FileAnalysis {
+            path: "src/new.rs".to_string(),
+            exports: vec![ExportSymbol::new(
+                "extend_until".to_string(),
+                "function",
+                "named",
+                Some(1),
+            )],
+            ..Default::default()
+        }]);
+        let diff = SnapshotDiff::compare_fenced(&from, &to, None, None, &[], false);
+        assert_eq!(diff.exports.added.len(), 1);
+        assert_eq!(diff.impact.summary, "1 exports added");
+    }
+
     #[test]
     fn test_diff_edge_equality() {
         let edge1 = DiffEdge {
@@ -750,6 +1031,7 @@ mod tests {
     #[test]
     fn test_snapshot_diff_to_json() {
         let diff = SnapshotDiff {
+            aicx_memory: None,
             from_commit: None,
             to_commit: None,
             files: FilesDiff::default(),

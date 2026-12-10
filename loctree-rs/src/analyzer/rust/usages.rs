@@ -15,8 +15,8 @@ use std::sync::OnceLock;
 
 use crate::types::{FileAnalysis, ImportEntry, SignatureUse, SignatureUseKind};
 
-use super::offset_to_line;
-use super::preprocess::strip_comments;
+use super::preprocess::{strip_comments, strip_string_spans};
+use super::{index_lines, offset_to_line};
 
 /// Regex to match public function signatures in Rust code.
 /// Captures function name, parameters, and return type.
@@ -60,6 +60,7 @@ pub(super) fn extract_rust_type_tokens(segment: &str) -> Vec<String> {
 /// Scans for `pub fn` declarations and extracts types from parameters and return types.
 /// Records these as signature uses for dependency tracking.
 pub(super) fn collect_rust_signature_uses(content: &str, analysis: &mut FileAnalysis) {
+    let _lines = index_lines(content);
     for caps in regex_rust_pub_fn_signature().captures_iter(content) {
         let fn_name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         if fn_name.is_empty() {
@@ -474,7 +475,7 @@ pub(super) fn identifier_finder() -> &'static Regex {
 /// W2.2 fix: exclude comment tokens (///, //) and definition-site tokens (the `pub fn NAME`
 /// or `pub struct NAME` line itself, and its doc comment) from local_uses. Otherwise a Rust
 /// `pub fn` is structurally never dead (its own def line + docs always "use" the name).
-/// See loctree-feedback.md:2928 (collect_identifier_mentions).
+/// See private contributor feedback (not exported):2928 (collect_identifier_mentions).
 pub(super) fn collect_identifier_mentions(content: &str, local_uses: &mut Vec<String>) {
     const SKIP: &[&str] = &[
         "if", "else", "while", "for", "loop", "match", "return", "break", "continue", "fn", "let",
@@ -575,6 +576,133 @@ pub(super) fn extract_path_qualified_calls(content: &str, local_uses: &mut Vec<S
             i += 1;
         }
     }
+}
+
+/// Call leaves and their complete paths, not arbitrary identifier mentions.
+/// Keep this separate from the broad liveness collector above: a module or
+/// type reference can keep a symbol alive without being a call to that name.
+pub(crate) fn qualified_call_paths(content: &str) -> Vec<(Vec<String>, Vec<String>)> {
+    use super::preprocess::{char_literal_end, strip_cfg_test_modules, strip_string_spans};
+
+    let content = strip_comments(&strip_string_spans(&strip_cfg_test_modules(content)));
+    let mut chars: Vec<char> = content.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\''
+            && let Some(end) = char_literal_end(&chars, i)
+        {
+            chars[i..=end].fill(' ');
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    let mut code = chars.into_iter().collect::<String>().into_bytes();
+    let mut i = 0;
+    // Attributes have call-like token trees, but are not runtime callees.
+    while i < code.len() {
+        if code[i] == b'#' {
+            let mut open = i + 1;
+            if code.get(open) == Some(&b'!') {
+                open += 1;
+            }
+            if code.get(open) == Some(&b'[') {
+                let mut depth = 1;
+                let mut end = open + 1;
+                while end < code.len() && depth > 0 {
+                    match code[end] {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                code[i..end].fill(b' ');
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let code = String::from_utf8(code).expect("masking preserves UTF-8");
+    static PATH: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATH.get_or_init(|| {
+        Regex::new(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*(?:r#)?[A-Za-z_][A-Za-z0-9_]*)+")
+            .expect("valid Rust call path regex")
+    });
+    let mut scope = Vec::new();
+    let mut scope_events = vec![(0, Vec::new())];
+    for (i, byte) in code.bytes().enumerate() {
+        match byte {
+            b'{' => scope.push(i),
+            b'}' => {
+                scope.pop();
+            }
+            _ => continue,
+        }
+        scope_events.push((i + 1, scope.clone()));
+    }
+    let scope_at = |offset: usize| {
+        let index = scope_events.partition_point(|(start, _)| *start <= offset) - 1;
+        scope_events[index].1.clone()
+    };
+    let import_scopes: Vec<_> = super::super::regexes::regex_rust_use()
+        .captures_iter(&code)
+        .filter_map(|import| import.get(1))
+        .map(|import| (import.as_str().trim().to_string(), scope_at(import.start())))
+        .collect();
+    let mut paths = Vec::new();
+    for path in pattern.find_iter(&code) {
+        let before = code[..path.start()].trim_end();
+        if before.ends_with([':', '.', '>'])
+            || code[..path.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '#')
+        {
+            // Do not recover a suffix of a receiver/UFCS/generic path that
+            // this bounded extractor cannot identify in full.
+            continue;
+        }
+        let mut tail = code[path.end()..].trim_start();
+        if let Some(generic) = tail.strip_prefix("::").map(str::trim_start)
+            && generic.starts_with('<')
+        {
+            let mut depth = 0;
+            let mut end = None;
+            for (i, ch) in generic.char_indices() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end else { continue };
+            tail = generic[end..].trim_start();
+        }
+        if tail.starts_with('(') {
+            let call_scope = scope_at(path.start());
+            let visible_imports = import_scopes
+                .iter()
+                .filter(|(_, scope)| call_scope.starts_with(scope))
+                .map(|(source, _)| source.clone())
+                .collect();
+            paths.push((
+                path.as_str()
+                    .split("::")
+                    .map(|part| part.trim().trim_start_matches("r#").to_string())
+                    .collect(),
+                visible_imports,
+            ));
+        }
+    }
+    paths
 }
 
 /// Extract type alias qualified path usage patterns like `io::Result`, `fs::File`, etc.
@@ -900,6 +1028,191 @@ pub(super) fn extract_struct_field_types(content: &str, local_uses: &mut Vec<Str
             i += 1;
         }
     }
+}
+
+/// Extract module-qualified paths (`crate::...`, `super::...`, `self::...`, or `pkg::...`)
+/// from struct and enum field type annotations so path-qualified field types
+/// produce module dependency edges without requiring a `use` statement.
+pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
+    fn collect_qualified_paths_from_annotation(annotation: &str, out: &mut Vec<String>) {
+        let bytes = annotation.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                let mut seg_count = 1usize;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                loop {
+                    let mut j = i;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j + 1 < len && bytes[j] == b':' && bytes[j + 1] == b':' {
+                        j += 2;
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < len && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                            i = j;
+                            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                            {
+                                i += 1;
+                            }
+                            seg_count += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if seg_count >= 2 {
+                    let raw = &annotation[start..i];
+                    let normalized: String =
+                        raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    let first = normalized.split("::").next().unwrap_or("");
+                    if first
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                        && !matches!(first, "std" | "core" | "alloc" | "Self")
+                    {
+                        out.push(normalized);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn parse_block_for_qualified_paths(block: &str, out: &mut Vec<String>) {
+        let bytes = block.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            if bytes[i] == b':' {
+                if i + 1 < len && bytes[i + 1] == b':' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let type_start = i;
+                let mut depth = 0usize;
+                while i < len {
+                    match bytes[i] {
+                        b'<' | b'(' | b'[' | b'{' => depth += 1,
+                        b'>' | b')' | b']' | b'}' => {
+                            if depth > 0 {
+                                depth -= 1;
+                            } else if bytes[i] == b'}' {
+                                break;
+                            }
+                        }
+                        b',' if depth == 0 => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if type_start < i {
+                    collect_qualified_paths_from_annotation(&block[type_start..i], out);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    let stripped = strip_comments(&strip_string_spans(content));
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+
+    while i < len {
+        if bytes[i] >= 0x80 {
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let is_struct = prev_ok
+            && i + 7 <= len
+            && &bytes[i..i + 6] == b"struct"
+            && bytes[i + 6].is_ascii_whitespace();
+        let is_enum = prev_ok
+            && !is_struct
+            && i + 5 <= len
+            && &bytes[i..i + 4] == b"enum"
+            && bytes[i + 4].is_ascii_whitespace();
+
+        if is_struct || is_enum {
+            i += if is_struct { 6 } else { 4 };
+            while i < len {
+                let ch = bytes[i];
+                if ch == b'{' {
+                    i += 1;
+                    let mut depth = 1usize;
+                    let block_start = i;
+                    while i < len && depth > 0 {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            i += 1;
+                        }
+                    }
+                    if let Some(block) = stripped.get(block_start..i) {
+                        if is_struct {
+                            parse_block_for_qualified_paths(block, &mut out);
+                        } else {
+                            collect_qualified_paths_from_annotation(block, &mut out);
+                        }
+                    }
+                    break;
+                } else if ch == b'(' {
+                    i += 1;
+                    let paren_start = i;
+                    let mut depth = 1usize;
+                    while i < len && depth > 0 {
+                        match bytes[i] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            i += 1;
+                        }
+                    }
+                    if let Some(tuple_content) = stripped.get(paren_start..i) {
+                        collect_qualified_paths_from_annotation(tuple_content, &mut out);
+                    }
+                    break;
+                } else if ch == b';' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]

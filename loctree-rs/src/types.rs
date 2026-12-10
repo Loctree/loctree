@@ -440,6 +440,15 @@ pub struct ExportSymbol {
     /// have a typed key without breaking the v1 wire contract.
     #[serde(default, skip_serializing_if = "SymbolIdV1::is_empty")]
     pub symbol_id: SymbolIdV1,
+    /// Swift access written on the declaration, tightened to the enclosing
+    /// type when the declaration is nested.
+    ///
+    /// Empty means internal, or a language that does not record access.
+    /// `private` and `fileprivate` are invisible outside the file, so the
+    /// implicit-edge pass does not treat them as exporters. Other readers
+    /// (dead-code, who-imports) keep using `name` / `kind` / `line`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub access: String,
 }
 
 /// Stable identifier for a symbol within a snapshot — **v1 contract**.
@@ -720,6 +729,39 @@ pub struct EventRef {
     pub receiver: Option<String>,
 }
 
+/// A Rust channel endpoint operation (`tokio::sync::{mpsc, oneshot,
+/// broadcast, watch}`, `std::sync::mpsc`, crossbeam, flume, async-channel).
+///
+/// Lexical observations, not runtime dataflow. A local creation supplies a
+/// file-local identity with physical coordinates. Endpoint types and naming
+/// hints remain inferred; matching names or payload types never pair files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelRef {
+    /// `channel:<identity>`; `channel:?<binding>` when the file cannot name it.
+    pub name: String,
+    /// "create" | "send" | "recv".
+    pub op: String,
+    /// mpsc | mpsc_unbounded | oneshot | broadcast | watch | std_mpsc |
+    /// crossbeam | flume | async_channel | unknown.
+    pub flavor: String,
+    /// Binding the operation went through (`take_tx`; `tx, rx` for create).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+    /// Method used (`send`, `try_send`, `recv`, `await`, `for`), when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// 1-based line number.
+    pub line: usize,
+    /// Sent expression (send) or element type (create), when captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+    /// True for endpoint-type, naming, mismatched API or unresolved observations.
+    /// False only for a compatible operation on a lexically created endpoint;
+    /// neither value proves runtime execution or closure.
+    #[serde(default)]
+    pub inferred: bool,
+}
+
 /// Python concurrency race indicator
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PyRaceIndicator {
@@ -866,8 +908,26 @@ pub struct FileAnalysis {
     #[serde(default)]
     pub local_symbols: Vec<LocalSymbol>,
     /// Local usage sites for symbols in this file.
+    ///
+    /// Bounded (Swift stops pushing at 1500 raw hits). Tagmap reads this list
+    /// from the snapshot. Who-imports uses it only for a line number; name
+    /// membership is [`Self::symbol_usage_names`].
     #[serde(default)]
     pub symbol_usages: Vec<SymbolUsage>,
+    /// Every distinct name the Swift usage scan saw, including names that
+    /// first appear after `symbol_usages` is full.
+    ///
+    /// Stored so a rescan that reuses this analysis emits the same
+    /// `implicit_symbol` edges as a fresh scan. JSON array order is
+    /// lexicographic. An empty set is omitted. Snapshots written before this
+    /// field deserialize it as empty; a Swift file that still has
+    /// `symbol_usages` is re-analyzed instead of reused.
+    #[serde(
+        default,
+        skip_serializing_if = "HashSet::is_empty",
+        serialize_with = "crate::wire_order::serialize_string_set"
+    )]
+    pub symbol_usage_names: HashSet<String>,
     /// Tauri command invocations (frontend `invoke()`).
     #[serde(default)]
     pub command_calls: Vec<CommandRef>,
@@ -887,8 +947,12 @@ pub struct FileAnalysis {
     #[serde(default)]
     pub event_listens: Vec<EventRef>,
     /// Event name constants (`const EVENT_X = "event-x"`).
-    #[serde(default)]
+    /// Object keys are lexicographic so a multi-entry map does not follow the hasher.
+    #[serde(default, serialize_with = "crate::wire_order::serialize_string_map")]
     pub event_consts: HashMap<String, String>,
+    /// Rust channel endpoint operations (create / send / recv).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_ops: Vec<ChannelRef>,
     /// Symbol search matches.
     #[serde(default)]
     pub matches: Vec<SymbolMatch>,
@@ -901,6 +965,10 @@ pub struct FileAnalysis {
     /// File mtime (Unix timestamp) for incremental scanning.
     #[serde(default)]
     pub mtime: u64,
+    /// SHA-256 of the complete source bytes that produced this analysis.
+    /// Empty legacy values cannot prove an incremental cache hit.
+    #[serde(default)]
+    pub content_hash: String,
     /// File size in bytes for incremental cache validation.
     #[serde(default)]
     pub size: u64,
@@ -1027,6 +1095,7 @@ impl ExportSymbol {
             line,
             params: Vec::new(),
             symbol_id: SymbolIdV1::default(),
+            access: String::new(),
         }
     }
 
@@ -1045,6 +1114,7 @@ impl ExportSymbol {
             line,
             params,
             symbol_id: SymbolIdV1::default(),
+            access: String::new(),
         }
     }
 
@@ -1075,6 +1145,7 @@ impl FileAnalysis {
             exports: Vec::new(),
             local_symbols: Vec::new(),
             symbol_usages: Vec::new(),
+            symbol_usage_names: HashSet::new(),
             command_calls: Vec::new(),
             command_handlers: Vec::new(),
             command_payload_casing: Vec::new(),
@@ -1082,11 +1153,13 @@ impl FileAnalysis {
             event_emits: Vec::new(),
             event_listens: Vec::new(),
             event_consts: HashMap::new(),
+            channel_ops: Vec::new(),
             matches: Vec::new(),
             entry_points: Vec::new(),
             tauri_registered_handlers: Vec::new(),
             py_race_indicators: Vec::new(),
             mtime: 0,
+            content_hash: String::new(),
             size: 0,
             is_typed_package: false,
             is_namespace_package: false,
@@ -1147,6 +1220,7 @@ mod symbol_id_v1_tests {
             line: Some(42),
             params: Vec::new(),
             symbol_id: SymbolIdV1::default(),
+            access: String::new(),
         }
     }
 

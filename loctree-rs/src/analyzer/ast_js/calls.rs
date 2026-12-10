@@ -102,7 +102,13 @@ impl<'a> JsVisitor<'a> {
             Expression::StaticMemberExpression(member) => {
                 let receiver = match &member.object {
                     Expression::Identifier(obj) => Some(obj.name.to_string()),
-                    _ => None,
+                    Expression::CallExpression(factory) if factory.arguments.is_empty() => {
+                        match &factory.callee {
+                            Expression::Identifier(id) => Some(format!("{}()", id.name)),
+                            _ => Some("<expression>".into()),
+                        }
+                    }
+                    _ => Some("<expression>".into()),
                 };
                 // Handle obj.emit(...)
                 (Some(member.property.name.to_string()), receiver)
@@ -265,7 +271,7 @@ impl<'a> JsVisitor<'a> {
                                 false,
                             )
                         } else {
-                            ("?".to_string(), None, "unknown", false)
+                            return;
                         }
                     } else {
                         // Dynamic template literal: `event:${id}` with expressions
@@ -300,9 +306,20 @@ impl<'a> JsVisitor<'a> {
                         return;
                     }
                 }
-                _ => ("?".to_string(), None, "unknown", false),
+                // Calls, member reads and arbitrary expressions have no exact
+                // indexed identity. Keep resolved literals/consts/templates only.
+                _ => return,
             };
 
+            let owner = if crate::semantic::tauri::tauri_event_call_is_owned(
+                &self.analysis,
+                name,
+                receiver,
+            ) {
+                "tauri_"
+            } else {
+                ""
+            };
             let line = self.get_line(call.span);
 
             if is_emit {
@@ -311,7 +328,7 @@ impl<'a> JsVisitor<'a> {
                     raw_name,
                     name: event_name,
                     line,
-                    kind: format!("emit_{}", kind),
+                    kind: format!("emit_{}{}", owner, kind),
                     awaited: false, // Todo: check await parent
                     payload,
                     is_dynamic,
@@ -324,7 +341,7 @@ impl<'a> JsVisitor<'a> {
                     raw_name,
                     name: event_name,
                     line,
-                    kind: format!("listen_{}", kind),
+                    kind: format!("listen_{}{}", owner, kind),
                     awaited: false,
                     payload: None,
                     is_dynamic,
@@ -713,5 +730,35 @@ export const myValue = 42;
             call.unconfirmed_import,
             "a wrapper-shaped command in a file with no Tauri import must be marked unconfirmed"
         );
+    }
+    #[test]
+    fn d30_unknown_expressions_are_not_exact_event_names() {
+        let content = r#"
+            emit(resolveName(), {});
+            emit(events.current, {});
+            listen(1 + 2, () => {});
+            const READY = "ready";
+            emit(READY, {});
+            emit(`static`, {});
+            emit(`task:${id}`, {});
+        "#;
+        let analysis = analyze_js_file_ast(
+            content,
+            Path::new("src/events.ts"),
+            Path::new("src"),
+            None,
+            None,
+            "src/events.ts".into(),
+            &CommandDetectionConfig::default(),
+        );
+        let names: Vec<_> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["ready", "static", "task:*"]);
+        assert!(analysis.event_listens.is_empty());
+        assert_eq!(analysis.event_emits[0].line, 6);
+        assert!(analysis.event_emits[2].is_dynamic);
     }
 }

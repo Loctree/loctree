@@ -11,8 +11,8 @@
 //! and single-statement lines. Only when no extent can be proven does it fall
 //! back to a fixed line window — and that fallback is reported as
 //! `truncated: true` with `extent: "window"`, because an unproven boundary is
-//! not a closed body. Output is always bounded by a line cap with explicit
-//! truncation metadata.
+//! not a closed body. Output limits apply only when explicitly requested, with truncation
+//! metadata; a monster line requires an explicit character-limit choice.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
@@ -22,8 +22,99 @@ use crate::analyzer::search::literal_fuzzy_suggestions;
 use crate::query::{ModuleDeclaration, module_declarations, query_where_symbol};
 use crate::snapshot::Snapshot;
 
-/// Default maximum number of source lines returned for a single body.
-pub const DEFAULT_BODY_LINE_CAP: usize = 200;
+/// A source line this large requires an explicit output choice. This is an
+/// output guard only: analysis and persisted snapshots retain all source facts.
+pub const MONSTER_LINE_BYTES: usize = 1024 * 1024;
+
+/// Exact character-limit accounting, present only after an explicit cap cuts
+/// the returned source. Characters are Unicode scalar values, not bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BodyReadLimit {
+    pub max_chars: usize,
+    pub total_chars: usize,
+    pub returned_chars: usize,
+}
+
+/// An actionable refusal to emit oversized source without the caller's choice.
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyReadError {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_bytes: Option<usize>,
+}
+
+impl std::fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message.fmt(f)
+    }
+}
+
+impl std::error::Error for BodyReadError {}
+
+/// Apply only caller-selected output limits. Without a choice, a monster line
+/// returns a warning/error rather than a silently shortened or enormous reply.
+/// The check precedes mutation so a refusal never leaves a partial result.
+pub fn apply_read_limits(
+    bodies: &mut [SymbolBody],
+    max_chars: Option<usize>,
+    no_limit: bool,
+) -> Result<(), BodyReadError> {
+    if max_chars == Some(0) || (max_chars.is_some() && no_limit) {
+        return Err(BodyReadError {
+            code: "invalid_read_limits",
+            message:
+                "Choose a positive --max-chars (max_chars), or --no-limit (no_limit), not both."
+                    .into(),
+            file: None,
+            line: None,
+            line_bytes: None,
+        });
+    }
+    if max_chars.is_none() && !no_limit {
+        for body in bodies.iter() {
+            if let Some((offset, line)) = body
+                .source
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.len() >= MONSTER_LINE_BYTES)
+            {
+                let line_number = body.start_line + offset;
+                return Err(BodyReadError {
+                    code: "monster_line_requires_opt_in",
+                    message: format!(
+                        "Monster source line: {}:{line_number} is {} bytes (at least 1 MiB). Retry with --max-chars <N> (max_chars) to cap the read, or --no-limit (no_limit=true) for full output. The snapshot is complete.",
+                        body.file,
+                        line.len()
+                    ),
+                    file: Some(body.file.clone()),
+                    line: Some(line_number),
+                    line_bytes: Some(line.len()),
+                });
+            }
+        }
+    }
+    if let Some(cap) = max_chars {
+        for body in bodies {
+            let total_chars = body.source.chars().count();
+            if let Some((end, _)) = body.source.char_indices().nth(cap) {
+                body.source.truncate(end);
+                body.end_line = body.start_line + body.source.lines().count().saturating_sub(1);
+                body.truncated = true;
+                body.read_limit = Some(BodyReadLimit {
+                    max_chars: cap,
+                    total_chars,
+                    returned_chars: cap,
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Fallback line window (lines after the definition line) for symbols whose
 /// body extent could not be proven by any structural strategy.
@@ -35,7 +126,9 @@ pub const EXTENT_BRACE: &str = "brace";
 pub const EXTENT_BRACKET: &str = "bracket";
 /// Extent proven by Python indentation-block scanning (`def`/`class`).
 pub const EXTENT_INDENT: &str = "indent";
-/// Extent proven as a complete single-line statement.
+/// Extent proven by a statement terminator: a complete single-line statement,
+/// or a multi-line definition whose depth-0 `;` comes before any body `{`
+/// (bodiless trait method, `extern`/`declare` signature, type alias).
 pub const EXTENT_LINE: &str = "line";
 /// No extent proven — fixed fallback window; always reported truncated.
 pub const EXTENT_WINDOW: &str = "window";
@@ -62,11 +155,14 @@ pub struct SymbolBody {
     /// Total lines the full body would have spanned (pre-cap). For
     /// `extent == "window"` this is the window size, not a proven body length.
     pub total_lines: usize,
-    /// Line cap that was applied.
-    pub line_cap: usize,
+    /// Explicit line cap, or null when the read is unlimited.
+    pub line_cap: Option<usize>,
     /// How the end boundary was determined: `"brace"`, `"bracket"`,
     /// `"indent"`, `"line"`, or `"window"` (unproven fallback).
     pub extent: String,
+    /// Explicit character truncation of the returned read, never stored facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_limit: Option<BodyReadLimit>,
 }
 
 /// A symbol exported by the module a `body` query was redirected to.
@@ -181,8 +277,21 @@ fn language_of(path: &str) -> String {
 fn assignment_collection_rhs(line: &str) -> Option<(usize, &'static str)> {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut paren: i32 = 0;
     while i < bytes.len() {
-        if bytes[i] == b'=' {
+        if bytes[i] == b'(' {
+            paren += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            if paren > 0 {
+                paren -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'=' && paren == 0 {
             let next = bytes.get(i + 1).copied().unwrap_or(b' ');
             if next == b'=' {
                 i += 2;
@@ -419,17 +528,53 @@ fn line_is_complete_statement(line: &str, language: &str) -> bool {
 /// [`FALLBACK_WINDOW`], which then swallowed the next item.
 const BRACE_OPENER_LOOKAHEAD_LINES: usize = 200;
 
-/// First `{` at parenthesis depth 0, searching at most
-/// [`BRACE_OPENER_LOOKAHEAD_LINES`] lines from `start_idx`.
+/// Where the scan of a definition's signature stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignatureEnd {
+    /// A depth-0 `{` at (line index, char column) opens the body.
+    Body(usize, usize),
+    /// A depth-0 `;` on this line index ends a definition that has no body:
+    /// a bodiless trait method, an `extern`/`declare` signature, a type alias,
+    /// a tuple struct, an expression statement.
+    Terminated(usize),
+}
+
+/// Scans the signature from `start_idx` for the first depth-0 `{` (the body)
+/// or depth-0 `;` (no body), searching at most
+/// [`BRACE_OPENER_LOOKAHEAD_LINES`] lines.
 ///
 /// Parentheses carry across lines so a `{` inside the parameter list is not
-/// the body opener. `None` means no opener exists in that range — the caller
-/// falls back to the fixed window.
-fn find_depth0_body_brace(lines: &[&str], start_idx: usize, language: &str) -> Option<usize> {
+/// the body opener. The returned column is the char index of that `{` on its
+/// line, so a same-line default object is not treated as the body.
+/// A `;` counts only outside `(…)`, `[…]` and type objects; `<…>` does not
+/// shield it, since generics never hold a depth-0 `;` and a TS `n < 10;` is a
+/// comparison. Python-family sources never terminate on `;`.
+/// `None` means neither exists in that range — the caller falls back to the
+/// fixed window.
+fn find_depth0_body_brace(
+    lines: &[&str],
+    start_idx: usize,
+    language: &str,
+) -> Option<SignatureEnd> {
     let end = (start_idx + BRACE_OPENER_LOOKAHEAD_LINES).min(lines.len());
     let rust_quotes = language == "rs";
     let python = is_python_family(language);
+    // TypeScript generics (`<T extends { id: string }>`) carry type objects
+    // that no punctuation before `{` gives away. JS has no generics, and its
+    // JSX `<` would make the same tracking misfire, so it keeps the
+    // punctuation rule alone.
+    let typescript = matches!(language, "ts" | "tsx" | "mts" | "cts");
+    let tracks_angles = rust_quotes || typescript;
     let mut paren_depth: i32 = 0;
+    let mut type_brace: i32 = 0;
+    // Generic `<…>` depth (Rust and TS) and array `[…]` depth in the
+    // signature. Rust has no structural type literals, so a depth-0 `{` there
+    // is the body even after `,` (rustfmt's trailing comma closing a
+    // multi-line `where` clause). A `{` nested in `<…>`/`[…]` is a
+    // const-generic or array-length block; in TS, a constraint object.
+    let mut angle_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut prev_sig: Option<char> = None;
     let mut in_string: Option<char> = None;
     for (offset, line) in lines[start_idx..end].iter().enumerate() {
         let chars: Vec<char> = line.chars().collect();
@@ -469,8 +614,64 @@ fn find_depth0_body_brace(lines: &[&str], start_idx: usize, language: &str) -> O
                         paren_depth -= 1;
                     }
                 }
-                '{' if paren_depth == 0 => return Some(start_idx + offset),
+                // In TS a generic `<` hugs its name (`pickFirst<`, `Promise<`);
+                // a spaced `n < 10` is a comparison and must not open a
+                // bracket nothing will close.
+                '<' if tracks_angles
+                    && paren_depth == 0
+                    && type_brace == 0
+                    && (rust_quotes
+                        || idx
+                            .checked_sub(1)
+                            .and_then(|prev| chars.get(prev))
+                            .is_some_and(|prev| {
+                                prev.is_alphanumeric() || matches!(prev, '_' | '$')
+                            })) =>
+                {
+                    angle_depth += 1;
+                }
+                // `->` and `=>` are arrows, not closing generic brackets.
+                '>' if tracks_angles
+                    && paren_depth == 0
+                    && type_brace == 0
+                    && !matches!(prev_sig, Some('-' | '=')) =>
+                {
+                    angle_depth = (angle_depth - 1).max(0);
+                }
+                '[' if paren_depth == 0 && type_brace == 0 => bracket_depth += 1,
+                ']' if paren_depth == 0 && type_brace == 0 => {
+                    bracket_depth = (bracket_depth - 1).max(0);
+                }
+                ';' if !python && paren_depth == 0 && type_brace == 0 && bracket_depth == 0 => {
+                    return Some(SignatureEnd::Terminated(start_idx + offset));
+                }
+                '{' if paren_depth == 0 && type_brace == 0 => {
+                    // A `{` after `:`, `|`, `&`, or `<` is a return-type object,
+                    // not the function body. `function f(): { a: number } {`
+                    // and a multiline `): { ... } {` both keep the real body.
+                    // Rust decides by nesting instead (see `angle_depth`); TS
+                    // uses both.
+                    let opens_type = if rust_quotes {
+                        angle_depth > 0 || bracket_depth > 0
+                    } else {
+                        (typescript && angle_depth > 0)
+                            || matches!(
+                                prev_sig,
+                                Some(':' | '|' | '&' | '<' | '=' | '(' | '[' | ',')
+                            )
+                    };
+                    if opens_type {
+                        type_brace = 1;
+                    } else {
+                        return Some(SignatureEnd::Body(start_idx + offset, idx));
+                    }
+                }
+                '{' if type_brace > 0 => type_brace += 1,
+                '}' if type_brace > 0 => type_brace -= 1,
                 _ => {}
+            }
+            if !ch.is_whitespace() {
+                prev_sig = Some(ch);
             }
             idx += 1;
         }
@@ -510,12 +711,19 @@ fn resolve_extent(lines: &[&str], start_idx: usize, language: &str) -> (usize, &
         return (start_idx, EXTENT_LINE);
     }
 
-    // Depth-0 `{` within BRACE_OPENER_LOOKAHEAD_LINES. A `{` inside the
-    // parameter list does not open the body. No opener in range → window.
-    let brace_open_idx = find_depth0_body_brace(lines, start_idx, language);
+    // Depth-0 `{` or `;` within BRACE_OPENER_LOOKAHEAD_LINES. A `{` inside the
+    // parameter list does not open the body. A `;` before any body ends a
+    // multi-line declaration on its own line instead of letting the scan run
+    // on into the next item's `{`. Neither in range → window.
+    let brace_open = match find_depth0_body_brace(lines, start_idx, language) {
+        Some(SignatureEnd::Terminated(end_idx)) => return (end_idx, EXTENT_LINE),
+        Some(SignatureEnd::Body(open_idx, open_col)) => Some((open_idx, open_col)),
+        None => None,
+    };
 
-    if let Some(open_idx) = brace_open_idx {
-        // Brace-balanced scan from the opening brace line.
+    if let Some((open_idx, open_col)) = brace_open {
+        // Brace-balanced scan from the opening brace itself. Starting at
+        // column 0 would close a same-line parameter object before the body.
         let rust_quotes = language == "rs";
         let mut depth: i32 = 0;
         let mut found_end = open_idx;
@@ -524,7 +732,7 @@ fn resolve_extent(lines: &[&str], start_idx: usize, language: &str) -> (usize, &
         'scan: for (i, line) in lines.iter().enumerate().skip(open_idx) {
             let chars: Vec<char> = line.chars().collect();
             let mut escaped = false;
-            let mut idx = 0;
+            let mut idx = if i == open_idx { open_col } else { 0 };
             while idx < chars.len() {
                 let ch = chars[idx];
                 if let Some(q) = in_string {
@@ -622,7 +830,9 @@ fn extract_body(
     let closed = extent != EXTENT_WINDOW;
 
     let total_lines = end_idx - start_idx + 1;
-    let capped_end_idx = (start_idx + line_cap - 1).min(end_idx);
+    let capped_end_idx = start_idx
+        .saturating_add(line_cap.saturating_sub(1))
+        .min(end_idx);
     let truncated = capped_end_idx < end_idx || !closed;
 
     let source = lines[start_idx..=capped_end_idx].join("\n");
@@ -638,7 +848,7 @@ fn extract_body(
 /// Retrieve bounded source bodies for `symbol` using the cached snapshot to
 /// locate definitions, then reading source files directly from disk.
 ///
-/// `line_cap` of `None` uses [`DEFAULT_BODY_LINE_CAP`].
+/// `line_cap` of `None` does not limit source lines.
 /// Read a source file referenced by a snapshot match.
 ///
 /// Snapshot file paths are project-root-relative, so a bare `read_to_string`
@@ -648,7 +858,7 @@ fn extract_body(
 /// snapshot roots before any cwd fallback: an MCP/LSP server commonly runs from
 /// its own checkout, where a coincidentally named `src/lib.rs` would otherwise
 /// return valid-looking source from the wrong repository.
-fn read_source(snapshot: &Snapshot, file: &str) -> Option<String> {
+pub(crate) fn read_source(snapshot: &Snapshot, file: &str) -> Option<String> {
     std::fs::read_to_string(source_path(snapshot, file)?).ok()
 }
 
@@ -702,9 +912,36 @@ fn split_file_qualified_symbol<'a>(
     (None, symbol)
 }
 
+/// 1-based end line of a proven body starting at `start_line`.
+/// `None` when no brace, indent, or single-line strategy can close the body.
+/// A fixed window is not a container.
+///
+/// Takes the file already split into lines: callers bind every symbol of a
+/// file, and splitting the source once per symbol made span binding cost
+/// symbols × lines (33 s for one `loct occurrences` on a 33k-line file).
+pub(crate) fn proven_body_end_line(
+    lines: &[&str],
+    start_line: usize,
+    language: &str,
+) -> Option<usize> {
+    if start_line == 0 {
+        return None;
+    }
+    let start_idx = start_line - 1;
+    if start_idx >= lines.len() {
+        return None;
+    }
+    let (end_idx, strategy) = resolve_extent(lines, start_idx, language);
+    if strategy == EXTENT_WINDOW {
+        return None;
+    }
+    Some(end_idx + 1)
+}
+
 pub fn query_symbol_body(snapshot: &Snapshot, symbol: &str, line_cap: Option<usize>) -> BodyResult {
     let (file_qualifier, target_symbol) = split_file_qualified_symbol(symbol, snapshot);
-    let cap = line_cap.unwrap_or(DEFAULT_BODY_LINE_CAP).max(1);
+    let line_cap = line_cap.map(|cap| cap.max(1));
+    let cap = line_cap.unwrap_or(usize::MAX);
     let indexed = query_where_symbol(snapshot, target_symbol);
     // The snapshot locates candidate files, not live line numbers. Reuse the
     // scanner on each candidate's current bytes before extracting a body.
@@ -820,8 +1057,9 @@ pub fn query_symbol_body(snapshot: &Snapshot, symbol: &str, line_cap: Option<usi
             source: extracted.source,
             truncated: extracted.truncated,
             total_lines: extracted.total_lines,
-            line_cap: cap,
+            line_cap,
             extent: extracted.extent.to_string(),
+            read_limit: None,
         });
     }
 
@@ -916,6 +1154,86 @@ fn build_module_redirect(
 mod tests {
     use super::*;
 
+    #[test]
+    fn return_type_object_is_not_the_function_body() {
+        let inline = "export function getSafeAreaInsets(): { top: number; right: number } {\n  const raw = window.getComputedStyle(document.documentElement);\n  return raw;\n}\n";
+        let lines: Vec<&str> = inline.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "ts");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(
+            end, 3,
+            "inline return type must not end the body on the signature"
+        );
+
+        let multi = "export function createRafScheduler(): {\n  schedule: (cb: () => void) => void\n} {\n  let handle = 0;\n  return handle;\n}\nexport const next = 1;\n";
+        let lines: Vec<&str> = multi.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "ts");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(end, 5, "multiline return type must include the real body");
+
+        let same_line = "function createLibraxisProvider(options={}) {\n  return options;\n}\n";
+        let lines: Vec<&str> = same_line.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "js");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(end, 2);
+
+        let rust = "fn run() {\n    let value = 1;\n}\n";
+        let lines: Vec<&str> = rust.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "rs");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(end, 2);
+    }
+
+    /// rustfmt ends a multi-line `where` clause with a trailing comma and puts
+    /// the body `{` on its own line. That `{` is the body, not a type object:
+    /// Rust has no structural type literals. Shape from codescribe
+    /// `app/controller/mod.rs::process_terminal_stop_error`, where the body
+    /// used to run on into the next method while reporting `brace`/complete.
+    #[test]
+    fn rust_where_clause_trailing_comma_opens_the_body() {
+        let src = "    async fn process<F, Fut>(\n        &self,\n        deliver: F,\n    ) -> Result<Outcome>\n    where\n        F: FnOnce(String) -> Fut,\n        Fut: std::future::Future<Output = Result<Delivery>>,\n    {\n        let bus = self.bus.read().await.clone();\n        if bus.as_ref().is_none_or(|bus| {\n            !bus.matches()\n        }) {\n            return Err(anyhow::anyhow!(\"no document\"));\n        }\n        Ok(Outcome::default())\n    }\n\n    async fn record(&self, value: Delivery) {\n        *self.value.write().await = value;\n    }\n";
+        let lines: Vec<&str> = src.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "rs");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(
+            end, 15,
+            "the body must close on its own `}}`, not on the next method's"
+        );
+
+        // A const-generic block inside generic arguments is part of the
+        // signature; the body is the brace after the closing `>`.
+        let const_generic =
+            "fn sized() -> Buffer<u8, { 4 + 4 }> {\n    Buffer::new()\n}\nfn next() {}\n";
+        let lines: Vec<&str> = const_generic.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "rs");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(end, 2);
+
+        // `->` inside a where-clause bound must not unbalance generic depth.
+        let fn_bound =
+            "fn apply<F>(f: F) -> u8\nwhere\n    F: Fn(u8) -> u8,\n{\n    f(1)\n}\nfn after() {}\n";
+        let lines: Vec<&str> = fn_bound.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "rs");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(end, 5);
+
+        // `->` inside generic arguments keeps the angle open, so the const
+        // block after it is still part of the signature.
+        let arrow_in_generic =
+            "fn pick() -> Table<fn() -> u8, { 3 }> {\n    Table::new()\n}\nfn later() {}\n";
+        let lines: Vec<&str> = arrow_in_generic.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "rs");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(end, 2);
+
+        // An array-length block in the return type is not the body either.
+        let array_len = "fn table() -> [u8; { 2 * 2 }] {\n    [0; 4]\n}\nfn other() {}\n";
+        let lines: Vec<&str> = array_len.lines().collect();
+        let (end, strategy) = resolve_extent(&lines, 0, "rs");
+        assert_eq!(strategy, EXTENT_BRACE);
+        assert_eq!(end, 2);
+    }
+
     /// Build a snapshot in which `analyzer/mod.rs` really declares
     /// `pub mod health_score;` (parsed by the production Rust analyzer, not a
     /// hand-written fixture) and `analyzer/health_score.rs` exports the
@@ -931,6 +1249,7 @@ mod tests {
                 line,
                 params: Vec::new(),
                 symbol_id: Default::default(),
+                access: String::new(),
             }
         }
 
@@ -1211,7 +1530,7 @@ pub fn neighbor() { let other = 1; other }
 
     #[test]
     fn test_extract_balances_assignment_collection_not_fixed_window() {
-        // Hak (loctree-feedback.md, 2026-06-15): a module-level tuple/list/dict const
+        // Hak (private contributor feedback (not exported), 2026-06-15): a module-level tuple/list/dict const
         // has no `{` fn-body brace, so it fell into the fixed 40-line window and
         // over-captured trailing code. An assignment that opens `(`/`[`/`{` should
         // balance that bracket and stop at its close.
@@ -1373,9 +1692,54 @@ pub fn neighbor() { let other = 1; other }
             source: "fn f() {}".into(),
             truncated: false,
             total_lines: 1,
-            line_cap: DEFAULT_BODY_LINE_CAP,
+            line_cap: None,
             extent: EXTENT_BRACE.into(),
+            read_limit: None,
         }
+    }
+
+    #[test]
+    fn monster_read_requires_choice_without_mutating_source() {
+        let mut body = body_in("src/monster.rs");
+        body.source = "x".repeat(MONSTER_LINE_BYTES);
+        let original = body.source.clone();
+        let error = apply_read_limits(std::slice::from_mut(&mut body), None, false)
+            .expect_err("monster line requires explicit read choice");
+        assert_eq!(error.code, "monster_line_requires_opt_in");
+        assert_eq!(error.line_bytes, Some(MONSTER_LINE_BYTES));
+        assert!(error.message.contains("--max-chars"));
+        assert!(error.message.contains("--no-limit"));
+        assert_eq!(body.source, original);
+        apply_read_limits(std::slice::from_mut(&mut body), None, true)
+            .expect("explicit unlimited read");
+        assert_eq!(body.source, original);
+        assert!(!body.truncated);
+    }
+
+    #[test]
+    fn explicit_character_cap_is_unicode_safe_and_reports_exact_counts() {
+        let mut body = body_in("src/unicode.rs");
+        body.source = "ąβ🐉\nxyz".into();
+        body.end_line = 2;
+        apply_read_limits(std::slice::from_mut(&mut body), Some(3), false).expect("explicit cap");
+        assert_eq!(body.source, "ąβ🐉");
+        assert_eq!(body.end_line, 1);
+        assert!(body.truncated);
+        let limit = body.read_limit.expect("explicit read metadata");
+        assert_eq!(limit.total_chars, 7);
+        assert_eq!(limit.returned_chars, 3);
+        assert_eq!(limit.max_chars, 3);
+    }
+
+    #[test]
+    fn ordinary_reads_are_lossless_and_invalid_choices_are_rejected() {
+        let mut body = body_in("src/a.rs");
+        let original = body.source.clone();
+        apply_read_limits(std::slice::from_mut(&mut body), None, false).expect("ordinary read");
+        assert_eq!(body.source, original);
+        assert!(body.read_limit.is_none());
+        assert!(apply_read_limits(std::slice::from_mut(&mut body), Some(0), false).is_err());
+        assert!(apply_read_limits(std::slice::from_mut(&mut body), Some(3), true).is_err());
     }
 
     #[test]
@@ -1691,6 +2055,7 @@ pub fn neighbor() { let other = 1; other }
             export_type: "named".to_string(),
             params: Vec::new(),
             symbol_id: Default::default(),
+            access: String::new(),
         });
         snapshot.files.push(file);
 
@@ -1723,6 +2088,7 @@ pub fn neighbor() { let other = 1; other }
                 export_type: "named".to_string(),
                 params: Vec::new(),
                 symbol_id: Default::default(),
+                access: String::new(),
             });
             snapshot.files.push(file);
         }

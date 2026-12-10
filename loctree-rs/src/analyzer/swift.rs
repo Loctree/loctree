@@ -13,10 +13,13 @@ use crate::types::{
     SymbolUsage,
 };
 
-// Public declarations:   public final class NAME / struct NAME / func NAME / protocol NAME / extension NAME
+// Public declarations:   public final class NAME / struct NAME / func NAME /
+// protocol NAME / actor NAME / extension NAME.
+// Attributes match `RE_SWIFT_CONFORMANCE` (any `@Name` / `@Name(...)`), not
+// only `@objc`. Modifiers include the ones Swift allows before a decl keyword.
 static RE_SWIFT_DECL: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"^\s*(?:@objc\s*(?:\([^)]+\)\s*)?)?(?:(?:public|internal|private|fileprivate|open|final|override|static|class|mutating|nonmutating|lazy|weak|unowned)\s+)*(class|struct|enum|protocol|extension|func|var|let)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"^\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*(?:(?:public|internal|private|fileprivate|open|final|override|static|class|mutating|nonmutating|lazy|weak|unowned|nonisolated|indirect|package|required|convenience|dynamic)\s+)*(class|struct|enum|protocol|extension|actor|func|var|let)\s+([A-Za-z_][A-Za-z0-9_]*)",
     )
     .expect("valid swift decl regex")
 });
@@ -45,8 +48,15 @@ static RE_SWIFT_CONFORMANCE: Lazy<Regex> = Lazy::new(|| {
 pub fn analyze_swift_file(content: &str, relative: String) -> FileAnalysis {
     let mut analysis = FileAnalysis::new(relative);
     analysis.imports = parse_imports(content);
-    analysis.exports = parse_exports(content);
-    analysis.symbol_usages = parse_symbol_usages(content, &analysis.exports);
+    // Comments and string literals share one mask so a declaration-shaped
+    // line inside `/* */` or `"""` is not an export, and a name there is
+    // not a usage. `parse_local_uses` keeps the older line scan on purpose:
+    // dead-code still sees the same use sites it saw before this mask.
+    let masked = mask_swift_non_code(content);
+    analysis.exports = parse_exports(&masked);
+    let (usages, names) = parse_symbol_usages(content, &masked, &analysis.exports);
+    analysis.symbol_usages = usages;
+    analysis.symbol_usage_names = names;
     analysis.local_uses = parse_local_uses(content, &analysis.exports);
     apply_runtime_dispatch_signals(content, &mut analysis);
     apply_framework_conformance_credits(content, &mut analysis);
@@ -80,7 +90,7 @@ const SWIFT_BODY_REQUIREMENT_PROTOCOLS: &[&str] = &[
 /// AppKit/UIKit (and peers) delegate/datasource protocols whose requirement
 /// methods are invoked by the framework dynamically — never by identifier.
 ///
-/// W9-B / loctree-feedback.md (2026-07-23): W9-A credited SwiftUI `body`/`previews`
+/// W9-B / private contributor feedback (not exported) (2026-07-23): W9-A credited SwiftUI `body`/`previews`
 /// and XCTest, but left NSToolbarDelegate / NSTableView* methods as dead-HIGH
 /// (e.g. `toolbarDefaultItemIdentifiers` in vibecrafted). Conformance in the
 /// same file gates the credit so a free-standing helper with the same name
@@ -843,7 +853,7 @@ const UNIFFI_FFICONVERTER_DENSITY_THRESHOLD: usize = 4;
 /// Recognize a UniFFI-generated Swift bridge file and credit ALL of its exports
 /// as `local_uses` so they are not flagged HIGH-confidence dead.
 ///
-/// loctree-feedback.md (2026-06-26): `loct dead --full` flagged ~50 symbols in
+/// private contributor feedback (not exported) (2026-06-26): `loct dead --full` flagged ~50 symbols in
 /// `*_ffi.swift` (`FfiConverterType*_lift/_lower`, `UNIFFI_CALLBACK_*`,
 /// `uniffiTraitInterface*`, …) as HIGH dead. These are machine-written FFI glue
 /// whose ONLY consumers live across the FFI boundary (C / Rust) — exactly the
@@ -859,6 +869,11 @@ fn credit_uniffi_generated_glue(content: &str, analysis: &mut FileAnalysis) {
     if !is_uniffi_generated_bridge(content) {
         return;
     }
+    // The bridge is machine-written: flag it so content-blind surfaces
+    // (the diff artifact fence, `find --no-generated`, inventories) can
+    // treat it like any other codegen output even though its path carries
+    // no `generated`/`.gen.` marker.
+    analysis.is_generated = true;
     let existing: std::collections::HashSet<&str> =
         analysis.local_uses.iter().map(|u| u.as_str()).collect();
     let credited: Vec<String> = analysis
@@ -897,7 +912,7 @@ fn is_uniffi_generated_bridge(content: &str) -> bool {
 /// identifier" in user code. They conform to NSApplicationDelegate /
 /// UIApplicationDelegate / scene protocols, so an import-graph dead scan sees
 /// 0 references and (before this) flagged them HIGH-confidence dead
-/// (loctree-feedback.md, 2026-06-16). Curated, not exhaustive — `override` and
+/// (private contributor feedback (not exported), 2026-06-16). Curated, not exhaustive — `override` and
 /// `@objc` cover the rest.
 const SWIFT_FRAMEWORK_DISPATCH_METHODS: &[&str] = &[
     // NSApplicationDelegate
@@ -1065,69 +1080,566 @@ fn parse_imports(content: &str) -> Vec<ImportEntry> {
     imports
 }
 
-fn parse_exports(content: &str) -> Vec<ExportSymbol> {
+fn parse_exports(masked: &str) -> Vec<ExportSymbol> {
     let mut out: Vec<ExportSymbol> = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        let effective = strip_line_comment(line);
-        if let Some(caps) = RE_SWIFT_DECL.captures(effective) {
-            let keyword = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let name = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-            if name.is_empty() {
-                continue;
+    // `depth` is the brace depth of the enclosing type body. A `{` that
+    // opens a type pushes `(depth, access)` before the increment, and a
+    // `}` pops once depth falls back to that value. Closures sit deeper
+    // and do not pop the type.
+    let mut stack: Vec<(i32, SwiftAccess)> = Vec::new();
+    let mut brace_depth: i32 = 0;
+    let mut pending: Option<SwiftAccess> = None;
+
+    for (idx, line) in masked.lines().enumerate() {
+        let in_declaration_scope = brace_depth >= 0 && brace_depth as usize == stack.len();
+        if in_declaration_scope
+            && let Some(caps) = RE_SWIFT_DECL.captures(line)
+            && let Some(keyword_match) = caps.get(1)
+            && let Some(name_match) = caps.get(2)
+        {
+            let keyword = keyword_match.as_str();
+            let name = name_match.as_str();
+            // A new declaration owns the next `{`. Drop a header that
+            // never opened so `func` does not steal the previous type.
+            pending = None;
+            if !name.is_empty() {
+                let explicit = explicit_swift_access(&line[..keyword_match.start()]);
+                // No enclosing type means file scope. `Internal` on the stack
+                // is a real enclosing type, not that sentinel: a nested type
+                // defaults to internal even inside a public type, and a
+                // file-level `public` stays public.
+                let effective = match stack.last().map(|(_, access)| *access) {
+                    Some(enclosing) => explicit.restrict(enclosing),
+                    None => explicit,
+                };
+                if !out.iter().any(|e| e.name == name && e.kind == keyword) {
+                    let mut export =
+                        ExportSymbol::new(name.to_string(), keyword, "named", Some(idx + 1));
+                    export.access = effective.stored().to_string();
+                    out.push(export);
+                }
+                if is_swift_type_decl(keyword) {
+                    pending = Some(effective);
+                }
             }
-            if !out.iter().any(|e| e.name == name && e.kind == keyword) {
-                out.push(ExportSymbol::new(name, keyword, "named", Some(idx + 1)));
+        }
+        for ch in line.chars() {
+            if ch == '{' {
+                if let Some(access) = pending.take() {
+                    stack.push((brace_depth, access));
+                }
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                while stack.last().is_some_and(|(depth, _)| *depth >= brace_depth) {
+                    stack.pop();
+                }
             }
         }
     }
     out
 }
 
-fn parse_symbol_usages(content: &str, exports: &[ExportSymbol]) -> Vec<SymbolUsage> {
-    let mut out: Vec<SymbolUsage> = Vec::new();
-    let export_names: std::collections::HashSet<&str> =
-        exports.iter().map(|e| e.name.as_str()).collect();
+/// Names this file declares. An `extension T` does not declare `T`.
+fn names_declared_in_file(exports: &[ExportSymbol]) -> HashSet<&str> {
+    exports
+        .iter()
+        .filter(|export| export.kind != "extension")
+        .map(|export| export.name.as_str())
+        .collect()
+}
 
-    for (idx, line) in content.lines().enumerate() {
+fn parse_symbol_usages(
+    content: &str,
+    masked: &str,
+    exports: &[ExportSymbol],
+) -> (Vec<SymbolUsage>, HashSet<String>) {
+    let mut out: Vec<SymbolUsage> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let declared = names_declared_in_file(exports);
+
+    for (idx, (line, masked_line)) in content.lines().zip(masked.lines()).enumerate() {
         let stripped = strip_line_comment(line);
-        // G8: RE_WORD matches any identifier-shaped token, including the
-        // capitalized words inside a string literal ("Split View" ->
-        // usages "Split", "View"). `strip_line_comment` only removes `//`
-        // comments; blank out quoted spans too before scanning for words so
-        // UI copy/log text stops seeding false symbol usages (and the
-        // cross-language `implicit_symbol` edges built from them).
-        let blanked = blank_string_literals(stripped);
-        let effective = blanked.as_str();
-        if effective.trim().is_empty() {
+        // Word matching uses the mask: `//`, nested `/* */`, and `"..."` /
+        // `"""` bodies are spaces. `\( ... )` stays, because that is code.
+        // `context` stays the `//`-stripped source line, same as before.
+        if masked_line.trim().is_empty() {
             continue;
         }
-        for caps in RE_WORD.captures_iter(effective) {
+        for caps in RE_WORD.captures_iter(masked_line) {
             if let Some(m) = caps.get(1) {
                 let word = m.as_str();
-                // Avoid self-references (exports) or basic keywords
-                if word.is_empty() || is_swift_keyword(word) || export_names.contains(word) {
+                // Skip keywords and names this file itself declares.
+                // `extension T` is not a declaration of `T`.
+                if word.is_empty() || is_swift_keyword(word) || declared.contains(word) {
                     continue;
                 }
-                // Cap to a reasonable number to avoid noise
-                if out.len() >= 1500 {
-                    return out;
-                }
+                names.insert(word.to_string());
                 out.push(SymbolUsage {
                     name: word.to_string(),
                     line: idx + 1,
-                    // Real source text for humans/tagmap, not the blanked
-                    // scanning copy — only word-matching needs strings
-                    // blanked, the reported context should still read like
-                    // the actual line.
                     context: stripped.trim().to_string(),
                 });
             }
         }
     }
-    // Deduplicate symbol usages
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.line.cmp(&b.line)));
     out.dedup_by(|a, b| a.name == b.name && a.line == b.line);
+    (out, names)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwiftAccess {
+    Open,
+    Public,
+    Package,
+    Internal,
+    Fileprivate,
+    Private,
+}
+
+impl SwiftAccess {
+    fn restrict(self, enclosing: Self) -> Self {
+        if self.rank() <= enclosing.rank() {
+            self
+        } else {
+            enclosing
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Open => 5,
+            Self::Public => 4,
+            Self::Package => 3,
+            Self::Internal => 2,
+            Self::Fileprivate => 1,
+            Self::Private => 0,
+        }
+    }
+
+    /// Empty is internal: the snapshot field stays absent for the default.
+    fn stored(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Public => "public",
+            Self::Package => "package",
+            Self::Internal => "",
+            Self::Fileprivate => "fileprivate",
+            Self::Private => "private",
+        }
+    }
+}
+
+fn is_swift_type_decl(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "class" | "struct" | "enum" | "protocol" | "extension" | "actor"
+    )
+}
+
+fn explicit_swift_access(prefix: &str) -> SwiftAccess {
+    let mut access = SwiftAccess::Internal;
+    for word in prefix.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+        access = match word {
+            "private" => SwiftAccess::Private,
+            "fileprivate" => SwiftAccess::Fileprivate,
+            "public" => SwiftAccess::Public,
+            "open" => SwiftAccess::Open,
+            "package" => SwiftAccess::Package,
+            "internal" => SwiftAccess::Internal,
+            _ => access,
+        };
+    }
+    access
+}
+
+#[derive(Clone, Copy)]
+enum MaskFrame {
+    Code,
+    LineComment,
+    Block {
+        depth: u32,
+    },
+    String {
+        hashes: u8,
+        multiline: bool,
+        /// `"""` is not a body until the newline after the opening delimiter.
+        body: bool,
+        at_bol: bool,
+    },
+    Interp {
+        depth: u32,
+    },
+}
+
+/// Spaces out `//`, nested `/* */`, and string literals, one output char per
+/// input char, newlines kept. `\(` / `\#(` inside a string switches back to
+/// code until the matching `)`. Brace counting and word scans then see only
+/// code.
+fn mask_swift_non_code(content: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0;
+    let mut stack = vec![MaskFrame::Code];
+    while i < chars.len() {
+        let top = stack.last().copied().unwrap_or(MaskFrame::Code);
+        i = match top {
+            MaskFrame::Code | MaskFrame::Interp { .. } => {
+                advance_mask_code(&chars, &mut out, &mut stack, i, top)
+            }
+            MaskFrame::LineComment => advance_mask_line_comment(&chars, &mut out, &mut stack, i),
+            MaskFrame::Block { depth } => {
+                advance_mask_block(&chars, &mut out, &mut stack, i, depth)
+            }
+            MaskFrame::String { .. } => advance_mask_string(&chars, &mut out, &mut stack, i, top),
+        };
+    }
     out
+}
+
+fn advance_mask_code(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut Vec<MaskFrame>,
+    i: usize,
+    top: MaskFrame,
+) -> usize {
+    if starts_with(chars, i, &['/', '/']) {
+        push_spaces(out, 2);
+        stack.push(MaskFrame::LineComment);
+        return i + 2;
+    }
+    if starts_with(chars, i, &['/', '*']) {
+        push_spaces(out, 2);
+        stack.push(MaskFrame::Block { depth: 1 });
+        return i + 2;
+    }
+    if let Some((frame, n)) = open_swift_string(chars, i) {
+        push_spaces(out, n);
+        stack.push(frame);
+        return i + n;
+    }
+    if let MaskFrame::Interp { depth } = top
+        && chars[i] == '('
+    {
+        out.push('(');
+        replace_top(stack, MaskFrame::Interp { depth: depth + 1 });
+        return i + 1;
+    }
+    if let MaskFrame::Interp { depth } = top
+        && chars[i] == ')'
+    {
+        out.push(')');
+        if depth <= 1 {
+            stack.pop();
+        } else {
+            replace_top(stack, MaskFrame::Interp { depth: depth - 1 });
+        }
+        return i + 1;
+    }
+    out.push(chars[i]);
+    i + 1
+}
+
+fn advance_mask_line_comment(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut Vec<MaskFrame>,
+    i: usize,
+) -> usize {
+    let ch = chars[i];
+    if ch == '\n' {
+        stack.pop();
+        out.push('\n');
+    } else {
+        out.push(if ch == '\r' { '\r' } else { ' ' });
+    }
+    i + 1
+}
+
+fn advance_mask_block(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut Vec<MaskFrame>,
+    i: usize,
+    depth: u32,
+) -> usize {
+    if starts_with(chars, i, &['/', '*']) {
+        push_spaces(out, 2);
+        replace_top(stack, MaskFrame::Block { depth: depth + 1 });
+        return i + 2;
+    }
+    if starts_with(chars, i, &['*', '/']) {
+        push_spaces(out, 2);
+        if depth <= 1 {
+            stack.pop();
+        } else {
+            replace_top(stack, MaskFrame::Block { depth: depth - 1 });
+        }
+        return i + 2;
+    }
+    let ch = chars[i];
+    out.push(if ch == '\n' || ch == '\r' { ch } else { ' ' });
+    i + 1
+}
+
+fn advance_mask_string(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut Vec<MaskFrame>,
+    i: usize,
+    frame: MaskFrame,
+) -> usize {
+    let MaskFrame::String {
+        hashes,
+        multiline,
+        body,
+        at_bol,
+    } = frame
+    else {
+        return i + 1;
+    };
+    // An unclosed single-line string ends at the newline. Leave that newline
+    // for the parent frame so the line break stays a line break.
+    if !multiline && chars[i] == '\n' {
+        stack.pop();
+        return i;
+    }
+    if multiline && !body {
+        return consume_multiline_opener(chars, out, stack, i, hashes);
+    }
+    if multiline && at_bol {
+        return consume_multiline_bol(chars, out, stack, i, hashes, body);
+    }
+    if let Some(next) = consume_string_interpolation(chars, out, stack, i, hashes) {
+        return next;
+    }
+    if let Some(next) = consume_string_escape(chars, out, stack, i, hashes, multiline, body) {
+        return next;
+    }
+    if !multiline && let Some(n) = close_swift_string(chars, i, hashes, false) {
+        push_spaces(out, n);
+        stack.pop();
+        return i + n;
+    }
+    blank_string_char(chars, out, stack, i, hashes, multiline, body);
+    i + 1
+}
+
+fn consume_multiline_opener(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut [MaskFrame],
+    i: usize,
+    hashes: u8,
+) -> usize {
+    let ch = chars[i];
+    out.push(if ch == '\n' || ch == '\r' { ch } else { ' ' });
+    if ch == '\n' {
+        replace_top(
+            stack,
+            MaskFrame::String {
+                hashes,
+                multiline: true,
+                body: true,
+                at_bol: true,
+            },
+        );
+    }
+    i + 1
+}
+
+fn consume_multiline_bol(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut Vec<MaskFrame>,
+    i: usize,
+    hashes: u8,
+    body: bool,
+) -> usize {
+    let ch = chars[i];
+    if ch == ' ' || ch == '\t' {
+        out.push(' ');
+        return i + 1;
+    }
+    if let Some(n) = close_swift_string(chars, i, hashes, true) {
+        push_spaces(out, n);
+        stack.pop();
+        return i + n;
+    }
+    // Not a closer. Drop `at_bol` and read this same character as body text.
+    replace_top(
+        stack,
+        MaskFrame::String {
+            hashes,
+            multiline: true,
+            body,
+            at_bol: false,
+        },
+    );
+    i
+}
+
+fn consume_string_interpolation(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut Vec<MaskFrame>,
+    i: usize,
+    hashes: u8,
+) -> Option<usize> {
+    let n = open_interpolation(chars, i, hashes)?;
+    push_spaces(out, n);
+    stack.push(MaskFrame::Interp { depth: 1 });
+    Some(i + n)
+}
+
+fn consume_string_escape(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut [MaskFrame],
+    i: usize,
+    hashes: u8,
+    multiline: bool,
+    body: bool,
+) -> Option<usize> {
+    if hashes != 0 || chars[i] != '\\' {
+        return None;
+    }
+    out.push(' ');
+    let mut next = i + 1;
+    if next < chars.len() {
+        let escaped = chars[next];
+        out.push(if escaped == '\n' || escaped == '\r' {
+            escaped
+        } else {
+            ' '
+        });
+        next += 1;
+        if multiline && escaped == '\n' {
+            replace_top(
+                stack,
+                MaskFrame::String {
+                    hashes,
+                    multiline,
+                    body,
+                    at_bol: true,
+                },
+            );
+        }
+    }
+    Some(next)
+}
+
+fn blank_string_char(
+    chars: &[char],
+    out: &mut String,
+    stack: &mut [MaskFrame],
+    i: usize,
+    hashes: u8,
+    multiline: bool,
+    body: bool,
+) {
+    let ch = chars[i];
+    if ch == '\n' {
+        out.push('\n');
+        if multiline {
+            replace_top(
+                stack,
+                MaskFrame::String {
+                    hashes,
+                    multiline,
+                    body,
+                    at_bol: true,
+                },
+            );
+        }
+    } else {
+        out.push(if ch == '\r' { '\r' } else { ' ' });
+    }
+}
+
+fn replace_top(stack: &mut [MaskFrame], frame: MaskFrame) {
+    if let Some(top) = stack.last_mut() {
+        *top = frame;
+    }
+}
+
+fn push_spaces(out: &mut String, n: usize) {
+    for _ in 0..n {
+        out.push(' ');
+    }
+}
+
+fn starts_with(chars: &[char], i: usize, needle: &[char]) -> bool {
+    chars[i..].starts_with(needle)
+}
+
+fn open_swift_string(chars: &[char], i: usize) -> Option<(MaskFrame, usize)> {
+    let mut hashes: u8 = 0;
+    let mut j = i;
+    while chars.get(j) == Some(&'#') {
+        if hashes == 16 {
+            return None;
+        }
+        hashes += 1;
+        j += 1;
+    }
+    if chars.get(j) != Some(&'"') {
+        return None;
+    }
+    let mut quotes = 0usize;
+    while quotes < 3 && chars.get(j + quotes) == Some(&'"') {
+        quotes += 1;
+    }
+    if quotes == 0 {
+        return None;
+    }
+    let multiline = quotes == 3;
+    let consumed = (j - i) + if multiline { 3 } else { 1 };
+    Some((
+        MaskFrame::String {
+            hashes,
+            multiline,
+            body: !multiline,
+            at_bol: false,
+        },
+        consumed,
+    ))
+}
+
+fn close_swift_string(chars: &[char], i: usize, hashes: u8, multiline: bool) -> Option<usize> {
+    let quotes = if multiline { 3 } else { 1 };
+    for offset in 0..quotes {
+        if chars.get(i + offset) != Some(&'"') {
+            return None;
+        }
+    }
+    let mut j = i + quotes;
+    for _ in 0..hashes {
+        if chars.get(j) != Some(&'#') {
+            return None;
+        }
+        j += 1;
+    }
+    Some(j - i)
+}
+
+fn open_interpolation(chars: &[char], i: usize, hashes: u8) -> Option<usize> {
+    if chars.get(i) != Some(&'\\') {
+        return None;
+    }
+    let mut j = i + 1;
+    for _ in 0..hashes {
+        if chars.get(j) != Some(&'#') {
+            return None;
+        }
+        j += 1;
+    }
+    if chars.get(j) != Some(&'(') {
+        return None;
+    }
+    Some(j + 1 - i)
 }
 
 /// Replace the contents of `"..."` string-literal spans on a line with
@@ -1135,6 +1647,10 @@ fn parse_symbol_usages(content: &str, exports: &[ExportSymbol]) -> Vec<SymbolUsa
 /// (`\"`) so the scan doesn't end the span early. Only string bodies are
 /// blanked, not the quotes themselves — irrelevant either way since RE_WORD
 /// never matches `"`.
+///
+/// The file scan uses [`mask_swift_non_code`]. This helper stays for the
+/// single-line cases the g8 tests assert directly.
+#[cfg(test)]
 fn blank_string_literals(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut in_str = false;
@@ -1189,7 +1705,7 @@ fn strip_line_comment(line: &str) -> &str {
 /// stdlib/framework symbol (the nested one needs `Outer.Error` qualification),
 /// so an `implicit_symbol` edge on these names is categorically noise.
 /// Evidence: blinksh/blink — nested `enum Error` in `SSHDefaultAgent.swift`
-/// turned 75 unrelated files into "importers" (loctree-feedback.md 2026-07-25).
+/// turned 75 unrelated files into "importers" (private contributor feedback (not exported) 2026-07-25).
 pub fn is_swift_shadowed_stdlib_name(word: &str) -> bool {
     matches!(
         word,
@@ -1350,6 +1866,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uniffi_bridge_is_flagged_generated_from_content() {
+        let src = "// This file was autogenerated by some hand-written code.\n// Trust me, you don't want to mess with it!\nimport Foundation\n\npublic func lifted() {}\n";
+        let analysis = analyze_swift_file(src, "macos/App/Bridge/app_ffi.swift".to_string());
+        assert!(
+            analysis.is_generated,
+            "autogenerated UniFFI header must mark the file generated"
+        );
+        let hand = analyze_swift_file(
+            "import Foundation\npublic func real() {}\n",
+            "macos/App/Real.swift".to_string(),
+        );
+        assert!(!hand.is_generated, "hand-written Swift stays product code");
+    }
+
+    #[test]
     fn g8_string_literal_words_are_not_symbol_usages() {
         let src = r#"
 struct Sidebar {
@@ -1449,7 +1980,7 @@ extension WorkspaceCacheStore: Searchable {}
 
     #[test]
     fn marks_nsapplicationmain_file_as_entry_point() {
-        // loctree-feedback.md (2026-06-16): main.swift drives the app via
+        // private contributor feedback (not exported) (2026-06-16): main.swift drives the app via
         // NSApplicationMain; it is a runtime entry point, not dead.
         let src = "import AppKit\n\nlet delegate = AppDelegate()\nNSApplication.shared.delegate = delegate\n_ = NSApplicationMain(CommandLine.argc, CommandLine.unsafeArgv)\n";
         let analysis = analyze_swift_file(src, "main.swift".to_string());
@@ -1471,7 +2002,7 @@ extension WorkspaceCacheStore: Searchable {}
 
     #[test]
     fn credits_appkit_lifecycle_and_override_methods_as_used() {
-        // loctree-feedback.md (2026-06-16): NSApplicationDelegate protocol methods
+        // private contributor feedback (not exported) (2026-06-16): NSApplicationDelegate protocol methods
         // and `override`/`@objc` self-dispatched helpers are framework-invoked,
         // never "called by identifier" — they were FALSE HIGH-confidence dead.
         // Crediting them as local_uses removes the FP (can only ADD a use,
@@ -1500,7 +2031,7 @@ extension WorkspaceCacheStore: Searchable {}
 
     #[test]
     fn credits_uniffi_generated_glue_via_header() {
-        // loctree-feedback.md (2026-06-26): UniFFI-generated bridge glue is reached
+        // private contributor feedback (not exported) (2026-06-26): UniFFI-generated bridge glue is reached
         // only across the FFI boundary (C/Rust), has 0 in-Swift references, and
         // was flagged HIGH-confidence dead. The autogenerated header marks the
         // whole file as generated → every export is credited as used.
@@ -1623,7 +2154,7 @@ extension WorkspaceCacheStore: Searchable {}
 
     #[test]
     fn credits_appkit_toolbar_and_table_delegate_requirements() {
-        // W9-B / loctree-feedback.md (2026-07-23): NSToolbarDelegate /
+        // W9-B / private contributor feedback (not exported) (2026-07-23): NSToolbarDelegate /
         // NSTableViewDataSource requirements are AppKit-dispatched with zero
         // identifier references. Without protocol-gated credit they land as
         // dead-HIGH (vibecrafted MainWindowController).
@@ -1896,5 +2427,65 @@ extension PanelWitness: PayloadMatching {
             names.contains(&"unusedScratch"),
             "unreferenced sibling must stay dead; got {names:?}"
         );
+    }
+
+    #[test]
+    fn parse_exports_ignores_locals_inside_function_computed_property_and_closures() {
+        let src = r#"
+public struct OuterView {
+    public let title: String
+    private var secretFlag: Bool = false
+
+    struct NestedBadge {
+        let count: Int
+    }
+
+    var body: String {
+        let localBodyText = "hi"
+        return localBodyText
+    }
+
+    func makeNSView() -> Int {
+        let view = 1
+        var inside = true
+        func innerHelper() -> Int { 2 }
+        struct LocalOnly {}
+        let closure = {
+            let capturedLocal = 3
+            return capturedLocal
+        }
+        return view + innerHelper() + closure()
+    }
+}
+"#;
+        let analysis = analyze_swift_file(src, "Sources/OuterView.swift".to_string());
+        let exported: Vec<(&str, &str, &str)> = analysis
+            .exports
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind.as_str(), e.access.as_str()))
+            .collect();
+
+        assert!(exported.contains(&("OuterView", "struct", "public")));
+        assert!(exported.contains(&("title", "let", "public")));
+        assert!(exported.contains(&("secretFlag", "var", "private")));
+        assert!(exported.contains(&("NestedBadge", "struct", "")));
+        assert!(exported.contains(&("count", "let", "")));
+        assert!(exported.contains(&("body", "var", "")));
+        assert!(exported.contains(&("makeNSView", "func", "")));
+
+        for local in [
+            "localBodyText",
+            "view",
+            "inside",
+            "innerHelper",
+            "LocalOnly",
+            "closure",
+            "capturedLocal",
+        ] {
+            assert!(
+                analysis.exports.iter().all(|e| e.name != local),
+                "local declaration `{local}` must not be exported: {exported:?}"
+            );
+        }
     }
 }

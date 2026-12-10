@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -605,6 +605,24 @@ fn has_known_js_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// TypeScript ESM (`moduleResolution: Node16 | NodeNext | Bundler`) writes
+/// runtime extensions (`.js`, `.jsx`, `.mjs`, `.cjs`) in source imports whose
+/// backing files on disk are `.ts`, `.tsx`, `.mts`, `.cts`, or `.d.ts`.
+fn ts_esm_fallback_extensions(path: &Path) -> &'static [&'static str] {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("js") => &["ts", "tsx", "d.ts"],
+        Some("jsx") => &["tsx"],
+        Some("mjs") => &["mts", "d.mts"],
+        Some("cjs") => &["cts", "d.cts"],
+        _ => &[],
+    }
+}
+
 fn detect_directory_dominant_language(dir: &Path) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -752,6 +770,15 @@ pub(crate) fn resolve_with_extensions_hint(
         }
         canonical_rel(&candidate, root).or_else(|| canonical_abs(&candidate))
     } else {
+        if lang_hint != Some("py") {
+            for ts_ext in ts_esm_fallback_extensions(&candidate) {
+                let ts_candidate = candidate.with_extension(ts_ext);
+                if ts_candidate.is_file() {
+                    return canonical_rel(&ts_candidate, root)
+                        .or_else(|| canonical_abs(&ts_candidate));
+                }
+            }
+        }
         // Candidate doesn't exist, try to find it with index files
         if !has_known_js_extension(&candidate) && lang_hint != Some("py") {
             let dir_path = candidate.clone();
@@ -776,8 +803,8 @@ pub(crate) fn resolve_with_extensions_hint(
 }
 
 fn canonical_rel(path: &Path, root: &Path) -> Option<String> {
-    let p = path.canonicalize().ok()?;
-    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let p = canonicalize_cached(path)?;
+    let canon_root = canonicalize_cached(root).unwrap_or_else(|| root.to_path_buf());
     p.strip_prefix(&canon_root)
         .or_else(|_| p.strip_prefix(root))
         .ok()
@@ -785,9 +812,7 @@ fn canonical_rel(path: &Path, root: &Path) -> Option<String> {
 }
 
 fn canonical_abs(path: &Path) -> Option<String> {
-    path.canonicalize()
-        .ok()
-        .map(|p| p.to_string_lossy().to_string())
+    canonicalize_cached(path).map(|p| p.to_string_lossy().to_string())
 }
 
 pub(crate) fn find_tsconfig(start: &Path) -> Option<PathBuf> {
@@ -1230,6 +1255,218 @@ pub(crate) fn resolve_rust_filesystem_path(
     None
 }
 
+#[derive(Debug, Clone, Default)]
+struct DirEntries {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct FileModDeclarations {
+    pub(crate) declared_names: HashSet<String>,
+    pub(crate) path_decls: HashMap<String, PathBuf>,
+    pub(crate) resolved_mods: HashMap<String, PathBuf>,
+    pub(crate) use_imports: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct RustResolverCache {
+    active_scans: usize,
+    dir_entries: HashMap<PathBuf, Arc<DirEntries>>,
+    pub_use_reexports: HashMap<PathBuf, Arc<Vec<(String, String)>>>,
+    reexported_modules: HashMap<(PathBuf, String), Option<PathBuf>>,
+    reexported_items: HashMap<(PathBuf, String), Option<PathBuf>>,
+    local_mod_decls: HashMap<PathBuf, Arc<HashSet<String>>>,
+    file_mod_decls: HashMap<PathBuf, Arc<FileModDeclarations>>,
+    declaring_parents: HashMap<PathBuf, Option<(PathBuf, String)>>,
+    crate_roots: HashMap<PathBuf, Option<PathBuf>>,
+    nearest_manifests: HashMap<(PathBuf, PathBuf), Option<PathBuf>>,
+    crate_manifests: HashMap<PathBuf, Option<crate::analyzer::cargo_manifest::CrateManifest>>,
+    path_dependencies: HashMap<PathBuf, Arc<Vec<crate::analyzer::cargo_manifest::PathDependency>>>,
+    declared_dependencies: HashMap<PathBuf, Arc<HashSet<String>>>,
+    workspace_roots: HashMap<(PathBuf, PathBuf), Option<PathBuf>>,
+    workspace_members:
+        HashMap<PathBuf, Option<Arc<Vec<crate::analyzer::cargo_manifest::CrateManifest>>>>,
+    canonical_paths: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl RustResolverCache {
+    fn clear(&mut self) {
+        self.dir_entries.clear();
+        self.pub_use_reexports.clear();
+        self.reexported_modules.clear();
+        self.reexported_items.clear();
+        self.local_mod_decls.clear();
+        self.file_mod_decls.clear();
+        self.declaring_parents.clear();
+        self.crate_roots.clear();
+        self.nearest_manifests.clear();
+        self.crate_manifests.clear();
+        self.path_dependencies.clear();
+        self.declared_dependencies.clear();
+        self.workspace_roots.clear();
+        self.workspace_members.clear();
+        self.canonical_paths.clear();
+    }
+}
+
+static RUST_RESOLVER_CACHE: Lazy<Mutex<RustResolverCache>> =
+    Lazy::new(|| Mutex::new(RustResolverCache::default()));
+
+pub(crate) struct RustResolverScanScope;
+
+pub(crate) fn enter_rust_resolver_scan_scope() -> RustResolverScanScope {
+    if let Ok(mut cache) = RUST_RESOLVER_CACHE.lock() {
+        if cache.active_scans == 0 {
+            cache.clear();
+        }
+        cache.active_scans += 1;
+    }
+    RustResolverScanScope
+}
+
+impl Drop for RustResolverScanScope {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = RUST_RESOLVER_CACHE.lock() {
+            cache.active_scans = cache.active_scans.saturating_sub(1);
+            if cache.active_scans == 0 {
+                cache.clear();
+            }
+        }
+    }
+}
+
+fn read_scan_cache<T>(f: impl FnOnce(&RustResolverCache) -> Option<T>) -> Option<T> {
+    let cache = RUST_RESOLVER_CACHE.lock().ok()?;
+    if cache.active_scans == 0 {
+        return None;
+    }
+    f(&cache)
+}
+
+fn write_scan_cache(f: impl FnOnce(&mut RustResolverCache)) {
+    if let Ok(mut cache) = RUST_RESOLVER_CACHE.lock()
+        && cache.active_scans > 0
+    {
+        f(&mut cache);
+    }
+}
+
+fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
+    if let Some(cached) = read_scan_cache(|cache| cache.canonical_paths.get(path).cloned()) {
+        return cached;
+    }
+
+    let resolved = path.canonicalize().ok();
+    write_scan_cache(|cache| {
+        cache
+            .canonical_paths
+            .insert(path.to_path_buf(), resolved.clone());
+    });
+    resolved
+}
+
+fn get_dir_entries(dir: &Path) -> Arc<DirEntries> {
+    if let Some(cached) = read_scan_cache(|cache| cache.dir_entries.get(dir).cloned()) {
+        return cached;
+    }
+
+    let mut entries = DirEntries::default();
+    if let Ok(read_dir) = std::fs::read_dir(dir) {
+        for entry in read_dir.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let (is_file, is_dir) = match entry.file_type() {
+                Ok(ft) if ft.is_symlink() => match std::fs::metadata(entry.path()) {
+                    Ok(meta) => (meta.is_file(), meta.is_dir()),
+                    Err(_) => (false, false),
+                },
+                Ok(ft) => (ft.is_file(), ft.is_dir()),
+                Err(_) => (false, false),
+            };
+            if is_file {
+                entries.files.insert(name.to_string());
+            }
+            if is_dir {
+                entries.dirs.insert(name.to_string());
+            }
+        }
+    }
+
+    let arc = Arc::new(entries);
+    write_scan_cache(|cache| {
+        cache
+            .dir_entries
+            .insert(dir.to_path_buf(), Arc::clone(&arc));
+    });
+    arc
+}
+
+fn has_case_exact_file(dir: &Path, file_name: &str) -> bool {
+    get_dir_entries(dir).files.contains(file_name)
+}
+
+fn has_case_exact_dir(dir: &Path, dir_name: &str) -> bool {
+    get_dir_entries(dir).dirs.contains(dir_name)
+}
+
+pub(crate) fn find_nearest_crate_manifest_cached(path: &Path, root: &Path) -> Option<PathBuf> {
+    let start_dir = if path.extension().is_some() || path.is_file() {
+        path.parent()?.to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    let key = (start_dir.clone(), root.to_path_buf());
+    if let Some(cached) = read_scan_cache(|cache| cache.nearest_manifests.get(&key).cloned()) {
+        return cached;
+    }
+
+    let resolved = crate::analyzer::cargo_manifest::find_nearest_crate_manifest(&start_dir, root);
+    write_scan_cache(|cache| {
+        cache.nearest_manifests.insert(key, resolved.clone());
+    });
+    resolved
+}
+
+pub(crate) fn parse_crate_manifest_cached(
+    manifest_path: &Path,
+) -> Option<crate::analyzer::cargo_manifest::CrateManifest> {
+    if let Some(cached) = read_scan_cache(|cache| cache.crate_manifests.get(manifest_path).cloned())
+    {
+        return cached;
+    }
+
+    let parsed = crate::analyzer::cargo_manifest::parse_crate_manifest(manifest_path).ok();
+    write_scan_cache(|cache| {
+        cache
+            .crate_manifests
+            .insert(manifest_path.to_path_buf(), parsed.clone());
+    });
+    parsed
+}
+
+fn parse_path_dependencies_cached(
+    manifest_path: &Path,
+) -> Arc<Vec<crate::analyzer::cargo_manifest::PathDependency>> {
+    if let Some(cached) =
+        read_scan_cache(|cache| cache.path_dependencies.get(manifest_path).cloned())
+    {
+        return cached;
+    }
+
+    let parsed = Arc::new(crate::analyzer::cargo_manifest::parse_path_dependencies(
+        manifest_path,
+    ));
+    write_scan_cache(|cache| {
+        cache
+            .path_dependencies
+            .insert(manifest_path.to_path_buf(), Arc::clone(&parsed));
+    });
+    parsed
+}
+
 pub(crate) fn resolve_rust_import(
     source: &str,
     file_path: &Path,
@@ -1264,32 +1501,25 @@ pub(crate) fn resolve_rust_import(
                 None
             }
         } else {
-            // Regular mod foo; -> check for foo.rs or foo/mod.rs
+            // Regular mod foo; -> check for foo.rs or foo/mod.rs (case-exact)
             let mod_name = remainder;
+            let file_candidate = format!("{mod_name}.rs");
 
-            // Try foo.rs first
-            let as_file = search_dir.join(format!("{}.rs", mod_name));
-            if as_file.exists() {
-                Some(as_file)
+            if has_case_exact_file(&search_dir, &file_candidate) {
+                Some(search_dir.join(&file_candidate))
+            } else if has_case_exact_dir(&search_dir, mod_name)
+                && has_case_exact_file(&search_dir.join(mod_name), "mod.rs")
+            {
+                Some(search_dir.join(mod_name).join("mod.rs"))
+            } else if has_case_exact_file(parent, &file_candidate) {
+                // Also check in parent dir for foo.rs (for lib.rs/main.rs importing sibling modules)
+                Some(parent.join(&file_candidate))
+            } else if has_case_exact_dir(parent, mod_name)
+                && has_case_exact_file(&parent.join(mod_name), "mod.rs")
+            {
+                Some(parent.join(mod_name).join("mod.rs"))
             } else {
-                // Try foo/mod.rs
-                let as_mod = search_dir.join(mod_name).join("mod.rs");
-                if as_mod.exists() {
-                    Some(as_mod)
-                } else {
-                    // Also check in parent dir for foo.rs (for lib.rs/main.rs importing sibling modules)
-                    let sibling_file = parent.join(format!("{}.rs", mod_name));
-                    if sibling_file.exists() {
-                        Some(sibling_file)
-                    } else {
-                        let sibling_mod = parent.join(mod_name).join("mod.rs");
-                        if sibling_mod.exists() {
-                            Some(sibling_mod)
-                        } else {
-                            None
-                        }
-                    }
-                }
+                None
             }
         };
 
@@ -1310,18 +1540,109 @@ pub(crate) fn resolve_rust_import(
         let remainder = source.strip_prefix("crate::")?;
         resolve_rust_module_path(remainder, crate_root)
     } else if source.starts_with("super::") {
-        let remainder = source.strip_prefix("super::")?;
-        let parent = file_path.parent()?.parent()?;
-        resolve_rust_module_path(remainder, parent)
+        let mut remainder = source;
+        let mut cur_file = Some(file_path.to_path_buf());
+        let mut target_dir = rust_file_module_dir(file_path)?;
+        // `super::super` is two climbs. Stopping when the remainder is the bare
+        // word `super` (no trailing `::`) leaves the walk one module short, so
+        // the hop records the intermediate file beside the real ancestor.
+        loop {
+            let next_remainder = if let Some(rest) = remainder.strip_prefix("super::") {
+                rest
+            } else if remainder == "super" {
+                ""
+            } else {
+                break;
+            };
+            if let Some(parent_file) = cur_file
+                .as_deref()
+                .and_then(|f| find_declaring_parent_module(f, crate_root))
+            {
+                target_dir = rust_file_module_dir(&parent_file)?;
+                cur_file = Some(parent_file);
+            } else {
+                target_dir = target_dir.parent()?.to_path_buf();
+                cur_file = find_module_entry_file(&target_dir);
+            }
+            remainder = next_remainder;
+        }
+        let parent_file = cur_file.filter(|pf| {
+            canonicalize_cached(pf).as_deref() != canonicalize_cached(file_path).as_deref()
+        });
+        let check_parent_submodule = |sub: &str| -> Option<PathBuf> {
+            let first = sub
+                .split("::")
+                .next()
+                .unwrap_or(sub)
+                .split_once(" as ")
+                .map(|(s, _)| s.trim())
+                .unwrap_or_else(|| sub.split("::").next().unwrap_or(sub).trim());
+            if let Some(pf) = parent_file.as_deref() {
+                if let Some(decl_path) = get_file_mod_declarations(pf).path_decls.get(first) {
+                    let rest_segs: Vec<&str> = sub.split("::").skip(1).collect();
+                    if rest_segs.is_empty() {
+                        return Some(decl_path.clone());
+                    }
+                    if let Some(sub_dir) = rust_file_module_dir(decl_path) {
+                        return resolve_rust_module_path(&rest_segs.join("::"), &sub_dir)
+                            .or_else(|| Some(decl_path.clone()));
+                    }
+                    return Some(decl_path.clone());
+                }
+                if let Some(reexp) = resolve_reexported_module_in_file(pf, first, 0) {
+                    return Some(reexp);
+                }
+            }
+            resolve_rust_module_path(sub, &target_dir)
+        };
+        if remainder.is_empty() {
+            // The path named a module and nothing after it (`super::super`).
+            parent_file
+        } else if remainder.starts_with('{') && remainder.ends_with('}') {
+            let inner = &remainder[1..remainder.len() - 1];
+            let expanded = crate::analyzer::rust::expand_use_brace_paths("", inner);
+            let mut submodule_targets = Vec::new();
+            for (sub_path, _orig, _alias) in &expanded {
+                if sub_path.is_empty() || sub_path == "self" {
+                    continue;
+                }
+                if let Some(sub_mod) = check_parent_submodule(sub_path)
+                    && !submodule_targets.contains(&sub_mod)
+                {
+                    submodule_targets.push(sub_mod);
+                }
+            }
+            if submodule_targets.len() == 1 {
+                Some(submodule_targets.remove(0))
+            } else if submodule_targets.is_empty() && !expanded.is_empty() {
+                parent_file
+            } else {
+                None
+            }
+        } else {
+            check_parent_submodule(remainder).or_else(|| {
+                let trimmed = remainder
+                    .split_once(" as ")
+                    .map(|(s, _)| s.trim())
+                    .unwrap_or_else(|| remainder.trim());
+                if !trimmed.is_empty()
+                    && trimmed != "*"
+                    && !trimmed.starts_with('{')
+                    && !trimmed.contains("::")
+                {
+                    parent_file
+                        .as_deref()
+                        .and_then(|pf| resolve_reexported_item_in_file(pf, trimmed, Some(root), 0))
+                        .or(parent_file)
+                } else {
+                    None
+                }
+            })
+        }
     } else if source.starts_with("self::") {
         let remainder = source.strip_prefix("self::")?;
-        let current_dir = if file_path.file_name()?.to_str()? == "mod.rs" {
-            file_path.parent()?
-        } else {
-            let stem = file_path.file_stem()?.to_str()?;
-            &file_path.parent()?.join(stem)
-        };
-        resolve_rust_module_path(remainder, current_dir)
+        let current_dir = rust_file_module_dir(file_path)?;
+        resolve_rust_module_path(remainder, &current_dir)
     } else {
         if let Some(resolved) = resolve_cross_crate_import(source, file_path, crate_root, root) {
             return Some(resolved);
@@ -1351,53 +1672,66 @@ pub(crate) fn resolve_rust_import(
     module_path.and_then(|p| canonical_rel(&p, root).or_else(|| canonical_abs(&p)))
 }
 
-static WORKSPACE_MEMBERS_CACHE: Lazy<
-    Mutex<HashMap<PathBuf, Option<Vec<crate::analyzer::cargo_manifest::CrateManifest>>>>,
-> = Lazy::new(|| Mutex::new(HashMap::new()));
-
 fn get_workspace_members(
     crate_root: &Path,
     root: &Path,
-) -> Option<Vec<crate::analyzer::cargo_manifest::CrateManifest>> {
+) -> Option<Arc<Vec<crate::analyzer::cargo_manifest::CrateManifest>>> {
     let ws_root = find_workspace_root_dir(crate_root, root)?;
-    let ws_root_canon = ws_root.canonicalize().unwrap_or_else(|_| ws_root.clone());
+    let ws_root_canon = canonicalize_cached(&ws_root).unwrap_or_else(|| ws_root.clone());
 
-    if let Ok(cache) = WORKSPACE_MEMBERS_CACHE.lock()
-        && let Some(cached) = cache.get(&ws_root_canon)
+    if let Some(cached) =
+        read_scan_cache(|cache| cache.workspace_members.get(&ws_root_canon).cloned())
     {
-        return cached.clone();
+        return cached;
     }
 
     let parsed = crate::analyzer::cargo_manifest::parse_workspace_root(&ws_root)
         .ok()
-        .map(|ws| ws.resolved_members);
+        .map(|ws| Arc::new(ws.resolved_members));
 
-    if let Ok(mut cache) = WORKSPACE_MEMBERS_CACHE.lock() {
-        cache.insert(ws_root_canon, parsed.clone());
-    }
+    write_scan_cache(|cache| {
+        cache
+            .workspace_members
+            .insert(ws_root_canon, parsed.clone());
+    });
 
     parsed
 }
 
 fn find_workspace_root_dir(crate_root: &Path, root: &Path) -> Option<PathBuf> {
+    let key = (crate_root.to_path_buf(), root.to_path_buf());
+    if let Some(cached) = read_scan_cache(|cache| cache.workspace_roots.get(&key).cloned()) {
+        return cached;
+    }
+
+    let resolved = find_workspace_root_dir_uncached(crate_root, root);
+    write_scan_cache(|cache| {
+        cache.workspace_roots.insert(key, resolved.clone());
+    });
+    resolved
+}
+
+fn find_workspace_root_dir_uncached(crate_root: &Path, root: &Path) -> Option<PathBuf> {
     // 1. Check root directory
-    let root_manifest = root.join("Cargo.toml");
-    if root_manifest.exists()
-        && let Ok(content) = std::fs::read_to_string(&root_manifest)
-        && content.contains("[workspace]")
-    {
-        return Some(root.to_path_buf());
+    if has_case_exact_file(root, "Cargo.toml") {
+        let root_manifest = root.join("Cargo.toml");
+        if let Ok(content) = std::fs::read_to_string(&root_manifest)
+            && content.contains("[workspace]")
+        {
+            return Some(root.to_path_buf());
+        }
     }
 
     // 2. Walk up from crate_root
     let mut current = Some(crate_root);
     while let Some(dir) = current {
-        let manifest = dir.join("Cargo.toml");
-        if manifest.exists()
-            && let Ok(content) = std::fs::read_to_string(&manifest)
-            && content.contains("[workspace]")
-        {
-            return Some(dir.to_path_buf());
+        if has_case_exact_file(dir, "Cargo.toml") {
+            let manifest = dir.join("Cargo.toml");
+            if let Ok(content) = std::fs::read_to_string(&manifest)
+                && content.contains("[workspace]")
+            {
+                return Some(dir.to_path_buf());
+            }
         }
         current = dir.parent();
     }
@@ -1405,7 +1739,43 @@ fn find_workspace_root_dir(crate_root: &Path, root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_cross_crate_import(
+fn resolve_crate_manifest_import(
+    member: &crate::analyzer::cargo_manifest::CrateManifest,
+    crate_ident: &str,
+    remainder: &str,
+    root: &Path,
+) -> Option<String> {
+    let matches = member.lib_name.as_deref() == Some(crate_ident)
+        || member.package_name == crate_ident
+        || member.package_name.replace('-', "_") == crate_ident
+        || member
+            .targets
+            .iter()
+            .any(|t| t.kind == TargetKind::Lib && t.name == crate_ident);
+
+    if !matches {
+        return None;
+    }
+
+    let target = member
+        .targets
+        .iter()
+        .find(|t| t.kind == TargetKind::Lib)
+        .or_else(|| member.targets.iter().find(|t| t.kind == TargetKind::Bin))?;
+
+    let lib_path = &target.path;
+    let search_dir = lib_path.parent()?;
+
+    if !remainder.is_empty()
+        && let Some(mod_file) = resolve_rust_module_path(remainder, search_dir)
+    {
+        return canonical_rel(&mod_file, root).or_else(|| canonical_abs(&mod_file));
+    }
+
+    canonical_rel(lib_path, root).or_else(|| canonical_abs(lib_path))
+}
+
+pub(crate) fn resolve_cross_crate_import(
     source: &str,
     _file_path: &Path,
     crate_root: &Path,
@@ -1417,35 +1787,12 @@ fn resolve_cross_crate_import(
     };
 
     if let Some(members) = get_workspace_members(crate_root, root) {
-        for member in members {
-            let matches = member.lib_name.as_deref() == Some(crate_ident)
-                || member.package_name == crate_ident
-                || member.package_name.replace('-', "_") == crate_ident
-                || member
-                    .targets
-                    .iter()
-                    .any(|t| t.kind == TargetKind::Lib && t.name == crate_ident);
-
-            if !matches {
-                continue;
-            }
-
-            let target = member
-                .targets
-                .iter()
-                .find(|t| t.kind == TargetKind::Lib)
-                .or_else(|| member.targets.iter().find(|t| t.kind == TargetKind::Bin))?;
-
-            let lib_path = &target.path;
-            let search_dir = lib_path.parent()?;
-
-            if !remainder.is_empty()
-                && let Some(mod_file) = resolve_rust_module_path(remainder, search_dir)
+        for member in members.iter() {
+            if let Some(resolved) =
+                resolve_crate_manifest_import(member, crate_ident, remainder, root)
             {
-                return canonical_rel(&mod_file, root).or_else(|| canonical_abs(&mod_file));
+                return Some(resolved);
             }
-
-            return canonical_rel(lib_path, root).or_else(|| canonical_abs(lib_path));
         }
     }
 
@@ -1454,7 +1801,24 @@ fn resolve_cross_crate_import(
     // `[workspace].members` (wezterm-style: termwiz, mux, codec are wired
     // together purely through path deps). `get_workspace_members` above only
     // ever sees `[workspace].members`, so this never resolved before.
-    resolve_path_dependency_import(crate_ident, remainder, crate_root, root)
+    if let Some(resolved) = resolve_path_dependency_import(crate_ident, remainder, crate_root, root)
+    {
+        return Some(resolved);
+    }
+
+    // Single-package manifest whose own `[lib]` target is imported by crate
+    // name from a `[[bin]]` or `tests/` target in the same package.
+    if !has_local_mod_declaration(crate_ident, crate_root)
+        && let Some(manifest_path) = find_nearest_crate_manifest_cached(crate_root, root)
+        && let Some(manifest) = parse_crate_manifest_cached(&manifest_path)
+        && manifest.targets.iter().any(|t| t.kind == TargetKind::Lib)
+        && let Some(resolved) =
+            resolve_crate_manifest_import(&manifest, crate_ident, remainder, root)
+    {
+        return Some(resolved);
+    }
+
+    None
 }
 
 /// Resolve `crate_ident::remainder` against the path dependencies declared on
@@ -1466,15 +1830,13 @@ fn resolve_path_dependency_import(
     crate_root: &Path,
     root: &Path,
 ) -> Option<String> {
-    let manifest_path =
-        crate::analyzer::cargo_manifest::find_nearest_crate_manifest(crate_root, root)?;
-    let deps = crate::analyzer::cargo_manifest::parse_path_dependencies(&manifest_path);
+    let manifest_path = find_nearest_crate_manifest_cached(crate_root, root)?;
+    let deps = parse_path_dependencies_cached(&manifest_path);
     let dep = deps.iter().find(|d| d.name == crate_ident)?;
 
     let dep_manifest = dep.crate_dir.join("Cargo.toml");
-    let lib_path = dep_manifest
-        .exists()
-        .then(|| crate::analyzer::cargo_manifest::parse_crate_manifest(&dep_manifest).ok())
+    let lib_path = has_case_exact_file(&dep.crate_dir, "Cargo.toml")
+        .then(|| parse_crate_manifest_cached(&dep_manifest))
         .flatten()
         .and_then(|manifest| {
             manifest
@@ -1495,30 +1857,70 @@ fn resolve_path_dependency_import(
     canonical_rel(&lib_path, root).or_else(|| canonical_abs(&lib_path))
 }
 
+fn get_declared_dependencies(manifest_path: &Path) -> Arc<HashSet<String>> {
+    if let Some(cached) =
+        read_scan_cache(|cache| cache.declared_dependencies.get(manifest_path).cloned())
+    {
+        return cached;
+    }
+
+    let mut deps = HashSet::new();
+    if let Ok(content) = std::fs::read_to_string(manifest_path)
+        && let Ok(value) = toml::from_str::<toml::Value>(&content)
+    {
+        for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            let Some(table) = value.get(table_name).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for key in table.keys() {
+                deps.insert(key.replace('-', "_"));
+            }
+        }
+    }
+
+    let arc = Arc::new(deps);
+    write_scan_cache(|cache| {
+        cache
+            .declared_dependencies
+            .insert(manifest_path.to_path_buf(), Arc::clone(&arc));
+    });
+    arc
+}
+
 /// G4.3: does the importing crate's own manifest declare `ident` as a
 /// dependency (registry or path — either way, the identifier belongs to an
 /// external crate, not a local module)?
-fn is_declared_external_dependency(ident: &str, crate_root: &Path, root: &Path) -> bool {
-    let Some(manifest_path) =
-        crate::analyzer::cargo_manifest::find_nearest_crate_manifest(crate_root, root)
-    else {
+pub(crate) fn is_declared_external_dependency(ident: &str, crate_root: &Path, root: &Path) -> bool {
+    let Some(manifest_path) = find_nearest_crate_manifest_cached(crate_root, root) else {
         return false;
     };
-    let Ok(content) = std::fs::read_to_string(&manifest_path) else {
-        return false;
-    };
-    let Ok(value) = toml::from_str::<toml::Value>(&content) else {
-        return false;
-    };
-    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        let Some(table) = value.get(table_name).and_then(toml::Value::as_table) else {
+    get_declared_dependencies(&manifest_path).contains(ident)
+}
+
+fn get_local_mod_declarations(crate_root: &Path) -> Arc<HashSet<String>> {
+    if let Some(cached) = read_scan_cache(|cache| cache.local_mod_decls.get(crate_root).cloned()) {
+        return cached;
+    }
+
+    let mut mods = HashSet::new();
+    for entry_name in ["lib.rs", "main.rs", "mod.rs"] {
+        if !has_case_exact_file(crate_root, entry_name) {
+            continue;
+        }
+        let path = crate_root.join(entry_name);
+        let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if table.keys().any(|key| key.replace('-', "_") == ident) {
-            return true;
-        }
+        collect_declared_mods(&content, &mut mods);
     }
-    false
+
+    let arc = Arc::new(mods);
+    write_scan_cache(|cache| {
+        cache
+            .local_mod_decls
+            .insert(crate_root.to_path_buf(), Arc::clone(&arc));
+    });
+    arc
 }
 
 /// G4.3: is there an explicit `mod <ident>;` (or `pub mod <ident>;` /
@@ -1526,21 +1928,21 @@ fn is_declared_external_dependency(ident: &str, crate_root: &Path, root: &Path) 
 /// module-tree entry files? A real local module is always brought into scope
 /// this way; a bare filesystem coincidence (a local file sharing a
 /// dependency's name) never is.
-fn has_local_mod_declaration(ident: &str, crate_root: &Path) -> bool {
-    for entry_name in ["lib.rs", "main.rs", "mod.rs"] {
-        let path = crate_root.join(entry_name);
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if file_declares_mod(&content, ident) {
-            return true;
-        }
-    }
-    false
+pub(crate) fn has_local_mod_declaration(ident: &str, crate_root: &Path) -> bool {
+    get_local_mod_declarations(crate_root).contains(ident)
 }
 
-fn file_declares_mod(content: &str, ident: &str) -> bool {
-    for line in content.lines() {
+fn collect_declared_mods(content: &str, out: &mut HashSet<String>) {
+    let stripped =
+        crate::semantic::rust::strip_comments(&crate::analyzer::rust::strip_string_spans(
+            &crate::analyzer::rust::strip_cfg_test_modules(content),
+        ));
+    for caps in crate::analyzer::regexes::regex_rust_mod_decl().captures_iter(&stripped) {
+        if let Some(m) = caps.get(2) {
+            out.insert(m.as_str().to_string());
+        }
+    }
+    for line in stripped.lines() {
         let trimmed = line.trim_start();
         let after_mod = trimmed
             .strip_prefix("pub(crate) mod ")
@@ -1551,66 +1953,1164 @@ fn file_declares_mod(content: &str, ident: &str) -> bool {
             continue;
         };
         let rest = rest.trim_start();
-        let Some(after_ident) = rest.strip_prefix(ident) else {
-            continue;
-        };
-        // Word boundary: `mod rmp;` matches, `mod rmp_extra;` must not.
-        match after_ident.chars().next() {
-            Some(c) if c == ';' || c == '{' || c.is_whitespace() => return true,
-            None => return true,
-            _ => {}
+        let ident_end = rest
+            .find(|c: char| c == ';' || c == '{' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let ident = &rest[..ident_end];
+        if !ident.is_empty() {
+            out.insert(ident.to_string());
         }
     }
-    false
+    // The strip above drops external `#[cfg(test)] mod name;` with its path.
+    // The name is still a module this crate declares.
+    for decl in crate::analyzer::rust::cfg_test_external_mod_declarations(content) {
+        out.insert(decl.name);
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn keyword_at(content: &str, i: usize, keyword: &str) -> bool {
+    let bytes = content.as_bytes();
+    let kw = keyword.as_bytes();
+    if i + kw.len() > bytes.len() || &bytes[i..i + kw.len()] != kw {
+        return false;
+    }
+    let after = i + kw.len();
+    after == bytes.len() || !is_ident_byte(bytes[after])
+}
+
+fn try_skip_comment(content: &str, i: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if i + 1 >= bytes.len() || bytes[i] != b'/' {
+        return None;
+    }
+    if bytes[i + 1] == b'/' {
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if bytes[i + 1] == b'*' {
+        let mut j = i + 2;
+        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+            j += 1;
+        }
+        return Some((j + 2).min(bytes.len()));
+    }
+    None
+}
+
+/// Skip a string or raw-string literal starting at `i`. Returns `None` when
+/// `i` is an identifier that merely starts with `b` or `r`.
+fn try_skip_string(content: &str, i: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let n = bytes.len();
+    if i >= n {
+        return None;
+    }
+    let mut j = i;
+    if bytes[j] == b'b' {
+        if j + 1 < n && (bytes[j + 1] == b'"' || bytes[j + 1] == b'r') {
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    if j < n && bytes[j] == b'r' {
+        let mut k = j + 1;
+        let mut hashes = 0usize;
+        while k < n && bytes[k] == b'#' {
+            hashes += 1;
+            k += 1;
+        }
+        if k >= n || bytes[k] != b'"' {
+            return None;
+        }
+        k += 1;
+        while k < n {
+            if bytes[k] == b'"' {
+                let mut seen = 0usize;
+                while seen < hashes && k + 1 + seen < n && bytes[k + 1 + seen] == b'#' {
+                    seen += 1;
+                }
+                if seen == hashes {
+                    return Some(k + 1 + hashes);
+                }
+            }
+            k += 1;
+        }
+        return Some(n);
+    }
+    if j < n && bytes[j] == b'"' {
+        j += 1;
+        while j < n {
+            if bytes[j] == b'\\' {
+                j += 1;
+                if j < n {
+                    j += 1;
+                }
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(n);
+    }
+    None
+}
+
+fn try_skip_char_or_lifetime(content: &str, i: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if i >= bytes.len() || bytes[i] != b'\'' {
+        return None;
+    }
+    let mut j = i + 1;
+    if j < bytes.len() && bytes[j] == b'\\' {
+        j = (j + 2).min(bytes.len());
+    } else if j < bytes.len() {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'\'' {
+        return Some(j + 1);
+    }
+    Some(i + 1)
+}
+
+fn try_read_attribute(content: &str, i: usize) -> Option<(String, usize)> {
+    let bytes = content.as_bytes();
+    if i + 1 >= bytes.len() || bytes[i] != b'#' || bytes[i + 1] != b'[' {
+        return None;
+    }
+    let mut j = i + 2;
+    let mut depth = 1i32;
+    while j < bytes.len() {
+        if let Some(next) = try_skip_string(content, j) {
+            j = next;
+            continue;
+        }
+        if let Some(next) = try_skip_comment(content, j) {
+            j = next;
+            continue;
+        }
+        match bytes[j] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    return Some((content[i..j].to_string(), j));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn path_attr_value(attr: &str) -> Option<String> {
+    let bytes = attr.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let boundary_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if boundary_ok
+            && &bytes[i..i + 4] == b"path"
+            && (i + 4 == bytes.len() || !is_ident_byte(bytes[i + 4]))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    let start = j;
+                    while j < bytes.len() && bytes[j] != b'"' && bytes[j] != b'\\' {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        return Some(attr[start..j].to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_visibility(content: &str, i: usize) -> usize {
+    if !keyword_at(content, i, "pub") {
+        return i;
+    }
+    let bytes = content.as_bytes();
+    let mut j = i + 3;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'(' {
+        let mut depth = 1i32;
+        j += 1;
+        while j < bytes.len() && depth > 0 {
+            match bytes[j] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    j
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut j: usize) -> usize {
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j
+}
+
+/// External `mod name;` declarations. `#[path = "..."]` is read from text that
+/// still contains the string literal, and it may sit before or after any other
+/// outer attribute. `strip_string_spans` turns `"audio_retention.rs"` into
+/// spaces, so a regex on that text stores an empty path and the leaf stop
+/// returns the declaring file.
+fn scan_external_mod_decls(content: &str) -> Vec<(String, Option<String>)> {
+    let bytes = content.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    let mut attrs: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    while i < n {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_comment(content, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = try_skip_string(content, i) {
+            attrs.clear();
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'\''
+            && let Some(next) = try_skip_char_or_lifetime(content, i)
+        {
+            attrs.clear();
+            i = next;
+            continue;
+        }
+        if let Some((attr, next)) = try_read_attribute(content, i) {
+            attrs.push(attr);
+            i = next;
+            continue;
+        }
+        if keyword_at(content, i, "pub") {
+            i = skip_visibility(content, i);
+            continue;
+        }
+        if keyword_at(content, i, "mod") {
+            let mut j = skip_ascii_ws(bytes, i + 3);
+            if j < n && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                let start = j;
+                j += 1;
+                while j < n && is_ident_byte(bytes[j]) {
+                    j += 1;
+                }
+                let name = content[start..j].to_string();
+                let k = skip_ascii_ws(bytes, j);
+                if k < n && bytes[k] == b';' {
+                    let path = attrs.iter().find_map(|attr| path_attr_value(attr));
+                    out.push((name, path.filter(|value| !value.is_empty())));
+                    attrs.clear();
+                    i = k + 1;
+                    continue;
+                }
+            }
+            attrs.clear();
+            i = j;
+            continue;
+        }
+        attrs.clear();
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            i += 1;
+            while i < n && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn get_file_mod_declarations(mod_file: &Path) -> Arc<FileModDeclarations> {
+    if let Some(cached) = read_scan_cache(|cache| cache.file_mod_decls.get(mod_file).cloned()) {
+        return cached;
+    }
+
+    let mut decls = FileModDeclarations::default();
+    if let (Some(parent), Some(file_name)) = (
+        mod_file.parent(),
+        mod_file.file_name().and_then(|n| n.to_str()),
+    ) && let Ok(content) = crate::fs_utils::read_to_string_within(parent, mod_file)
+    {
+        let cfg_kept = crate::analyzer::rust::strip_cfg_test_modules(&content);
+        let stripped = crate::semantic::rust::strip_comments(
+            &crate::analyzer::rust::strip_string_spans(&cfg_kept),
+        );
+        let search_dir = if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs") {
+            parent.to_path_buf()
+        } else if let Some(stem) = mod_file.file_stem().and_then(|s| s.to_str()) {
+            parent.join(stem)
+        } else {
+            parent.to_path_buf()
+        };
+
+        // cfg_kept has already dropped each external `#[cfg(test)]` module
+        // together with that module's `#[path]`, so the path cannot attach to
+        // the next declaration. Put those declarations back from the original
+        // text, each with its own path.
+        let mut found = scan_external_mod_decls(&cfg_kept);
+        for decl in crate::analyzer::rust::cfg_test_external_mod_declarations(&content) {
+            if found.iter().any(|(name, _)| name == &decl.name) {
+                continue;
+            }
+            found.push((decl.name, decl.path));
+        }
+
+        for (mod_name, path_attr) in found {
+            decls.declared_names.insert(mod_name.clone());
+
+            if let Some(explicit_rel) = path_attr.as_deref() {
+                let resolved_raw = parent.join(explicit_rel);
+                let exists_exact = resolved_raw
+                    .parent()
+                    .zip(resolved_raw.file_name().and_then(|n| n.to_str()))
+                    .is_some_and(|(dir, fname)| has_case_exact_file(dir, fname));
+                if exists_exact {
+                    let canon =
+                        canonicalize_cached(&resolved_raw).unwrap_or_else(|| resolved_raw.clone());
+                    decls.path_decls.insert(mod_name.clone(), canon.clone());
+                    decls.resolved_mods.insert(mod_name, canon);
+                }
+            } else {
+                let file_candidate = format!("{mod_name}.rs");
+                let resolved_raw = if has_case_exact_file(&search_dir, &file_candidate) {
+                    Some(search_dir.join(&file_candidate))
+                } else if has_case_exact_dir(&search_dir, &mod_name)
+                    && has_case_exact_file(&search_dir.join(&mod_name), "mod.rs")
+                {
+                    Some(search_dir.join(&mod_name).join("mod.rs"))
+                } else if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
+                    && has_case_exact_file(parent, &file_candidate)
+                {
+                    Some(parent.join(&file_candidate))
+                } else if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
+                    && has_case_exact_dir(parent, &mod_name)
+                    && has_case_exact_file(&parent.join(&mod_name), "mod.rs")
+                {
+                    Some(parent.join(&mod_name).join("mod.rs"))
+                } else {
+                    None
+                };
+                if let Some(raw_p) = resolved_raw {
+                    let canon = canonicalize_cached(&raw_p).unwrap_or(raw_p);
+                    decls.resolved_mods.insert(mod_name, canon);
+                }
+            }
+        }
+
+        for caps in crate::analyzer::regexes::regex_rust_use().captures_iter(&stripped) {
+            let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+            if raw.is_empty() || raw.ends_with("::*") {
+                continue;
+            }
+            if raw.contains('{') && raw.contains('}') {
+                if let Some((prefix, braces)) =
+                    crate::analyzer::rust::split_use_prefix_and_braces(raw)
+                {
+                    for (source, _orig, alias) in
+                        crate::analyzer::rust::expand_use_brace_paths(prefix, braces)
+                    {
+                        if !alias.is_empty() && alias != "*" {
+                            decls.use_imports.entry(alias).or_insert(source);
+                        }
+                    }
+                }
+            } else if let Some((path, alias)) = raw.split_once(" as ") {
+                let alias = alias.trim();
+                if !alias.is_empty() && alias != "_" {
+                    decls
+                        .use_imports
+                        .entry(alias.to_string())
+                        .or_insert_with(|| path.trim().to_string());
+                }
+            } else {
+                let name = raw.rsplit("::").next().unwrap_or(raw).trim();
+                if !name.is_empty() && name != "self" && name != "*" {
+                    decls
+                        .use_imports
+                        .entry(name.to_string())
+                        .or_insert_with(|| raw.to_string());
+                }
+            }
+        }
+    }
+
+    let arc = Arc::new(decls);
+    write_scan_cache(|cache| {
+        cache
+            .file_mod_decls
+            .insert(mod_file.to_path_buf(), Arc::clone(&arc));
+    });
+    arc
+}
+
+fn find_declaring_parent_and_name(
+    file_path: &Path,
+    crate_root: &Path,
+) -> Option<(PathBuf, String)> {
+    let file_canon = canonicalize_cached(file_path).unwrap_or_else(|| file_path.to_path_buf());
+    if let Some(cached) = read_scan_cache(|cache| cache.declaring_parents.get(&file_canon).cloned())
+    {
+        return cached;
+    }
+
+    let crate_root_canon =
+        canonicalize_cached(crate_root).unwrap_or_else(|| crate_root.to_path_buf());
+    let file_name = file_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if file_canon.parent() == Some(crate_root_canon.as_path())
+        && matches!(file_name, "lib.rs" | "main.rs")
+    {
+        write_scan_cache(|cache| {
+            cache.declaring_parents.insert(file_canon, None);
+        });
+        return None;
+    }
+
+    let mut found: Option<(PathBuf, String)> = None;
+    let mut cur_dir = file_canon.parent().map(Path::to_path_buf);
+    while let Some(dir) = cur_dir {
+        let entries = get_dir_entries(&dir);
+        let mut files: Vec<&String> = entries
+            .files
+            .iter()
+            .filter(|f| f.ends_with(".rs"))
+            .collect();
+        files.sort_by_key(|f| {
+            let priority = match f.as_str() {
+                "lib.rs" => 0,
+                "main.rs" => 1,
+                "mod.rs" => 2,
+                _ => 3,
+            };
+            (priority, f.as_str())
+        });
+        for fname in files {
+            let candidate = dir.join(fname);
+            let candidate_canon = canonicalize_cached(&candidate).unwrap_or(candidate);
+            if candidate_canon == file_canon {
+                continue;
+            }
+            let decls = get_file_mod_declarations(&candidate_canon);
+            if let Some((mod_name, _)) = decls
+                .resolved_mods
+                .iter()
+                .find(|(_, target)| **target == file_canon)
+            {
+                found = Some((candidate_canon, mod_name.clone()));
+                break;
+            }
+        }
+        if found.is_some() || dir == crate_root_canon {
+            break;
+        }
+        let Some(parent_dir) = dir.parent() else {
+            break;
+        };
+        if !parent_dir.starts_with(&crate_root_canon) && parent_dir != crate_root_canon {
+            break;
+        }
+        cur_dir = Some(parent_dir.to_path_buf());
+    }
+
+    if found.is_none()
+        && let Some(parent_dir) = file_canon.parent()
+    {
+        if file_name == "mod.rs" {
+            if let (Some(grandparent), Some(dir_name)) = (
+                parent_dir.parent(),
+                parent_dir.file_name().and_then(|n| n.to_str()),
+            ) {
+                for entry in ["lib.rs", "main.rs", "mod.rs"] {
+                    if has_case_exact_file(grandparent, entry) {
+                        let cand = canonicalize_cached(&grandparent.join(entry))
+                            .unwrap_or_else(|| grandparent.join(entry));
+                        found = Some((cand, dir_name.to_string()));
+                        break;
+                    }
+                }
+                if found.is_none()
+                    && let (Some(ggp), Some(gp_stem)) = (
+                        grandparent.parent(),
+                        grandparent.file_name().and_then(|n| n.to_str()),
+                    )
+                {
+                    let sibling = format!("{gp_stem}.rs");
+                    if has_case_exact_file(ggp, &sibling) {
+                        let cand = canonicalize_cached(&ggp.join(&sibling))
+                            .unwrap_or_else(|| ggp.join(&sibling));
+                        found = Some((cand, dir_name.to_string()));
+                    }
+                }
+            }
+        } else if let Some(stem) = file_canon.file_stem().and_then(|s| s.to_str()) {
+            for entry in ["mod.rs", "lib.rs", "main.rs"] {
+                if has_case_exact_file(parent_dir, entry) {
+                    let cand = canonicalize_cached(&parent_dir.join(entry))
+                        .unwrap_or_else(|| parent_dir.join(entry));
+                    if cand != file_canon {
+                        found = Some((cand, stem.to_string()));
+                        break;
+                    }
+                }
+            }
+            if found.is_none()
+                && let (Some(grandparent), Some(dir_name)) = (
+                    parent_dir.parent(),
+                    parent_dir.file_name().and_then(|n| n.to_str()),
+                )
+            {
+                let owner_file = format!("{dir_name}.rs");
+                if has_case_exact_file(grandparent, &owner_file) {
+                    let cand = canonicalize_cached(&grandparent.join(&owner_file))
+                        .unwrap_or_else(|| grandparent.join(&owner_file));
+                    if cand != file_canon {
+                        found = Some((cand, stem.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    write_scan_cache(|cache| {
+        cache.declaring_parents.insert(file_canon, found.clone());
+    });
+    found
+}
+
+pub(crate) fn find_declaring_parent_module(file_path: &Path, crate_root: &Path) -> Option<PathBuf> {
+    find_declaring_parent_and_name(file_path, crate_root).map(|(parent, _)| parent)
+}
+
+pub(crate) fn rust_module_parts_for_file(file: &Path, crate_root: &Path) -> Option<Vec<String>> {
+    let crate_root_canon =
+        canonicalize_cached(crate_root).unwrap_or_else(|| crate_root.to_path_buf());
+    let mut cur = canonicalize_cached(file).unwrap_or_else(|| file.to_path_buf());
+    let mut rev_parts = Vec::new();
+    for _ in 0..16 {
+        let fname = cur.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if cur.parent() == Some(crate_root_canon.as_path())
+            && matches!(fname, "lib.rs" | "main.rs" | "mod.rs")
+        {
+            rev_parts.reverse();
+            return Some(rev_parts);
+        }
+        let Some((parent_file, mod_name)) = find_declaring_parent_and_name(&cur, &crate_root_canon)
+        else {
+            break;
+        };
+        if parent_file == cur {
+            break;
+        }
+        rev_parts.push(mod_name);
+        cur = parent_file;
+    }
+
+    let relative = cur
+        .strip_prefix(&crate_root_canon)
+        .ok()
+        .or_else(|| file.strip_prefix(crate_root).ok())?;
+    let mut parts: Vec<String> = relative
+        .parent()?
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let stem = relative.file_stem()?.to_str()?;
+    if !matches!(stem, "lib" | "main" | "mod") {
+        parts.push(stem.to_string());
+    }
+    rev_parts.reverse();
+    parts.extend(rev_parts);
+    Some(parts)
+}
+
+fn rust_file_module_dir(file_path: &Path) -> Option<PathBuf> {
+    let parent = file_path.parent()?;
+    let file_name = file_path.file_name()?.to_str()?;
+    if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs") {
+        Some(parent.to_path_buf())
+    } else {
+        let stem = file_path.file_stem()?.to_str()?;
+        Some(parent.join(stem))
+    }
+}
+
+fn find_module_entry_file(dir: &Path) -> Option<PathBuf> {
+    for entry_name in ["lib.rs", "mod.rs", "main.rs"] {
+        if has_case_exact_file(dir, entry_name) {
+            return Some(dir.join(entry_name));
+        }
+    }
+    if let (Some(parent), Some(stem)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str())) {
+        let file_name = format!("{stem}.rs");
+        if has_case_exact_file(parent, &file_name) {
+            return Some(parent.join(file_name));
+        }
+    }
+    None
+}
+
+fn get_pub_use_reexports(mod_file: &Path) -> Arc<Vec<(String, String)>> {
+    if let Some(cached) = read_scan_cache(|cache| cache.pub_use_reexports.get(mod_file).cloned()) {
+        return cached;
+    }
+
+    let mut pairs = Vec::new();
+    if let Some(allowed_root) = mod_file.parent()
+        && let Ok(content) = crate::fs_utils::read_to_string_within(allowed_root, mod_file)
+    {
+        let stripped =
+            crate::semantic::rust::strip_comments(&crate::analyzer::rust::strip_string_spans(
+                &crate::analyzer::rust::strip_cfg_test_modules(&content),
+            ));
+
+        for caps in crate::analyzer::regexes::regex_rust_pub_use().captures_iter(&stripped) {
+            let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+            if raw.is_empty() || raw.ends_with("::*") {
+                continue;
+            }
+
+            if raw.contains('{') && raw.contains('}') {
+                if let Some((prefix, braces)) =
+                    crate::analyzer::rust::split_use_prefix_and_braces(raw)
+                {
+                    for (source, _orig, exported) in
+                        crate::analyzer::rust::expand_use_brace_paths(prefix, braces)
+                    {
+                        pairs.push((source, exported));
+                    }
+                }
+            } else if let Some((path, alias)) = raw.split_once(" as ") {
+                pairs.push((path.trim().to_string(), alias.trim().to_string()));
+            } else {
+                let name = raw.rsplit("::").next().unwrap_or(raw).trim();
+                pairs.push((raw.to_string(), name.to_string()));
+            }
+        }
+    }
+
+    let arc = Arc::new(pairs);
+    write_scan_cache(|cache| {
+        cache
+            .pub_use_reexports
+            .insert(mod_file.to_path_buf(), Arc::clone(&arc));
+    });
+    arc
+}
+
+fn resolve_reexported_module_in_file(mod_file: &Path, seg: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 8 {
+        return None;
+    }
+    let cache_key = (mod_file.to_path_buf(), seg.to_string());
+    if let Some(cached) = read_scan_cache(|cache| cache.reexported_modules.get(&cache_key).cloned())
+    {
+        return cached;
+    }
+
+    let candidates = get_pub_use_reexports(mod_file);
+    let mut result = None;
+    for (target_path, exported_name) in candidates.iter() {
+        if exported_name != seg {
+            continue;
+        }
+        let resolved = if let Some(rem) = target_path.strip_prefix("crate::") {
+            find_rust_crate_root(mod_file)
+                .and_then(|cr| resolve_rust_module_path_inner(rem, &cr, true, depth))
+        } else if target_path.starts_with("super::") {
+            let mut rem = target_path.as_str();
+            let mut cur_file = Some(mod_file.to_path_buf());
+            let crate_root = find_rust_crate_root(mod_file);
+            while let Some(rest) = rem.strip_prefix("super::") {
+                cur_file = cur_file.and_then(|f| {
+                    crate_root
+                        .as_deref()
+                        .and_then(|cr| find_declaring_parent_module(&f, cr))
+                        .or_else(|| {
+                            rust_file_module_dir(&f)
+                                .and_then(|d| d.parent().map(Path::to_path_buf))
+                                .and_then(|d| find_module_entry_file(&d))
+                        })
+                });
+                rem = rest;
+            }
+            cur_file
+                .and_then(|f| rust_file_module_dir(&f))
+                .and_then(|d| resolve_rust_module_path_inner(rem, &d, true, depth))
+        } else if let Some(rem) = target_path.strip_prefix("self::") {
+            rust_file_module_dir(mod_file)
+                .and_then(|d| resolve_rust_module_path_inner(rem, &d, true, depth))
+        } else {
+            rust_file_module_dir(mod_file)
+                .and_then(|d| resolve_rust_module_path_inner(target_path, &d, true, depth))
+                .or_else(|| {
+                    find_rust_crate_root(mod_file).and_then(|cr| {
+                        resolve_rust_module_path_inner(target_path, &cr, true, depth)
+                    })
+                })
+        };
+        if resolved.is_some() {
+            result = resolved;
+            break;
+        }
+    }
+
+    if result.is_some() || depth <= 2 {
+        write_scan_cache(|cache| {
+            cache.reexported_modules.insert(cache_key, result.clone());
+        });
+    }
+
+    result
+}
+
+fn resolve_reexported_item_in_file(
+    mod_file: &Path,
+    item_name: &str,
+    root: Option<&Path>,
+    depth: usize,
+) -> Option<PathBuf> {
+    if depth > 8 || item_name.is_empty() || item_name == "*" || item_name == "self" {
+        return None;
+    }
+    let cache_key = (mod_file.to_path_buf(), item_name.to_string());
+    if root.is_none()
+        && let Some(cached) =
+            read_scan_cache(|cache| cache.reexported_items.get(&cache_key).cloned())
+    {
+        return cached;
+    }
+
+    let candidates = get_pub_use_reexports(mod_file);
+    let crate_root = find_rust_crate_root(mod_file);
+    let mut result = None;
+    for (target_path, exported_name) in candidates.iter() {
+        if exported_name != item_name {
+            continue;
+        }
+        let orig_item = target_path
+            .rsplit("::")
+            .next()
+            .unwrap_or(target_path)
+            .split_once(" as ")
+            .map(|(s, _)| s.trim())
+            .unwrap_or_else(|| {
+                target_path
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(target_path)
+                    .trim()
+            });
+
+        let resolved_file = if let Some(rem) = target_path.strip_prefix("crate::") {
+            crate_root
+                .as_deref()
+                .and_then(|cr| resolve_rust_module_path_inner(rem, cr, false, depth))
+        } else if target_path.starts_with("super::") {
+            let mut rem = target_path.as_str();
+            let mut cur_file = Some(mod_file.to_path_buf());
+            while let Some(rest) = rem.strip_prefix("super::") {
+                cur_file = cur_file.and_then(|f| {
+                    crate_root
+                        .as_deref()
+                        .and_then(|cr| find_declaring_parent_module(&f, cr))
+                        .or_else(|| {
+                            rust_file_module_dir(&f)
+                                .and_then(|d| d.parent().map(Path::to_path_buf))
+                                .and_then(|d| find_module_entry_file(&d))
+                        })
+                });
+                rem = rest;
+            }
+            cur_file
+                .and_then(|f| rust_file_module_dir(&f))
+                .and_then(|d| resolve_rust_module_path_inner(rem, &d, false, depth))
+        } else if let Some(rem) = target_path.strip_prefix("self::") {
+            rust_file_module_dir(mod_file)
+                .and_then(|d| resolve_rust_module_path_inner(rem, &d, false, depth))
+        } else {
+            let cross = if let (Some(cr), Some(r)) = (crate_root.as_deref(), root) {
+                resolve_cross_crate_import(target_path, mod_file, cr, r).map(|rel| r.join(rel))
+            } else {
+                None
+            };
+            cross
+                .or_else(|| {
+                    rust_file_module_dir(mod_file)
+                        .and_then(|d| resolve_rust_module_path_inner(target_path, &d, false, depth))
+                })
+                .or_else(|| {
+                    crate_root.as_deref().and_then(|cr| {
+                        resolve_rust_module_path_inner(target_path, cr, false, depth)
+                    })
+                })
+        };
+
+        if let Some(next_file) = resolved_file {
+            let next_canon = canonicalize_cached(&next_file).unwrap_or_else(|| next_file.clone());
+            let mod_canon = canonicalize_cached(mod_file).unwrap_or_else(|| mod_file.to_path_buf());
+            if next_canon != mod_canon {
+                let chained =
+                    resolve_reexported_item_in_file(&next_canon, orig_item, root, depth + 1)
+                        .unwrap_or(next_canon);
+                result = Some(chained);
+                break;
+            }
+        }
+    }
+
+    if root.is_none() && (result.is_some() || depth <= 2) {
+        write_scan_cache(|cache| {
+            cache.reexported_items.insert(cache_key, result.clone());
+        });
+    }
+
+    result
+}
+
+/// Climb `times` `super` modules from `from_file`. The same fallback as
+/// `resolve_rust_import`: the declaring parent when one exists, otherwise the
+/// module entry above the current directory.
+fn climb_super_file(from_file: &Path, crate_root: &Path, times: usize) -> Option<PathBuf> {
+    let mut cur_file = Some(from_file.to_path_buf());
+    let mut target_dir = rust_file_module_dir(from_file)?;
+    for _ in 0..times {
+        if let Some(parent_file) = cur_file
+            .as_deref()
+            .and_then(|file| find_declaring_parent_module(file, crate_root))
+        {
+            target_dir = rust_file_module_dir(&parent_file)?;
+            cur_file = Some(parent_file);
+        } else {
+            target_dir = target_dir.parent()?.to_path_buf();
+            cur_file = find_module_entry_file(&target_dir);
+        }
+    }
+    cur_file.filter(|parent| {
+        canonicalize_cached(parent).as_deref() != canonicalize_cached(from_file).as_deref()
+    })
+}
+
+fn resolve_named_module_file(
+    spec: &str,
+    from_file: &Path,
+    crate_root: &Path,
+    root: &Path,
+) -> Option<PathBuf> {
+    // A bare `super` or `self` is the module the path names. Returning None
+    // for `super` dropped that hop, so `use super::Config` edged only the
+    // file that defines `Config` and not the parent module. A bare `crate`
+    // is not a hop: `use crate::api` and `use crate::cursor::{...}` already
+    // resolve the named module, and an edge to the crate entry file is the
+    // `lib.rs` target those paths must not gain.
+    if spec.is_empty() || spec == "*" || spec == "crate" {
+        return None;
+    }
+    if spec == "self" {
+        return Some(from_file.to_path_buf());
+    }
+    if spec == "super" {
+        return climb_super_file(from_file, crate_root, 1);
+    }
+    if spec.starts_with("crate::") || spec.starts_with("super::") || spec.starts_with("self::") {
+        return resolve_rust_import(spec, from_file, crate_root, root).map(|rel| root.join(rel));
+    }
+    if spec.contains("::") {
+        return resolve_rust_import(spec, from_file, crate_root, root).map(|rel| root.join(rel));
+    }
+    let dir = rust_file_module_dir(from_file)?;
+    resolve_rust_module_path(spec, &dir).or_else(|| resolve_rust_module_path(spec, crate_root))
+}
+
+/// Files named by a `pub use` chain for `source`.
+///
+/// `lib.rs` has `pub use cli::Command` and `cli/mod.rs` has
+/// `pub use command::Command`, while `command/mod.rs` has
+/// `pub use types::Command`. The item walk ends on `types.rs`. The listed
+/// edge is `command/mod.rs`, the module the previous `pub use` names.
+/// Each hop is that module file. A path whose last module already defines
+/// the item returns that one file.
+pub(crate) fn rust_reexport_module_hops(
+    source: &str,
+    file_path: &Path,
+    crate_root: &Path,
+    root: &Path,
+) -> Vec<String> {
+    let (mut module_spec, mut item) = match source.rsplit_once("::") {
+        Some((module_spec, item)) => (module_spec.trim().to_string(), item.trim().to_string()),
+        None => return Vec::new(),
+    };
+    if let Some((name, _)) = item.split_once(" as ") {
+        item = name.trim().to_string();
+    }
+    if module_spec.is_empty() || item.is_empty() || item == "*" || item == "self" {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut cursor = file_path.to_path_buf();
+    let mut seen = HashSet::new();
+    for _ in 0..8 {
+        let Some(module_file) = resolve_named_module_file(&module_spec, &cursor, crate_root, root)
+        else {
+            break;
+        };
+        let canon = canonicalize_cached(&module_file).unwrap_or(module_file);
+        if !seen.insert(canon.clone()) {
+            break;
+        }
+        if let Some(rel) = canonical_rel(&canon, root).or_else(|| canonical_abs(&canon))
+            && !out.contains(&rel)
+        {
+            out.push(rel);
+        }
+
+        let next = get_pub_use_reexports(&canon)
+            .iter()
+            .find(|(_, exported)| exported == &item)
+            .map(|(target_path, _)| target_path.clone());
+        let Some(target_path) = next else {
+            break;
+        };
+        let Some((next_module, next_item)) = target_path.rsplit_once("::") else {
+            break;
+        };
+        let next_item = next_item
+            .split_once(" as ")
+            .map(|(name, _)| name.trim())
+            .unwrap_or(next_item.trim());
+        if next_module.is_empty() || next_item.is_empty() {
+            break;
+        }
+        module_spec = next_module.to_string();
+        item = next_item.to_string();
+        cursor = canon;
+    }
+    out
+}
+
+pub(crate) fn resolve_rust_reexport_targets(
+    target_rel: &str,
+    symbol_names: &[String],
+    root: &Path,
+) -> Vec<String> {
+    if symbol_names.is_empty() {
+        return Vec::new();
+    }
+    let mod_file = root.join(target_rel);
+    let mut out = Vec::new();
+    for sym in symbol_names {
+        if sym.is_empty() || sym == "*" || sym == "self" {
+            continue;
+        }
+        if let Some(defining_file) = resolve_reexported_item_in_file(&mod_file, sym, Some(root), 0)
+            && let Some(rel) =
+                canonical_rel(&defining_file, root).or_else(|| canonical_abs(&defining_file))
+            && rel != target_rel
+            && !out.contains(&rel)
+        {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+pub(crate) fn resolve_exact_rust_module_path(
+    module: &str,
+    base: &Path,
+    root: &Path,
+) -> Option<String> {
+    resolve_rust_module_path_inner(module, base, true, 0)
+        .and_then(|p| canonical_rel(&p, root).or_else(|| canonical_abs(&p)))
 }
 
 fn resolve_rust_module_path(module: &str, base: &Path) -> Option<PathBuf> {
+    resolve_rust_module_path_inner(module, base, false, 0)
+}
+
+fn resolve_rust_module_path_inner(
+    module: &str,
+    base: &Path,
+    require_all_segments: bool,
+    depth: usize,
+) -> Option<PathBuf> {
     // Resolve a crate-relative (or relative) module path (e.g. "foo::bar" or "foo::bar::Item"
     // or "foo::{A,B}") to the *file that owns the module* (the .rs or mod.rs surface).
     // Trailing ::Item or ::{...} (the imported symbol(s)) must not prevent resolution
     // to the defining module file. This powers consumer edges for impact/slice/who-imports
     // on leaf modules and on module-directory facades (mod.rs).
-    // See loctree-feedback.md:2997 (facade), 3144 (cross-module use with item), 2900 (fn-body use).
-    let segments: Vec<&str> = module.split("::").collect();
+    // See private contributor feedback (not exported):2997 (facade), 3144 (cross-module use with item), 2900 (fn-body use).
+    if depth > 8 || module.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
         return None;
     }
 
     let mut last_resolved: Option<PathBuf> = None;
     let mut search_base = base.to_path_buf();
+    let mut in_leaf_file = false;
 
-    for &seg in segments.iter() {
-        // Try seg.rs (single-file module or leaf under current search dir)
-        let as_file = search_base.join(format!("{}.rs", seg));
-        if as_file.exists() {
-            last_resolved = Some(as_file.clone());
-            // G4.4: when `seg.rs` also has a `seg/` sibling directory (e.g.
-            // `store.rs` declaring `pub mod entry;` backed by `store/entry.rs`),
-            // any further segments are submodules living under `store/`, not
-            // under the crate root. The next search_base must be that
-            // directory; only fall back to the unchanged base (the file's own
-            // parent, i.e. no-op) when no such directory exists — otherwise
-            // `crate::store::entry::KvEntry` wrongly resolved to store.rs
-            // itself instead of store/entry.rs.
-            let submodule_dir = search_base.join(seg);
-            search_base = if submodule_dir.is_dir() {
-                submodule_dir
+    for (idx, &raw_seg) in segments.iter().enumerate() {
+        let seg = raw_seg
+            .split_once(" as ")
+            .map(|(s, _)| s.trim())
+            .unwrap_or_else(|| raw_seg.trim());
+        if seg == "self" {
+            continue;
+        }
+        if seg.starts_with('{') || seg == "*" {
+            return if require_all_segments {
+                None
             } else {
-                as_file.parent().unwrap_or(&search_base).to_path_buf()
+                last_resolved
             };
-            // If this was the final segment in the provided path, it is the module surface.
-            // If more segments follow, they are items inside; we still return this file as owner
-            // (handled by the non-match of next segment below).
+        }
+
+        let has_later_non_self_segments = segments[idx + 1..].iter().any(|s| {
+            let trimmed = s
+                .split_once(" as ")
+                .map(|(name, _)| name.trim())
+                .unwrap_or_else(|| s.trim());
+            !trimmed.is_empty() && trimmed != "self"
+        });
+
+        let current_mod_file = last_resolved
+            .clone()
+            .or_else(|| find_module_entry_file(&search_base));
+
+        // 1. Check explicit `#[path = "..."] mod <seg>;` on the current module file FIRST,
+        // before probing sibling files, so a decoy `<seg>.rs` never shadows `#[path]` and
+        // a leaf file without a `<stem>/` directory can still declare `#[path]` submodules.
+        if let Some(declared_path) = current_mod_file
+            .as_deref()
+            .and_then(|mf| get_file_mod_declarations(mf).path_decls.get(seg).cloned())
+        {
+            let can_have_submodules = declared_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| matches!(name, "mod.rs" | "lib.rs" | "main.rs"))
+                || declared_path
+                    .parent()
+                    .zip(declared_path.file_stem().and_then(|s| s.to_str()))
+                    .is_some_and(|(parent, stem)| has_case_exact_dir(parent, stem));
+            last_resolved = Some(declared_path.clone());
+            if can_have_submodules {
+                search_base = rust_file_module_dir(&declared_path).unwrap_or(search_base);
+                in_leaf_file = false;
+            } else {
+                in_leaf_file = true;
+            }
             continue;
         }
 
-        // Try seg/mod.rs (directory module)
-        let mod_dir = search_base.join(seg);
-        let as_mod = mod_dir.join("mod.rs");
-        if as_mod.exists() {
-            last_resolved = Some(as_mod.clone());
-            search_base = mod_dir;
+        if !in_leaf_file {
+            // 2. Try seg.rs (single-file module or leaf under current search dir).
+            // Module file matching is case-exact on every filesystem so UpperCamelCase
+            // item segments (`Worker`, `Config`) never match `worker.rs` or a sibling
+            // `config.rs` on case-insensitive APFS.
+            let file_name = format!("{seg}.rs");
+            if has_case_exact_file(&search_base, &file_name) {
+                let as_file = search_base.join(&file_name);
+                last_resolved = Some(as_file);
+                if has_case_exact_dir(&search_base, seg) {
+                    search_base = search_base.join(seg);
+                    in_leaf_file = false;
+                } else {
+                    in_leaf_file = true;
+                }
+                continue;
+            }
+
+            // 3. Try seg/mod.rs (directory module)
+            if has_case_exact_dir(&search_base, seg) {
+                let mod_dir = search_base.join(seg);
+                if has_case_exact_file(&mod_dir, "mod.rs") {
+                    last_resolved = Some(mod_dir.join("mod.rs"));
+                    search_base = mod_dir;
+                    in_leaf_file = false;
+                    continue;
+                }
+            }
+        }
+
+        // 4. Check if the current module file re-exports `seg` as a module (e.g. `pub use llm::{fmt};`).
+        if let Some(reexported_mod) = current_mod_file
+            .as_deref()
+            .and_then(|mf| resolve_reexported_module_in_file(mf, seg, depth + 1))
+        {
+            let can_have_submodules = reexported_mod
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| matches!(name, "mod.rs" | "lib.rs" | "main.rs"))
+                || reexported_mod
+                    .parent()
+                    .zip(reexported_mod.file_stem().and_then(|s| s.to_str()))
+                    .is_some_and(|(parent, stem)| has_case_exact_dir(parent, stem));
+            last_resolved = Some(reexported_mod.clone());
+            if can_have_submodules {
+                search_base = rust_file_module_dir(&reexported_mod).unwrap_or(search_base);
+                in_leaf_file = false;
+            } else {
+                in_leaf_file = true;
+            }
             continue;
+        }
+
+        // 5. If this is the final segment of an item import on a resolved module
+        // (e.g. `use crate::cli::Command;` where `cli/mod.rs` has `pub use command::Command;`),
+        // follow `pub use` item re-exports in `current_mod_file` to the defining file.
+        if !require_all_segments
+            && !has_later_non_self_segments
+            && last_resolved.is_some()
+            && let Some(reexported_item_file) = current_mod_file
+                .as_deref()
+                .and_then(|mf| resolve_reexported_item_in_file(mf, seg, None, depth + 1))
+        {
+            return Some(reexported_item_file);
+        }
+
+        if require_all_segments {
+            return None;
         }
 
         // This segment did not name a module file/dir.
@@ -1633,25 +3133,38 @@ fn resolve_rust_module_path(module: &str, base: &Path) -> Option<PathBuf> {
 
     // Fallback: first segment as mod dir (len==1 case that had no early .rs)
     let first = segments[0];
-    let m = base.join(first).join("mod.rs");
-    if m.exists() {
-        return Some(m);
+    if has_case_exact_dir(base, first) {
+        let first_dir = base.join(first);
+        if has_case_exact_file(&first_dir, "mod.rs") {
+            return Some(first_dir.join("mod.rs"));
+        }
     }
 
     None
 }
 
 pub(crate) fn find_rust_crate_root(file_path: &Path) -> Option<PathBuf> {
+    if let Some(cached) = read_scan_cache(|cache| cache.crate_roots.get(file_path).cloned()) {
+        return cached;
+    }
+
+    let resolved = find_rust_crate_root_uncached(file_path);
+    write_scan_cache(|cache| {
+        cache
+            .crate_roots
+            .insert(file_path.to_path_buf(), resolved.clone());
+    });
+    resolved
+}
+
+fn find_rust_crate_root_uncached(file_path: &Path) -> Option<PathBuf> {
     let mut current = file_path.parent()?;
     loop {
-        if current.join("Cargo.toml").exists() {
+        if has_case_exact_file(current, "Cargo.toml") {
             let manifest_path = current.join("Cargo.toml");
-            if let Ok(manifest) =
-                crate::analyzer::cargo_manifest::parse_crate_manifest(&manifest_path)
-            {
-                let file_canon = file_path
-                    .canonicalize()
-                    .unwrap_or_else(|_| file_path.to_path_buf());
+            if let Some(manifest) = parse_crate_manifest_cached(&manifest_path) {
+                let file_canon =
+                    canonicalize_cached(file_path).unwrap_or_else(|| file_path.to_path_buf());
                 let mut target_roots: Vec<PathBuf> = manifest
                     .targets
                     .iter()
@@ -1659,18 +3172,16 @@ pub(crate) fn find_rust_crate_root(file_path: &Path) -> Option<PathBuf> {
                     .collect();
                 target_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
                 for target_root in target_roots {
-                    let target_canon = target_root
-                        .canonicalize()
-                        .unwrap_or_else(|_| target_root.clone());
+                    let target_canon =
+                        canonicalize_cached(&target_root).unwrap_or_else(|| target_root.clone());
                     if file_canon.starts_with(&target_canon) {
                         return Some(target_root);
                     }
                 }
             }
 
-            let src_dir = current.join("src");
-            if src_dir.exists() && src_dir.is_dir() {
-                return Some(src_dir);
+            if has_case_exact_dir(current, "src") {
+                return Some(current.join("src"));
             }
             return Some(current.to_path_buf());
         }
@@ -2571,6 +4082,51 @@ mod tests {
         assert!(
             resolved.is_some(),
             "expected a genuinely mod-declared local `rmp` to still resolve"
+        );
+    }
+
+    #[test]
+    fn ts_nodenext_js_specifier_resolves_to_ts_tsx_mts_and_cts_sources() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/schema.ts"), "export type Row = {};").unwrap();
+        fs::write(root.join("src/view.tsx"), "export const View = () => null;").unwrap();
+        fs::write(root.join("src/esm.mts"), "export const x = 1;").unwrap();
+        fs::write(root.join("src/cjs.cts"), "export const y = 2;").unwrap();
+        fs::write(root.join("src/real.js"), "export const real = true;").unwrap();
+        fs::write(root.join("src/real.ts"), "export const shadow = false;").unwrap();
+
+        let exts: HashSet<String> = ["ts", "tsx", "js", "mjs", "cjs", "mts", "cts"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        assert_eq!(
+            resolve_with_extensions_hint(root.join("src/schema.js"), root, Some(&exts), Some("ts"))
+                .as_deref(),
+            Some("src/schema.ts")
+        );
+        assert_eq!(
+            resolve_with_extensions_hint(root.join("src/view.js"), root, Some(&exts), Some("ts"))
+                .as_deref(),
+            Some("src/view.tsx")
+        );
+        assert_eq!(
+            resolve_with_extensions_hint(root.join("src/esm.mjs"), root, Some(&exts), Some("ts"))
+                .as_deref(),
+            Some("src/esm.mts")
+        );
+        assert_eq!(
+            resolve_with_extensions_hint(root.join("src/cjs.cjs"), root, Some(&exts), Some("ts"))
+                .as_deref(),
+            Some("src/cjs.cts")
+        );
+        // Existing `.js` file on disk continues to win over `.ts` fallback.
+        assert_eq!(
+            resolve_with_extensions_hint(root.join("src/real.js"), root, Some(&exts), Some("ts"))
+                .as_deref(),
+            Some("src/real.js")
         );
     }
 }

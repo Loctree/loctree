@@ -90,6 +90,11 @@ OPTIONS:
                       no value = wait indefinitely
     --help, -h        Show this help message
 
+ANALYZER UPGRADES:
+    Queries automatically reparse caches from incompatible analysis generations.
+    --no-scan / --fail-stale refuse obsolete facts without writing caches.
+    Run `loct scan` to refresh. Compatible builds share warm analysis caches.
+
 ARGUMENTS:
     [PATHS...]        Root directories to scan (default: current directory)
 
@@ -177,7 +182,9 @@ USAGE:
     loct tree [OPTIONS] [PATHS...]
 
 DESCRIPTION:
-    Hierarchical tree of the codebase with LOC metrics.
+    Hierarchical tree of selected physical files with text line counts.
+    Binary, invalid UTF-8 and unreadable files remain listed without LOC
+    (JSON: null); empty text has 0 LOC. Summary LOC totals use measured files.
     Similar to 'tree' but with LOC and gitignore handling.
 
 OPTIONS:
@@ -260,10 +267,19 @@ OPTIONS:
     --project <PATH>   Project root for identity and snapshot scope
     --aicx-project <ID> Override AICX project identity used by the memory overlay
     --aicx-bucket <ID> Alias for --aicx-project
+    --format <FMT>     Output format: markdown (default) or json
     --full             Output the full ContextPack (JSON by default)
     --json             Output full ContextPack JSON
-    --markdown         Output Markdown (pill by default; full Markdown with --full)
+    --markdown, --md   Output Markdown (lossless pill by default; full Markdown with --full)
+    --fresh            Force a fresh scan before composing context
+    --no-scan          Read existing snapshot without scanning if missing/stale
+    --fail-stale       Refuse stale or incompatible snapshots with an error
     --help, -h         Show this help message
+
+LOSSY LIMITS (OPT-IN ONLY):
+    Default Markdown pill and full ContextPack emit all sections and entries
+    without silent caps. Set LOCT_CONTEXT_LIKELY_TESTS_LIMIT or
+    LOCT_CONTEXT_MEMORY_LIMIT only when explicit trimming is desired.
 
 EXAMPLES:
     loct context
@@ -391,23 +407,28 @@ DEFAULT vs --discover:
 
 OPTIONS:
     --literal            Explicit alias for default literal truth mode
+    --preset cursor      Add cursor terms and a Swift surface audit; query optional
+    --exclude-tests      Exclude test hits in literal/regex/discovery
+    --with-aicx          Include historical decisions and their code impact
+    --aicx-project NAME  Scope historical search to owner/repo
     --discover           Broad AST/parameter/fuzzy candidate search
     --regex              Regex over raw file text with coverage accounting
     --where-symbol       Symbol definition lookup via symbol_graph (incl. Swift/ObjC/C/C++)
     --who-imports        Reverse dependency lookup (same graph path as query who-imports)
     --whole-token        In literal mode, treat '-' as token-internal
     --group-by-file      In literal mode, include a per-file rollup
-    --count-only, --slim In literal mode, return counters without occurrences
+    -c, --count-only      Literal/regex: counters without occurrences (--slim alias)
+    --paths-only         Literal/regex: unique matching paths, with scope/counts
     --compact            In literal mode, terse path:line human output
     --include-untracked  Literal/regex only: scan git-untracked sources in-memory
     --offset <N>         In literal mode, zero-based page offset
     --root <PATH>        Project root to scan (default: current directory)
     --project <PATH>     Alias for --root (parity with context --project)
-    --path <PATTERN>     Alias for --file (path/suffix scope in literal mode)
+    --path <PATTERN>     Alias for --file (literal/regex path/suffix scope)
     --mode <NAME>        literal|regex|where-symbol|who-imports|dead|exported|discover
     --or                 Force legacy OR for multi-arg discovery (Foo|Bar|Baz)
     --symbol <PATTERN>   Search for symbols matching regex
-    --file <PATTERN>     Search for files matching regex
+    --file <PATTERN>     Literal/regex: scope to indexed path/suffix; discovery: file regex
     --similar <SYMBOL>   Find symbols with similar names (fuzzy)
     --dead               Only show dead/unused symbols
     --exported           Only show exported symbols
@@ -416,23 +437,34 @@ OPTIONS:
     --all                Emit every literal/where-symbol result
     --help, -h           Show this help message
 
-EXAMPLES:
-    loct find request                   # Every exact identifier occurrence
-    loct find global_async_runtime get_tokio_runtime  # Multi-literal OR
-    loct find 'global_async_runtime|get_tokio_runtime'  # Same (agent pipe form)
-    loct find --discover request        # Symbols, params and semantic candidates
-    loct find --discover Props Options ViewModel # Split + cross-match
-    loct find --discover \"Props Options\" # AND-mode intersection
-    loct find --discover --or Props Options # Legacy OR discovery
-    loct find --symbol \".*Config$\"      # Regex: symbols ending with Config
-    loct find --file \"utils\"            # Files containing \"utils\" in path
-    loct find --dead --exported         # Dead exported symbols
-    loct find --literal utterance_id    # Literal truth: every exact occurrence
-    loct find --literal utterance_id --json  # Literal matches as JSON
-    loct find --regex 'TODO|FIXME' --count-only --json
-    loct find agent --limit 50 --offset 100 --json
-    loct find WorkspaceSubstrate --where-symbol  # Where is the symbol defined?
-    loct find src/utils.ts --who-imports  # What imports this file?
+INSTEAD OF PIPES:
+    grep -c PAT F       -> loct find PAT --file F -c  (alias: --count-only)
+    grep -l PAT ...     -> loct find PAT --paths-only
+    sed -n 'A,Bp' F     -> loct body F:A-B
+    grep PAT F          -> loct find PAT --file F
+    grep -E PAT F       -> loct find PAT --file F --regex
+
+    These are question-to-tool mappings, not identical grep semantics:
+    default find matches identifier boundaries; --regex matches raw text.
+    -c counts occurrences, not matching lines. --paths-only keeps the header,
+    coverage and counters; each matching path appears once, without context.
+    --limit/--offset page files in --paths-only mode. Use --all for every
+    literal matching file; --json adds files/files_page for tooling.
+    --paths-only and -c/--count-only are mutually exclusive.
+    Regex --file scoping is supported. The `file scope:` receipt names the
+    requested path, resolution status and matched indexed paths. Check
+    resolved=true and indexed=true before interpreting an empty result;
+    unresolved or ambiguous scope is not evidence of absence.
+
+EXAMPLES (from the Loctree repository root):
+    loct find parse_body_command
+    loct find --discover parse_body_command
+    loct find parse_body_command --where-symbol
+    loct find parse_body_command -c
+    loct find parse_body_command --paths-only
+    loct find parse_body_command --paths-only --json
+    loct find parse_body_command --file loctree-rs/src/cli/parser/analysis_commands.rs
+    loct find parse_body_command --file loctree-rs/src/cli/parser/analysis_commands.rs --regex
 
 OUTPUT (--discover):
     === Symbol Matches (10) ===
@@ -468,9 +500,12 @@ DESCRIPTION:
     Walks source bytes of every file in the current snapshot and reports every
     identifier-boundary occurrence of <IDENT>. This provides exact
     identifier-boundary occurrences over the indexed universe (coverage stated per query)
-    beneath 'find': it does not consult the AST/tagmap, so it sees local
-    variables buried inside large function bodies (e.g. 'let mut utterance_id'
-    plus later 'utterance_id += 1') that symbol search can miss.
+    beneath 'find'. Literal inclusion does not depend on symbol extraction,
+    so it sees locals buried inside large function bodies (e.g. 'let mut
+    utterance_id' plus later 'utterance_id += 1') that symbol search can miss.
+
+    Role metadata may use source AST and snapshot anchors. This qualified
+    enrichment does not widen literal matching or turn fuzzy candidates into hits.
 
     Matching is token/identifier-boundary aware, not naive substring:
     searching 'id' will NOT match inside 'utterance_id' or 'valid'.
@@ -483,9 +518,11 @@ DESCRIPTION:
 OPTIONS:
     --root <PATH>        Project root to scan (default: current directory)
     --project <PATH>     Alias for --root (parity with find and context)
+    --exclude-tests      Exclude test hits
     --whole-token        Treat '-' as token-internal for stricter matching
     --group-by-file      Include a per-file occurrence rollup
-    --count-only, --slim Return counters without the occurrence list
+    -c, --count-only      Return counters without occurrences (--slim alias)
+    --paths-only         Unique matching paths, with coverage and counters
     --compact            Human output: terse path:line plus one context line
     --include-untracked  Scan git-untracked sources in-memory (no full rescan)
     --limit <N>          Maximum occurrences in this page
@@ -493,11 +530,29 @@ OPTIONS:
     --json               Emit JSON (file, line, column, matched_text, context, source)
     --help, -h           Show this help message
 
-EXAMPLES:
-    loct occurrences utterance_id            # All literal occurrences
-    loct occurrences utterance_id --json     # JSON for tooling/agents
-    loct occurrences agent --limit 50 --offset 100 --json
-    loct occurrences -- \"--config-dir\"       # Dash-prefixed query
+INSTEAD OF PIPES:
+    grep -c IDENT ...   -> loct occurrences IDENT -c  (alias: --count-only)
+    grep -l IDENT ...   -> loct occurrences IDENT --paths-only
+    sed -n 'A,Bp' F     -> loct body F:A-B
+    grep PAT F          -> loct find PAT --file F
+    grep -E PAT F       -> loct find PAT --file F --regex
+
+    -c counts identifier occurrences, not matching lines. --paths-only keeps
+    the header, coverage and counters, then prints each matching path once.
+    --limit/--offset page files instead of occurrences in --paths-only mode;
+    --json adds files/files_page. --paths-only and -c are mutually exclusive.
+    For a file-scoped query use find: regex --file scoping is supported.
+    Its `file scope:` receipt names the requested/resolved/matched paths;
+    check resolved=true and indexed=true. Unresolved or ambiguous scope
+    is not evidence of absence. Literal queries use identifier boundaries;
+    use find --regex when you need raw text pattern matching.
+
+EXAMPLES (from the Loctree repository root):
+    loct occurrences parse_body_command
+    loct occurrences parse_body_command --json
+    loct occurrences parse_body_command -c
+    loct occurrences parse_body_command --paths-only
+    loct occurrences parse_body_command --paths-only --json
 
 OUTPUT (JSON):
     {
@@ -550,10 +605,10 @@ DESCRIPTION:
     Detects circular dependencies in your import graph.
     Example: A -> B -> C -> A
 
-    Circular imports cause:
-    - Runtime initialization errors
-    - Build/bundling failures
-    - Flaky test behavior
+    Cycles are structural coupling, not compiler/runtime verdicts.
+    The analyzer does not compile or execute your project. Initialization
+    order and value access may cause failures in some JS/TS/Python cycles;
+    other cycles execute successfully. Review before refactoring.
 
 OPTIONS:
     --path <PATTERN>     Filter to files matching pattern
@@ -677,36 +732,63 @@ EXAMPLES:
     loct events
     loct events --races";
 
-pub(super) const ROUTES_HELP: &str = "loct routes - List backend/web routes (FastAPI/Flask)
+pub(super) const ROUTES_HELP: &str =
+    "loct routes - List Python FastAPI/Flask and narrow Rust Axum routes
 
 USAGE:
     loct routes [OPTIONS] [PATHS...]
 
 DESCRIPTION:
-    Detects Python web routes based on common decorators:
+    Detects Python web routes from literal decorator text:
     - FastAPI: @app.get/post/put/delete/patch, @router.*, @api_router.*
     - Flask:   @app.route, @blueprint.route, .route(...)
+    Dynamic expressions (a name computed at runtime) are not evaluated.
+    Detects Rust Axum-style .route(\"/path\", get(handler)) registrations
+    with a literal path and a bare method combinator/handler name.
+
+LIMITS:
+    Axum detection is regex-based, not all Rust routing. A method-chain such
+    as get(a).post(b) reports only the first method; mounts, nesting and
+    runtime registration are not resolved. TypeScript routing frameworks
+    are unsupported. Zero rows are not proof that an application has no routes.
 
 OPTIONS:
-    --framework <NAME>   Filter by framework label (fastapi, flask)
+    --framework <NAME>   Filter by framework label (fastapi, flask, axum)
     --path <PATTERN>     Filter by route path substring
     --help, -h           Show this help message
 
 EXAMPLES:
     loct routes
     loct routes --framework fastapi
+    loct routes --framework axum
     loct routes --path /patients";
 
 pub(super) const INFO_HELP: &str = "loct info - Show snapshot metadata and project info
 
 USAGE:
-    loct info
+    loct info [PATH]
 
 DESCRIPTION:
     Prints snapshot metadata, detected stack, and analysis summary.
+    The snapshot comes from the common freshness authority. The report labels
+    a cached read, a source rebuild, and an ephemeral --include-ignored read
+    separately. Info does not keep a private cache or a second scanner.
+
+    Global flags apply, including --json, --fresh, --no-scan, --fail-stale,
+    and --quiet. --fresh together with --no-scan or --fail-stale is refused.
+    --no-scan or --fail-stale refuses a missing, stale, corrupt, or
+    old-generation snapshot and does not write the cache.
+
+ARGUMENTS:
+    [PATH]     Project root (default: current directory)
 
 OPTIONS:
-    --help, -h          Show this help message";
+    --help, -h          Show this help message
+
+EXAMPLES:
+    loct info
+    loct info --json
+    loct info --no-scan --fail-stale";
 
 pub(super) const LINT_HELP: &str = "loct lint - Structural lint and policy checks
 
@@ -742,6 +824,16 @@ USAGE:
 DESCRIPTION:
     Prints a concise pipeline summary (events, commands, risk buckets)
     using the current snapshot.
+
+    Rust channel endpoints are a separate projection of that summary:
+        loct pipelines --json
+    That JSON object is the endpoint inventory (creation, send, or recv).
+    `loct events --json` keeps event output: a bare array when only bridges
+    are present, and an object envelope when symbol observations or --limit
+    apply. That envelope may include channel counts. Endpoint rows stay here.
+    The same projection is available from MCP `follow` pipelines.
+    Scope is the selected root or path. A channel row is a source observation
+    (creation, send, or recv), not proof of a live peer.
 
 OPTIONS:
     --help, -h        Show this help message
@@ -836,7 +928,7 @@ EXAMPLES:
 pub(super) const QUERY_HELP: &str = "loct query - Graph queries (who-imports, who-exports, etc.)
 
 USAGE:
-    loct query <KIND> <TARGET>
+    loct query <KIND> <TARGET> [OPTIONS]
 
 DESCRIPTION:
     Query the import graph and symbol index for specific relationships.
@@ -844,16 +936,22 @@ DESCRIPTION:
 
 QUERY KINDS:
     who-imports <FILE>      Find all files that import the file (reverse deps)
-    where-symbol <SYMBOL>   Find where a symbol is defined/exported
+    where-symbol <SYMBOL>   Find where a symbol is defined/exported (all matches by default; pass --limit N to cap)
     component-of <FILE>     Show which component/module contains the file
     swift-types <FILE>      Classify Swift type-position refs as resolved/external/unresolved
 
 OPTIONS:
+    --limit <N>             Cap returned matches for where-symbol (default: unlimited)
+    --all                   Emit complete result set explicitly
+    --root <PATH>           Project root to scan (default: current directory)
+    --project <PATH>        Alias for --root
+    --json                  Emit JSON output (global flag)
     --help, -h              Show this help message
 
 EXAMPLES:
     loct query who-imports src/utils.ts       # What imports utils.ts?
     loct query where-symbol PatientRecord     # Where is it defined?
+    loct query where-symbol Foo --limit 25    # Cap results explicitly
     loct query component-of src/ui/Button.tsx # What owns Button?
     loct query swift-types Sources/App/AppController.swift --json
 
@@ -862,27 +960,57 @@ RELATED COMMANDS:
     loct find --symbol <name>   Search for symbols by pattern
     loct dead                   Find symbols with 0 imports";
 
-pub(super) const BODY_HELP: &str = "loct body - Show the bounded source body/range of a symbol
+pub(super) const BODY_HELP: &str =
+    "loct body - Show complete source for a symbol or indexed file range
 
 USAGE:
     loct body <SYMBOL> [OPTIONS]
+    loct body FILE:START-END [OPTIONS]
 
 DESCRIPTION:
     Once `where-symbol` locates a symbol, `body` shows the actual source
     lines of its definition directly from indexed source.
     Body extraction is brace-balanced (Rust, TS/JS, C-family) with a
     fixed-window fallback for brace-less languages (e.g. Python). Output
-    is always bounded by a line cap with explicit truncation metadata.
+    is complete by default; pass --max-lines or --max-chars to cap explicitly
+    (lines >= 1 MiB require --max-chars or --no-limit).
+
+    Already have line coordinates? FILE:START-END reads that inclusive,
+    1-based range from an exact repository-relative indexed path, without
+    symbol lookup. START and END must be positive, ordered and within EOF.
+    A path outside the snapshot boundary is refused (indexed=false), even
+    if it exists on disk: this is indexed-source access, not arbitrary cat.
+    --max-lines still caps the range; JSON reports extent=range, total_lines
+    for the requested range and truncated when the cap shortens it.
+    A range already names its file; do not combine it with --file.
 
 OPTIONS:
-    --max-lines <N>   Cap source lines returned per body (default: 200)
+    --max-lines <N>   Explicitly cap source lines per body (default: unlimited)
+    --max-chars <N>   Explicit Unicode character cap per returned body
+    --no-limit        Allow full output, including lines of at least 1 MiB
+                      (explicit --max-lines still applies)
     --json            Emit JSON (file, start/end line, language, source)
     --help, -h        Show this help message
 
-EXAMPLES:
-    loct body transcription_session
-    loct body handle_query_command --max-lines 80
-    loct body query_where_symbol --json
+INSTEAD OF PIPES:
+    sed -n 'A,Bp' F     -> loct body F:A-B
+    grep -c PAT F       -> loct find PAT --file F -c  (alias: --count-only)
+    grep -l PAT ...     -> loct find PAT --paths-only
+    grep PAT F          -> loct find PAT --file F
+    grep -E PAT F       -> loct find PAT --file F --regex
+
+    -c counts occurrences, not matching lines; literal find uses identifier
+    boundaries. --paths-only lists unique paths with scope and counters.
+    Regex --file scoping is supported: its `file scope:` receipt names the
+    requested/resolved/matched paths. Check resolved=true and indexed=true;
+    unresolved or ambiguous scope is not evidence of absence.
+
+EXAMPLES (from the Loctree repository root):
+    loct body parse_body_command
+    loct body parse_body_command --max-lines 8
+    loct body parse_body_range_target --json
+    loct body loctree-rs/src/cli/parser/core.rs:5-14
+    loct body loctree-rs/src/cli/parser/core.rs:1-20 --max-lines 4 --json
 
 RELATED COMMANDS:
     loct query where-symbol <name>   Locate the symbol first
@@ -954,10 +1082,12 @@ DESCRIPTION:
     - New circular dependencies
 
 OPTIONS:
-    --since <SNAPSHOT>   Base snapshot to compare from (required)
-    --to <SNAPSHOT>      Target snapshot (default: current working tree)
-    --auto-scan-base     Export the --since ref tree and scan it (no git worktree)
-    --changed-files      Show only the changed-file summary for <ref>..HEAD
+    --with-aicx          Include historical decisions and their code impact
+    --aicx-project NAME  Scope historical search to owner/repo
+    --since <SNAPSHOT>   Base Git ref or snapshot path (required)
+    --to <SNAPSHOT>      Target Git ref or snapshot path (default: fresh working tree)
+    --auto-scan-base     Compatibility flag; Git refs are scanned automatically
+    --changed-files      Show changed files to --to or the working tree
     --problems-only      Show only regressions (new dead code, new cycles)
     --help, -h           Show this help message
 
@@ -976,17 +1106,25 @@ pub(super) const CROWD_HELP: &str =
     "loct crowd - Detect functional crowds (similar files clustering)
 
 USAGE:
-    loct crowd [PATTERN]
+    loct crowd [PATTERN] [OPTIONS]
 
 DESCRIPTION:
-    Groups related files around a seed pattern (name or path fragment).
+    Groups related files around a seed pattern (name or path fragment) with
+    lossless export-overlap clustering. Private and Swift test files are excluded
+    by default unless --include-tests is set.
 
 OPTIONS:
+    --auto, -a          Detect all crowds automatically
+    --min-size <N>      Minimum crowd size to report (default: 2)
+    --limit <N>         Maximum crowds to show (default: unlimited)
+    --include-tests     Include test files (excluded by default)
+    --json              Emit JSON output (global flag)
     --help, -h          Show this help message
 
 EXAMPLES:
+    loct crowd
     loct crowd cache
-    loct crowd session";
+    loct crowd session --include-tests";
 
 pub(super) const TAGMAP_HELP: &str = "loct tagmap - Unified search around a keyword
 
@@ -1063,10 +1201,23 @@ DESCRIPTION:
 OPTIONS:
     --path <DIR>           Root directory to analyze
     --limit <N>            Maximum findings across all output families
+    --offset <N>           Skip N findings in the same global census (default: 0)
+    --class <CSV>          Filter twin classes; routes excluded, other families retained
     --dead-only            Show only dead parrots (0 imports)
     --include-tests        Include test files (excluded by default)
     --include-suppressed   Show suppressed findings too
     --help, -h             Show this help message
+
+PAGINATION:
+    Order: class-ranked exact twins, routes, dead parrots, then barrel families.
+    Without --limit, all eligible findings after --offset are emitted.
+    --limit 0 emits no findings; has_more reports whether eligible findings remain.
+    When --limit omits dead parrots from the current page, output reports the
+    omitted count rather than claiming zero dead parrots.
+    JSON page.total is the filtered census; summary counts remain detection totals.
+    Nested arrays are capped independently by --limit with *_total, *_omitted and
+    *_truncated metadata; page.nested_items_omitted counts omitted nested entries.
+    follow twins uses the same budget and order, excluding dead parrots.
 
 EXAMPLES:
     loct twins                    # Full analysis
@@ -1149,7 +1300,11 @@ DESCRIPTION:
     - Which events are emitted but never tested
     - Which exports are tested but never used in production
 
-    This is semantic coverage - not 'how many lines' but 'what functionality'.
+    The --tests ratio counts callable exports (function/method/def/func) with
+    test-import evidence. Rust inline-test references receive heuristic credit;
+    no test execution is measured. Types, constants, reexports, externs and
+    noncallable properties are excluded. With no eligible exports the legacy
+    percentage remains 0.0; that does not establish zero runtime coverage.
 
 OPTIONS:
     --handlers            Only show handler gaps (skip events/exports)
@@ -1177,7 +1332,9 @@ OUTPUT:
     - MEDIUM: Exports without test imports
     - LOW: Tests that import unused code
 
-    Each gap shows the source location and usage context.";
+    Each gap shows the source location and usage context.
+    JSON: default gaps is a list; --tests is a structural report;
+    --tests --gaps combines named tests/gaps/excluded_artifacts containers.";
 
 pub(super) const SUPPRESS_HELP: &str = "loct suppress - Mark findings as false positives
 
@@ -1350,66 +1507,51 @@ RELATED COMMANDS:
     loct impact <file>      Show what breaks if you change a file
     loct crowd <pattern>    Find files clustering around a pattern";
 
-pub(super) const HOTSPOTS_HELP: &str =
-    "loct hotspots - Import frequency heatmap (core vs peripheral)
+pub(super) const HOTSPOTS_HELP: &str = "loct hotspots - Static dependency degree by file
 
 USAGE:
     loct hotspots [OPTIONS]
 
 DESCRIPTION:
-    Ranks files by how often they are imported (in-degree) to identify:
+    Ranks indexed files by incoming dependency degree, descending, then path.
+    In-degree counts distinct known-file source neighbors; out-degree counts
+    distinct known-file target neighbors. All snapshot edge kinds participate
+    (imports, modules, re-exports, calls, etc.); repeated (from,to) pairs count once.
+    Both endpoints must be known files in the static indexed snapshot.
 
-    CORE:       Files imported by 10+ others (critical infrastructure)
-    SHARED:     Files imported by 3-9 others (shared utilities)
-    PERIPHERAL: Files imported by 1-2 others (feature-specific)
-    LEAF:       Files with 0 importers (entry points or dead code)
-
-    This helps AI agents understand which files are risky to modify
-    (high in-degree = many dependents) vs safe to refactor (low in-degree).
+    CORE (10+), SHARED (3-9), PERIPHERAL (1-2), LEAF (0) are incoming degree
+    bands, not architectural roles. High degree suggests inspecting impact/follow.
+    A zero/low-degree file can still be an important external or runtime entry point.
+    Degree is not a runtime call count, hot path, performance score, dead-code
+    proof or safety certificate for refactoring.
 
 OPTIONS:
-    --min <N>              Minimum import count to show (default: 1)
+    --min <N>              Minimum incoming degree (default: 0, includes zero)
     --limit <N>            Maximum files to show (default: 50)
-    --leaves               Show only leaf nodes (0 importers)
-    --coupling             Include out-degree (files that import many others)
+    --leaves               Only zero incoming degree; overrides --min
+    --coupling             Include outgoing degree in text (JSON always has both)
     --root <PATH>          Project root (default: current directory)
-    --json                 Output as JSON for agent consumption
+    --json                 Output path, in_degree, out_degree, loc and category
     --help, -h             Show this help message
 
 EXAMPLES:
-    loct hotspots                    # Show top 50 most-imported files
+    loct hotspots                    # Top 50 by incoming degree, including zero
     loct hotspots --limit 20         # Top 20 only
-    loct hotspots --leaves           # Find leaf nodes (entry points / dead)
-    loct hotspots --coupling         # Show both in-degree and out-degree
-    loct hotspots --min 5            # Only files with 5+ importers
-    loct hotspots --json             # JSON output for AI tools
+    loct hotspots --leaves           # Zero known incoming neighbors
+    loct hotspots --coupling         # Incoming and outgoing degree
+    loct hotspots --min 5            # At least 5 distinct incoming neighbors
+    loct hotspots --json             # Same rows and degree bands as text
 
 OUTPUT FORMAT:
-    Import Hotspots (42 files analyzed)
-
-    CORE (10+ importers):
-      [32] src/utils/helpers.ts           # hub module
-      [18] src/components/Button.tsx
-
-    SHARED (3-9 importers):
-      [7]  src/hooks/useAuth.ts
-      [5]  src/api/client.ts
-
-    PERIPHERAL (1-2 importers):
-      [2]  src/features/login/form.tsx
-      [1]  src/features/login/types.ts
-
-    LEAF (0 importers):
-      src/pages/index.tsx               # entry point
-      src/features/old/legacy.ts        # possibly dead
-
+    Dependency Hotspots (42 files analyzed)
+    CORE (10+ incoming neighbors):
+      [32] src/utils/helpers.ts
     With --coupling:
-      [in:32 out:3]  src/utils/helpers.ts    # hub, low coupling
-      [in:2  out:15] src/features/main.tsx   # feature root, high coupling
+      [in:32 out:3] src/utils/helpers.ts
 
 RELATED COMMANDS:
-    loct dead               Find unused exports
-    loct impact <file>      Show what breaks if you modify a file
+    loct impact <file>      Inspect indexed dependents before modifying a file
+    loct follow hotspots   Inspect dependency neighborhoods
     loct focus <dir>        Extract context for a directory";
 
 pub(super) const LAYOUTMAP_HELP: &str = "loct layoutmap - Analyze CSS layout properties
@@ -1610,7 +1752,7 @@ OPTIONS:
     --scope                Validate snapshot scope (T1)
     --fix                  Purge scope-mismatched cache entries (T2; interactive)
     --yes                  Skip interactive confirmation for --fix
-    --json                 Emit JSON report with schema_version = \"1.0\"
+    --json                 Emit JSON report with schema_version = \"1.2\"
     --project PATH         Limit diagnostics to one project path
     --help, -h             Show this help message
 
@@ -1628,16 +1770,21 @@ RELATED COMMANDS:
     loct cache list      Deprecated; prefer loct doctor --list
     loct info            Show snapshot metadata for the current project";
 
-pub(super) const PLAN_HELP: &str = "loct plan - Generate architectural refactoring plan
+pub(super) const PLAN_HELP: &str =
+    "loct plan - Experimental path-heuristic refactoring preview (not proof of safety)
 
 USAGE:
     loct plan [OPTIONS] [PATHS...]
     loct p [OPTIONS] [PATHS...]
 
 DESCRIPTION:
-    Analyzes module coupling and generates a safe refactoring plan.
-    Detects architectural layers (UI, App, Kernel, Infra) and suggests
+    Analyzes module coupling and suggests a refactoring plan.
+    Infers architectural layers (UI, App, Kernel, Infra) using path heuristics and suggests
     file moves ordered by risk level (LOW first).
+    Generated moves and risk labels are not proof of safe refactoring.
+    Generated destinations can collide, including manifests and package entrypoints.
+    Do not execute generated scripts as-is. Review each destination, ownership,
+    runtime contracts and tests before applying any move.
 
     The plan includes:
     - Layer detection via path heuristics
@@ -1704,6 +1851,54 @@ RELATED COMMANDS:
     loct focus <dir>     Holographic context for a directory
     loct cycles          Detect circular imports
     loct audit           Full codebase audit";
+
+pub(super) const HELP_HELP: &str = "loct help - Show help without executing command behavior
+
+USAGE:
+    loct help [COMMAND]
+    loct <COMMAND> --help
+    loct help --full
+    loct help --legacy
+
+DESCRIPTION:
+    Live commands and their aliases share topic help. Retired sniff/zombie
+    topics exit nonzero with a migration to loct findings; they are not analyzers.
+    jq is a help-only topic for quoted filter expressions.
+
+OPTIONS:
+    --full             Show every live command and scope/migration boundaries
+    --legacy           Show legacy flag migrations
+    --help, -h         Show this help message";
+
+pub(super) const PRUNE_OLD_ARTIFACTS_HELP: &str =
+    "loct prune-old-artifacts - Prune old per-branch snapshot artifacts
+
+USAGE:
+    loct prune-old-artifacts [PATH] [OPTIONS]
+
+OPTIONS:
+    --root <PATH>      Project root to scan (default: current directory)
+    --keep <N>         Keep N newest per-branch snapshots per `.loctree/` (default: 3; 0 prunes all)
+    --include-sub      Also walk into sub-`.loctree/` dirs (e.g. `src-tauri/.loctree/`)
+    --apply            Actually delete files (default: dry-run preview)
+    --help, -h         Show this help message without scanning or deleting
+
+EXAMPLES:
+    loct prune-old-artifacts                       # Dry-run preview, root only
+    loct prune-old-artifacts --apply               # Actually delete in root .loctree/
+    loct prune-old-artifacts --include-sub         # Preview including sub-projects
+    loct prune-old-artifacts --include-sub --apply # Full sweep, hard apply
+    loct prune-old-artifacts --keep 5 --apply      # Keep 5 newest per dir
+
+SAFETY:
+    Child symlinks/reparse points are skipped, including `.loctree/` and snapshots.
+    The explicit root may be an alias; all targets stay under its canonical path.
+    Candidates are branch@hex-commit dirs with regular snapshot.json, or historical
+    branch-only dirs whose snapshot metadata.git_scan_id matches the directory.
+    The latest mirror, flat snapshots and unrelated marker files are preserved.
+    Incomplete inventory or deletion failures exit nonzero; failures may be partial.
+    Targets are rechecked before deletion. Concurrent path replacement between the
+    checks and filesystem calls remains a race; avoid concurrent tree changes.";
 
 pub(super) const CACHE_HELP: &str = "loct cache - Manage snapshot cache
 
@@ -1799,7 +1994,7 @@ OUTPUT FORMAT:
     JSON: { schema_version, generated_at, roots, declarations[],
             orphan_reads[], template_drift[], summary }
     Markdown (default): H1 report → summary → Top problems (real conflicts)
-              → template drift → capped orphan lists.
+              → template drift → full orphan lists.
     Markdown (--all): full per-declaration H3 with sources table and
               warning bullets, plus the active precedence table.
 
@@ -1865,6 +2060,9 @@ DESCRIPTION:
     file count`. When ratio < 0.95 the command exits 3 (STOP): agents must
     not treat the inventory as complete.
 
+    A missing or stale snapshot is scanned first, like every query command;
+    pass `--no-scan` to read the cache as-is.
+
 OPTIONS:
     --receipt-only         Pretty-print only the coverage receipt
     --no-receipt           Skip the leading receipt on the JSONL stream
@@ -1877,7 +2075,7 @@ OPTIONS:
 
 EXIT CODES:
     0   Receipt ok (or ratio unknown) and snapshot loaded
-    2   No snapshot found
+    2   Snapshot unavailable (scan refused, or --no-scan over an empty cache)
     3   Coverage STOP (inventory_ratio < 0.95)
     1   Other error
 
@@ -1907,7 +2105,9 @@ DESCRIPTION:
       signals    findings.json / loct follow / loct health
 
     Coverage receipt is included. If verdict is `stop`, agents should
-    rescan before trusting inventory.
+    rescan before trusting inventory. A missing or stale snapshot is
+    scanned first, like every query command; `--no-scan` reads the cache
+    as-is.
 
 OPTIONS:
     --out <DIR>        Output directory (default: <project>/.loctree/repo-atlas)
@@ -1917,7 +2117,7 @@ OPTIONS:
 
 EXIT CODES:
     0   Pack written; coverage ok or unknown
-    2   Pack written but snapshot missing
+    2   Pack written but snapshot unavailable (scan refused, or --no-scan over an empty cache)
     3   Pack written; coverage STOP (ratio < 0.95)
     1   Write / resolve error
 
@@ -1931,3 +2131,28 @@ RELATED COMMANDS:
     loct snapshot-path --json
     loct context --full          Context atlas (hubs/cards) — different organ
     loct repo-view               Sense overview";
+
+pub(super) const HISTORY_HELP: &str = "loct history - Browse Git history and structural comparisons
+
+USAGE:
+    loct history [FILE] [--at REF] [--limit N] [--json]
+
+OPTIONS:
+    --at REF       Start revision (default HEAD), resolved to full SHA
+    --limit N      Maximum commits, 1..1000 (default 20)
+    --json         Full commit metadata and structural next commands
+
+File paths are relative to the current directory, including from subdirectories.
+History does not scan or modify the checkout. Follow the emitted diff commands
+to ask what changed IN each listed commit: its frozen first-parent SHA -> its SHA.
+For merges this is the net change relative to the first parent, not each parent
+or a combined merge diff. Initial commits have no parent: JSON command is null
+with boundary=initial_commit and a reason; no failing diff command is suggested.
+JSON keeps at/file/commits/suggested_next and adds comparison endpoints and parents.
+FILE filters the bounded timeline; structural diff commands compare the whole repo.
+This differs from changes SINCE a commit to --at or the current working tree.
+
+EXAMPLES:
+    loct history src/main.rs --limit 10
+    loct history --at v1.0.0 --json
+";

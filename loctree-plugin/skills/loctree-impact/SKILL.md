@@ -25,9 +25,9 @@ Deletion or breaking-rename without `impact` is structural Russian roulette. Don
 
 After the impact arrives, surface clearly:
 
-1. **Total affected** (transitive count) — lead the report.
-2. **Direct consumers** — count + top 5 by name.
-3. **Transitive multiplier** — direct/transitive ratio. >5x means deeply propagating.
+1. **Total affected** (`direct_consumers.count` + `transitive_consumers.count`) — lead the report; full consumer lists are emitted without silent 20/10 caps (pass `depth` to bound traversal explicitly).
+2. **Direct & transitive consumers** — direct importer count and transitive propagation depth (`max_depth_reached`).
+3. **Transitive multiplier** — direct/transitive ratio. `>5x` means deeply propagating. See [references/flags.md](references/flags.md).
 4. **Severity verdict**:
    - `0` represented consumers → investigate manifests, entrypoints, generated
      wiring, reflection/dynamic loading, unsupported languages, and tests.

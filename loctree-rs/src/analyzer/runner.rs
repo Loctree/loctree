@@ -689,6 +689,7 @@ pub fn run_import_analyzer(root_list: &[PathBuf], parsed: &ParsedArgs) -> io::Re
         // Build minimal snapshot for SARIF enrichment (blast radius, consumer count)
         use crate::snapshot::GraphEdge;
         let minimal_snapshot = Snapshot {
+            cache_lease: Default::default(),
             metadata: SnapshotMetadata::default(),
             files: vec![],
             edges: all_graph_edges
@@ -994,7 +995,7 @@ mod tests {
         }
     }
 
-    /// Regression for recurring loctree-feedback entries where `Cargo.toml`,
+    /// Regression for recurring private contributor feedback entries where `Cargo.toml`,
     /// workflow YAML, and repo-local markdown plans were missing from the
     /// snapshot, forcing shell fallback for docs/manifest truth.
     #[test]
