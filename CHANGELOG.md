@@ -6,6 +6,642 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-09
+
+- Prebuilt-First Homebrew tap formulas (`scripts/render-homebrew-formula.sh`,
+  `.github/workflows/homebrew-release.yml`): render `loct`, `loctree`,
+  `loct-mcp`, and `loct-lsp` directly from the signed canonical
+  `Loctree/loctree-release` archives (`loctree-<version>-<target>.tar.gz`) with
+  zero `cargo` source compilation, syncing `Loctree/homebrew-tools`
+  (`brew install loctree/tools/loct`), optional `Loctree/homebrew-tap`
+  (`brew install loctree/tap/loct`), `Loctree/homebrew-cli`, and
+  `Loctree/homebrew-mcp`.
+- `loct slice` and CLI TTY detection (`slicer.rs`, `cli/tty.rs`): remove the
+  interactive `[Y/n]` snapshot creation prompt and guard agent PTY harnesses
+  from hanging on interactive stdin reads.
+- Inline `#[cfg(test)] mod tests` blocks no longer poison production file-level
+  `scope_classification` in `file_contexts` / `file_rollup`; TypeScript
+  `Node16`/`NodeNext`/`Bundler` imports resolve `.js` -> `.ts`/`.tsx`/`.d.ts`
+  and `.mjs` -> `.mts`; `mem/global-event-listener` ignores local DOM nodes and
+  `AbortSignal` listeners; `tools/install-mcp-service.sh` polls `launchctl`
+  unload before bootstrap retries.
+- `loct find --preset cursor` and MCP `find(preset="cursor")` expand cursor,
+  hover, caret and hosting queries and audit raw AppKit constructors and
+  concrete window casts in indexed production Swift. The query is optional.
+- `--exclude-tests` on CLI `find` / `occurrences` and `exclude_tests` on MCP
+  `find` omit test results before paging. Swift Xcode test targets and
+  standalone `*Tests.swift` / `*Spec.swift` are classified as tests.
+- `find --with-aicx` accepts AICX 0.17 evidence rows alongside earlier JSON
+  formats. The default 15-second history budget is configurable with
+  `LOCT_AICX_TIMEOUT_SECS`. A history error returns `aicx_status` together
+  with the structural results.
+
+- Signal precision (Swift, Rust, `crowd`, `twins`, `context` overlay):
+  - Swift analyzer (`analyzer/swift.rs`): function-body and closure local declarations no longer leak as top-level exports; Swift and private test files are excluded from default `crowd` clustering unless `--include-tests` is passed.
+  - `loct crowd`: export-overlap grouping is lossless (`CROWD` candidate cap removed).
+  - `loct twins`: paged output no longer claims zero dead parrots when `--limit` omits dead-parrot entries from the current page.
+  - Rust analyzer (`analyzer/rust/preprocess.rs`): `quote!` and `parse_quote!` macro bodies are stripped before call/symbol scanning to prevent synthetic macro-token false positives.
+  - `loct context`: AICX overlay theses and freshness register cleanly in Authority Index and TL;DR counts.
+- Lossless defaults (silent truncation removed across CLI, analyzers, and MCP):
+  - Analyzers/CLI: removed implicit caps across parser usages/symbols/unresolved refs, `dead_parrots` candidates, `slicer`/`focuser` displays, `occurrences` (`MAX_FILE_CONTEXT_FILES`/`EDGES`), `find_context` (`PREVIEW_LINES`/`MAX_DEFINITIONS`), `query where-symbol` and `find --file` (unlimited unless `--limit N` is passed), `findings` quick-wins (`MAX_FINDINGS_QUICK_WINS`), `env-truth` (`TOP_ORPHAN_CAP`), `context` (`budget.rs`/`pill.rs`/`scope.rs`/`pack.rs`/`overlay.rs` — `LOCT_CONTEXT_LIKELY_TESTS_LIMIT` and `LOCT_CONTEXT_MEMORY_LIMIT` are now opt-in only).
+  - MCP (`loctree-mcp`): `context` markdown pagination emits single oversized sections intact without mid-section chopping; `find.limit` and `follow.limit` default to `None` (unlimited unless specified); removed hard-coded `.take(20)`/`.take(10)`/`.take(3)` caps on `focus`, `impact`, `find`, `follow`, and `repo-view` `dead_to_remove` while keeping lossless disk-spill framing via `tool_json_response`.
+- Help, docs, and CLI ↔ MCP parity:
+  - Wired `context.scope_mode`, `context.aicx_project`, `slice.no_consumers`, and `focus.rescan` in `loctree-mcp`.
+  - Updated CLI `--help` (`context`, `query`, `body`, `crowd`, `twins`, `env-truth`, `--help-full`), `snapshot.rs` `Next steps` (`loct repo-view` instead of retired `loct --for-ai`), `docs/COMMAND_ROUTING.md`, and `loctree-plugin/skills/*/` (under 12k chars with `references/`).
+
+- `loct find --with-aicx` and `loct diff --with-aicx` report missing file
+  references in known repository directories under `drifted_targets`. Only
+  verified targets contribute to file impact.
+
+- Literal occurrence queries bind proven symbol spans once per hit-bearing file
+  instead of repeating whole-file body analysis for every matching occurrence.
+  All hits, enclosing owners, classifications and resolution remain present;
+  the source cache lasts only for that query.
+
+- Analysis generation is `loctree-structural-v10-swift-masked-exports-access-usage-names`.
+  Swift exports and usages are read from masked source, and persisted Swift
+  facts include `access` and `symbol_usage_names`. Incremental rescans keep the
+  Makefile recipe-script edge label `call`, and `GitIgnoreChecker` admits a
+  tracked file under an ignored directory. Persisted v7 facts, the installed
+  `loctree-structural-v8-oxc156-jsstr` build, and
+  `loctree-structural-v9-i05-final-composition-content-bound-cache` are not
+  reusable.
+
+- Snapshot cache: immutable full payloads are shared by content across SHA,
+  branch, latest and checkout views. Canonical scans can be reused automatically
+  by parallel worktrees with the same input state. Configurable TOML retention
+  protects active queries and cloned diff baselines; existing cache commands
+  account for hardlinks and retire orphan objects. See
+  [the cache contract](docs/contracts/snapshot-cache.md).
+- Automatic cache cleanup ignores stray files beside project buckets, and
+  orphan sweep does too. Finder's `.DS_Store` in `projects/` used to fail
+  cleanup and `sweep_orphan_objects` with `Not a directory (os error 20)`.
+- `body` reads are complete by default. A monster line (at least 1 MiB) requires
+  explicit `--max-chars` or `--no-limit`; character truncation is Unicode safe and
+  reported. MCP/LSP expose the same choices. `line_cap: null` means unlimited;
+  explicit `--max-lines` retains its existing semantics. Persisted snapshot
+  content is never truncated by these output controls. VSCode and JetBrains
+  body actions no longer send an implicit source-line cap.
+- Snapshot freshness checks the effective analysis profile and exact parser-input
+  hashes. Same-size edits within one second can no longer reuse stale parser facts;
+  changing retention alone does not invalidate analysis.
+- LSP filesystem events no longer rescan on ignored logs or snapshot-cache
+  writes. Bounded, coalesced notifications retain edits across scans and backoff,
+  and rescans use the shared snapshot acquisition path. Internal Git status reads
+  disable optional index writes, avoiding a `.git/index` watcher feedback scan.
+
+- `snapshot.json` order only: `edges`, `metadata.languages`,
+  `semantic_facts.reachability` (`reached_symbols`, `unreached_symbols`,
+  `reasons`), `export_index`, `resolver_config.ts_paths`,
+  `semantic_facts.idiom_tags`, and `files[].event_consts` now serialize in
+  sorted order. The stored `HashMap` / `HashSet` types are unchanged; order
+  is applied in `serialize_with` because `Snapshot::save` takes `&self` and
+  lookups stay O(1). `command_bridges` are emitted in sorted normalized-name
+  order, and the canonical name is the lexicographic first original when
+  several originals collapse to one command. Sets are unchanged. `files`
+  content is unchanged (an `event_consts` map with 0 or 1 key is a byte
+  no-op). Wall-clock fields (`generated_at`, `scan_duration_ms`) still differ
+  between runs.
+- `loct scan` performance: a cold scan grew quadratically with the number of
+  functions in one Rust file, because `offset_to_line` counted newlines from the
+  start of the buffer on every call. Each scanned buffer now gets a newline
+  index searched by bisection; without an index the old prefix count remains.
+  Debug cold scan of one file (implementer's measurement): 2000 functions
+  2.14 s → 0.29 s, 8000 functions 31.3 s → 0.89 s. Pinned by
+  `tests/scan_single_file_scaling.rs` (t(4N)/t(N) ≤ 6; 13.0 before), written by
+  an independent author. On loctree-suite every per-file analysis is
+  byte-identical before and after; edges, languages and reachability are equal
+  as sets (their order already varies between two runs of one binary).
+- `loct body`: a definition with no body now ends at its own `;` instead of
+  running on into the next item's `{`. Before, a bodiless trait method with a
+  multi-line `where … T: Default;` reported the next method as its body
+  (2–8 instead of 2–4) with `extent: "brace"` and `truncated: false`; the same
+  held for multi-line `extern "C"` and `declare function` signatures, TS
+  overloads, type aliases and expression statements (`= (a: number) =>\n
+  a + 1;`). Semantic delta, every language but the Python family: a `;` met
+  before any body `{`, outside `(…)`, `[…]` and type objects, ends the
+  definition, reported as `extent: "line"` (no new extent value). `<…>` does
+  not shield it, so `= 1 < 2;` ends too.
+- `loct body` on TypeScript (`ts`/`tsx`/`mts`/`cts`): an object type inside
+  generic brackets is no longer taken for the body. Before,
+  `pickFirst<T extends { id: string }>(…): T {` ended on line 1 with
+  `extent: "brace"`. Semantic delta, TS only: a `<` that directly follows an
+  identifier character opens generic brackets, a spaced `n < 10` does not;
+  `->`/`=>` do not close them; a `{` inside them is a type object. Known gap: a
+  generic arrow written with a space (`= <T extends { id: string }>(x: T) => {`)
+  keeps the old result. JS keeps the punctuation rule alone.
+- `loct occurrences` match role: an identifier on the right-hand side of `=`
+  in a `const` / `static` / `let` initializer is a `reference`, including when
+  the previous alphanumeric token is a declaration keyword from the type
+  (`const AFTER_F1: fn() = target_symbol`, also when `fn() = target_symbol`
+  shares one line). Before, that keyword made the value a `definition`.
+  The name being introduced is unchanged (`fn target_symbol`,
+  `const target_symbol: u8 = 1`, `pub use` stays `import`, a call
+  `target_symbol()` stays `reference`). A nested `fn target_symbol()` inside
+  the initializer stays a `definition` because `=` does not sit between `fn`
+  and that name. Semantic delta: initializer values whose previous token is
+  `fn` / `const` / `static` / `type` / `var` / the other declaration
+  introducers, with `=` between that token and the identifier, move from
+  `definition` to `reference`. Same rule for TS/JS
+  (`const handlerTyped: fn = targetSymbol`). `export const handler = targetSymbol`
+  and `const x = targetSymbol` already reported the value as `reference`.
+  In the TS/JS family the function introducer is `function`, not `fn`, so a
+  property key `fn:` (`{ fn: targetSymbol }` in `.ts`/`.js`) is a `reference`.
+- `loct occurrences` performance: binding enclosing spans cost
+  hits × symbols × lines per file. The file list had one entry per hit, so a
+  file with K hits was read and bound K times, and each binding split the whole
+  source into lines once per symbol. Now each file is bound once and split
+  once. On Codescribe's 33k-line `apple_live_session.rs`, a warm
+  `loct occurrences TailPatchRequest` drops from 35 s to 0.63 s
+  (`admit_ledger_label` from 24 s to 1.7 s). Output is byte-identical.
+  Measured: 0.15.1+g042fe907 (29.10) has the slowdown, 0.15.1+g1fd3306c
+  (16.10) does not. Pinned by `tests/occurrences_span_binding_scaling.rs`
+  (t(4N)/t(N) ≤ 8; 57.7 before, 4.1 after), written by an independent author.
+- `loct occurrences` on Swift: a computed property (`var body: some View {`)
+  now encloses the calls in its body. Before, `var` never owned a span, so a
+  call inside `body` was attributed to the surrounding struct (and in older
+  builds to the nearest local `let`), which made Codescribe's structure gate
+  read `body → mountedControl` as 0. Semantic delta, Swift only: a `var`
+  owns a brace span only when its declaration line has a type annotation and
+  a `{` with no `=` before it; stored properties (`var count: Int = 0`,
+  `var f: () -> Void = {}`) still enclose nothing.
+- `loct occurrences` scope: hits in a file the snapshot already marks as a
+  test module (declared only as `#[cfg(test)] mod name;` by its parent) are
+  now `test`, not `production`. The `scope_classifications` rollup is
+  recomputed after this and the inline `#[cfg(test)] mod tests {}`
+  reclassification, so it no longer disagrees with its own hits.
+
+- `loct body` on Rust: a multi-line `where` clause closed by rustfmt's trailing
+  comma, with the body `{` on its own line, now ends the body at its own `}`.
+  Before, the `{` after `,` was taken for a type object and brace balancing ran
+  into the next item, while still reporting `extent: "brace"` and
+  `truncated: false` (seen on codescribe
+  `app/controller/mod.rs::process_terminal_stop_error`, 4523–4573 instead of
+  4523–4567). Semantic delta, Rust only: a signature `{` is a type/const block
+  only when nested in generic `<…>` or array `[…]` brackets (`->` is not a
+  closing bracket); every other depth-0 `{` opens the body. TS/JS keep the
+  previous punctuation rule.
+- `loct env-truth`, `loct inventory` and `loct atlas` acquire their snapshot
+  through the same freshness authority as every query command: a missing or
+  stale snapshot is scanned first, `--fresh`/`--no-scan`/`--fail-stale` apply,
+  and only a refused acquisition (no git checkout, `--no-scan` over an empty
+  cache) leaves them without one. Semantic delta: `env-truth` no longer
+  degrades to a declaration-only audit just because nobody ran `loct scan`
+  first, and the `inventory`/`atlas` exit code 2 now means "snapshot
+  unavailable" rather than "run `loctree` first". `loct doctor` keeps reading
+  the cache without scanning: it diagnoses the cache, it must not mutate it.
+
+- Rust channels expose lexical endpoint observations in `pipelines` and the
+  existing object form `events --limit N --json`. The default Rust
+  `events --json` bare array stays stable even when channels exist. Local
+  creation identities include source coordinates and file scope; types, names,
+  mismatched APIs and unresolved endpoints remain qualified observations.
+  `observed_both` means indexed send and receive sites, never runtime execution,
+  shared cross-file transport or closure. Rust syntax fences strings, comments,
+  quoted macro text and test items; lexical scopes and shadowing fence bindings.
+  Known select/join control macro sites remain inferred observations. Known
+  channel flavors and endpoint directions whitelist compatible methods; watch
+  `recv` and mpsc `send_async` remain inferred sites and cannot close a pair.
+  SyncSender retains `try_send` without attributing it to the regular std Sender.
+
+- `loct find` (default/`--literal`/`--regex`) and `loct occurrences` gain
+  `--paths-only`: unique matching file paths, one per line at column 0 (the
+  grep `-l` shape), with the mode header, coverage line and a `paths-only:`
+  accounting line kept above them. `--limit`/`--offset` page over files, not
+  occurrences. `--json` adds `files` (and `files_page` when paged) to the
+  result object, mirrored at the top of the `find` envelope; no existing key
+  changes. `-c` is now the short alias of `--count-only` on both commands.
+  Semantic delta: `loct find --literal -c` used to take `-c` as the query; use
+  `loct find --literal -- -c` for that. `--paths-only` refuses `--count-only`
+  and non-text find modes (discovery, `--where-symbol`, `--who-imports`).
+
+- Added bounded `loct history [FILE] --at <ref>` timelines with full revision identity and structural diff entry points.
+
+- Git revision diffs now resolve both endpoints automatically, share bounded export-based acquisition with MCP, and identify dirty working-tree targets honestly.
+
+### Fixed
+
+- Restored the executable numeric CI health example in full help alongside
+  the indexed source query examples. The existing help contract test now
+  exercises the advertised pipeline again.
+
+- A grep or rg target spelled through a shell variable or command substitution
+  is expanded through the environment. A target that still cannot be resolved
+  is no longer judged or mapped onto the working directory, so strict mode
+  stops blocking out-of-repo reads like `f=/outside/x.md; grep foo $f`.
+
+- `loct dist --src` keeps the selected directory as the context atlas
+  canonical root. The manifest, core card, and atlas receipt name that
+  directory, and repo-verified structural paths resolve under it. A normal
+  project scan still walks to the Git or marker root.
+
+- `loct info` reports the snapshot acquired by the common freshness authority.
+  It prints metadata, the detected stack, and an analysis summary. That
+  authority records whether the call served a cached snapshot, rebuilt one
+  from source, or built an ephemeral `--include-ignored` snapshot. `--no-scan`
+  and `--fail-stale` refuse a missing, stale, corrupt, or old-generation
+  snapshot without writing the cache. `--fresh` together with those read-only
+  flags is refused. Info is no longer an alias of the init scan.
+
+- Explicit `loct context --no-aicx` keeps the cached intent overlay out of the
+  atlas. The pill and ContextPack JSON already omitted it. Materialized intent,
+  core revisions, the risk card, and the manifest now say DISABLED and do not
+  reread `.loctree/aicx-overlay.v1.json`. DISABLED is distinct from a cold or
+  stale store. Cache bytes stay in place. A bare context may still show the
+  snapshot importer ranking when the selected neighborhood has no hubs, and
+  those rows are labelled as repository ranking rather than selected membership.
+  `--file`, scope, union, and empty neighborhoods keep the selected counts.
+
+- The public engine export omits ignored `reports/report.html`. That file is
+  doctest output written by the report renderer example, not a shipped demo.
+  Renderer source and tracked `reports/src/twins_graph_example.html` still
+  export. Existing historical HTML excludes stay in place.
+
+- `loct help --full` prints the live command catalog. `loct help --legacy`
+  stays the migration table. Channel endpoint rows stay on `loct pipelines --json`;
+  `loct events --json` keeps its bridge array and the symbol or `--limit` envelope.
+
+- Final combined analysis generation is `loctree-structural-v7-i05-final-composition`.
+  Historical donor generations stay readable and are not reused or relabeled:
+  `loctree-structural-v2`, `loctree-structural-v3`, `loctree-structural-v4`
+  (D29 summary facts), `loctree-structural-v2-d30-events`,
+  `loctree-structural-v2-d33-html-physical-lines`,
+  `loctree-structural-v4-d35-endpoint-reception`, and
+  `loctree-structural-v6-i04-pre-intake`. Strict reads refuse those facts
+  without writing; a default read rebuilds the selected project from source.
+
+- Prune directory reads retain their no-symlink checks and use the existing
+  sanitized filesystem boundary, keeping confinement visible to security scans.
+  The documented concurrent-rename limitation remains.
+
+- Temporal diffs no longer manufacture phantom export removals for tracked
+  files that match an ignore pattern. The live walk keeps every path in the
+  git index (`git add -f` under a `Bridge/` rule, a committed `logs/README.md`),
+  matching the historical export of the same commit; `GitIgnoreChecker` consults
+  the index before libgit2's pattern verdict and keeps the directories above a
+  tracked path walkable, so a force-added file under an ignored `Bridge/`
+  directory is reached at all. Existing caches pick those files up on the next
+  fresh scan. UniFFI Swift bridges are flagged generated from
+  their autogenerated header, and the diff artifact fence honors the snapshot
+  flag on either side, so a machine-written bridge counts as `generated(1)`
+  instead of listing its 1521 exports. The diff summary now counts added
+  exports as well as removed ones.
+
+- Makefile recipe dispatch edges keep their `call` label across incremental
+  rescans. The first scan persisted the recipe resolution and the next
+  mtime-based rescan re-derived the same edge as a plain `import`, so
+  `loct diff --auto-scan-base` reported every recipe edge as removed+added
+  (62 edges on one codescribe diff).
+
+- `Snapshot::find_loctree_root` never returns `$HOME` or `/`. A `~/.loctree/`
+  holding logs or config no longer re-homes every non-git directory under the
+  home onto the home's cache bucket, where the next command could not find the
+  snapshot it had just written. The `--no-scan` refusal names the snapshot path
+  it expected.
+
+- Exported agent guidance and runtime hook messages direct public feedback to
+  the existing Loctree GitHub issues route, with version and reproduction data.
+  The canonical exporter labels historical private intake references as private
+  instead of fabricating local public ledgers. Staged-export controls exercise
+  advisory and strict messages, dependency closure and executable preservation.
+
+- Automatic native build identity rechecks Git for every Cargo invocation and
+  binds Git queries to that invocation's manifest root. Reusing one target across
+  worktrees and ordinary tracked/untracked dirty transitions no longer retains a
+  predecessor stamp. The three native build scripts cover all four commands;
+  explicit release identity inputs remain supported. Automatic mode deliberately
+  reruns the scripts because newly created untracked paths have no cached source
+  dependency that could signal their arrival.
+
+- The shared artifact fence recognizes Loctree's emitted graph libraries and
+  bundled third-party graph sources as vendored. Regenerating a report inside
+  an analyzed project no longer turns those libraries into source split advice;
+  unrelated hand-authored JavaScript remains source. Historical donor generation
+  `loctree-structural-v4` fenced intermediate v3 facts; it is not the final runtime.
+
+- Legacy report usage examples use the live parser's `--output` option instead
+  of the rejected `--html` flag; their complete argv is checked by the parser.
+
+- Insights recommend cohesion review only for large source files outside the
+  shared artifact and resource roles, retaining source paths, LOC and counts.
+  Raw repeated export names are informational observations, not implementation
+  duplication evidence; canonical twins and body review remain the next step.
+  Audit JSON names the same narrow score basis as Markdown and contrasts the
+  broader findings basis without changing either scorer. Full help queries a
+  real health field. Historical donor generation `loctree-structural-v4` rebuilt
+  older persisted facts before reuse; strict reads keep their no-write refusal.
+
+- `prune-old-artifacts` skips child symlinks/reparse points during project/cache
+  discovery and size accounting, checks canonical project confinement again at
+  deletion, and fails nonzero on incomplete inventory or partial deletion errors.
+  Regular nested caches, keep-N/keep-0 and dry-run behavior remain supported.
+  Candidate discovery preserves `latest`, flat snapshots and unrelated marker
+  files; historical branch@hex-commit names and metadata-identified branch-only
+  snapshots remain eligible. Path rechecks do not eliminate concurrent rename
+  races between checks and filesystem calls.
+
+- Suppression recovery fixes the twins pagination compile failure and keeps
+  parent review rules from leaking into separately declared nested projects.
+  Source evidence and reviewed findings share the same most-specific owner
+  selection; ordinary directories under a single project remain in its scope.
+
+- Donor reception: tracked ancestors remain traversable under ignored directories;
+  untracked ignored leaves remain excluded. Diff generated-content flags apply
+  to their own endpoint, retaining authored API changes at reused paths. Impact
+  inclusion no longer blocks independent usage propagation after containment.
+  Historical donor generation `loctree-structural-v4-d35-endpoint-reception`
+  recorded the universe, generated-content and channel-fact reanalysis. It stays
+  distinct from D29's plain v4 generation and from the final combined generation.
+
+
+- `loct context --task` and `loct prism` rank task targets by word coverage
+  instead of substring counts: task stopwords (`the`, `for`, `fix`, Polish
+  prose) no longer match inside export names, a file touching three task words
+  outranks one repeating a single word across many exports, a snake_case file
+  named verbatim claims the exact-name boost, CamelCase identifiers retain
+  their task word boundaries, and generated or vendored files
+  are never targets. The action slice carries `likely_tests_source`
+  (`scope_evidence` / `top_hubs_fallback` / `mixed`); pills, the atlas card and
+  the markdown pack name the hub fallback, and prism's closure-evidence axis no
+  longer counts fallback tests as evidence (the v1.1 wire is unchanged). A
+  file named verbatim in the task, or a code identifier named verbatim
+  (`begin_drain`), anchors its file above every word-coverage match, and the
+  files that call the identifier rank next; coverage only orders files within
+  those tiers, so a dense neighbour (`acoustic_ledger.rs` with five
+  `stop`/`budget` exports) no longer outvotes the file that declares the
+  symbol. Plain words never anchor. `loct prism` leads each framing's
+  `top_files` with the targets the context ranker selected and lets fan-in
+  order the hubs behind them, so the list names what the framing is about
+  before what is merely central (the v1.1 wire shape is unchanged).
+
+- `loct impact` no longer walks through Rust `mod` declaration edges. The
+  declaring file stays a listed direct consumer (`mod`), but its own importers
+  are not counted as affected by the declared module, so a leaf module reports
+  its usage radius instead of the whole crate (340 of 415 files for every
+  codescribe module). The result carries `propagation` accounting (declaration
+  consumers fenced, unrestricted reach, per-depth histogram) in JSON, MCP, LSP
+  and the text verdict line. This remains a static radius, not runtime safety.
+
+- Reviewed suppressions now filter finding views across CLI, MCP, LSP and reports.
+  File-specific twin rules remove only the reviewed locations and recompute
+  surviving groups; dead_export/dead_parrot rules share the unused-export view.
+  Counts and suggestions consume the filtered findings while raw snapshot facts,
+  dependency edges and source addresses remain unchanged. Rules reload from the
+  owning project at query time; twins --include-suppressed restores full evidence.
+  Circular rules now use exact sorted cycle-member identities; malformed and
+  unsupported entries are rejected instead of saved as inert successes.
+
+- Inline HTML facts use physical source lines, including same-line scripts,
+  multiline opening tags, CRLF and Unicode. Imports, exports, commands, events,
+  signatures, strings and retained local symbol/usage facts share the content-start
+  mapping; optional unknown coordinates remain unknown. Reexports and legacy
+  dynamic-import path lists retain their existing coordinate-free shape.
+  Event fencing preserves each site's direction and multiplicity, so bundled
+  scripts cannot hide authored emits/listens on the same physical line.
+  Donor analysis generation `loctree-structural-v2-d33-html-physical-lines` forces
+  source rebuilding of old line facts; final composition needs its own generation.
+
+- Event gaps are scoped review evidence: no indexed listener/emitter is not proof
+  of runtime absence or permission to remove an event. The JSON recommendation
+  `safe_to_remove` is replaced by `verify_runtime_consumers`; SARIF uses the same
+  pipeline evidence as CLI/HTML/MCP. Unknown JS event expressions no longer invent
+  an exact `?` identity. Rust strings/comments and test modules cannot fabricate
+  event calls. Raw artifact event references stay navigable, while default event
+  findings exclude vendored/generated/fixture/template source, including embedded
+  bundles. Tauri dispatch classification requires import/call ownership evidence.
+  Event `kind` retains the emit/listen and value-kind shape with optional Tauri
+  and artifact provenance qualifiers; no event transport behavior is removed.
+  Analysis generation `loctree-structural-v2-d30-events` forces source rebuilding
+  of prior caches; final composition with D29 must use a fresh combined identity.
+
+- npm installation guidance treats the maintained wrapper names as alternative
+  owners of identical commands. Switching names removes the exact previous
+  global wrapper first; no preinstall hook or force-overwrite is promised.
+
+- The composed discovery cohort uses analysis generation `loctree-structural-v2`:
+  pre-generation and v1 caches require source rebuilding before reuse, independently
+  of product versions and JSON schema. Strict reads retain their no-write refusal.
+  Watch event reductions retain canonical type-only edges and derived bridges.
+- Twin signature similarity preserves its f32 pairwise mean and classification
+  thresholds while accumulating in canonical fingerprint order, making repeated
+  CLI/MCP process results bit-exact without rounding or numeric tolerances.
+- JSON and HTML Action Plan duplicate candidates use snapshot-owned source evidence
+  through the canonical twin pipeline, retaining qualified, bounded review advice.
+- JetBrains descriptions and the Neovim example match advertised LSP capabilities:
+  pushed diagnostics, code actions and opt-in lenses; native language providers
+  own hover, definitions and references. Generic mappings require capabilities.
+  Doctor help labels the actual public diagnostic report schema as `1.2`.
+
+
+- Hotspots help, CLI reference and text output now describe distinct known-file
+  incoming/outgoing dependency degree over all static snapshot edge kinds.
+  CORE/SHARED/PERIPHERAL/LEAF remain the same degree bands, without inferring
+  architectural roles, runtime performance, dead code or refactoring safety.
+  Help matches the existing minimum 0, limit 50 and `--leaves` override behavior;
+  graph computation, JSON categories and thresholds are unchanged.
+
+- Tree file presence is independent of LOC measurement: selected binary and
+  unreadable files remain visible with unavailable (`null`) LOC, including
+  directories containing only such files. Text counts require complete UTF-8,
+  NUL-free reads; decoding or I/O errors discard partial counts. Physical file
+  totals include unmeasurable files, while LOC totals, highlights and top lists
+  include only measured text. Streaming validation uses bounded memory.
+
+- Structural caches now carry a stable analysis generation independent of JSON
+  schema and CLI/MCP/LSP build versions. Missing or incompatible generations
+  trigger a source reparse before snapshot, watch, or raw parse reuse; strict
+  `--no-scan`/`--fail-stale` reads refuse without migration or cache writes.
+  Combining those strict flags with `--fresh` is refused before acquisition.
+  Direct snapshot loads reject obsolete facts. MCP's explicit stale-read mode
+  retains the original generation and exposes incompatibility in snapshot
+  authority instead of claiming freshness. Same-generation warm reads reuse
+  caches across compatible producer versions. Analyzer changes that obsolete
+  facts must deliberately bump `snapshot::ANALYSIS_GENERATION`.
+
+- Dependency cycles no longer claim compilation or runtime failure from import
+  topology. Mutually importing Rust functions and boxed recursive types remain
+  visible as structural coupling. JS/TS/Python cycles retain initialization review
+  hints, including safe and failing controls; the analyzer does not execute user
+  code. Existing `compilability` / `breaking` wire names are retained, but graph
+  inference no longer populates the failure bucket. `structural` means execution
+  outcome unverified, not proven compilable. Health, findings and LSP share this
+  classification; ForAi and HTML cycle advice no longer assert an automatic fix.
+
+- TypeScript type-only imports and Python `TYPE_CHECKING` dependencies retain
+  `type_import` graph edges for navigation without becoming runtime cycles or
+  cycle health penalties. Full scans, report fallbacks and incremental watch
+  patches now share one import-edge projection, and the raw cycle walker used
+  by MCP/LSP excludes those type edges too. Value, lazy and Rust module edges
+  keep their distinct semantics. Rescan older snapshots to rebuild edge labels.
+
+- LSP literal `find` and `symbolContext` now share CLI snapshot enrichment
+  before pagination. TypeScript exported functions and import aliases retain
+  canonical roles, confidence and definition metadata. The literal cache keeps
+  raw matches and qualifies each response with the current snapshot, preserving
+  disk-edit invalidation and avoiding stale semantic facts after reloads.
+
+- Historical Git snapshots now detach owned semantic paths and path-based symbol
+  identities from their disposable export roots before CLI/MCP comparisons.
+  Repeated exports and README-only commits no longer invent Makefile include
+  edge changes; real include changes remain visible. External paths, raw source
+  text, and physical scan-root provenance are preserved.
+
+- Structural test coverage and missing-test gaps now include Python `def` and
+  Swift `func` exports alongside normalized functions/methods. Types, constants,
+  reexports, externs and noncallable properties remain excluded. Gap analysis
+  also recognizes resolver-proven local snapshot targets whose import category
+  remains `Unknown` (including TypeScript); external imports remain excluded.
+  Imports lacking any known callable export no longer produce speculative
+  missing-test gaps (for example Python values absent from the export inventory).
+  Coverage help clarifies structural evidence, the empty-universe 0.0 convention,
+  and the unchanged default/report/combined JSON modes.
+
+- Action Plan and ForAi tasks now share the canonical twin class, receiver and
+  semantic idiom gates. Repeated scoped names, conventions and reexports remain
+  inspectable observations, not dead-export or consolidation advice. Shape-backed
+  same-language candidates use `duplicate_candidate`, medium risk and explicit
+  review/verification wording: signature equality does not prove body equality.
+  Public containers and parameters are unchanged; task kinds remain open strings.
+  Cards show at most three named evidence locations with an explicit remainder;
+  long guidance expands on demand. The header labels raw counts as repeated names.
+
+- HTML reports resolve each section's Context Atlas from its explicit source
+  root, never from output ancestors or another section. Relocated and multiroot
+  reports retain their own Atlas identity; absent or mismatched Atlases stay
+  unavailable. HTML copy targets are absolute paths within the admitted Atlas,
+  not bare card filenames or manifest-supplied foreign pointers. Card bodies
+  retain confinement and file-derived line counts; public JSON schemas are unchanged.
+
+- `env-truth` Dockerfile declarations retain their physical, 1-based directive
+  start lines after earlier continued instructions. Keys in a continued `ENV`
+  share its directive start; value hashing, parsing and precedence stay unchanged.
+
+- Twin source evidence now belongs to the explicitly requested project. Comment
+  and SwiftPM target gates use confined owned paths across CLI, MCP, LSP and
+  canonical health/report consumers; caller cwd cannot substitute source.
+  The canonical twins dead-parrot family also reads Rust derive evidence through
+  the owned source boundary.
+  Rust attributes are not hash comments. Missing or ambiguous source retains
+  AST shape evidence but excludes actionable candidates from score and asks for
+  source verification. Relative paths in multi-root snapshots require ownership
+  instead of borrowing the first root. Public JSON containers remain unchanged.
+
+- `twins --limit/--offset` now pages one deterministic filtered census across exact
+  twins, routes, dead parrots and all three barrel families. Dead parrots no longer
+  repeat under a separate ten-item cap, and barrels no longer bypass the budget.
+  JSON always reports the global page, including empty/out-of-range pages; unbounded
+  requests return the full census. `follow twins` retains its dead-parrot exclusion.
+  Nested detail has independent total/omitted/truncated metadata without changing
+  classification or spending the top-level budget. Class/severity ties and nested
+  location/canonical ties are deterministic across cold and warm scans.
+  Detection summary totals remain
+  distinct from the eligible page total.
+
+- Recovered the distinct adopted Codex context adapter into its source boundary.
+  Automatic reads no longer acquire snapshots or admit artifact Git roots; owned
+  timeout process groups are reaped, and adapter-only adoption is hash-checked.
+  Read augmentation uses non-acquiring directory focus, not atlas materialization.
+  Data-root admission uses canonical/configured location, not project basenames.
+
+- Slice rejects malformed, missing and escaping targets before snapshot acquisition,
+  including warm-cache reads. Cold, rescan and include-ignored paths return their
+  first acquired snapshot directly, preserving strict snapshot freshness.
+  Global no-scan/stale/fresh policy now reaches that same snapshot authority
+  through the legacy slice entrypoint instead of silently reverting to defaults.
+
+- `loct history` now recommends frozen first-parent-to-commit structural diffs
+  (including merges), answering what changed IN each listed commit rather than
+  SINCE it to `--at`. Initial commits report a parentless boundary with no command;
+  JSON retains timeline fields and adds explicit comparison metadata.
+
+- Literal `find`/`occurrences` use shared source AST import spans so multiline
+  type specifiers and runtime imports are not definitions or field emissions.
+  Import enrichment respects declaration sites and aliases; genuine type
+  declarations, field shorthand, mutations and qualified error fallbacks remain
+  distinct without changing literal matches, ranges or pagination. A type
+  annotation before a parameter default is a reference, not a mutation.
+  Help distinguishes literal inclusion from AST/snapshot-backed role metadata.
+
+- Literal `find`/`occurrences` enrichment resolves imported qualifiers only for
+  qualified sites in the current query, rather than probing Rust module paths
+  for every import across the snapshot. Ordinary import bindings, qualified
+  resolution and the searched file universe are preserved.
+
+- CLI syntax recognition, aliases, topic help and the full reference now share
+  one live-command registry. `info`, `plan`, housekeeping and aliases are visible;
+  `prune-old-artifacts --help` no longer loses its help to global interception
+  or suggests itself as unknown. Help never executes the requested action.
+- Retired `sniff`/`zombie` help retains its nonzero migration contract and explicitly
+  names `findings`. Routes help documents narrow Axum registrations, partial
+  method chains and unsupported TypeScript frameworks; generated refactoring
+  plans are path-heuristic suggestions, not proof of safety.
+
+- Watch snapshots rebuild every derived collection through the canonical scan
+  pipeline after each edit, addition, or deletion. Commands, events, reexports,
+  identity, graph, symbol, and semantic facts no longer retain old relationships
+  behind fresh metadata. Unchanged pre-finalization file analyses are reused;
+  structural and configuration changes invalidate dependent parsing context.
+
+- Rust call edges require an actual callee leaf and a matching crate, full module
+  namespace, and associated receiver. Module imports, annotations, comments,
+  strings, and path prefixes no longer become calls to unrelated namesakes;
+  visible aliases resolve locally, while ambiguous or unsupported identities
+  remain unresolved rather than guessed from global export uniqueness.
+
+- CLI and MCP tagmap rank matching definitions and import identities before
+  usage, literal, metadata, and context evidence, before applying the limit.
+  Within each tier, tighter matching identities precede longer compound names.
+  Context-only matches remain low-confidence recall, coalesced per source line
+  rather than repeated for every unrelated token; comment name echoes are context,
+  not primary usages. Their `name` is the query label, not a symbol claim.
+  Duplicate export/local views of a definition collapse.
+  Fact counts describe this complete logical evidence universe; MCP now reports
+  `omitted_by_limit` alongside its existing `count` and `matches` fields.
+
+- Configured Hatch custom build hooks are fenced from high-confidence dead-code
+  deletion suggestions using static, symbol-scoped subclass/factory discovery.
+  Global and target-specific hooks in `pyproject.toml` and `hatch.toml` support
+  default or project-contained relative paths; unrelated and unconfigured classes
+  retain their normal dead-code analysis. No Python code is imported or executed.
+
+- Route detection uses original-source syntax spans: Rust comments, documentation,
+  string examples and cfg-test items no longer become Axum registrations or shift
+  route addresses. Python inspects actual decorator callees and literal arguments,
+  preserving multiline declarations without treating arbitrary decorator text as Flask.
+
+- Architectural plans now retain unknown, package/runtime, manifest, resource and
+  fixture surfaces as explained unresolved candidates instead of relocating them
+  to generic layers. Explicit layouts preserve relative topology and package
+  identity; only parsed literal-export ESM leaves with a represented emission
+  contract can move. Rust/Python and unsupported translations emit no fake shims.
+- Plan JSON, Markdown and scripts share execution validation. Scripts preflight
+  complete bundles for collisions, existing paths, symlinks, stale sources and
+  changed manifest/compiler evidence; dry runs never write shims, and filtered
+  phases preserve old-path exports without overwriting destinations.
+
+- Slice consumer qualifications now travel as typed data through library, CLI,
+  MCP, context-pack and LSP responses. Evidence-specific wildcard, namespace and
+  missing-binding limits are separate from snapshot-global unresolved observations;
+  counts describe modeling observations, not measured missing target callers.
+
+- Slice consumers follow resolved, target-specific re-export bindings rather
+  than every export of an importing barrel. Named aliases and wildcard chains
+  retain their hop depths; unresolved attribution is reported as partial coverage.
+
+- Crowd issues now require exact case-sensitive file-stem or indexed export-name
+  evidence, with full file paths and additive review-candidate qualifications.
+  Shared imports remain similarity facts; fan-in gaps are compared only between
+  evidenced peers. Domain membership/counts are preserved, but no longer inflate
+  the problem score. Namespace/platform variants are not duplication verdicts.
+
+- Discovery suggestions advance from literal hits to the defining file's structure
+  and from directory focus to a concrete slice; redundant search/focus loops are
+  removed. Full help starts with questions and the structural commands that answer them.
+
+- Unit tests inject thread-scoped configuration and explicit child-process
+  environments instead of unsafe POSIX environment mutation. MCP configuration
+  tests use pure parsers; production environment behavior is unchanged.
+
 ## [0.15.2] - 2026-11-09
 
 ### Security
