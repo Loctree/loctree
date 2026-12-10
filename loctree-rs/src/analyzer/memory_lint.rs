@@ -162,11 +162,22 @@ static SET_INTERVAL_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bsetInterval
 static CLEAR_INTERVAL_REGEX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\bclearInterval\s*\(").unwrap());
 
-static ADD_EVENT_LISTENER_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\.addEventListener\s*\(").unwrap());
+static ADD_EVENT_LISTENER_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"\b(?:window|document(?:\.(?:body|documentElement))?|globalThis|self)\.addEventListener\s*\(",
+    )
+    .unwrap()
+});
 
-static REMOVE_EVENT_LISTENER_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\.removeEventListener\s*\(").unwrap());
+static REMOVE_EVENT_LISTENER_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"\b(?:window|document(?:\.(?:body|documentElement))?|globalThis|self)\.removeEventListener\s*\(",
+    )
+    .unwrap()
+});
+
+static EVENT_LISTENER_AUTO_CLEANUP_REGEX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\b(?:once\s*:\s*true|signal\s*[,:}])").unwrap());
 
 static USE_EFFECT_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\buseEffect\s*\(").unwrap());
 
@@ -431,6 +442,17 @@ fn check_global_event_listeners(content: &str, file: &str, issues: &mut Vec<Memo
                     continue;
                 }
 
+                let call_window_end = (line_num + 5).min(content.lines().count());
+                let call_window: String = content
+                    .lines()
+                    .skip(line_num)
+                    .take(call_window_end - line_num)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if EVENT_LISTENER_AUTO_CLEANUP_REGEX.is_match(&call_window) {
+                    continue;
+                }
+
                 let col = line.find(".addEventListener").unwrap_or(0) + 1;
                 issues.push(MemoryLintIssue {
                     file: file.to_string(),
@@ -628,6 +650,38 @@ function handleResize() {
         let issues = lint(code);
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].rule, "mem/global-event-listener");
+    }
+
+    #[test]
+    fn test_local_dom_element_event_listener_ok() {
+        let code = r#"
+export function makeButton(label: string) {
+    const el = document.createElement('button');
+    el.textContent = label;
+    el.addEventListener('click', () => console.log(label));
+    return el;
+}
+"#;
+        let issues = lint(code);
+        assert!(
+            issues.iter().all(|i| i.rule != "mem/global-event-listener"),
+            "listeners on transient local DOM elements are collected with the node: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn test_global_event_listener_with_once_or_signal_ok() {
+        let code = r#"
+export function attachScoped(controller: AbortController) {
+    window.addEventListener('keydown', onKey, { signal: controller.signal });
+    document.addEventListener('pointerup', onUp, { once: true });
+}
+"#;
+        let issues = lint(code);
+        assert!(
+            issues.iter().all(|i| i.rule != "mem/global-event-listener"),
+            "AbortSignal and once:true self-clean global listeners: {issues:?}"
+        );
     }
 
     #[test]

@@ -186,7 +186,8 @@ export interface SymbolBody {
     source: string;
     truncated: boolean;
     total_lines: number;
-    line_cap: number;
+    line_cap: number | null;
+    read_limit?: { max_chars: number; total_chars: number; returned_chars: number };
 }
 
 export interface BodyResponse {
@@ -492,11 +493,13 @@ export class LoctreeGateway {
         return this.require().sendRequest('loctree/slice', { target, consumers, depth, cursor });
     }
 
-    public body(symbol: string, options: { file?: string; max_lines?: number } = {}): Promise<BodyResponse> {
+    public body(symbol: string, options: { file?: string; max_lines?: number; max_chars?: number; no_limit?: boolean } = {}): Promise<BodyResponse> {
         return this.require().sendRequest<BodyResponse>('loctree/body', {
             symbol,
             file: options.file,
             max_lines: options.max_lines,
+            max_chars: options.max_chars,
+            no_limit: options.no_limit,
         });
     }
 

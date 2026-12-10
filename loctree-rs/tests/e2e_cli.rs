@@ -801,7 +801,7 @@ mod slice_mode {
             .write_stdin("")
             .assert()
             .success()
-            .stderr(predicate::str::contains("Rescanning"));
+            .stderr(predicate::str::contains("forcing rescan"));
     }
 
     #[test]
@@ -1445,6 +1445,101 @@ mod impact_mode {
         );
     }
 
+    /// `super::`, a crate re-export, and an inline `crate::` path are consumers.
+    /// A same-named module elsewhere, and a comment or string that only mentions
+    /// the path, are not.
+    #[test]
+    fn impact_lists_rust_module_path_consumers() {
+        let temp = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        let root = temp.path();
+
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, body).unwrap();
+        };
+
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"rust-module-path-impact\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "src/lib.rs",
+            "pub mod llm;\npub mod quality;\npub mod caller;\npub mod other;\npub mod notes;\npub use llm::{fmt};\n",
+        );
+        write("src/llm/mod.rs", "pub mod fmt;\npub mod stream;\n");
+        write("src/llm/fmt.rs", "pub fn target_fn() -> i32 { 1 }\n");
+        write(
+            "src/llm/stream.rs",
+            "use super::fmt::target_fn;\npub fn sibling() -> i32 { target_fn() }\n",
+        );
+        write(
+            "src/quality.rs",
+            "use crate::fmt;\npub fn via_reexport() -> i32 { fmt::target_fn() }\n",
+        );
+        write(
+            "src/caller.rs",
+            "pub fn inline_path() -> i32 { crate::fmt::target_fn() }\n",
+        );
+        write("src/other/mod.rs", "pub mod fmt;\npub mod user;\n");
+        write("src/other/fmt.rs", "pub fn unrelated() -> i32 { 0 }\n");
+        write(
+            "src/other/user.rs",
+            "use super::fmt::unrelated;\npub fn calls_unrelated() -> i32 { unrelated() }\n",
+        );
+        write(
+            "src/notes.rs",
+            "// see crate::fmt::target_fn\npub fn mention() -> &'static str {\n    \"see crate::fmt::target_fn\"\n}\n",
+        );
+
+        loctree()
+            .current_dir(root)
+            .env("LOCT_CACHE_DIR", cache.path())
+            .assert()
+            .success();
+
+        let output = loctree()
+            .current_dir(root)
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["impact", "src/llm/fmt.rs", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+
+        let json: Value = serde_json::from_slice(&output).expect("impact --json is valid JSON");
+        let direct = json["direct_consumers"]
+            .as_array()
+            .expect("direct_consumers array");
+        let files: Vec<&str> = direct
+            .iter()
+            .map(|entry| entry["file"].as_str().expect("consumer file"))
+            .collect();
+
+        assert!(
+            files.contains(&"src/llm/mod.rs"),
+            "mod declaration must stay a direct consumer: {json}"
+        );
+        for absent in ["src/other/user.rs", "src/notes.rs"] {
+            assert!(
+                !files.contains(&absent),
+                "{absent} is not a consumer of src/llm/fmt.rs: {json}"
+            );
+        }
+        let missing: Vec<&str> = ["src/llm/stream.rs", "src/quality.rs", "src/caller.rs"]
+            .into_iter()
+            .filter(|file| !files.contains(file))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "module-path consumers missing from direct_consumers: {missing:?}; got {files:?}"
+        );
+    }
+
     #[test]
     fn hidden_cargo_config_is_visible_to_slice_and_impact() {
         let temp = TempDir::new().unwrap();
@@ -1677,6 +1772,76 @@ mod diff_mode_new_features {
     }
 
     #[test]
+    fn diff_resolves_both_refs_and_excludes_dirty_worktree_from_explicit_target() {
+        let temp = create_diff_repo();
+        std::fs::write(
+            temp.path().join("src/dirty.ts"),
+            "export const dirty = 1;\n",
+        )
+        .expect("Git diff CLI fixture");
+        let output = loct()
+            .current_dir(temp.path())
+            .args(["diff", "--since", "HEAD~1", "--to", "HEAD", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let json: Value = serde_json::from_slice(&output).expect("Git diff CLI fixture");
+        assert!(
+            json["from_commit"]["hash"]
+                .as_str()
+                .expect("Git diff CLI fixture")
+                .len()
+                == 40
+        );
+        assert!(
+            json["to_commit"]["hash"]
+                .as_str()
+                .expect("Git diff CLI fixture")
+                .len()
+                == 40
+        );
+        assert_eq!(json["files"]["added"], serde_json::json!(["src/new.ts"]));
+        let output = loct()
+            .current_dir(temp.path())
+            .args(["diff", "--since", "HEAD", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let json: Value = serde_json::from_slice(&output).expect("Git diff CLI fixture");
+        assert!(json["to_commit"].is_null());
+        assert!(
+            json["files"]["added"]
+                .as_array()
+                .expect("Git diff CLI fixture")
+                .contains(&serde_json::json!("src/dirty.ts"))
+        );
+        loct()
+            .current_dir(temp.path())
+            .args(["diff", "--since", "missing-ref", "--json"])
+            .assert()
+            .failure();
+        loct()
+            .current_dir(temp.path())
+            .args([
+                "diff",
+                "--since",
+                "HEAD~1",
+                "--to",
+                "HEAD",
+                "--auto-scan-base",
+                "--problems-only",
+                "--json",
+            ])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("new_dead_exports"));
+    }
+
+    #[test]
     fn diff_help_shows_auto_scan_base_flag() {
         loctree()
             .args(["diff", "--help"])
@@ -1699,7 +1864,7 @@ mod diff_mode_new_features {
     }
 
     #[test]
-    fn diff_changed_files_summarizes_ref_to_head_without_snapshot_scan() {
+    fn diff_changed_files_summarizes_ref_to_worktree_without_snapshot_scan() {
         let temp = create_diff_repo();
 
         let output = loct()
@@ -1713,7 +1878,7 @@ mod diff_mode_new_features {
         let json: Value = serde_json::from_slice(&output).unwrap();
 
         assert_eq!(json["from"], "HEAD~1");
-        assert_eq!(json["to"], "HEAD");
+        assert_eq!(json["to"], "working-tree");
         assert_eq!(json["total"], 2);
         assert_eq!(json["changed_files"][0]["status"], "Modified");
         assert_eq!(json["changed_files"][0]["new_path"], "src/main.ts");
@@ -2264,6 +2429,25 @@ mod auto_scan {
         latest_snapshot_path_in(cache.path())
     }
 
+    /// `latest_snapshot_path` panics on an empty cache by design; the
+    /// read-only tests need the negative answer.
+    fn cache_holds_snapshot(cache: &TempDir) -> bool {
+        fn visit(dir: &std::path::Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path)
+                } else {
+                    path.file_name().and_then(|name| name.to_str()) == Some("snapshot.json")
+                }
+            })
+        }
+        visit(cache.path())
+    }
+
     fn latest_snapshot_path_in(cache: &std::path::Path) -> PathBuf {
         fn visit(dir: &std::path::Path, snapshots: &mut Vec<PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2490,6 +2674,133 @@ mod auto_scan {
         assert!(String::from_utf8_lossy(&output.stdout).contains("# Loctree Context"));
     }
 
+    /// Report commands sit on the same freshness authority as the query
+    /// commands: a missing snapshot is scanned, never silently skipped.
+    #[test]
+    fn env_truth_auto_scans_on_missing_snapshot() {
+        let temp = create_git_repo();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "pub fn token() -> String { std::env::var(\"DEMO_API_KEY\").unwrap_or_default() }\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join(".env"), "DEMO_API_KEY=local-only\n").unwrap();
+        commit_all(temp.path(), "env read");
+        let cache = TempDir::new().unwrap();
+
+        let output = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["env-truth", "--json"])
+            .output()
+            .unwrap();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "env-truth failed\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !stderr.contains("declaration-only"),
+            "env-truth skipped the snapshot instead of scanning:\n{stderr}"
+        );
+        assert!(latest_snapshot_path(&cache).exists());
+
+        // stdout stays pure JSON: the scan summary must not leak into it.
+        let report: Value =
+            serde_json::from_slice(&output.stdout).expect("env-truth --json stdout is JSON");
+        let declaration = report["declarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == "DEMO_API_KEY")
+            .expect("DEMO_API_KEY declared via .env");
+        assert!(
+            !declaration["reads"].as_array().unwrap().is_empty(),
+            "read-side cross-reference missing: the snapshot was not used\n{declaration}"
+        );
+    }
+
+    #[test]
+    fn env_truth_stays_declaration_only_when_acquisition_refuses() {
+        let temp = create_git_repo();
+        std::fs::write(temp.path().join(".env"), "DEMO_API_KEY=local-only\n").unwrap();
+        let cache = TempDir::new().unwrap();
+
+        let output = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["--no-scan", "env-truth", "--json"])
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("declaration-only"),
+            "--no-scan over an empty cache must fall back explicitly:\n{stderr}"
+        );
+        assert!(!cache_holds_snapshot(&cache), "--no-scan must not scan");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["declarations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["name"] == "DEMO_API_KEY")
+        );
+    }
+
+    #[test]
+    fn inventory_auto_scans_on_missing_snapshot() {
+        let temp = create_git_repo();
+        let cache = TempDir::new().unwrap();
+
+        let output = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["inventory", "--receipt-only"])
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "inventory failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(latest_snapshot_path(&cache).exists());
+        let receipt: Value =
+            serde_json::from_slice(&output.stdout).expect("receipt stdout is JSON");
+        assert!(receipt["files_in_snapshot"].as_u64().unwrap() > 0);
+    }
+
+    /// `--no-scan` keeps the receipt read-only: nothing is scanned, the
+    /// receipt says so, and the coverage STOP verdict (0 files over a known
+    /// git denominator) still owns the exit code, as before.
+    #[test]
+    fn inventory_no_scan_over_empty_cache_reports_without_scanning() {
+        let temp = create_git_repo();
+        let cache = TempDir::new().unwrap();
+
+        let output = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["--no-scan", "inventory", "--receipt-only"])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(3));
+        assert!(!cache_holds_snapshot(&cache), "--no-scan must not scan");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("snapshot unavailable"), "{stderr}");
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["snapshot_exists"], Value::Bool(false));
+        assert_eq!(receipt["files_in_snapshot"].as_u64(), Some(0));
+        assert_eq!(receipt["verdict"], "stop");
+    }
+
     #[test]
     fn auto_rescans_on_stale_snapshot() {
         let temp = create_git_repo();
@@ -2520,6 +2831,30 @@ mod auto_scan {
         assert!(stderr.contains("snapshot stale"));
         assert!(stderr.contains("rescanning"));
         assert!(String::from_utf8_lossy(&output.stdout).contains("src/new.rs"));
+    }
+
+    #[test]
+    fn slice_auto_scans_missing_snapshot_without_prompt() {
+        let temp = create_git_repo();
+        let cache = TempDir::new().unwrap();
+
+        let output = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["slice", "src/lib.rs"])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "slice without existing snapshot should auto-scan cleanly\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(!stderr.contains("Create snapshot now?"));
+        assert!(!stdout.contains("Create snapshot now?"));
+        assert!(stdout.contains("src/lib.rs"));
+        assert!(latest_snapshot_path(&cache).exists());
     }
 
     #[test]
@@ -2760,7 +3095,10 @@ mod auto_scan {
             String::from_utf8_lossy(&output.stderr)
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("file(s) changed since last scan"));
+        assert!(
+            stderr.contains("snapshot content differs from current source"),
+            "{stderr}"
+        );
         assert!(stderr.contains("incremental rescan"));
         assert!(String::from_utf8_lossy(&output.stdout).contains("changed_marker"));
     }
@@ -2776,15 +3114,24 @@ mod auto_scan {
             .assert()
             .success();
 
+        // Checkout time/provenance lives in the authenticated view; the shared
+        // full payload remains immutable. All three aliases share this view inode.
         let snapshot_path = latest_snapshot_path_in(cache.path());
-        let mut snapshot: loctree::snapshot::Snapshot =
-            serde_json::from_str(&std::fs::read_to_string(&snapshot_path).unwrap()).unwrap();
-        snapshot.metadata.generated_at = "2020-01-01T00:00:00Z".to_string();
-        std::fs::write(
-            &snapshot_path,
-            serde_json::to_string_pretty(&snapshot).unwrap(),
-        )
-        .unwrap();
+        let bucket = cache.path().join("projects");
+        let view_path = walkdir::WalkDir::new(&bucket)
+            .into_iter()
+            .filter_map(Result::ok)
+            .map(|entry| entry.into_path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == "snapshot.view.json")
+            })
+            .expect("checkout view");
+        let mut view: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&view_path).expect("view")).expect("JSON");
+        view["metadata"]["generated_at"] = serde_json::Value::from("2020-01-01T00:00:00Z");
+        std::fs::write(view_path, serde_json::to_vec(&view).expect("view JSON")).expect("age view");
+        assert!(snapshot_path.exists());
         let output = loct()
             .current_dir(temp.path())
             .env("LOCT_CACHE_DIR", cache.path())
@@ -3547,7 +3894,7 @@ mod analysis_commands {
 
     #[test]
     fn follow_all_json_emits_single_aggregated_object() {
-        // loctree-feedback.md (2026-06-19): `loct --help` advertised `follow all`
+        // private contributor feedback (not exported) (2026-06-19): `loct --help` advertised `follow all`
         // and global `--json`, but `loct follow all --json` errored
         // ("not available yet"). It must now emit ONE valid JSON object with
         // per-scope machine-readable counts.
@@ -4629,6 +4976,123 @@ mod management_commands {
         );
     }
 
+    fn measurement_fixture() -> TempDir {
+        let temp = TempDir::new().expect("tree measurement fixture or output");
+        std::fs::write(temp.path().join("valid.py"), b"a=1\nb=2\n")
+            .expect("tree measurement fixture or output");
+        std::fs::write(temp.path().join("empty.txt"), b"")
+            .expect("tree measurement fixture or output");
+        std::fs::write(
+            temp.path().join("asset.png"),
+            b"\x89PNG\r\n\x1a\nreadable tail",
+        )
+        .expect("tree measurement fixture or output");
+        std::fs::write(
+            temp.path().join("invalid_utf8.rs"),
+            b"fn a() {}\n\xff\nfn b() {}\n",
+        )
+        .expect("tree measurement fixture or output");
+        temp
+    }
+
+    fn measurement_tree(root: &std::path::Path, args: &[&str]) -> Value {
+        let output = loctree()
+            .current_dir(root)
+            .args(["tree", "--json"])
+            .args(args)
+            .output()
+            .expect("tree measurement fixture or output");
+        assert!(output.status.success(), "{:?}", output);
+        serde_json::from_slice(&output.stdout).expect("tree measurement fixture or output")
+    }
+
+    #[test]
+    fn tree_measurement_keeps_all_physical_files_with_nullable_loc() {
+        let temp = measurement_fixture();
+        let result = measurement_tree(temp.path(), &["--loc", "0", "--summary", "20"]);
+        let entries = result["entries"]
+            .as_array()
+            .expect("tree measurement fixture or output");
+        assert_eq!(entries.len(), 4);
+        for (path, loc) in [
+            ("asset.png", Value::Null),
+            ("invalid_utf8.rs", Value::Null),
+            ("empty.txt", Value::from(0)),
+            ("valid.py", Value::from(2)),
+        ] {
+            let entry = entries
+                .iter()
+                .find(|e| e["path"] == path)
+                .expect("tree measurement fixture or output");
+            assert_eq!(entry["loc"], loc, "{path}");
+            assert_eq!(entry["isLarge"], !loc.is_null(), "{path}");
+        }
+        assert_eq!(result["summary"]["files"], 4);
+        assert_eq!(result["summary"]["filesWithLoc"], 2);
+        assert_eq!(result["summary"]["totalLoc"], 2);
+        let large = result["summary"]["largeFiles"]
+            .as_array()
+            .expect("tree measurement fixture or output");
+        assert_eq!(large.len(), 2);
+        assert_eq!(large[0]["path"], "valid.py");
+        assert_eq!(large[1]["path"], "empty.txt");
+
+        let top = measurement_tree(temp.path(), &["--loc", "0", "--top", "20"]);
+        assert_eq!(
+            top["entries"]
+                .as_array()
+                .expect("tree measurement fixture or output")
+                .len(),
+            2
+        );
+        assert_eq!(top["summary"], result["summary"]);
+    }
+
+    #[test]
+    fn tree_measurement_preserves_binary_only_directory_and_path_selection() {
+        let temp = TempDir::new().expect("tree measurement fixture or output");
+        std::fs::create_dir(temp.path().join("assets"))
+            .expect("tree measurement fixture or output");
+        std::fs::write(temp.path().join("assets/image.png"), b"\0binary\n")
+            .expect("tree measurement fixture or output");
+        let result = measurement_tree(temp.path(), &[]);
+        assert_eq!(
+            result["entries"]
+                .as_array()
+                .expect("tree measurement fixture or output")
+                .len(),
+            2
+        );
+        assert_eq!(result["entries"][0]["path"], "assets");
+        assert_eq!(result["entries"][1]["path"], "assets/image.png");
+        assert!(result["entries"][1]["loc"].is_null());
+        assert_eq!(result["summary"]["directories"], 1);
+        assert_eq!(result["summary"]["files"], 1);
+        assert_eq!(result["summary"]["filesWithLoc"], 0);
+        assert_eq!(result["summary"]["totalLoc"], 0);
+        assert!(
+            result["summary"]["largeFiles"]
+                .as_array()
+                .expect("tree measurement fixture or output")
+                .is_empty()
+        );
+
+        loctree()
+            .current_dir(temp.path())
+            .args(["tree", "--files", "--match", "image"])
+            .assert()
+            .success()
+            .stdout("assets/image.png\n");
+        loctree()
+            .current_dir(temp.path())
+            .args(["--ext", "rs", "--no-gitignore", "--json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"files\": 0"));
+        let depth = measurement_tree(temp.path(), &["--depth", "0"]);
+        assert_eq!(depth["summary"]["files"], 0);
+    }
+
     // ----------------------------------------
     // Find Command Tests
     // ----------------------------------------
@@ -4681,7 +5145,7 @@ mod management_commands {
             .stdout(predicate::str::starts_with("{").or(predicate::str::starts_with("[")));
     }
 
-    // CLI flag drift (loctree-feedback.md): `loct find --mode <x>` used to fail with
+    // CLI flag drift (private contributor feedback (not exported)): `loct find --mode <x>` used to fail with
     // `Unknown option '--mode'`. It now aliases 1:1 onto the mode flags.
     #[test]
     fn find_mode_alias_where_symbol_does_not_error() {
@@ -5796,6 +6260,105 @@ mod env_truth {
     }
 
     #[test]
+    fn dockerfile_lines_after_prior_continuations() {
+        let temp = TempDir::new().expect("temp Dockerfile root");
+        fs::write(temp.path().join("Dockerfile"), "FROM alpine\nRUN echo one \\\n    && echo two \\\n    && echo three\nENV DEMO_ALPHA=first\nENV DEMO_BETA=second \\\n    DEMO_GAMMA=third\nENV DEMO_DELTA=fourth\n").expect("write Dockerfile");
+        let assert = loct()
+            .current_dir(temp.path())
+            .args(["env-truth", "--json"])
+            .assert()
+            .success();
+        let value = json_value(&assert.get_output().stdout);
+        let declarations = value["declarations"].as_array().expect("declarations");
+        assert_eq!(declarations.len(), 4);
+        for (name, line) in [
+            ("DEMO_ALPHA", 5),
+            ("DEMO_BETA", 6),
+            ("DEMO_GAMMA", 6),
+            ("DEMO_DELTA", 8),
+        ] {
+            let decl = declarations
+                .iter()
+                .find(|d| d["name"] == name)
+                .expect("declaration");
+            let sources = decl["sources"].as_array().expect("sources");
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0]["path"], "Dockerfile");
+            assert_eq!(sources[0]["kind"], "dockerfile");
+            assert_eq!(sources[0]["line"], line);
+            assert_eq!(sources[0]["precedence_rank"], 40);
+        }
+    }
+
+    #[test]
+    fn dockerfile_continued_keys_keep_directive_start() {
+        let temp = TempDir::new().expect("temp Dockerfile root");
+        let lines = [
+            "# header",
+            "",
+            "FROM alpine",
+            "RUN echo one \\",
+            "    && echo two",
+            "LABEL demo=one \\",
+            "    other=two",
+            "# after continuations",
+            "",
+            "ENV\tALPHA=first \\",
+            "    BETA=\"two words\" \\",
+            "    GAMMA='three words'",
+            "ENV LEGACY four words",
+            "ENV EMPTY=",
+            "ENV LAST=fifth \\",
+            "    TAIL=sixth \\",
+        ];
+        // CRLF, ENV tab, quoted and legacy values, and an open continuation at EOF.
+        fs::write(temp.path().join("Dockerfile"), lines.join("\r\n")).expect("write Dockerfile");
+        let assert = loct()
+            .current_dir(temp.path())
+            .args(["env-truth", "--json"])
+            .assert()
+            .success();
+        let value = json_value(&assert.get_output().stdout);
+        let declarations = value["declarations"].as_array().expect("declarations");
+        assert_eq!(declarations.len(), 7);
+        for (name, line, expected_value) in [
+            ("ALPHA", 10, "first"),
+            ("BETA", 10, "two words"),
+            ("GAMMA", 10, "three words"),
+            ("LEGACY", 13, "four words"),
+            ("EMPTY", 14, ""),
+            ("LAST", 15, "fifth"),
+            ("TAIL", 15, "sixth"),
+        ] {
+            let decl = declarations
+                .iter()
+                .find(|d| d["name"] == name)
+                .expect("declaration");
+            let sources = decl["sources"].as_array().expect("sources");
+            assert_eq!(sources.len(), 1);
+            let source = &sources[0];
+            assert_eq!(source["line"], line);
+            assert_eq!(source["kind"], "dockerfile");
+            assert_eq!(source["precedence_rank"], 40);
+            let expected = if expected_value.is_empty() {
+                loctree::analyzer::env_truth::ValuePresence::Empty
+            } else {
+                loctree::analyzer::env_truth::ValuePresence::Plain {
+                    value_hash: <sha2::Sha256 as sha2::Digest>::digest(expected_value.as_bytes())
+                        .iter()
+                        .take(6)
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                }
+            };
+            assert_eq!(
+                source["value_present"],
+                serde_json::to_value(expected).expect("presence JSON")
+            );
+        }
+    }
+
+    #[test]
     fn json_emits_schema_and_declarations() {
         let temp = TempDir::new().unwrap();
         stage_env_drift(&temp, 30, 2);
@@ -6549,13 +7112,33 @@ mod occurrences_cli {
             suggestions
                 .iter()
                 .any(|s| s["command"] == "loct body 'action_handler_class' --json")
-                && suggestions
-                    .iter()
-                    .any(|s| s["command"] == "loct find 'action_handler_class' --json")
+                && suggestions.iter().any(|s| {
+                    s["command"] == "loct query where-symbol 'action_handler_class' --json"
+                })
                 && suggestions
                     .iter()
                     .any(|s| s["command"] == "loct slice 'src/onboarding/handlers.rs'"),
-            "suggested_next should point to body, literal parity, and a concrete slice"
+            "suggested_next should point to body, definition locations, and a concrete slice"
+        );
+        assert!(
+            suggestions
+                .iter()
+                .all(|s| s["command"] != "loct find 'action_handler_class' --json"),
+            "navigation should advance beyond the same literal query"
+        );
+        let find_output = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["find", "action_handler_class", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let find_json: Value = serde_json::from_slice(&find_output).expect("find JSON");
+        assert_eq!(
+            find_json["literal_matches"]["occurrences"], json["occurrences"],
+            "find and occurrences must preserve actual role and binding parity"
         );
     }
 
@@ -6732,7 +7315,7 @@ mod occurrences_cli {
         );
     }
 
-    // loctree-feedback 2026-08-11: the find JSON envelope key changed with the mode
+    // private contributor feedback 2026-08-11: the find JSON envelope key changed with the mode
     // (`literal_matches` vs `regex_matches`) and nothing announced it. A parser
     // written against one key reads the other mode as zero occurrences with
     // `coverage: None` — i.e. "not found" instead of "wrong key", which is the
@@ -7857,12 +8440,546 @@ mod occurrences_quality_cli {
 }
 
 // ============================================
+// find / occurrences output shaping: --paths-only + -c
+// ============================================
+
+mod find_shaping_cli {
+    use super::*;
+    use std::fs;
+
+    /// Three files carry `widget_probe` (two hits in one of them); one does not.
+    fn shaping_fixture() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        fs::write(
+            dir.path().join("src/alpha.rs"),
+            "pub fn widget_probe() {}\nfn again() { widget_probe(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/beta.rs"),
+            "use crate::alpha::widget_probe;\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/gamma.rs"), "pub fn unrelated() {}\n").unwrap();
+        fs::write(
+            dir.path().join("docs/notes.md"),
+            "widget_probe is documented\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn run(dir: &TempDir, cache: &TempDir, args: &[&str]) -> (bool, String) {
+        let output = loct()
+            .current_dir(dir.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(args)
+            .output()
+            .expect("run loct");
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).expect("utf8 stdout"),
+        )
+    }
+
+    fn run_ok(dir: &TempDir, cache: &TempDir, args: &[&str]) -> String {
+        let (ok, stdout) = run(dir, cache, args);
+        assert!(
+            ok,
+            "`loct {}` must exit 0; stdout:\n{stdout}",
+            args.join(" ")
+        );
+        stdout
+    }
+
+    fn run_json(dir: &TempDir, cache: &TempDir, args: &[&str]) -> Value {
+        serde_json::from_str(&run_ok(dir, cache, args)).expect("--json must be valid JSON")
+    }
+
+    /// Path rows are the lines at column 0 after the header; accounting lines
+    /// are indented. Returns (accounting lines, path rows).
+    fn split_paths_only(stdout: &str) -> (Vec<&str>, Vec<&str>) {
+        let mut lines = stdout.lines();
+        let _header = lines.next().expect("mode header");
+        lines.partition(|line| line.starts_with(' '))
+    }
+
+    fn sorted(mut paths: Vec<&str>) -> Vec<&str> {
+        paths.sort_unstable();
+        paths
+    }
+
+    /// grep `-l` shape on all three truth-layer surfaces: unique paths, one per
+    /// line, no `:line:col`, coverage line intact — and the same file set from
+    /// each, asserted by test rather than hoped for by copy-paste.
+    #[test]
+    fn paths_only_lists_unique_files_with_coverage_on_every_surface() {
+        let dir = shaping_fixture();
+        let cache = TempDir::new().unwrap();
+        let want = vec!["docs/notes.md", "src/alpha.rs", "src/beta.rs"];
+        for args in [
+            &["find", "widget_probe", "--paths-only"][..],
+            &["find", "--literal", "widget_probe", "--paths-only"][..],
+            &["find", "--regex", "widget_pr[o]be", "--paths-only"][..],
+            &["occurrences", "widget_probe", "--paths-only"][..],
+            &["occurrences", "widget_pr[o]be", "--regex", "--paths-only"][..],
+        ] {
+            let stdout = run_ok(&dir, &cache, args);
+            let (accounting, paths) = split_paths_only(&stdout);
+            assert_eq!(
+                sorted(paths.clone()),
+                want,
+                "`{}`:\n{stdout}",
+                args.join(" ")
+            );
+            assert!(
+                accounting.iter().any(|l| l.contains("scanned")),
+                "coverage line must survive --paths-only (`{}`):\n{stdout}",
+                args.join(" ")
+            );
+            assert!(
+                accounting.iter().any(|l| l.contains("paths-only:")),
+                "paths-only accounting line missing (`{}`):\n{stdout}",
+                args.join(" ")
+            );
+            assert!(
+                paths.iter().all(|p| !p.contains(':')),
+                "path rows must not carry :line:col (`{}`): {paths:?}",
+                args.join(" ")
+            );
+        }
+        // The definition's file leads: ranked first-hit order, not the alphabet.
+        let stdout = run_ok(
+            &dir,
+            &cache,
+            &["occurrences", "widget_probe", "--paths-only"],
+        );
+        assert_eq!(split_paths_only(&stdout).1.first(), Some(&"src/alpha.rs"));
+        assert_eq!(split_paths_only(&stdout).1.last(), Some(&"docs/notes.md"));
+    }
+
+    /// `--json` gains `files` (and `files_page` when paged) without removing
+    /// any existing key: occurrences keeps `query`/`source`/`coverage_line`/
+    /// `total` at the top; find mirrors `files` at the envelope top level.
+    #[test]
+    fn paths_only_json_is_additive() {
+        let dir = shaping_fixture();
+        let cache = TempDir::new().unwrap();
+
+        let occ = run_json(
+            &dir,
+            &cache,
+            &["occurrences", "widget_probe", "--paths-only", "--json"],
+        );
+        assert_eq!(occ["query"], "widget_probe");
+        assert_eq!(occ["source"], "literal");
+        assert_eq!(occ["total"], 4, "total counts occurrences, not files");
+        assert_eq!(occ["files_matched"], 3);
+        assert!(occ["coverage_line"].as_str().unwrap().contains("scanned"));
+        assert_eq!(occ["files"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            occ["slim"], true,
+            "occurrence list is suppressed on purpose"
+        );
+        assert!(occ.get("files_page").is_none(), "unpaged: no files_page");
+
+        for args in [
+            &["find", "widget_probe", "--paths-only", "--json"][..],
+            &["find", "--regex", "widget_probe", "--paths-only", "--json"][..],
+        ] {
+            let find = run_json(&dir, &cache, args);
+            assert_eq!(find["query"], "widget_probe", "`{}`", args.join(" "));
+            assert!(find["mode"].is_string());
+            assert_eq!(find["files"].as_array().map(Vec::len), Some(3));
+            assert_eq!(find["files"], find["matches"]["files"]);
+            assert!(find["matches"]["source"].is_string());
+            assert!(
+                find["matches"]["coverage_line"]
+                    .as_str()
+                    .unwrap()
+                    .contains("scanned")
+            );
+        }
+
+        // Without the flag nothing new appears: existing consumers see no delta.
+        let plain = run_json(&dir, &cache, &["occurrences", "widget_probe", "--json"]);
+        assert!(plain.get("files").is_none() && plain.get("files_page").is_none());
+    }
+
+    /// `--limit`/`--offset` page over FILES; the accounting names the page.
+    #[test]
+    fn paths_only_pages_over_files_not_occurrences() {
+        let dir = shaping_fixture();
+        let cache = TempDir::new().unwrap();
+        let full = run_json(
+            &dir,
+            &cache,
+            &["occurrences", "widget_probe", "--paths-only", "--json"],
+        );
+        let page = run_json(
+            &dir,
+            &cache,
+            &[
+                "occurrences",
+                "widget_probe",
+                "--paths-only",
+                "--limit",
+                "1",
+                "--offset",
+                "1",
+                "--json",
+            ],
+        );
+        assert_eq!(page["files"], serde_json::json!([full["files"][1]]));
+        assert_eq!(page["files_page"]["offset"], 1);
+        assert_eq!(page["files_page"]["returned"], 1);
+        assert_eq!(page["files_page"]["next_offset"], 2);
+        assert_eq!(page["total"], 4, "paging files never shrinks the hit total");
+
+        let human = run_ok(
+            &dir,
+            &cache,
+            &["find", "widget_probe", "--paths-only", "--limit", "2"],
+        );
+        let (accounting, paths) = split_paths_only(&human);
+        assert_eq!(paths.len(), 2, "{human}");
+        assert!(
+            accounting
+                .iter()
+                .any(|l| l.contains("2 of 3 matching file(s)") && l.contains("next_offset=2")),
+            "{human}"
+        );
+    }
+
+    /// Zero hits: header + coverage + not-found note, no path rows, exit 0.
+    #[test]
+    fn paths_only_zero_hit_keeps_header_and_prints_no_paths() {
+        let dir = shaping_fixture();
+        let cache = TempDir::new().unwrap();
+        for args in [
+            &["find", "zz_absent_probe", "--paths-only"][..],
+            &["find", "--regex", "zz_absent_[p]robe", "--paths-only"][..],
+            &["occurrences", "zz_absent_probe", "--paths-only"][..],
+        ] {
+            let stdout = run_ok(&dir, &cache, args);
+            let (accounting, paths) = split_paths_only(&stdout);
+            assert!(
+                paths.is_empty(),
+                "`{}` printed paths:\n{stdout}",
+                args.join(" ")
+            );
+            assert!(
+                accounting.iter().any(|l| l.contains("scanned")),
+                "`{}`:\n{stdout}",
+                args.join(" ")
+            );
+            assert!(
+                accounting
+                    .iter()
+                    .any(|l| l.contains("not found") || l.contains("no exact occurrences")),
+                "`{}` must say not-found:\n{stdout}",
+                args.join(" ")
+            );
+        }
+        let json = run_json(
+            &dir,
+            &cache,
+            &["occurrences", "zz_absent_probe", "--paths-only", "--json"],
+        );
+        assert_eq!(json["files"], serde_json::json!([]));
+        assert_eq!(json["total"], 0);
+    }
+
+    /// `-c` is `--count-only`, byte for byte, on both subcommands and shapes.
+    #[test]
+    fn dash_c_is_byte_identical_to_count_only() {
+        let dir = shaping_fixture();
+        let cache = TempDir::new().unwrap();
+        for base in [
+            &["find", "widget_probe"][..],
+            &["find", "--regex", "widget_probe"][..],
+            &["find", "widget_probe", "--json"][..],
+            &["occurrences", "widget_probe"][..],
+            &["occurrences", "widget_probe", "--group-by-file", "--json"][..],
+        ] {
+            let short = run_ok(&dir, &cache, &[base, &["-c"][..]].concat());
+            let long = run_ok(&dir, &cache, &[base, &["--count-only"][..]].concat());
+            assert!(!short.trim().is_empty());
+            assert_eq!(
+                short,
+                long,
+                "`{} -c` drifted from --count-only",
+                base.join(" ")
+            );
+        }
+    }
+
+    /// The two shapes ask opposite things; refuse instead of silently picking.
+    #[test]
+    fn paths_only_refuses_count_only_and_non_text_modes() {
+        let dir = shaping_fixture();
+        let cache = TempDir::new().unwrap();
+        for args in [
+            &["find", "widget_probe", "--paths-only", "-c"][..],
+            &[
+                "occurrences",
+                "widget_probe",
+                "--count-only",
+                "--paths-only",
+            ][..],
+            &["find", "widget_probe", "--where-symbol", "--paths-only"][..],
+        ] {
+            let (ok, _) = run(&dir, &cache, args);
+            assert!(!ok, "`{}` must be refused", args.join(" "));
+        }
+    }
+}
+
+// ============================================
 // Query/body CLI output + reuse fence contracts
 // ============================================
 
 mod query_body_cli {
     use super::*;
     use std::fs;
+
+    fn body_range_fixture() -> (TempDir, TempDir) {
+        let repo = TempDir::new().expect("range fixture");
+        let cache = TempDir::new().expect("range cache");
+        let path = repo.path().join("loctree-rs/src/cli/parser/core.rs");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/cli/parser/core.rs"),
+            path,
+        )
+        .unwrap();
+        (repo, cache)
+    }
+
+    #[test]
+    fn body_range_exact_core_coordinates() {
+        let (repo, cache) = body_range_fixture();
+        let source =
+            fs::read_to_string(repo.path().join("loctree-rs/src/cli/parser/core.rs")).unwrap();
+        let output = loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "loctree-rs/src/cli/parser/core.rs:5-14", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let json: Value = serde_json::from_slice(&output.stdout).expect("range JSON");
+        assert_eq!(json["file"], "loctree-rs/src/cli/parser/core.rs");
+        assert_eq!(json["start_line"], 5);
+        assert_eq!(json["end_line"], 14);
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["total_lines"], 10);
+        assert_eq!(json["extent"], "range");
+        assert_eq!(
+            json["source"],
+            source
+                .lines()
+                .skip(4)
+                .take(10)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        let output = loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "loctree-rs/src/cli/parser/core.rs:1-20"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (header, window) = stdout.split_once('\n').expect("provenance header");
+        assert!(header.contains("loctree-rs/src/cli/parser/core.rs:1-20"));
+        assert_eq!(
+            window,
+            format!(
+                "{}\n",
+                source.lines().take(20).collect::<Vec<_>>().join("\n")
+            )
+        );
+        let output = loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "loctree-rs/src/cli/parser/core.rs:1-20", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["start_line"], 1);
+        assert_eq!(json["end_line"], 20);
+        assert_eq!(json["truncated"], false);
+        assert_eq!(
+            json["source"],
+            source.lines().take(20).collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn body_range_truncation_metadata() {
+        let (repo, cache) = body_range_fixture();
+        let source: String = (1..=240).map(|n| format!("// line {n}\n")).collect();
+        fs::write(repo.path().join("long-file.rs"), &source).unwrap();
+        for (cap, returned) in [(4, 4), (0, 1), (200, 200)] {
+            let output = loct()
+                .current_dir(repo.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args([
+                    "body",
+                    "long-file.rs:5-240",
+                    "--max-lines",
+                    &cap.to_string(),
+                    "--json",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .clone();
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["start_line"], 5);
+            assert_eq!(json["end_line"], 4 + returned);
+            assert_eq!(json["truncated"], true);
+            assert_eq!(json["total_lines"], 236);
+            assert_eq!(json["line_cap"], returned);
+            assert_eq!(
+                json["source"],
+                source
+                    .lines()
+                    .skip(4)
+                    .take(returned)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "long-file.rs:1-240", "--json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"line_cap\": null"))
+            .stdout(predicate::str::contains("\"end_line\": 240"));
+        loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "long-file.rs:5-14", "--max-lines", "4"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "truncated: showing 4 of 10 lines (cap 4)",
+            ));
+    }
+
+    #[test]
+    fn body_range_rejects_invalid_coordinates() {
+        let (repo, cache) = body_range_fixture();
+        fs::write(repo.path().join("short-file.rs"), "// first\n// last").unwrap();
+        for target in ["short-file.rs:3-4", "short-file.rs:1-3"] {
+            loct()
+                .current_dir(repo.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args(["body", target])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("has 2 lines"))
+                .stdout(predicate::str::contains("where-symbol").not());
+        }
+        for (target, reason) in [
+            ("short-file.rs:20-1", "reversed body range"),
+            ("short-file.rs:0-1", "positive line numbers"),
+            ("short-file.rs:1-x", "positive line numbers"),
+            (
+                "short-file.rs:1-184467440737095516160",
+                "positive line numbers",
+            ),
+        ] {
+            loct()
+                .current_dir(repo.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args(["body", target])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(reason))
+                .stdout(predicate::str::contains("where-symbol").not());
+        }
+        loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "short-file.rs:2-2", "--json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"source\": \"// last\""));
+        loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "short-file.rs:1-2", "--file", "short-file.rs"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "a body range already names its file",
+            ));
+    }
+
+    #[test]
+    fn body_range_rejects_unindexed_paths() {
+        let (repo, cache) = body_range_fixture();
+        fs::write(repo.path().join("private.secret"), "PRIVATE_SENTINEL\n").unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_file = outside.path().join("outside.rs");
+        fs::write(&outside_file, "OUTSIDE_SENTINEL\n").unwrap();
+        for target in [
+            "private.secret:1-1".to_string(),
+            "missing.rs:1-1".to_string(),
+            format!("{}:1-1", outside_file.display()),
+        ] {
+            loct()
+                .current_dir(repo.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args(["body", &target, "--json"])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "snapshot boundary (indexed=false)",
+                ))
+                .stdout(predicate::str::contains("SENTINEL").not())
+                .stdout(predicate::str::contains("where-symbol").not());
+        }
+    }
+
+    #[test]
+    fn body_range_uses_snapshot_root_and_dashed_path() {
+        let (repo, cache) = body_range_fixture();
+        let cwd = TempDir::new().unwrap();
+        fs::write(
+            repo.path().join("file-with-dashes.rs"),
+            "// right\n// root\n",
+        )
+        .unwrap();
+        fs::write(cwd.path().join("file-with-dashes.rs"), "// wrong\n// cwd\n").unwrap();
+        let output = loct()
+            .current_dir(cwd.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["body", "./file-with-dashes.rs:1-2", "--root"])
+            .arg(repo.path())
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["file"], "file-with-dashes.rs");
+        assert_eq!(json["source"], "// right\n// root");
+        assert_eq!(json["truncated"], false);
+    }
 
     #[test]
     fn body_resolves_rust_impl_method_from_snapshot() {
@@ -8077,12 +9194,9 @@ pub enum Commands {
             .assert()
             .success();
 
-        fs::write(
-            temp.path().join("notes.txt"),
-            "not part of the indexed code graph\n",
-        )
-        .expect("write unindexed notes file");
-        run_git(temp.path(), &["add", "notes.txt"]);
+        // A new commit with identical analysis inputs may reuse the payload.
+        // Adding a file changes the scan universe and must not be certified by
+        // the previous snapshot's indexed-file fence.
         run_git(
             temp.path(),
             &[
@@ -8091,8 +9205,9 @@ pub enum Commands {
                 "-c",
                 "user.name=codex",
                 "commit",
+                "--allow-empty",
                 "-m",
-                "add notes",
+                "same inputs",
             ],
         );
 
@@ -8919,7 +10034,7 @@ mod dead_truth {
         }
     }
 
-    /// Regression for W5.1 (loctree-feedback.md 2903,2978,2990,3052): dash-prefixed
+    /// Regression for W5.1 (private contributor feedback (not exported) 2903,2978,2990,3052): dash-prefixed
     /// literals must not be parsed as CLI options. `find --literal -- <str>`
     /// and `occurrences -- <str>` must work (or the lenient post-literal path).
     /// The bug is not closed until a test would catch regression on the parser.

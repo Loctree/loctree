@@ -794,7 +794,7 @@ const SWIFT_DELEGATE_PREFIXES: &[&str] = &[
 ///
 /// Not covered: `extension` of a type declared outside the repo, and witnesses
 /// whose names collide with ordinary helpers. Those need resolved conformances.
-/// (loctree-feedback 2026-08-12, Pensieve report: ~90% of "high-confidence dead"
+/// (private contributor feedback 2026-08-12, Pensieve report: ~90% of "high-confidence dead"
 /// were AppKit/SwiftUI witnesses.)
 pub fn probe_framework_dispatched_declaration(
     full_path: &std::path::Path,

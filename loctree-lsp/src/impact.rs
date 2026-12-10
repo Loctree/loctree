@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use loctree::impact::{ImpactEntry, ImpactOptions, ImpactResult};
+use loctree::impact::{ImpactEntry, ImpactOptions, ImpactPropagation, ImpactResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,8 @@ pub struct ImpactResponse {
     pub blast_severity: String,
     /// Human-readable warnings (e.g. dynamic-import flags).
     pub warnings: Vec<String>,
+    /// Static reverse-walk accounting, never runtime removal certification.
+    pub propagation: ImpactPropagation,
 }
 
 impl ImpactResponse {
@@ -97,6 +99,7 @@ impl ImpactResponse {
             total,
             blast_severity,
             warnings,
+            propagation: result.propagation.clone(),
         }
     }
 }

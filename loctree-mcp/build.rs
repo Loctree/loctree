@@ -7,7 +7,7 @@
 //! otherwise indistinguishable, so an agent talking to a STALE MCP server reads
 //! the same `serverInfo.version` as a fresh one and never notices the binary
 //! lags source HEAD. Stamping the commit into the `initialize` handshake makes
-//! that gap loud — see `loctree-feedback.md` ("live binary predates the committed
+//! that gap loud — see `private contributor feedback (not exported)` ("live binary predates the committed
 //! fix").
 //!
 //! Robustness: every git call is best-effort. Outside a git checkout (crates.io
@@ -21,7 +21,14 @@ use std::process::Command;
 /// Run `git <args>` and return trimmed stdout, or `None` on any failure
 /// (git missing, not a repo, non-zero exit, empty output).
 fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+    // The build-script executable itself can be reused across worktrees. Read
+    // Cargo's per-invocation root at runtime, never through a cached env! value.
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    let output = Command::new("git")
+        .current_dir(manifest_dir)
+        .args(args)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -50,6 +57,18 @@ fn main() {
     if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) {
         println!("cargo:rerun-if-changed={git_dir}/HEAD");
         println!("cargo:rerun-if-changed={git_dir}/index");
+        // Git dirtiness can change through a NEW untracked path, without a
+        // HEAD/index change or an existing source dependency changing. Auto
+        // stamping therefore rechecks Git on each Cargo invocation. This
+        // deliberately absent dependency is never created; no state is stored.
+        // Pinned packaging inputs remain supported and need no forced refresh.
+        let automatic_identity = ["LOCTREE_MCP_GIT_COMMIT", "LOCTREE_MCP_GIT_DIRTY"]
+            .iter()
+            .any(|name| std::env::var(name).ok().is_none_or(|v| v.trim().is_empty()));
+        if automatic_identity && let Some(out) = std::env::var_os("OUT_DIR") {
+            let refresh = std::path::PathBuf::from(out).join("automatic-git-identity-refresh");
+            println!("cargo:rerun-if-changed={}", refresh.display());
+        }
     }
     if let Some(common_dir) = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
         println!("cargo:rerun-if-changed={common_dir}/packed-refs");

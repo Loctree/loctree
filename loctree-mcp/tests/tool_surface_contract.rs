@@ -97,14 +97,19 @@ fn find_literal_roundtrips_through_stdio_server() {
     let body: Value = serde_json::from_str(text).expect("find result JSON");
     assert_eq!(body["mode"], "literal");
     assert_eq!(body["query"], "needle_literal_marker");
-    assert_eq!(body["literal_matches"]["total"], 1);
-    assert_eq!(
-        body["matches"], body["literal_matches"],
-        "matches must alias literal_matches exactly"
+    assert!(
+        body.get("matches")
+            .is_some_and(|matches| matches.is_object()),
+        "literal find must return matches: {body}"
     );
-    assert_eq!(body["literal_matches"]["files_matched"], 1);
+    assert!(
+        body.get("literal_matches").is_none(),
+        "literal find must not duplicate results under literal_matches: {body}"
+    );
+    assert_eq!(body["matches"]["total"], 1);
+    assert_eq!(body["matches"]["files_matched"], 1);
     assert_eq!(
-        body["literal_matches"]["by_file"][0]["file"], "src/lib.rs",
+        body["matches"]["by_file"][0]["file"], "src/lib.rs",
         "literal result should point at the fixture source file"
     );
 }
@@ -134,13 +139,19 @@ fn find_regex_and_body_roundtrip_through_stdio_server() {
         .expect("regex result text");
     let regex_body: Value = serde_json::from_str(regex_text).expect("regex result JSON");
     assert_eq!(regex_body["mode"], "regex");
-    assert_eq!(
-        regex_body["matches"], regex_body["regex_matches"],
-        "matches must alias regex_matches exactly"
-    );
-    assert_eq!(regex_body["regex_matches"]["total"], 1);
     assert!(
-        regex_body["regex_matches"]["coverage_line"]
+        regex_body
+            .get("matches")
+            .is_some_and(|matches| matches.is_object()),
+        "regex find must return matches: {regex_body}"
+    );
+    assert!(
+        regex_body.get("regex_matches").is_none(),
+        "regex find must not duplicate results under regex_matches: {regex_body}"
+    );
+    assert_eq!(regex_body["matches"]["total"], 1);
+    assert!(
+        regex_body["matches"]["coverage_line"]
             .as_str()
             .is_some_and(|line| line.contains("scanned"))
     );
@@ -569,9 +580,13 @@ struct StdioServer {
 
 impl StdioServer {
     fn start() -> Self {
+        Self::start_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+    }
+
+    fn start_in(cwd: &std::path::Path) -> Self {
         let temp = tempfile::tempdir().ok();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_loctree-mcp"));
-        cmd.args(["--log-level", "error"]);
+        cmd.args(["--log-level", "error"]).current_dir(cwd);
         if let Some(ref t) = temp {
             cmd.env("LOCT_CACHE_DIR", t.path().join("cache"));
         }
@@ -868,4 +883,47 @@ fn sse_json(body: &str, id: u64) -> Value {
         }
     }
     panic!("SSE response id={id} not found in body: {body}");
+}
+
+#[test]
+fn twin_evidence_stdio_child_uses_explicit_project_from_foreign_cwd() {
+    let project = sample_project();
+    let foreign = tempfile::tempdir().expect("foreign");
+    let empty = tempfile::tempdir().expect("empty");
+    fs::create_dir_all(foreign.path().join("src")).expect("foreign src");
+    for name in ["a.rs", "b.rs"] {
+        fs::write(project.path().join("src").join(name), "#[derive(Debug)] pub struct Attributed;\npub fn shared(input: Input) -> Output { todo!() }\n").expect("owned source");
+        fs::write(
+            foreign.path().join("src").join(name),
+            "// misleading foreign source\n// misleading foreign source\n",
+        )
+        .expect("foreign source");
+    }
+    let mut expected = None;
+    for cwd in [project.path(), empty.path(), foreign.path()] {
+        let mut server = StdioServer::start_in(cwd);
+        server.initialize();
+        server.initialized();
+        let result = server.request(2, "tools/call", json!({
+            "name": "follow",
+            "arguments": {"project": project.path().to_string_lossy(), "scope": "twins", "limit": 100}
+        }));
+        let payload: Value = serde_json::from_str(
+            result["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("payload");
+        assert!(
+            payload.to_string().contains("Attributed"),
+            "nonzero attribute control: {payload}"
+        );
+        if let Some(ref expected) = expected {
+            assert_eq!(expected, &payload);
+        } else {
+            expected = Some(payload);
+        }
+        // Drop shuts down and waits for this owned stdio child only.
+        drop(server);
+    }
 }

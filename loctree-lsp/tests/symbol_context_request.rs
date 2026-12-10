@@ -29,6 +29,7 @@ fn export(name: &str, line: usize) -> ExportSymbol {
         line: Some(line),
         params: Vec::new(),
         symbol_id: loctree::types::SymbolIdV1::default(),
+        access: String::new(),
     }
 }
 

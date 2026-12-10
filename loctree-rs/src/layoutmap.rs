@@ -334,11 +334,7 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
         .trim_end_matches("/**")
         .trim_matches('*');
 
-    if !simple_pattern.is_empty() && path.contains(simple_pattern) {
-        return true;
-    }
-
-    false
+    !simple_pattern.is_empty() && path.contains(simple_pattern)
 }
 
 /// Parse a CSS/SCSS file for layout properties

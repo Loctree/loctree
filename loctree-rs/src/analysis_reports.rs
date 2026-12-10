@@ -18,7 +18,9 @@ use crate::analyzer::crowd::detect_all_crowds;
 use crate::analyzer::cycles::{CycleCompilability, find_cycles_classified_with_lazy};
 use crate::analyzer::dead_parrots::{DeadFilterConfig, find_dead_exports};
 use crate::analyzer::findings::{Findings, FindingsConfig, FindingsSummary};
-use crate::analyzer::health_inputs::canonical_exact_twins;
+use crate::analyzer::health_inputs::{
+    AUDIT_BASIS, STRUCTURAL_BASIS, canonical_exact_twins_with_sources,
+};
 use crate::analyzer::root_scan::scan_results_from_snapshot;
 use crate::analyzer::test_coverage::{TestCoverageReport, analyze_test_coverage};
 use crate::analyzer::twins::build_symbol_registry;
@@ -99,7 +101,9 @@ pub fn health_report(
         .iter()
         .map(|edge| (edge.from.clone(), edge.to.clone(), edge.label.clone()))
         .collect();
-    let (classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let (mut classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let view = crate::suppressions::ReviewedView::for_root(root);
+    classified_cycles.retain(|cycle| !view.cycle_suppressed(&cycle.nodes));
 
     let high_risk = classified_cycles
         .iter()
@@ -110,7 +114,7 @@ pub fn health_report(
         .filter(|cycle| cycle.compilability == CycleCompilability::Structural)
         .count();
 
-    let dead_exports = find_dead_exports(
+    let mut dead_exports = find_dead_exports(
         &snapshot.files,
         false,
         None,
@@ -126,6 +130,7 @@ pub fn health_report(
             dead_ok_globs: crate::fs_utils::load_loctignore_dead_ok_globs(root),
         },
     );
+    view.dead(&mut dead_exports);
     let high_confidence = dead_exports
         .iter()
         .filter(|dead| dead.confidence == "high")
@@ -150,10 +155,11 @@ pub fn health_report(
         })
         .collect();
 
-    let twins = canonical_exact_twins(
+    let twins = canonical_exact_twins_with_sources(
         &snapshot.files,
         snapshot.semantic_facts.as_ref(),
         options.include_tests,
+        &mut crate::analyzer::twins::TwinSources::for_request(snapshot, root),
     );
     let mut twin_examples: Vec<(String, usize)> = twins
         .iter()
@@ -225,7 +231,9 @@ pub fn audit_findings(
         .iter()
         .map(|edge| (edge.from.clone(), edge.to.clone(), edge.label.clone()))
         .collect();
-    let (classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let (mut classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let view = crate::suppressions::ReviewedView::for_root(root);
+    classified_cycles.retain(|cycle| !view.cycle_suppressed(&cycle.nodes));
 
     // Canonical dead pipeline — audit consumes the same candidates (with
     // cross-check evidence and entry-point fence) as every other surface.
@@ -246,10 +254,11 @@ pub fn audit_findings(
     )
     .dead;
 
-    let twins = canonical_exact_twins(
+    let twins = canonical_exact_twins_with_sources(
         &snapshot.files,
         snapshot.semantic_facts.as_ref(),
         options.include_tests,
+        &mut crate::analyzer::twins::TwinSources::for_request(snapshot, root),
     );
 
     let mut in_degree: HashMap<String, usize> = HashMap::new();
@@ -514,6 +523,13 @@ pub fn audit_json_report(findings: &AuditFindings, limit: Option<usize>) -> Valu
                 "total_loc": findings.total_loc,
                 "health_score": health.health,
                 "health_reason": health.reason,
+                "health_basis": AUDIT_BASIS,
+                "health_scope": {
+                    "kind": "audit",
+                    "broader_basis": STRUCTURAL_BASIS,
+                    "broader_command": "loct findings --summary",
+                    "note": "Narrower metric; scores are not directly comparable or meant to match.",
+                },
             }),
         ),
     ]))
@@ -620,8 +636,7 @@ pub fn is_test_file_path(path: &str) -> bool {
         || lower.ends_with(".spec.jsx")
         || lower.ends_with("_test.rs")
         || lower.ends_with("_test.py")
-        || lower.starts_with("test_")
-        || lower.contains("/test_")
+        || (!lower.ends_with(".rs") && (lower.starts_with("test_") || lower.contains("/test_")))
         || swift_test_filename(&lower)
 }
 

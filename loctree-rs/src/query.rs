@@ -11,7 +11,10 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::analyzer::occurrences::{FileScope, IndexedUniverse};
+use crate::analyzer::classify::{
+    detect_language, detect_language_from_filename, is_semantic_code_language, resource_kind,
+};
+use crate::analyzer::occurrences::{FileScope, IndexedUniverse, is_source_extension};
 use crate::snapshot::Snapshot;
 
 // ============================================================================
@@ -63,16 +66,57 @@ fn strip_index_suffix(path: &str) -> Option<&str> {
     None
 }
 
-/// Check if a path looks like a file (has known extension)
+/// Check if a path's extension is one loctree analyzes.
+///
+/// The one hand-kept list is [`is_source_extension`]. `detect_language` plus
+/// [`is_semantic_code_language`] also accepts an extension that list maps
+/// onto a semantic language (`mk` / `make` → make, `zon` → zig).
+/// [`resource_kind`] accepts scan-only resources. No second array.
 fn has_file_extension(path: &str) -> bool {
-    path.ends_with(".ts")
-        || path.ends_with(".tsx")
-        || path.ends_with(".js")
-        || path.ends_with(".jsx")
-        || path.ends_with(".rs")
-        || path.ends_with(".py")
-        || path.ends_with(".astro")
-        || path.ends_with(".svelte")
+    let Some(ext) = path_extension(path) else {
+        return false;
+    };
+    if is_source_extension(&ext) {
+        return true;
+    }
+    let lang = detect_language(&ext);
+    is_semantic_code_language(&lang)
+        || is_semantic_code_language(&ext)
+        || resource_kind(&format!("f.{ext}")).is_some()
+}
+
+fn path_extension(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+/// Extensionless names the analyzer already recognizes (`Makefile`).
+fn analyzed_basename(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    !detect_language_from_filename(name).is_empty()
+}
+
+/// A who-imports target is a file when its extension is analyzed, its
+/// basename is an analyzed extensionless name, or some snapshot path is
+/// that file wherever it sits.
+fn query_target_is_file(snapshot: &Snapshot, target: &str) -> bool {
+    has_file_extension(target) || analyzed_basename(target) || names_snapshot_file(snapshot, target)
+}
+
+fn names_snapshot_file(snapshot: &Snapshot, target: &str) -> bool {
+    let target_norm = normalize_path(target);
+    if target_norm.is_empty() {
+        return false;
+    }
+    let suffix = format!("/{target_norm}");
+    snapshot.files.iter().any(|file| {
+        let path = normalize_path(&file.path);
+        path == target_norm || path.ends_with(&suffix)
+    })
 }
 
 fn component_path_candidates(snapshot: &Snapshot, symbol: &str) -> Vec<String> {
@@ -145,7 +189,7 @@ fn paths_match(edge_to: &str, target: &str) -> bool {
 /// vendored copy at `lua-api-crates/mux/src/pane.rs` legitimately ends with
 /// `/mux/src/pane.rs`, but that suffix hit is a name collision with someone
 /// else's ancestors, not a relative/absolute spelling of the genuine
-/// `mux/src/pane.rs` (G10.1, loctree-feedback.md). Once `target` resolves to one
+/// `mux/src/pane.rs` (G10.1, private contributor feedback (not exported)). Once `target` resolves to one
 /// concrete file in the snapshot, only an exact match to THAT file counts;
 /// the folder-to-index heuristic stays available regardless, since it names
 /// a resolution formality (folder import -> its index file), never a
@@ -311,15 +355,24 @@ pub struct SwiftTypeReferenceResult {
 /// ## Path Matching
 /// Uses `paths_match()` for strict comparison - avoids false positives
 /// like `utils.ts` matching `other-utils.ts`.
-/// Verify an `implicit_symbol` edge against real symbol usages.
+/// Verify an `implicit_symbol` edge against the same distinct-name set the
+/// scan used to emit it.
 ///
 /// `implicit_symbol` edges connect Swift-style module members by bare-name
 /// heuristics. Before `who-imports` reports `importer` as a consumer of
-/// `target_file`, require an actual recorded usage:
+/// `target_file`, require the name in `symbol_usage_names`:
 /// - symbol query (`symbol = Some(name)`): the importer must use that exact
-///   name; the match carries the first usage line.
+///   name.
 /// - file query (`symbol = None`): the importer must use one of the target
 ///   file's implicit-eligible exported type names.
+///
+/// The bounded `symbol_usages` list only contributes a line, and only when
+/// that name was stored before the 1500-hit cap. A name that exists only in
+/// the set still confirms the edge, with no line.
+///
+/// A snapshot written before the set was stored has an empty set. Until a
+/// rescan re-analyzes that file, the usage list is the only proof available,
+/// and names past the cap cannot be confirmed.
 ///
 /// Returns `None` when no real reference exists — the edge is then treated
 /// as noise and dropped from the result, which also sanitizes results built
@@ -338,13 +391,7 @@ fn implicit_reference_match(
         .find(|f| paths_match(&f.path, importer))?;
 
     let (name, line) = match symbol {
-        Some(name) => {
-            let usage = importer_analysis
-                .symbol_usages
-                .iter()
-                .find(|u| u.name == name)?;
-            (name.to_string(), usage.line)
-        }
+        Some(name) => implicit_name_hit(importer_analysis, |candidate| candidate == name)?,
         None => {
             let target = snapshot
                 .files
@@ -353,22 +400,46 @@ fn implicit_reference_match(
             let eligible: std::collections::HashSet<&str> = target
                 .exports
                 .iter()
-                .filter(|e| is_implicit_symbol_export(e))
-                .map(|e| e.name.as_str())
+                .filter(|export| is_implicit_symbol_export(export))
+                .map(|export| export.name.as_str())
                 .collect();
-            let usage = importer_analysis
-                .symbol_usages
-                .iter()
-                .find(|u| eligible.contains(u.name.as_str()))?;
-            (usage.name.clone(), usage.line)
+            implicit_name_hit(importer_analysis, |candidate| eligible.contains(candidate))?
         }
     };
 
     Some(QueryMatch {
         file: importer_analysis.path.clone(),
-        line: Some(line),
+        line,
         context: Some(format!("references {name} (implicit module scope)")),
     })
+}
+
+/// Membership follows `symbol_usage_names` once the snapshot has it. The
+/// usage list supplies the line, and it is the membership source only when
+/// the set is absent.
+fn implicit_name_hit(
+    analysis: &crate::types::FileAnalysis,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<(String, Option<usize>)> {
+    let set_is_authority = !analysis.symbol_usage_names.is_empty();
+    if let Some(usage) = analysis.symbol_usages.iter().find(|usage| {
+        wanted(usage.name.as_str())
+            && (!set_is_authority || analysis.symbol_usage_names.contains(&usage.name))
+    }) {
+        return Some((usage.name.clone(), Some(usage.line)));
+    }
+    if !set_is_authority {
+        return None;
+    }
+    let mut names: Vec<&str> = analysis
+        .symbol_usage_names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| wanted(name))
+        .collect();
+    names.sort_unstable();
+    let name = *names.first()?;
+    Some((name.to_string(), None))
 }
 
 /// Outcome of checking a regular import edge against a symbol-scoped
@@ -400,7 +471,7 @@ enum SymbolImportEvidence {
 /// THAT symbol, even when its actual `use` statement named an unrelated
 /// sibling export from the same module (atuin: `who-imports
 /// effective_data_dir` returned 92 files while 2 actually used it —
-/// loctree-feedback.md G2). Mirrors `implicit_reference_match`'s symbol-precise
+/// private contributor feedback (not exported) G2). Mirrors `implicit_reference_match`'s symbol-precise
 /// discipline, checked against `ImportEntry.symbols` instead of usage sites.
 fn symbol_import_evidence(
     snapshot: &Snapshot,
@@ -461,8 +532,10 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
     let mut results = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
 
-    // Determine if target is a symbol name or file path
-    let is_symbol = !target.contains('/') && !has_file_extension(target);
+    // A file in the snapshot is a file query wherever it sits. A dotted
+    // symbol such as `Button` stays a symbol: only an analyzed extension,
+    // an analyzed extensionless basename, or a real snapshot path counts.
+    let is_symbol = !target.contains('/') && !query_target_is_file(snapshot, target);
     // When the query names a symbol, implicit (module-scope) edges must be
     // verified against real usages of THAT symbol, not mere edge existence.
     let symbol_name: Option<&str> = is_symbol.then_some(target);
@@ -505,8 +578,9 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
         visited.insert(current.clone());
         depth += 1;
 
-        // If this looks like a folder, also check index file variants
-        if !has_file_extension(&current) {
+        // A path that names a file (`X/Y.swift`, a root `Late.swift`) is not
+        // a folder, so it does not grow index variants.
+        if !query_target_is_file(snapshot, &current) {
             for variant in index_variants(&current) {
                 if !visited.contains(&variant) {
                     to_check.push(variant);
@@ -528,7 +602,7 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
                     // importer actually references the symbol, and point at
                     // the real reference line. Blind reporting turned every
                     // file in a Swift module into an "importer"
-                    // (loctree-feedback.md 2026-07-25, blinksh/blink).
+                    // (private contributor feedback (not exported) 2026-07-25, blinksh/blink).
                     if let Some(m) =
                         implicit_reference_match(snapshot, &edge.from, &current, symbol_name)
                     {
@@ -538,7 +612,7 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
                     // Regular import - this proves "importer resolves to
                     // this file". A symbol-scoped query additionally
                     // requires the import to actually name the symbol
-                    // (loctree-feedback.md G2): reaching the file that defines
+                    // (private contributor feedback (not exported) G2): reaching the file that defines
                     // it is not proof every one of its importers consumes
                     // THIS symbol rather than a sibling export. Glob imports,
                     // and importers we have no mirrored ImportEntry data for,
@@ -1137,12 +1211,12 @@ fn parse_rust_method_query(symbol: &str) -> (Option<&str>, &str) {
 pub fn query_component_of(snapshot: &Snapshot, file: &str) -> QueryResult {
     let mut results = Vec::new();
 
-    // Look for barrel files (index.ts) that re-export this file
+    // Barrel re-exports are exposure, not ordinary importers.
     for barrel in &snapshot.barrels {
         if barrel
             .targets
             .iter()
-            .any(|t| t == file || t.ends_with(file))
+            .any(|t| edge_targets_query(snapshot, t, file))
         {
             results.push(QueryMatch {
                 file: barrel.path.clone(),
@@ -1152,17 +1226,29 @@ pub fn query_component_of(snapshot: &Snapshot, file: &str) -> QueryResult {
         }
     }
 
-    // Also check edges to find parent directories
+    // Declared containment only. Ordinary `import` consumers stay in
+    // who-imports; a suffix match against a different real file is not a parent.
     for edge in &snapshot.edges {
-        if edge.to == file || edge.to.ends_with(file) {
-            // Parent module that imports this file
-            results.push(QueryMatch {
-                file: edge.from.clone(),
-                line: None,
-                context: Some("parent module".to_string()),
-            });
+        if edge.label != "mod" && edge.label != "reexport" {
+            continue;
         }
+        if !edge_targets_query(snapshot, &edge.to, file) {
+            continue;
+        }
+        let context = if edge.label == "mod" {
+            "parent module"
+        } else {
+            "re-export"
+        };
+        results.push(QueryMatch {
+            file: edge.from.clone(),
+            line: None,
+            context: Some(context.to_string()),
+        });
     }
+
+    results.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.context.cmp(&b.context)));
+    results.dedup_by(|a, b| a.file == b.file && a.context == b.context);
 
     QueryResult::complete("component-of", file, results, snapshot)
 }
@@ -1184,6 +1270,7 @@ mod tests {
             line: Some(10),
             params: Vec::new(),
             symbol_id: crate::types::SymbolIdV1::default(),
+            access: String::new(),
         });
 
         let mut file2 = FileAnalysis::new("src/app.ts".into());
@@ -1194,6 +1281,7 @@ mod tests {
             line: Some(42),
             params: Vec::new(),
             symbol_id: crate::types::SymbolIdV1::default(),
+            access: String::new(),
         });
 
         snapshot.files.push(file1);
@@ -1219,7 +1307,7 @@ mod tests {
         assert!(!result.results.is_empty());
     }
 
-    /// Swift multi-file module regression (loctree-feedback.md 2026-07-25,
+    /// Swift multi-file module regression (private contributor feedback (not exported) 2026-07-25,
     /// blinksh/blink): `who-imports` must verify `implicit_symbol` edges
     /// against real symbol usages instead of reporting module membership.
     /// The snapshot deliberately carries the noisy pre-guard edges (as stale
@@ -1317,7 +1405,7 @@ mod tests {
         assert_eq!(consumer.line, Some(21));
     }
 
-    /// G2 (loctree-feedback.md, atuin): a symbol-scoped `who-imports` must not
+    /// G2 (private contributor feedback (not exported), atuin): a symbol-scoped `who-imports` must not
     /// credit every importer of the DEFINING FILE as a consumer of the
     /// queried symbol. Module `m` exports both `a` and `b`; file `x` only
     /// `use`s `a`, file `y` only `use`s `b`. `who-imports a` must return `x`
@@ -1458,7 +1546,7 @@ mod tests {
         );
     }
 
-    /// G10.1 (loctree-feedback.md): a vendored copy at
+    /// G10.1 (private contributor feedback (not exported)): a vendored copy at
     /// `lua-api-crates/mux/src/pane.rs` must not collide with a genuine
     /// `mux/src/pane.rs` that also exists in the snapshot. `paths_match`'s
     /// suffix heuristic alone cannot tell the two apart; `who-imports` must
@@ -1659,6 +1747,7 @@ mod tests {
             line: Some(12),
             params: Vec::new(),
             symbol_id: crate::types::SymbolIdV1::default(),
+            access: String::new(),
         });
         file.impl_methods.push(crate::types::ImplMethod {
             name: "start".to_string(),
@@ -1736,6 +1825,7 @@ mod tests {
             line: Some(58),
             params: Vec::new(),
             symbol_id: crate::types::SymbolIdV1::default(),
+            access: String::new(),
         });
         app_state.exports.push(crate::types::ExportSymbol {
             name: "DocumentRef".to_string(),
@@ -1744,6 +1834,7 @@ mod tests {
             line: Some(334),
             params: Vec::new(),
             symbol_id: crate::types::SymbolIdV1::default(),
+            access: String::new(),
         });
         snapshot.files.push(app_state);
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     FileCount, LiteralOccurrence, MatchRole, OccurrencePage, OccurrenceResults, ReportOptions,
@@ -8,14 +8,28 @@ use super::{
 impl OccurrenceResults {
     /// Per-file occurrence counts, in first-seen file order.
     pub fn file_rollup(&self) -> Vec<FileCount> {
+        let context_scopes: HashMap<&str, ScopeClassification> = self
+            .file_context
+            .iter()
+            .map(|fc| (fc.file.as_str(), fc.scope_classification))
+            .collect();
         let mut order: Vec<String> = Vec::new();
         let mut counts: HashMap<String, (usize, ScopeClassification)> = HashMap::new();
         for occ in &self.occurrences {
             let entry = counts.entry(occ.file.clone()).or_insert_with(|| {
                 order.push(occ.file.clone());
-                (0, occ.scope_classification)
+                let initial_scope = context_scopes
+                    .get(occ.file.as_str())
+                    .copied()
+                    .unwrap_or(occ.scope_classification);
+                (0, initial_scope)
             });
             entry.0 += 1;
+            if !context_scopes.contains_key(occ.file.as_str())
+                && scope_rank(occ.scope_classification) < scope_rank(entry.1)
+            {
+                entry.1 = occ.scope_classification;
+            }
         }
         order
             .into_iter()
@@ -102,6 +116,49 @@ impl OccurrenceResults {
         }
         self.emitted = self.occurrences.len();
         self.truncated = self.emitted < self.total;
+    }
+
+    /// Collapse the hit set to unique file paths — `--paths-only`, the grep
+    /// `-l` shape — and page over FILES, not occurrences.
+    ///
+    /// Must run on the full, unpaged set (after an `apply_report` with no
+    /// `limit`/`offset`), or files whose hits fell outside an occurrence page
+    /// would silently vanish. Files keep the ranked order of their first hit,
+    /// so the file holding the definition leads and docs trail — the same
+    /// total order `--offset` paging already relies on. The occurrence list is
+    /// suppressed (`slim`) while `total`, `files_matched` and the coverage
+    /// accounting stay untouched: dropping the coverage line is exactly what
+    /// the `| awk` / `| cut -d:` pipes this replaces used to do.
+    pub fn apply_paths_only(&mut self, offset: usize, limit: Option<usize>) {
+        self.rank_occurrences();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let all: Vec<String> = self
+            .occurrences
+            .iter()
+            .filter(|occ| seen.insert(occ.file.as_str()))
+            .map(|occ| occ.file.clone())
+            .collect();
+        let total_files = all.len();
+        let start = offset.min(total_files);
+        let end = limit.map_or(total_files, |limit| {
+            start.saturating_add(limit).min(total_files)
+        });
+        let returned = end - start;
+        let has_more = end < total_files;
+        self.files_page = (limit.is_some() || offset > 0).then(|| OccurrencePage {
+            offset: start,
+            limit: limit.unwrap_or(returned),
+            returned,
+            has_more,
+            next_offset: has_more.then_some(end),
+        });
+        self.files = Some(all[start..end].to_vec());
+        self.page = None;
+        self.offset = 0;
+        self.slim = true;
+        self.occurrences.clear();
+        self.emitted = 0;
+        self.truncated = self.total > 0;
     }
 }
 
@@ -247,6 +304,32 @@ mod tests {
             );
         }
         assert_eq!(paged, expected, "paged reads must reconstruct the ranking");
+    }
+
+    #[test]
+    fn paths_only_pages_unique_files_and_keeps_counters() {
+        let mut full = mixed_universe();
+        full.apply_paths_only(0, None);
+        assert_eq!(
+            full.files.as_deref(),
+            Some(
+                &[
+                    "src/twins.rs".to_string(),
+                    "CHANGELOG.md".to_string(),
+                    "docs/BACKLOG.md".to_string()
+                ][..]
+            ),
+            "one entry per file, definition's file first"
+        );
+        assert!(full.files_page.is_none());
+        assert!(full.slim && full.occurrences.is_empty());
+        assert_eq!(full.total, 4, "occurrence total survives the collapse");
+
+        let mut past_end = mixed_universe();
+        past_end.apply_paths_only(9, Some(2));
+        assert_eq!(past_end.files.as_deref(), Some(&[][..]));
+        let page = past_end.files_page.expect("paged");
+        assert_eq!((page.offset, page.returned, page.has_more), (3, 0, false));
     }
 
     #[test]

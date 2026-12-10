@@ -220,6 +220,9 @@ pub struct GitIgnoreChecker {
     /// `git check-ignore -q` implementation forked once per walked path,
     /// which alone cost ~13 s per warm `loct context` on an ~900-file repo.
     repo: std::sync::Mutex<git2::Repository>,
+    /// Paths in the index and their ancestors, relative to the workdir. A tracked path is never
+    /// subject to ignore rules, whatever the patterns say.
+    tracked: HashSet<PathBuf>,
 }
 
 impl GitIgnoreChecker {
@@ -236,9 +239,28 @@ impl GitIgnoreChecker {
         // Use libgit2 to find git root (searches upward properly)
         let repo_root = crate::git::find_git_root(root)?;
         let repo = git2::Repository::discover(root).ok()?;
+        let tracked = repo
+            .index()
+            .map(|index| {
+                index
+                    .iter()
+                    .flat_map(|entry| {
+                        let path = PathBuf::from(String::from_utf8_lossy(&entry.path).as_ref());
+                        // The walker judges directories before descendants. Keep
+                        // each tracked ancestor open, then judge untracked leaves
+                        // against the normal ignore rules.
+                        path.ancestors()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<HashSet<PathBuf>>()
+            })
+            .unwrap_or_default();
         Some(Self {
             repo_root,
             repo: std::sync::Mutex::new(repo),
+            tracked,
         })
     }
 
@@ -268,6 +290,16 @@ impl GitIgnoreChecker {
         let Some(relative) = self.workdir_relative(full_path) else {
             return false;
         };
+        // A tracked path is never ignored: `git check-ignore` stays silent on
+        // it and the committed tree (what `loct diff --auto-scan-base`
+        // exports) carries it. libgit2's `is_path_ignored` answers from the
+        // patterns alone, so without this guard a force-added file
+        // (`git add -f` under a `Bridge/` or `logs/` rule) vanished from the
+        // live index while the historical export kept it — 1521 phantom
+        // "removed exports" on one UniFFI bridge (private contributor feedback (not exported) 2026-10-16).
+        if self.tracked.contains(&relative) {
+            return false;
+        }
         // libgit2 honors nested .gitignore files, .git/info/exclude and the
         // global core.excludesFile — same rule sources as `git check-ignore`.
         // Any error (path outside the worktree, poisoned lock) degrades to
@@ -528,7 +560,7 @@ fn matchers_exclude(matchers: &IgnoreMatchers, abs_path: &Path) -> bool {
 /// not loctignore-excluded. This lets callers (focus / slice) distinguish
 /// "wrong path — check it" from "right path, but parked outside the snapshot by
 /// .loctignore", instead of misleadingly telling the user to check a path that
-/// is in fact correct (loctree-feedback.md: example-app `docs/` excluded by .loctignore).
+/// is in fact correct (private contributor feedback (not exported): example-app `docs/` excluded by .loctignore).
 pub fn loctignore_exclusion_hint(root: &Path, target: &str) -> Option<String> {
     let abs = root.join(target);
     if !abs.exists() {
@@ -585,16 +617,57 @@ pub fn normalise_ignore_patterns(patterns: &[String], root: &Path) -> Vec<PathBu
         .collect()
 }
 
+/// Count complete UTF-8, NUL-free text; unavailable is distinct from empty.
+/// Binary extensions use the scanner's existing policy, not a tree-only list.
 pub fn count_lines(path: &Path) -> Option<usize> {
-    let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    let mut count = 0usize;
-    for line in reader.lines() {
-        if line.is_ok() {
-            count += 1;
-        }
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            crate::analyzer::scan::BINARY_EXTENSIONS.contains(&ext.to_lowercase().as_str())
+        })
+    {
+        return None;
     }
-    Some(count)
+    count_text_lines(File::open(path).ok()?)
+}
+
+fn count_text_lines(mut reader: impl Read) -> Option<usize> {
+    // At most three bytes of an incomplete UTF-8 codepoint cross a read boundary.
+    // Memory stays bounded even for a file consisting of one enormous line.
+    let mut buffer = [0u8; 8192 + 3];
+    let mut pending = 0;
+    let mut count = 0;
+    let mut has_bytes = false;
+    let mut ends_with_newline = false;
+    loop {
+        let read = match reader.read(&mut buffer[pending..]) {
+            Ok(0) => {
+                return (pending == 0)
+                    .then_some(count + usize::from(has_bytes && !ends_with_newline));
+            }
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let len = pending + read;
+        if buffer[..len].contains(&0) {
+            return None;
+        }
+        let valid = match std::str::from_utf8(&buffer[..len]) {
+            Ok(_) => len,
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            Err(_) => return None,
+        };
+        count += buffer[..valid]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        has_bytes = true;
+        ends_with_newline = buffer[len - 1] == b'\n';
+        pending = len - valid;
+        buffer.copy_within(valid..len, 0);
+    }
 }
 
 pub fn matches_extension(
@@ -1579,6 +1652,78 @@ mod tests {
     }
 
     #[test]
+    fn test_count_lines_text_contract_and_utf8_boundaries() {
+        let tmp = tempfile::tempdir().expect("tmp dir");
+        let path = tmp.path().join("text.rs");
+        for (text, expected) in [
+            ("", 0),
+            ("\n", 1),
+            ("one", 1),
+            ("one\n", 1),
+            ("one\ntwo", 2),
+            ("one\r\ntwo\r\n", 2),
+            ("Zażółć gęślą 🦀\n東京", 2),
+            ("\r", 1),
+        ] {
+            std::fs::write(&path, text).expect("write text");
+            assert_eq!(count_lines(&path), Some(expected), "{text:?}");
+        }
+        for padding in 8189..8197 {
+            let text = format!("{}é東🦀\nlast", "a".repeat(padding));
+            std::fs::write(&path, &text).expect("write boundary text");
+            assert_eq!(count_lines(&path), Some(2), "padding={padding}");
+        }
+        std::fs::write(&path, "a".repeat(1_000_000)).expect("write long line");
+        assert_eq!(count_lines(&path), Some(1));
+    }
+
+    #[test]
+    fn test_count_lines_rejects_binary_and_late_invalid_text() {
+        let tmp = tempfile::tempdir().expect("tmp dir");
+        let path = tmp.path().join("text.rs");
+        for tail in [b"\xff\n".as_slice(), b"\xe2\x82", b"\0tail\n"] {
+            let mut bytes = b"valid\n".repeat(20_000);
+            bytes.extend_from_slice(tail);
+            std::fs::write(&path, bytes).expect("write invalid text");
+            assert_eq!(count_lines(&path), None, "tail={tail:?}");
+        }
+        for bytes in [
+            b"\x89PNG\r\n\x1a\nreadable tail".as_slice(),
+            b"a\0b\0\n\0",
+            b"\xff\xfea\0",
+        ] {
+            std::fs::write(&path, bytes).expect("write binary bytes");
+            assert_eq!(count_lines(&path), None);
+        }
+        // Shared binary policy applies even when a binary suffix has ASCII bytes.
+        let binary = tmp.path().join("asset.PNG");
+        std::fs::write(&binary, b"readable tail\n").expect("write binary extension");
+        assert_eq!(count_lines(&binary), None);
+        let svg = tmp.path().join("asset.svg");
+        std::fs::write(&svg, "<svg>é</svg>\n").expect("write text resource");
+        assert_eq!(count_lines(&svg), Some(1));
+        assert_eq!(
+            count_lines(tmp.path()),
+            None,
+            "directory is not readable text"
+        );
+    }
+
+    #[test]
+    fn test_count_lines_read_failure_never_returns_partial_count() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        }
+        // Inject permission denial after real successful reads: deterministic
+        // under root too, unlike chmod-based tests that can falsely pass.
+        let prefix = io::Cursor::new(b"valid\n".repeat(20_000));
+        assert_eq!(count_text_lines(prefix.chain(FailingReader)), None);
+    }
+
+    #[test]
     fn test_matches_extension_with_set() {
         let extensions: HashSet<String> = ["rs", "ts", "js"]
             .into_iter()
@@ -2022,7 +2167,7 @@ mod tests {
 
     #[test]
     fn loctignore_exclusion_hint_distinguishes_ignored_from_wrong_path() {
-        // loctree-feedback.md (2026-06-25, example-app): focus(docs)/slice fell back with
+        // private contributor feedback (not exported) (2026-06-25, example-app): focus(docs)/slice fell back with
         // "No files found. Check the path." when docs/ EXISTS on disk but is
         // excluded by .loctignore. The hint must name .loctignore so the agent
         // does not chase a wrong-path that is actually correct.
@@ -2107,6 +2252,72 @@ mod tests {
                 .iter()
                 .any(|p| p.display().to_string().contains("checkouts")),
             "--scan-all must still reach nested repos"
+        );
+    }
+
+    /// A tracked path that matches a gitignore pattern (force-added
+    /// generated bridge, committed logs/README) must stay in the live walk:
+    /// the historical export of the same commit carries it, so dropping it
+    /// live manufactures phantom "removed" exports in every temporal diff.
+    #[test]
+    fn gitignore_checker_never_ignores_tracked_paths() {
+        let tmp = tempfile::tempdir().expect("tmp dir");
+        let repo = git2::Repository::init(tmp.path()).expect("init repo");
+        fs::write(tmp.path().join(".gitignore"), "generated/\n").expect("gitignore");
+        fs::create_dir_all(tmp.path().join("generated")).expect("generated dir");
+        fs::write(
+            tmp.path().join("generated/bridge.swift"),
+            "public func lifted() {}\n",
+        )
+        .expect("tracked file");
+        fs::write(
+            tmp.path().join("generated/scratch.swift"),
+            "public func scratch() {}\n",
+        )
+        .expect("untracked file");
+        let mut index = repo.index().expect("index");
+        // `add_path` bypasses ignore rules, like `git add -f`.
+        index
+            .add_path(Path::new("generated/bridge.swift"))
+            .expect("force-add tracked file");
+        index.write().expect("write index");
+
+        let checker = GitIgnoreChecker::new(tmp.path()).expect("checker");
+        let mut options = opts_with_ext("swift");
+        options.use_gitignore = true;
+        let mut files = Vec::new();
+        gather_files(
+            tmp.path(),
+            &options,
+            0,
+            Some(&checker),
+            &mut HashSet::new(),
+            &mut files,
+        )
+        .expect("gather tracked descendants");
+        assert!(
+            files.iter().any(|p| p.ends_with("generated/bridge.swift")),
+            "tracked descendant lost: {files:?}"
+        );
+        assert!(!files.iter().any(|p| p.ends_with("scratch.swift")));
+        assert!(
+            !checker.is_ignored(&tmp.path().join("generated/bridge.swift")),
+            "tracked path must never be reported ignored"
+        );
+        assert!(
+            checker.is_ignored(&tmp.path().join("generated/scratch.swift")),
+            "untracked path under an ignored directory stays ignored"
+        );
+        assert!(
+            !checker.is_ignored(&tmp.path().join("generated")),
+            "a directory holding a tracked path must stay walkable"
+        );
+        fs::create_dir_all(tmp.path().join("other")).expect("other dir");
+        fs::write(tmp.path().join(".gitignore"), "generated/\nother/\n").expect("gitignore");
+        let checker = GitIgnoreChecker::new(tmp.path()).expect("checker");
+        assert!(
+            checker.is_ignored(&tmp.path().join("other")),
+            "an ignored directory without tracked files is still pruned"
         );
     }
 }

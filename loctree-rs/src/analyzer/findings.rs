@@ -31,8 +31,6 @@ use crate::semantic::{Classifier as SemClassifier, SemanticFacts};
 use crate::snapshot::{EntrypointDriftSummary, Snapshot};
 use crate::types::FileAnalysis;
 
-const MAX_FINDINGS_QUICK_WINS: usize = 10;
-
 /// Complete findings artifact (`findings.json` in the artifacts dir).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Findings {
@@ -169,9 +167,9 @@ pub struct FindingsDistSummary {
 /// Cycle counts by classification
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CycleCounts {
-    /// Hard bidirectional cycles (breaking)
+    /// Legacy failure bucket; not inferred from graph topology
     pub breaking: usize,
-    /// Structural cycles (compilable but smelly)
+    /// Dependency coupling with an unverified compiler/runtime outcome
     pub structural: usize,
     /// Diamond dependencies
     pub diamond: usize,
@@ -250,7 +248,7 @@ pub struct QuickWin {
     /// `delete_candidate: <path>` and reads as a verdict on the whole file —
     /// a reader who then checks whether the *file* is used finds it very much
     /// alive and dismisses a true finding. Carrying the symbol keeps the
-    /// proposal at the size it was actually made at. (loctree-feedback 2026-08-12)
+    /// proposal at the size it was actually made at. (private contributor feedback 2026-08-12)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     /// 1-based line of `symbol`, when known.
@@ -338,10 +336,12 @@ impl Findings {
             .into_iter()
             .map(|nodes| ClassifiedCycle::new(nodes, &all_edges))
             .collect();
-        let cycles = classify_cycles(&classified_strict, &lazy_cycles, &all_edges);
+        let view = crate::suppressions::ReviewedView::for_snapshot(snapshot);
+        let mut cycles = classify_cycles(&classified_strict, &lazy_cycles, &all_edges);
+        cycles.retain(|cycle| !view.cycle_suppressed(&cycle.files));
 
         // Duplicates from scan contexts
-        let mut duplicates = collect_duplicates(scan_results);
+        let mut duplicates = collect_duplicates(scan_results, &view);
 
         // Barrel chaos
         let barrel_analysis = analyze_barrel_chaos(snapshot);
@@ -447,10 +447,11 @@ impl Findings {
         // sensor is exactly the kind of drift `canonical_exact_twins` exists
         // to close: every surface now reads the same file set through the
         // same gate.
-        let exact_twins = crate::analyzer::health_inputs::canonical_exact_twins(
+        let exact_twins = crate::analyzer::health_inputs::canonical_exact_twins_with_sources(
             &snapshot.files,
             snapshot.semantic_facts.as_ref(),
             false,
+            &mut crate::analyzer::twins::TwinSources::for_snapshot(snapshot),
         );
 
         // Annotate duplicate groups with the twin shape-evidence class
@@ -592,13 +593,8 @@ fn is_make_file_path(path: &str) -> bool {
 
 /// Classify cycles into breaking/structural/diamond/lazy.
 ///
-/// F5/F6 one-truth fix: this used to derive `cycle_type` straight from
-/// `cycle.classification` (`HardBidirectional => "breaking"`), while
-/// `cycles::determine_compilability` computed a SEPARATE `compilability`
-/// verdict that never actually reached `Breaking` — so `loct cycles`
-/// (grouped by compilability) always said 0 breaking while `findings.json`
-/// (this function) said N. Reading `cycle.compilability` here means both
-/// surfaces now report the exact same field.
+/// All projections read the canonical cycle evidence owner. `structural` is
+/// unverified coupling, not a certificate that compilation or execution succeeds.
 fn classify_cycles(
     strict: &[ClassifiedCycle],
     lazy: &[Vec<String>],
@@ -682,12 +678,16 @@ fn suggest_cycle_break(nodes: &[String], edges: &[(String, String, String)]) -> 
 }
 
 /// Collect duplicates from scan results
-fn collect_duplicates(scan_results: &ScanResults) -> Vec<DuplicateGroup> {
-    let all_ranked: Vec<&RankedDup> = scan_results
+fn collect_duplicates(
+    scan_results: &ScanResults,
+    view: &crate::suppressions::ReviewedView,
+) -> Vec<DuplicateGroup> {
+    let mut all_ranked: Vec<RankedDup> = scan_results
         .contexts
         .iter()
-        .flat_map(|ctx| ctx.filtered_ranked.iter())
+        .flat_map(|ctx| ctx.filtered_ranked.iter().cloned())
         .collect();
+    view.ranked_duplicates(&mut all_ranked, &scan_results.global_analyses);
 
     all_ranked
         .into_iter()
@@ -918,8 +918,6 @@ fn generate_quick_wins(
         }
     }
 
-    // Quick wins stay intentionally short; the full findings remain in the artifact.
-    wins.truncate(MAX_FINDINGS_QUICK_WINS);
     wins
 }
 
@@ -1302,15 +1300,7 @@ mod tests {
         }
     }
 
-    /// F5/F6 — cross-surface parity. A genuinely mutual (hard-bidirectional,
-    /// non-mod/use, non-diamond) two-node cycle must be called "breaking" by
-    /// BOTH the `loct cycles` compilability surface and the `findings.json`
-    /// surface. Before this cut, `cycles::determine_compilability` never
-    /// reached `Breaking` for a hard-bidirectional cycle (it always fell
-    /// through to `Structural`), while `classify_cycles` here derived
-    /// "breaking" straight from the `HardBidirectional` classification — 0
-    /// vs N on the same repository. Both now read the same
-    /// `ClassifiedCycle::compilability` field.
+    /// Mutual imports remain visible without promoting topology to failure.
     #[test]
     fn cycles_surface_and_findings_surface_agree_on_breaking_count() {
         use crate::analyzer::cycles::{CycleCompilability, find_cycles_classified_with_lazy};
@@ -1326,8 +1316,8 @@ mod tests {
             .filter(|c| c.compilability == CycleCompilability::Breaking)
             .count();
         assert_eq!(
-            cycles_surface_breaking, 1,
-            "a genuine hard-bidirectional pair must classify as Breaking"
+            cycles_surface_breaking, 0,
+            "mutual imports alone do not establish a compiler/runtime failure"
         );
 
         let mut snapshot = Snapshot::new(vec![".".to_string()]);
@@ -1353,6 +1343,7 @@ mod tests {
                 line: Some(1),
                 params: Vec::new(),
                 symbol_id: crate::types::SymbolIdV1::default(),
+                access: String::new(),
             }],
             // Identical signature usage on both locations gives the twin
             // classifier real (matching) shape evidence — the classifier
@@ -1383,7 +1374,13 @@ mod tests {
         let file_a = twin_export_file("src/a.rs", "shared_fn");
         let file_b = twin_export_file("src/b.rs", "shared_fn");
 
-        let mut snapshot = Snapshot::new(vec![".".to_string()]);
+        let root = tempfile::tempdir().expect("owned twin sources");
+        std::fs::create_dir(root.path().join("src")).expect("source directory");
+        for file in ["src/a.rs", "src/b.rs"] {
+            std::fs::write(root.path().join(file), "pub fn shared_fn() {}\n")
+                .expect("owned source");
+        }
+        let mut snapshot = Snapshot::new(vec![root.path().display().to_string()]);
         snapshot.files.push(file_a.clone());
         snapshot.files.push(file_b);
 

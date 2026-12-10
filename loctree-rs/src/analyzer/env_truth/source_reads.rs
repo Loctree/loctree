@@ -30,6 +30,7 @@
 
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::{Component, Path};
 
 use crate::snapshot::Snapshot;
@@ -107,6 +108,25 @@ static RUST_KEY_REGISTRY_OPEN: Lazy<Regex> = Lazy::new(|| {
 /// Tier 3 payload: a SCREAMING_SNAKE literal carrying at least one underscore.
 /// The underscore requirement is what keeps `"GET"` / `"OK"` / `"UTF8"` out of
 /// the env catalogue when the weakest tier is the only evidence.
+/// Same-file scalar `const`/`static` whose value is a string literal key.
+/// `env::var(LOCT_CACHE_DIR_ENV)` resolves through this map; dynamic
+/// expressions stay unresolved.
+static RUST_SCALAR_ENV_CONST: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?m)\b(?:const|static)\s+(?P<binding>[A-Z][A-Z0-9_]*)\s*:[^=\n]*=\s*"(?P<name>[A-Z][A-Z0-9_]*)""#,
+    )
+    .expect("valid Rust scalar env const regex")
+});
+
+static RUST_ENV_READ_IDENT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:std::)?env::(?P<kind>var|var_os)\s*\(\s*(?P<binding>[A-Z][A-Z0-9_]*)\b")
+        .expect("valid Rust env ident-read regex")
+});
+
+static RUST_LEADING_KEY_IDENT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^\s*(?P<binding>[A-Z][A-Z0-9_]*)\b").expect("valid leading key-ident regex")
+});
+
 static RUST_KEY_REGISTRY_LITERAL: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"\"(?P<name>[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\""#)
         .expect("valid key-registry literal regex")
@@ -243,6 +263,14 @@ fn collect_file_reads(class: &str, file: &str, source: &str, reads: &mut Vec<Sou
     // Tier-3 state: the key-registry `const` block currently open, if any.
     // Registries routinely span dozens of lines, so the opener/closer pair is
     // tracked across the line loop instead of being re-detected per line.
+    let mut scalar_keys: HashMap<String, String> = HashMap::new();
+    if class == "rust" {
+        for captures in RUST_SCALAR_ENV_CONST.captures_iter(source) {
+            if let (Some(binding), Some(name)) = (captures.name("binding"), captures.name("name")) {
+                scalar_keys.insert(binding.as_str().to_string(), name.as_str().to_string());
+            }
+        }
+    }
     let mut open_registry: Option<String> = None;
     // A call broken across lines by rustfmt: `(access_kind, call line)` waiting
     // for its key literal on the very next line.
@@ -254,6 +282,7 @@ fn collect_file_reads(class: &str, file: &str, source: &str, reads: &mut Vec<Sou
                 file,
                 line,
                 line_number,
+                &scalar_keys,
                 &mut open_registry,
                 &mut pending_call,
                 reads,
@@ -315,21 +344,46 @@ fn collect_rust_line(
     file: &str,
     line: &str,
     line_number: u32,
+    scalar_keys: &HashMap<String, String>,
     open_registry: &mut Option<String>,
     pending_call: &mut Option<(String, u32)>,
     reads: &mut Vec<SourceEnvRead>,
 ) {
     // Continuation of a call opened on the previous line. Exactly one line of
     // lookahead: the key is rustfmt's first argument or it is not the key.
-    if let Some((access_kind, call_line)) = pending_call.take()
-        && let Some(captures) = RUST_LEADING_KEY_LITERAL.captures(line)
-        && let Some(name) = captures.name("name")
+    if let Some((access_kind, call_line)) = pending_call.take() {
+        if let Some(captures) = RUST_LEADING_KEY_LITERAL.captures(line)
+            && let Some(name) = captures.name("name")
+        {
+            reads.push(SourceEnvRead {
+                name: name.as_str().to_string(),
+                file: file.to_string(),
+                line: call_line,
+                access_kind,
+            });
+        } else if let Some(captures) = RUST_LEADING_KEY_IDENT.captures(line)
+            && let Some(binding) = captures.name("binding")
+            && let Some(name) = scalar_keys.get(binding.as_str())
+        {
+            reads.push(SourceEnvRead {
+                name: name.clone(),
+                file: file.to_string(),
+                line: call_line,
+                access_kind,
+            });
+        }
+    }
+
+    if let Some(captures) = RUST_ENV_READ_IDENT.captures(line)
+        && let Some(kind) = captures.name("kind")
+        && let Some(binding) = captures.name("binding")
+        && let Some(name) = scalar_keys.get(binding.as_str())
     {
         reads.push(SourceEnvRead {
-            name: name.as_str().to_string(),
+            name: name.clone(),
             file: file.to_string(),
-            line: call_line,
-            access_kind,
+            line: line_number,
+            access_kind: format!("std::env::{}", kind.as_str()),
         });
     }
 

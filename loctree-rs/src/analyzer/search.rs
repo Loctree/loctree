@@ -44,6 +44,9 @@ pub struct SearchResults {
     pub symbol_matches: SymbolSearchResult,
     pub param_matches: Vec<ParamMatch>,
     pub semantic_matches: Vec<SimilarityCandidate>,
+    /// Corroborated decision memory, separate from fuzzy name matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aicx_memory: Option<crate::aicx::memory_link::AicxMemoryPayload>,
     pub dead_status: DeadStatus,
     /// Lint suppression matches (e.g., #[allow(dead_code)])
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -54,6 +57,28 @@ pub struct SearchResults {
 }
 
 impl SearchResults {
+    /// Bind discovery definitions to snapshot symbols for optional AICX corroboration.
+    pub fn memory_symbols(&self, snapshot: &crate::snapshot::Snapshot) -> Vec<String> {
+        let mut symbols = std::collections::BTreeSet::new();
+        for matched_file in &self.symbol_matches.files {
+            if let Some(file) = snapshot.files.iter().find(|f| f.path == matched_file.file) {
+                for hit in &matched_file.matches {
+                    for (name, line) in file
+                        .exports
+                        .iter()
+                        .map(|s| (&s.name, s.line))
+                        .chain(file.local_symbols.iter().map(|s| (&s.name, s.line)))
+                    {
+                        if hit.is_definition && line == Some(hit.line) {
+                            symbols.insert(format!("{}::{name}", file.path));
+                        }
+                    }
+                }
+            }
+        }
+        symbols.into_iter().collect()
+    }
+
     /// Number of emitted discovery findings across every result category.
     pub fn finding_count(&self) -> usize {
         self.finding_count_for(false, false, false)
@@ -85,6 +110,119 @@ impl SearchResults {
             count += self.dead_status.dead_in_files.len();
         }
         count
+    }
+}
+
+/// One resolver invocation per command; MemoryLink owns the <=3 query budget.
+pub fn resolve_find_memory(
+    query: &str,
+    snapshot: &crate::snapshot::Snapshot,
+    cli_project: Option<String>,
+    matched_symbols: &[String],
+) -> Result<crate::aicx::memory_link::AicxMemoryPayload, crate::aicx::memory_link::MemoryLinkError>
+{
+    let project = snapshot.metadata.git_owner_repo.as_deref();
+    let client_project = cli_project
+        .as_deref()
+        .or(project)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(
+            || crate::aicx::memory_link::MemoryLinkError::AmbiguousProject {
+                requested_project: String::new(),
+                candidates: Vec::new(),
+                message: "AICX project identity is missing; provide --aicx-project owner/repo"
+                    .into(),
+            },
+        )?;
+    let client = std::sync::Arc::new(crate::aicx::AicxClient::new_budgeted(
+        client_project,
+        Some(crate::aicx::invocation_timeout()),
+    ));
+    crate::aicx::memory_link::MemoryLink::new(client, cli_project).resolve_for_find(
+        query,
+        project,
+        matched_symbols,
+        snapshot,
+    )
+}
+
+/// Bind exact raw-text hits back to snapshot symbols before memory retrieval.
+/// Fuzzy suggestions and transcript extract paths are never code targets.
+pub fn occurrence_memory_symbols(
+    snapshot: &crate::snapshot::Snapshot,
+    results: &crate::analyzer::occurrences::OccurrenceResults,
+) -> Vec<String> {
+    let mut symbols = std::collections::BTreeSet::new();
+    for hit in &results.occurrences {
+        let Some(file) = snapshot.files.iter().find(|file| file.path == hit.file) else {
+            continue;
+        };
+        for name in file
+            .exports
+            .iter()
+            .map(|s| &s.name)
+            .chain(file.local_symbols.iter().map(|s| &s.name))
+        {
+            if *name == hit.matched_text
+                || hit
+                    .enclosing_symbol
+                    .as_ref()
+                    .is_some_and(|s| s.name == *name)
+            {
+                symbols.insert(format!("{}::{name}", file.path));
+            }
+        }
+    }
+    symbols.into_iter().collect()
+}
+
+/// Preserve typed resolver diagnostics (including ambiguity candidates) on
+/// JSON surfaces. Add the producer-compatible discriminator without losing
+/// the resolver's native fields.
+pub fn aicx_memory_error(error: &crate::aicx::memory_link::MemoryLinkError) -> serde_json::Value {
+    let mut value = serde_json::to_value(error).unwrap_or_else(|_| json!({}));
+    value["message"] = json!(error.to_string());
+    value
+}
+
+/// Optional history enrichment must leave local findings available on failure.
+pub type FindMemory = Result<crate::aicx::memory_link::AicxMemoryPayload, serde_json::Value>;
+
+pub fn attach_find_memory(payload: &mut serde_json::Value, memory: Option<&FindMemory>) {
+    match memory {
+        Some(Ok(memory)) => {
+            payload["aicx_status"] = json!({"ok": true});
+            payload["aicx_memory"] = json!(memory);
+        }
+        Some(Err(error)) => {
+            let mut status = error.clone();
+            status["ok"] = json!(false);
+            status["error"] = error["message"].clone();
+            payload["aicx_status"] = status;
+        }
+        None => {}
+    }
+}
+
+pub fn print_find_memory(memory: Option<&FindMemory>) {
+    match memory {
+        Some(Ok(memory)) => print_aicx_memory(memory),
+        Some(Err(error)) => eprintln!(
+            "[loct] AICX: {}",
+            error["message"].as_str().unwrap_or("unavailable")
+        ),
+        None => {}
+    }
+}
+
+/// Render only the resolver's admitted payload. The resolver owns acceptance,
+/// provenance, projection and distinct impact claims; presentation never upgrades them.
+pub fn print_aicx_memory(memory: &crate::aicx::memory_link::AicxMemoryPayload) {
+    println!("\nAICX Memory & Decisions:");
+    match serde_json::to_string_pretty(memory) {
+        Ok(json) => println!("{json}"),
+        Err(error) => eprintln!("[loct][error] Failed to render AICX memory: {error}"),
     }
 }
 
@@ -453,6 +591,7 @@ pub fn run_search(
         symbol_matches,
         param_matches,
         semantic_matches,
+        aicx_memory: None,
         dead_status,
         suppression_matches,
         cross_matches,
@@ -601,6 +740,9 @@ pub fn print_search_results(
         return;
     }
 
+    if let Some(memory) = &results.aicx_memory {
+        print_aicx_memory(memory);
+    }
     let is_multi = results.query.contains('|');
 
     if is_multi && !results.cross_matches.is_empty() {
@@ -922,7 +1064,7 @@ fn print_search_json(
     semantic_only: bool,
 ) {
     let emitted = results.finding_count_for(symbol_only, dead_only, semantic_only);
-    let output = if symbol_only {
+    let mut output = if symbol_only {
         json!({
             "query": results.query,
             "universe": results.universe,
@@ -970,6 +1112,9 @@ fn print_search_json(
         })
     };
 
+    if let Some(memory) = &results.aicx_memory {
+        output["aicx_memory"] = json!(memory);
+    }
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 
@@ -979,6 +1124,9 @@ fn print_search_jsonl(
     dead_only: bool,
     semantic_only: bool,
 ) {
+    if let Some(memory) = &results.aicx_memory {
+        println!("{}", json!({"type": "aicx_memory", "data": memory}));
+    }
     // Each result type on its own line
     if !dead_only && !semantic_only {
         println!(

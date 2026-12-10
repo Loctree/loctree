@@ -42,8 +42,8 @@ use crate::slice::{self, SliceParams, SliceResponse};
 use crate::snapshot::SnapshotState;
 use crate::symbol_context::{self, SymbolContextParams, SymbolContextResponse};
 use crate::watcher::{
-    LoctreeScanProgress, RescanBackoff, RescanFailureReason, ScanPhase, ScanProgress, ScanStats,
-    WatcherConfig, config_from_options, should_trigger_rescan,
+    LoctreeScanProgress, PendingRescans, RescanBackoff, RescanFailureReason, ScanPhase,
+    ScanProgress, ScanStats, WatcherConfig, WatcherInputs, config_from_options,
 };
 use crate::workspaces::{
     self, WorkspaceInfo, WorkspaceMode, WorkspaceRegistry, WorkspacesParams, WorkspacesResponse,
@@ -892,8 +892,9 @@ impl Backend {
                     self.client
                         .log_message(MessageType::INFO, "loctree: snapshot stale, rescanning...")
                         .await;
-                    if run_scan(&path).await.is_ok() {
+                    if let Ok(completion) = run_scan(&path).await {
                         let _ = self.snapshot.load(&path).await;
+                        drop(completion);
                     }
                 }
 
@@ -909,16 +910,19 @@ impl Backend {
                     .log_message(MessageType::INFO, "loctree: no snapshot, scanning...")
                     .await;
 
-                if let Err(e) = run_scan(&path).await {
-                    tracing::warn!("Auto-scan failed: {}", e);
-                    self.client
-                        .log_message(
-                            MessageType::WARNING,
-                            format!("loctree auto-scan failed: {}", e),
-                        )
-                        .await;
-                    return;
-                }
+                let completion = match run_scan(&path).await {
+                    Ok(completion) => completion,
+                    Err(e) => {
+                        tracing::warn!("Auto-scan failed: {}", e);
+                        self.client
+                            .log_message(
+                                MessageType::WARNING,
+                                format!("loctree auto-scan failed: {}", e),
+                            )
+                            .await;
+                        return;
+                    }
+                };
 
                 match self.snapshot.load(&path).await {
                     Ok(()) => {
@@ -937,6 +941,7 @@ impl Backend {
                             .await;
                     }
                 }
+                drop(completion);
             }
             Err(e) => {
                 tracing::warn!("Failed to load snapshot: {}", e);
@@ -1078,12 +1083,83 @@ impl Backend {
         };
         let strict_root_watch = !self.is_mega_root().await;
 
-        // tokio mpsc carries notify events from the (sync) watcher
-        // closure into the async debounce task.
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<notify::Event>();
+        // Paths are coalesced into at most one entry per resident root. A
+        // bounded wake channel cannot lose edits: saturation only means the
+        // already-pending batch will consume another root's dirty bit too.
+        let inputs = Arc::new(std::sync::RwLock::new(
+            initial_scope
+                .iter()
+                .map(|root| (root.clone(), Arc::new(WatcherInputs::new(root))))
+                .collect::<HashMap<_, _>>(),
+        ));
+        let pending = PendingRescans::default();
+        let pending_for_handler = pending.clone();
+        let inputs_for_handler = inputs.clone();
+        let config_for_handler = config.clone();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let event_wake = event_tx.clone();
         let event_handler = move |result: notify::Result<notify::Event>| {
-            if let Ok(event) = result {
-                let _ = event_tx.send(event);
+            let filters = inputs_for_handler
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Ok(event) = &result {
+                tracing::trace!(
+                    event_kind = ?event.kind,
+                    event_paths = ?event.paths.iter().take(8).collect::<Vec<_>>(),
+                    event_path_count = event.paths.len(),
+                    need_rescan = event.need_rescan(),
+                    event_attributes = ?event.attrs,
+                    "loctree filesystem notification"
+                );
+            }
+            let mut marked = false;
+            match result {
+                Ok(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
+                    let structural = matches!(
+                        event.kind,
+                        notify::EventKind::Create(_)
+                            | notify::EventKind::Remove(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    );
+                    let rescan_all = event.need_rescan() || event.paths.is_empty();
+                    for (root, filter) in filters.iter() {
+                        let mut fresh = rescan_all;
+                        let mut relevant = rescan_all;
+                        for path in &event.paths {
+                            if filter.relevant(path, structural, &config_for_handler) {
+                                relevant = true;
+                                fresh |= structural || filter.configuration_input(path);
+                            }
+                        }
+                        if relevant {
+                            tracing::debug!(
+                                accepted_root = %root.display(),
+                                fresh,
+                                structural,
+                                rescan_all,
+                                "loctree filesystem notification accepted"
+                            );
+                            pending_for_handler.mark(root, fresh);
+                            marked = true;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        error = %error,
+                        root_count = filters.len(),
+                        "loctree watcher error invalidates resident roots"
+                    );
+                    // An OS queue overrun cannot silently discard edits.
+                    for root in filters.keys() {
+                        pending_for_handler.mark(root, true);
+                    }
+                    marked = !filters.is_empty();
+                }
+                _ => {}
+            }
+            if marked {
+                let _ = event_tx.try_send(());
             }
         };
 
@@ -1105,6 +1181,21 @@ impl Backend {
                     if strict_root_watch {
                         return;
                     }
+                }
+            }
+        }
+        let mut control_roots = BTreeSet::new();
+        for filter in inputs
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+        {
+            for git_dir in &filter.git_dirs {
+                if !active_roots.iter().any(|root| git_dir.starts_with(root))
+                    && control_roots.insert(git_dir.clone())
+                    && let Err(err) = watcher.watch(git_dir, RecursiveMode::Recursive)
+                {
+                    tracing::warn!("loctree Git control watch failed for {git_dir:?}: {err}");
                 }
             }
         }
@@ -1152,36 +1243,26 @@ impl Backend {
                                 ),
                             }
                         }
+                        let updated: HashMap<_, _> = active_roots.iter().map(|root| (root.clone(), Arc::new(WatcherInputs::new(root)))).collect();
+                        let desired_controls: BTreeSet<_> = updated.values().flat_map(|filter| filter.git_dirs.iter()).filter(|dir| !active_roots.iter().any(|root| dir.starts_with(root))).cloned().collect();
+                        for path in control_roots.difference(&desired_controls) { let _ = watcher.unwatch(path); }
+                        for path in desired_controls.difference(&control_roots) {
+                            if let Err(err) = watcher.watch(path, RecursiveMode::Recursive) { tracing::warn!("loctree Git control watch failed for {path:?}: {err}"); }
+                        }
+                        control_roots = desired_controls;
+                        *inputs.write().unwrap_or_else(|error| error.into_inner()) = updated;
                     }
                     first = event_rx.recv() => {
-                        let Some(first) = first else {
+                        let Some(()) = first else {
                             break;
                         };
                         // Collect everything that arrives within the debounce
                         // window; treat them as a single batch.
                         let deadline = tokio::time::Instant::now() + config.debounce;
-                        let mut paths: Vec<PathBuf> = first.paths;
-                        while let Ok(Some(event)) =
+                        while let Ok(Some(())) =
                             tokio::time::timeout_at(deadline, event_rx.recv()).await
-                        {
-                            paths.extend(event.paths);
-                        }
-
-                        let relevant: Vec<&PathBuf> = paths
-                            .iter()
-                            .filter(|path| should_trigger_rescan(path, &config))
-                            .collect();
-                        if relevant.is_empty() {
-                            continue;
-                        }
-
-                        let affected: BTreeSet<PathBuf> = active_roots
-                            .iter()
-                            .filter(|watch_root| {
-                                relevant.iter().any(|path| path.starts_with(watch_root))
-                            })
-                            .cloned()
-                            .collect();
+                        {}
+                        let affected = pending.take();
                         if affected.is_empty() {
                             continue;
                         }
@@ -1195,11 +1276,8 @@ impl Backend {
                             client
                                 .send_notification::<LoctreeScanProgress>(progress)
                                 .await;
-                            // Do NOT drop the batch: edits that arrived during the
-                            // backoff window still need their scan. Wait out the
-                            // remaining delay — the event channel is unbounded, so
-                            // new edits queue up for the next debounce round — then
-                            // fall through to the rescan instead of `continue`.
+                            // Keep this batch while new edits coalesce in the
+                            // pending roots; neither scans nor backoff drop them.
                             if let Some(remaining) = rescan_backoff.remaining(now) {
                                 tokio::time::sleep(remaining).await;
                             }
@@ -1220,7 +1298,8 @@ impl Backend {
                         let mut last_reason = RescanFailureReason::Other;
                         let mut scope_changed = false;
 
-                        for scan_root in affected {
+                        for (scan_root, fresh) in affected {
+                            if !active_roots.contains(&scan_root) { continue; }
                             let state = if scan_root == root_for_task {
                                 Some(snapshot.clone())
                             } else {
@@ -1230,13 +1309,14 @@ impl Backend {
                                 continue;
                             };
 
-                            match run_scan(&scan_root).await {
-                                Ok(stats) => {
+                            let completion = match run_scan_for_event(&scan_root, fresh).await {
+                                Ok(completion) => {
                                     combined.files_processed = combined
                                         .files_processed
-                                        .saturating_add(stats.files_processed);
+                                        .saturating_add(completion.stats.files_processed);
                                     combined.total_files =
-                                        combined.total_files.saturating_add(stats.total_files);
+                                        combined.total_files.saturating_add(completion.stats.total_files);
+                                    completion
                                 }
                                 Err(err) => {
                                     tracing::warn!(
@@ -1248,9 +1328,11 @@ impl Backend {
                                         last_reason,
                                         RescanFailureReason::from_error(err.as_ref()),
                                     );
+                                    pending.mark(&scan_root, true);
+                                    let _ = event_wake.try_send(());
                                     continue;
                                 }
-                            }
+                            };
 
                             rotate_last_scan(&state, &diff_sessions, &scan_root).await;
                             if let Err(err) = state.load(&scan_root).await {
@@ -1263,8 +1345,12 @@ impl Backend {
                                     last_reason,
                                     RescanFailureReason::from_error(&err),
                                 );
+                                pending.mark(&scan_root, true);
+                                let _ = event_wake.try_send(());
                                 continue;
                             }
+                            drop(completion);
+                            inputs.write().unwrap_or_else(|error| error.into_inner()).insert(scan_root.clone(), Arc::new(WatcherInputs::new(&scan_root)));
                             successes = successes.saturating_add(1);
 
                             if scan_root != root_for_task {
@@ -1519,8 +1605,14 @@ impl Backend {
 
         let result =
             loctree::body::query_symbol_body(&loaded.snapshot, &params.symbol, params.max_lines);
-
-        Ok(BodyResponse::from_result(result, params.file.as_deref()))
+        let mut response = BodyResponse::from_result(result, params.file.as_deref());
+        loctree::body::apply_read_limits(&mut response.bodies, params.max_chars, params.no_limit)
+            .map_err(|error| tower_lsp::jsonrpc::Error {
+            code: tower_lsp::jsonrpc::ErrorCode::ServerError(-32002),
+            message: error.to_string().into(),
+            data: serde_json::to_value(&error).ok(),
+        })?;
+        Ok(response)
     }
 
     /// Custom request handler for `loctree/find` (Plan 07 of the LSP roadmap).
@@ -2376,20 +2468,9 @@ fn extract_symbol_from_diagnostic(message: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Check if snapshot is stale (git HEAD changed since the snapshot was created).
-///
-/// Uses loctree's git integration to compare HEAD commit with the snapshot's
-/// recorded commit hash. Returns false if git info is unavailable.
+/// Keep editor startup on the shared generation, profile and content authority.
 fn is_snapshot_stale(snapshot: &Snapshot, project: &Path) -> bool {
-    if let Some(snapshot_commit) = &snapshot.metadata.git_commit
-        && let Some(current_commit) = loctree::git::GitRepo::discover(project)
-            .ok()
-            .and_then(|r| r.head_commit().ok())
-    {
-        return !(current_commit.starts_with(snapshot_commit)
-            || snapshot_commit.starts_with(&current_commit));
-    }
-    false
+    snapshot.is_stale(project)
 }
 
 /// Per-workspace diff-session map shared between Backend and the
@@ -2467,36 +2548,53 @@ fn prefer_enospc(current: RescanFailureReason, next: RescanFailureReason) -> Res
 
 /// Run loctree scan in-process using library API.
 ///
-/// Uses `spawn_blocking` since `run_init_with_options` is synchronous.
-/// `quiet_summary: true` prevents stdout pollution (LSP uses stdio for JSON-RPC).
-/// Respects `.loctignore` patterns from the project root.
-async fn run_scan(project: &Path) -> anyhow::Result<ScanStats> {
+/// Uses the same acquisition/freshness authority as CLI and MCP. Quiet mode
+/// prevents stdout pollution (LSP uses stdio for JSON-RPC).
+struct ScanCompletion {
+    stats: ScanStats,
+    _lease: loctree::snapshot::store::LeaseHandle,
+}
+
+impl ScanCompletion {
+    fn from_snapshot(snapshot: Snapshot) -> Self {
+        let total_files = snapshot.metadata.file_count.max(snapshot.files.len());
+        let completion = Self {
+            stats: ScanStats {
+                files_processed: total_files,
+                total_files,
+            },
+            _lease: snapshot.cache_lease.clone(),
+        };
+        // Keep only the generation lease while SnapshotState deserializes the
+        // replacement. Holding both full graphs here doubles peak memory.
+        drop(snapshot);
+        completion
+    }
+}
+
+async fn run_scan(project: &Path) -> anyhow::Result<ScanCompletion> {
+    run_scan_for_event(project, false).await
+}
+
+async fn run_scan_for_event(project: &Path, fresh: bool) -> anyhow::Result<ScanCompletion> {
     let project = project.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        use loctree::args::ParsedArgs;
-        let roots = vec![project.clone()];
-        let parsed = ParsedArgs {
-            ignore_patterns: loctree::fs_utils::load_loctreeignore(&project),
-            ..ParsedArgs::default()
-        };
         // LSP receives an explicit workspace root from the client. Treat that
         // path as authoritative so non-git folders do not fall back to the
         // daemon process CWD and write the snapshot under the wrong project id.
-        loctree::snapshot::run_init_with_options_for_strategy(
-            &roots,
-            &parsed,
-            true,
-            loctree::snapshot::SnapshotRootStrategy::Exact,
+        let snapshot = loctree::snapshot::acquire_snapshot(
+            std::slice::from_ref(&project),
+            loctree::snapshot::SnapshotReusePolicy::Strict,
+            &loctree::snapshot::AcquireOptions {
+                fresh,
+                quiet: true,
+                print_scan_summary: false,
+                strategy: loctree::snapshot::SnapshotRootStrategy::Exact,
+                ..Default::default()
+            },
         )
         .map_err(|e| anyhow::anyhow!("Scan failed: {}", e))?;
-        let snapshot = loctree::snapshot::Snapshot::load(&project)
-            .map_err(|e| anyhow::anyhow!("Scan completed but snapshot reload failed: {}", e))?;
-        let total_files = snapshot.metadata.file_count.max(snapshot.files.len());
-        let stats = ScanStats {
-            files_processed: total_files,
-            total_files,
-        };
-        drop(snapshot);
+        let completion = ScanCompletion::from_snapshot(snapshot);
 
         let released = crate::memory::release_unused_allocator_memory();
         if released > 0 {
@@ -2505,7 +2603,7 @@ async fn run_scan(project: &Path) -> anyhow::Result<ScanStats> {
                 "released unused allocator pages after workspace scan"
             );
         }
-        Ok(stats)
+        Ok(completion)
     })
     .await?
 }
@@ -2534,5 +2632,62 @@ mod capability_tests {
     fn static_initialize_result_keeps_code_lens_off() {
         let result = static_initialize_result();
         assert!(result.capabilities.code_lens_provider.is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_completion_keeps_disk_generation_pinned_after_graph_is_dropped() {
+        // A read-only legacy fixture exercises a real shared lease without
+        // changing process environment or writing to the global cache.
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path().canonicalize().expect("canonical root");
+        let config = root.join(".loctree");
+        std::fs::create_dir(&config).expect("fixture config directory");
+        let path = config.join("snapshot.json");
+        let snapshot = Snapshot::new(vec![root.display().to_string()]);
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&snapshot).expect("fixture snapshot"),
+        )
+        .expect("write fixture");
+        let loaded = loctree::snapshot::acquire_snapshot(
+            std::slice::from_ref(&root),
+            loctree::snapshot::SnapshotReusePolicy::TrustExisting,
+            &loctree::snapshot::AcquireOptions {
+                no_scan: true,
+                quiet: true,
+                strategy: loctree::snapshot::SnapshotRootStrategy::Exact,
+                ..Default::default()
+            },
+        )
+        .expect("read-only acquisition");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("lease probe");
+        assert!(
+            probe.try_lock().is_err(),
+            "acquired graph owns a real disk lease"
+        );
+        let completion = ScanCompletion::from_snapshot(loaded);
+        assert!(
+            probe.try_lock().is_err(),
+            "handoff retains the lease while the next load waits"
+        );
+        drop(completion);
+        // Parallel stdio tests may transiently inherit descriptors between
+        // spawn and exec. A lock is released after the last duplicated or
+        // inherited descriptor closes, so test eventual release with a bound.
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match probe.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("completion did not release its handoff lease: {error}"),
+            }
+        }
     }
 }

@@ -18,11 +18,15 @@ directory). Attach AICX when historical intent is relevant and available.
 
 ## Argument routing
 
-If `$ARGUMENTS` is a file path that exists in the repo → pass as `file:` to scope the atlas to that file's neighborhood.
+- File path (`file`) → scopes the atlas to that file's neighborhood.
+- Task description (`task`) → token-overlap ranking within scope.
+- Structural selectors (`scope[]`, repeatable) → `path:`, `tag:`, `import:`, `reach:`. Combine repeated selectors via `scope_mode`: `"all"` (AND, default) or `"any"` (OR/union).
+- Git worktree diff (`changed=true`) → limits to uncommitted changed files.
+- AICX memory (`with_aicx=true` default; `no_aicx=true` to disable; `aicx_project="owner/repo"` to override bucket).
+- Output shape: `format="json"` (default over MCP) or `format="markdown"` + `section` cursor (paginates on whole `## ` sections; single oversized sections are emitted intact). CLI defaults to lossless markdown pill unless `--json` / `--full` is passed.
+- Freshness controls: `fresh`, `no_scan`, `fail_stale` (CLI `--fresh`, `--no-scan`, `--fail-stale`).
 
-If `$ARGUMENTS` is a task description (free text, more than 3 words, doesn't resolve as a path) → pass as `task:` for token-overlap matcher.
-
-If `$ARGUMENTS` is empty → repo-level atlas (default).
+See [references/flags.md](references/flags.md) for the complete flag matrix and opt-in bounds (`LOCT_CONTEXT_LIKELY_TESTS_LIMIT`, `LOCT_CONTEXT_MEMORY_LIMIT`).
 
 ## What you get back
 

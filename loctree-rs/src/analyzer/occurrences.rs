@@ -1192,6 +1192,16 @@ pub struct OccurrenceResults {
     /// pagination for the occurrence list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<OccurrencePage>,
+    /// Unique matching file paths, one entry per file (`--paths-only`, the
+    /// grep `-l` shape). `Some` only when paths-only shaping ran; then the
+    /// occurrence list is suppressed (`slim`) while `total`/`files_matched`
+    /// and the coverage accounting stay intact. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+    /// Page metadata over `files` (not occurrences) when `--paths-only` ran
+    /// with `limit`/`offset`. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_page: Option<OccurrencePage>,
     /// Provenance marker for the whole result set. Always `"literal"`.
     pub source: &'static str,
     /// Coverage line: "scanned 723 of 767 indexed files; artifact-flagged: generated(28), …"
@@ -1203,6 +1213,9 @@ pub struct OccurrenceResults {
     /// Number of occurrences skipped in generated / minified artifact files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_skipped: Option<usize>,
+    /// Hits removed by the opt-in test filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_skipped: Option<usize>,
     /// Required universe declaration. Unlike legacy `scope`, this names
     /// tracked/untracked/ignored policy and every known exclusion boundary.
     pub universe: IndexedUniverse,
@@ -1250,7 +1263,7 @@ pub struct OccurrenceResults {
 ///   (`.` in `foo.bar`, `(` in `init(`) is that term's exact text, not a
 ///   veto of the split. Real regex OR is `--regex`.
 ///
-/// This closes the loctree-feedback class where agents type
+/// This closes the private contributor feedback class where agents type
 /// `find 'global_async_runtime|get_tokio_runtime'`, get `fixed_string` total 0
 /// (looking for the pipe character), and fall back to `grep -E` — and the
 /// follow-on class where `foo.bar|baz` used to degrade the same way because
@@ -1434,10 +1447,13 @@ pub fn merge_occurrence_results(
         by_file: None,
         slim: false,
         page: None,
+        files: None,
+        files_page: None,
         source: "literal",
         coverage_line,
         scope,
         generated_skipped,
+        tests_skipped: None,
         universe,
         file_scope,
         scope_classifications,
@@ -1494,6 +1510,50 @@ pub fn scan_files_for_literal_query(
 }
 
 impl OccurrenceResults {
+    /// Exclude test hits before pagination or memory lookup. Coverage still
+    /// reports the bytes scanned, while every hit rollup uses the kept set.
+    pub fn exclude_test_hits(&mut self, snapshot: &Snapshot) {
+        let test_files: std::collections::HashSet<_> = snapshot
+            .files
+            .iter()
+            .filter(|file| is_search_test_file(file))
+            .map(|file| file.path.as_str())
+            .collect();
+        let before = self.occurrences.len();
+        self.occurrences.retain(|hit| {
+            hit.scope_classification != ScopeClassification::Test
+                && !test_files.contains(hit.file.as_str())
+        });
+        self.total = self.occurrences.len();
+        self.emitted = self.total;
+        self.tests_skipped = Some(before - self.total);
+        let mut files = std::collections::HashMap::new();
+        for hit in &self.occurrences {
+            *files.entry(hit.file.as_str()).or_insert(0) += 1;
+        }
+        self.files_matched = files.len();
+        self.file_context.retain_mut(|context| {
+            let Some(&hits) = files.get(context.file.as_str()) else {
+                return false;
+            };
+            context.hits = hits;
+            context
+                .imports
+                .retain(|path| !test_files.contains(path.as_str()));
+            context
+                .imported_by
+                .retain(|path| !test_files.contains(path.as_str()));
+            true
+        });
+        self.scope_classifications = scope_classification_counts(&self.occurrences);
+        self.role_summary = role_summary(&self.occurrences);
+        self.hit_shape = hit_shape(&self.occurrences);
+        self.suggested_next = suggested_next(&self.query, &self.occurrences);
+        self.near_matches
+            .retain(|hit| !test_files.contains(hit.file.as_str()));
+        self.refresh_coverage_line();
+    }
+
     /// Replace iterator-local accounting with the owning snapshot universe.
     /// Call after reading snapshot files so unreadable/non-UTF8 paths become an
     /// explicit exclusion instead of disappearing from the denominator.
@@ -1534,10 +1594,13 @@ impl OccurrenceResults {
     }
 
     pub fn refresh_coverage_line(&mut self) {
-        let skipped_part = match self.generated_skipped {
-            Some(n) => format!("; generated_skipped: {n}"),
-            None => String::new(),
-        };
+        let mut skipped_part = self
+            .generated_skipped
+            .map(|n| format!("; generated_skipped: {n}"))
+            .unwrap_or_default();
+        if let Some(n) = self.tests_skipped {
+            skipped_part.push_str(&format!("; tests_skipped: {n}"));
+        }
         if let Some(stats) = &mut self.scope {
             stats.files_in_universe = self.universe.indexed_files;
             stats.files_scanned = self.universe.scanned_files;
@@ -1932,7 +1995,7 @@ fn lang_of_path(path: &str) -> TokenLang {
 /// Ruby, JVM, native, scripting, …) get an honest `production` bucket instead
 /// of collapsing into `unknown`. Anything outside this set stays `unknown` so
 /// the bucket remains a truthful signal, never a guess.
-fn is_source_extension(ext: &str) -> bool {
+pub(crate) fn is_source_extension(ext: &str) -> bool {
     matches!(
         ext,
         // Rust + web (already `production` under the prior TokenLang match).
@@ -2005,7 +2068,30 @@ fn is_source_extension(ext: &str) -> bool {
     )
 }
 
-fn scope_classification(path: &str, content: Option<&str>) -> ScopeClassification {
+/// File-level test scope for discovery and raw match filtering. The path
+/// check also handles snapshots built before the Swift conventions changed.
+pub fn is_search_test_file(file: &FileAnalysis) -> bool {
+    file.is_test || scope_classification(&file.path, None) == ScopeClassification::Test
+}
+
+pub fn search_files(
+    files: &[FileAnalysis],
+    exclude_tests: bool,
+) -> std::borrow::Cow<'_, [FileAnalysis]> {
+    if exclude_tests {
+        std::borrow::Cow::Owned(
+            files
+                .iter()
+                .filter(|file| !is_search_test_file(file))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(files)
+    }
+}
+
+pub(crate) fn scope_classification(path: &str, content: Option<&str>) -> ScopeClassification {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
     let file = lower.rsplit('/').next().unwrap_or(lower.as_str());
     let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
@@ -2042,7 +2128,8 @@ fn scope_classification(path: &str, content: Option<&str>) -> ScopeClassificatio
     {
         return ScopeClassification::Docs;
     }
-    if slashed.contains("/test/")
+    if crate::analyzer::classify::is_swift_test_path(path)
+        || slashed.contains("/test/")
         || slashed.contains("/tests/")
         || slashed.contains("/__tests__/")
         || slashed.contains("/fixtures/")
@@ -2298,6 +2385,7 @@ fn rust_import_line_flags(text: &str) -> Vec<bool> {
 }
 
 fn derive_match_role(
+    lang: TokenLang,
     occurrence_kind: OccurrenceKind,
     line: &str,
     ident: &str,
@@ -2319,33 +2407,78 @@ fn derive_match_role(
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .rfind(|token| !token.is_empty());
 
-    // Common declaration introducers across supported languages. This is a
-    // *lexical* signal only — snapshot enrichment may still upgrade/override
-    // via the symbol table when an export sits on this exact line.
-    if matches!(
-        previous_token,
-        Some(
-            "fn" | "struct"
-                | "enum"
-                | "trait"
-                | "type"
-                | "mod"
-                | "const"
-                | "static"
-                | "class"
-                | "func"
-                | "protocol"
-                | "extension"
-                | "actor"
-                | "interface"
-                | "def"
-                | "var" // Swift/TS property & binding introducer
-        )
-    ) {
+    // The introducer names *this* identifier only when nothing assigns between
+    // them. `const AFTER_F1: fn() = target_symbol` (and the same shape split
+    // so `fn() = target_symbol` shares a line) has `fn` as the previous
+    // token, but the `=` means `target_symbol` is the initializer value, not
+    // a definition. A nested `fn target_symbol()` stays a definition: that
+    // `=` sits before `fn`, not after it. The binding name (`AFTER_F1`,
+    // `const target_symbol: u8 = 1`, `fn target_symbol`) has no `=` between
+    // the introducer and the name.
+    //
+    // Which words count is per language family ([`declaration_introducer`]).
+    // Snapshot enrichment may still upgrade an export on this exact line.
+    if previous_token.is_some_and(|token| declaration_introducer(lang, token))
+        && !equals_after_last_token(&prefix)
+    {
         MatchRole::Definition
     } else {
         MatchRole::Reference
     }
+}
+
+/// Declaration introducers that name the next identifier, by language family.
+///
+/// Lexical only. `fn` introduces a function in Rust and in [`TokenLang::Other`]
+/// (Zig and any extension this classifier does not split out). In the TS/JS
+/// family `fn` is an ordinary identifier: `{ fn: targetSymbol }` is a property
+/// value, and the function introducer is `function`.
+fn declaration_introducer(lang: TokenLang, token: &str) -> bool {
+    match lang {
+        TokenLang::Ts => token == "function" || shared_introducer_except_fn(token),
+        TokenLang::Rust | TokenLang::Css | TokenLang::Other => {
+            token == "fn" || shared_introducer_except_fn(token)
+        }
+    }
+}
+
+/// Introducers shared by every family. `fn` and `function` are family-specific
+/// and live in [`declaration_introducer`].
+fn shared_introducer_except_fn(token: &str) -> bool {
+    matches!(
+        token,
+        "struct"
+            | "enum"
+            | "trait"
+            | "type"
+            | "mod"
+            | "const"
+            | "static"
+            | "class"
+            | "func"
+            | "protocol"
+            | "extension"
+            | "actor"
+            | "interface"
+            | "def"
+            | "var" // Swift/TS property & binding introducer
+    )
+}
+
+/// True when `=` occurs after the last identifier token in `prefix`.
+///
+/// That token is the declaration introducer [`derive_match_role`] just
+/// matched. An `=` in the gap means the identifier under test is on the
+/// right-hand side of an initializer (`const`/`static`/`let`, including a
+/// type like `fn()` on the same line as the value), not the name being
+/// introduced.
+fn equals_after_last_token(prefix: &str) -> bool {
+    let chars: Vec<char> = prefix.chars().collect();
+    let mut end = chars.len();
+    while end > 0 && !(chars[end - 1].is_ascii_alphanumeric() || chars[end - 1] == '_') {
+        end -= 1;
+    }
+    chars[end..].contains(&'=')
 }
 
 /// Scan a single file's text for literal identifier occurrences (default
@@ -2357,7 +2490,7 @@ fn derive_match_role(
 ///
 /// Denominator is the **indexed** universe, not the full working tree. Saying
 /// "repo files" here was a false-completeness signal when gitignored /
-/// unindexed paths still held matches (loctree-feedback: absolute "absence is
+/// unindexed paths still held matches (private contributor feedback: absolute "absence is
 /// trustworthy" while `exclusions>0`).
 fn coverage_line_for(
     files_scanned: usize,
@@ -2500,6 +2633,11 @@ pub fn scan_text_with(
     ident: &str,
     opts: ScanOptions,
 ) -> Vec<LiteralOccurrence> {
+    // A file without the exact bytes cannot have a literal hit. Avoid walking
+    // all its lines or building Rust import spans for each term in an OR query.
+    if ident.is_empty() || !text.contains(ident) {
+        return Vec::new();
+    }
     let lang = lang_of_path(path);
     let scope_classification = scope_classification(path, Some(text));
     let rust_import_lines = (lang == TokenLang::Rust).then(|| rust_import_line_flags(text));
@@ -2516,7 +2654,7 @@ pub fn scan_text_with(
             {
                 occurrence_kind = OccurrenceKind::ImportLike;
             }
-            let match_role = derive_match_role(occurrence_kind, raw_line, ident, col);
+            let match_role = derive_match_role(lang, occurrence_kind, raw_line, ident, col);
             out.push(LiteralOccurrence {
                 file: path.to_string(),
                 line,
@@ -2538,7 +2676,108 @@ pub fn scan_text_with(
             });
         }
     }
+    reclassify_source_roles(path, text, &mut out);
     out
+}
+
+/// Reuse the shared source AST for import and declaration boundaries that a
+/// single line cannot prove. Only hit-bearing files are parsed; error spans
+/// retain a qualified lexical fallback instead of claiming a definition or field.
+fn reclassify_source_roles(path: &str, text: &str, occurrences: &mut [LiteralOccurrence]) {
+    if occurrences.is_empty() {
+        return;
+    }
+    static PARSERS: std::sync::LazyLock<loctree_ast::Parsers> =
+        std::sync::LazyLock::new(loctree_ast::Parsers::new_default);
+    let Ok(parsed) = PARSERS.parse_path(std::path::Path::new(path), text.as_bytes()) else {
+        return;
+    };
+    let mut offset = 0;
+    let lines: Vec<_> = text
+        .split_inclusive('\n')
+        .map(|line| {
+            let start = offset;
+            offset += line.len();
+            (start, line)
+        })
+        .collect();
+    for occ in occurrences {
+        if matches!(
+            occ.occurrence_kind,
+            OccurrenceKind::ClassToken
+                | OccurrenceKind::CssProperty
+                | OccurrenceKind::CustomProperty
+                | OccurrenceKind::DataAttribute
+        ) {
+            continue;
+        }
+        let Some((offset, line)) = lines.get(occ.line.saturating_sub(1)) else {
+            continue;
+        };
+        let Some((column, _)) = line.char_indices().nth(occ.column.saturating_sub(1)) else {
+            continue;
+        };
+        let start = offset + column;
+        let end = start + occ.matched_text.len();
+        let Some(leaf) = parsed
+            .tree
+            .root_node()
+            .descendant_for_byte_range(start, end)
+        else {
+            continue;
+        };
+        let exact_identifier = matches!(leaf.kind(), "identifier" | "type_identifier")
+            && leaf.byte_range() == (start..end);
+        let mut node = Some(leaf);
+        let mut proven_kind = None;
+        while let Some(current) = node {
+            match current.kind() {
+                "comment" => {
+                    proven_kind = Some(OccurrenceKind::Comment);
+                    break;
+                }
+                "string_fragment" | "string_content" | "string" => {
+                    proven_kind = Some(OccurrenceKind::StringLiteral);
+                    break;
+                }
+                "ERROR" => {
+                    proven_kind = Some(OccurrenceKind::Identifier);
+                    break;
+                }
+                "import_statement" | "import_from_statement" => {
+                    proven_kind = Some(if exact_identifier && !current.has_error() {
+                        OccurrenceKind::ImportLike
+                    } else {
+                        OccurrenceKind::Identifier
+                    });
+                    break;
+                }
+                "type_annotation" => {
+                    proven_kind = Some(OccurrenceKind::Identifier);
+                    break;
+                }
+                "type_alias_declaration"
+                    if !current.has_error()
+                        && current
+                            .child_by_field_name("name")
+                            .is_some_and(|name| name.byte_range() == (start..end)) =>
+                {
+                    occ.occurrence_kind = OccurrenceKind::Identifier;
+                    occ.match_role = MatchRole::Definition;
+                    occ.confidence = MatchConfidence::High;
+                    break;
+                }
+                // Expressions inside interpolated strings are still code.
+                "interpolation" | "template_substitution" => break,
+                _ => node = current.parent(),
+            }
+        }
+        if let Some(kind) = proven_kind {
+            occ.occurrence_kind = kind;
+            occ.match_role = MatchRole::from_occurrence_kind(kind);
+            occ.confidence = match_confidence(kind, occ.match_role);
+        }
+    }
 }
 
 /// Scan a set of (path, content) pairs for literal occurrences of `ident`
@@ -2646,6 +2885,8 @@ where
         by_file: None,
         slim: false,
         page: None,
+        files: None,
+        files_page: None,
         source: "literal",
         coverage_line,
         scope: Some(LiteralScopeStats {
@@ -2661,6 +2902,7 @@ where
         } else {
             None
         },
+        tests_skipped: None,
         universe,
         file_scope: None,
         scope_classifications,
@@ -2693,7 +2935,7 @@ pub fn scan_text_regex(path: &str, text: &str, re: &regex::Regex) -> Vec<Literal
                 continue; // never emit zero-width matches (e.g. `a*` on empty span)
             }
             let occurrence_kind = classify_token(lang, raw_line, matched, col);
-            let match_role = derive_match_role(occurrence_kind, raw_line, matched, col);
+            let match_role = derive_match_role(lang, occurrence_kind, raw_line, matched, col);
             out.push(LiteralOccurrence {
                 file: path.to_string(),
                 line,
@@ -2715,6 +2957,7 @@ pub fn scan_text_regex(path: &str, text: &str, re: &regex::Regex) -> Vec<Literal
             });
         }
     }
+    reclassify_source_roles(path, text, &mut out);
     out
 }
 
@@ -2820,6 +3063,8 @@ where
         by_file: None,
         slim: false,
         page: None,
+        files: None,
+        files_page: None,
         source: "regex",
         coverage_line,
         scope: Some(LiteralScopeStats {
@@ -2835,6 +3080,7 @@ where
         } else {
             None
         },
+        tests_skipped: None,
         universe,
         file_scope: None,
         scope_classifications,
@@ -2913,7 +3159,7 @@ pub fn enrich_with_snapshot(results: &mut OccurrenceResults, snapshot: &Snapshot
         .collect();
 
     let fan_in = file_fan_in(snapshot);
-    let index = SnapshotOccurrenceIndex::new(snapshot, &results.query, &results.occurrences);
+    let mut index = SnapshotOccurrenceIndex::new(snapshot, &results.query, &results.occurrences);
     // A4: read-back cache of `#[cfg(test)]`-gated inline module line ranges,
     // keyed by file. Populated lazily (disk read) only for Rust production
     // hits, since that is the only shape this can affect.
@@ -2928,6 +3174,16 @@ pub fn enrich_with_snapshot(results: &mut OccurrenceResults, snapshot: &Snapshot
         .iter()
         .map(std::path::PathBuf::from)
         .collect();
+    // One entry per file, not per hit: binding reads the file and resolves
+    // every symbol in it, so a file with K hits was bound K times.
+    let mut span_files: Vec<String> = results
+        .occurrences
+        .iter()
+        .map(|occ| occ.file.clone())
+        .collect();
+    span_files.sort_unstable();
+    span_files.dedup();
+    index.bind_proven_spans(&span_files, &snapshot_roots);
     for occ in &mut results.occurrences {
         occ.definition_candidates = index.definition_candidates.clone();
         // Symbol-table role first so resolve_occurrence sees the corrected role.
@@ -2938,6 +3194,18 @@ pub fn enrich_with_snapshot(results: &mut OccurrenceResults, snapshot: &Snapshot
         occ.semantic_label = files_by_path
             .get(occ.file.as_str())
             .and_then(|file| semantic_label_for(file, occ));
+
+        // A file the snapshot already proved to be a test module (declared
+        // only as `#[cfg(test)] mod name;` by its parent, promoted by
+        // `promote_cfg_test_only_modules`) is test-scoped even though its own
+        // path reads as production.
+        if occ.scope_classification == ScopeClassification::Production
+            && files_by_path
+                .get(occ.file.as_str())
+                .is_some_and(|file| file.is_test)
+        {
+            occ.scope_classification = ScopeClassification::Test;
+        }
 
         // A4: a hit lexically inside an inline `#[cfg(test)] mod tests { .. }`
         // is test-scoped even though the file it lives in is production.
@@ -2991,7 +3259,9 @@ pub fn enrich_with_snapshot(results: &mut OccurrenceResults, snapshot: &Snapshot
         occ.enclosing_facts = enclosing_facts_for(occ, &fan_in, &symbol_usage_counts);
     }
 
-    // Role-dependent rollups must refresh after symbol-table reclassification.
+    // Role- and scope-dependent rollups must refresh after symbol-table and
+    // test-scope reclassification, or the summary contradicts its own hits.
+    results.scope_classifications = scope_classification_counts(&results.occurrences);
     results.role_summary = role_summary(&results.occurrences);
     results.hit_shape = hit_shape(&results.occurrences);
     results.file_context = file_contexts(snapshot, &results.occurrences);
@@ -3307,36 +3577,53 @@ fn is_fuzzy_near_match(query_lower: &str, symbol_lower: &str) -> bool {
     distance > 0 && distance <= max_distance
 }
 
-/// Maximum number of hit-carrying files we attach importer/consumer context for.
-const MAX_FILE_CONTEXT_FILES: usize = 25;
-/// Maximum entries kept per `imported_by`/`imports` list before truncation.
-const MAX_FILE_CONTEXT_EDGES: usize = 12;
-
 /// Build per-file importer/consumer context from the snapshot's canonical import
 /// edges. Every hit-carrying file is emitted — files without a proven edge
 /// (docs, resources, scan-only surfaces) still contribute hit count and scope
 /// classification, which is real context for a prose/doc query (W2-02 lift
 /// loss: prose hits lived only in edge-less files, so `file_context` came back
-/// empty). Lists are capped for token economy. The edge graph here is the
-/// exact same `snapshot.edges` adjacency `loct slice`/`impact` read, so the
-/// literal surface never disagrees with the structural one.
+/// empty). Both consumer and dependency lists are emitted in full without
+/// silent truncation. The edge graph here is the exact same `snapshot.edges`
+/// adjacency `loct slice`/`impact` read, so the literal surface never disagrees
+/// with the structural one.
 fn file_contexts(snapshot: &Snapshot, occurrences: &[LiteralOccurrence]) -> Vec<FileContext> {
-    // Hit-carrying files in first-seen order, with per-file counts + scope.
+    // Forward (dependencies) and reverse (consumers) adjacency, keyed by a
+    // normalized path so `./`-prefixed and back-slashed edge paths still match
+    // the occurrence file paths.
+    let norm = |p: &str| p.trim_start_matches("./").replace('\\', "/");
+    let files_by_norm_path: std::collections::HashMap<String, &FileAnalysis> = snapshot
+        .files
+        .iter()
+        .map(|fa| (norm(&fa.path), fa))
+        .collect();
+
+    // Hit-carrying files in first-seen order, with per-file counts + file-level scope.
+    // An individual occurrence inside an inline `#[cfg(test)] mod tests { .. }`
+    // carries `occ.scope_classification == Test`, while the file itself stays
+    // `Production` unless path conventions or `FileAnalysis.is_test` classify
+    // the whole file as test-scoped.
     let mut order: Vec<String> = Vec::new();
     let mut hits: std::collections::HashMap<String, (usize, ScopeClassification)> =
         std::collections::HashMap::new();
     for occ in occurrences {
         let entry = hits.entry(occ.file.clone()).or_insert_with(|| {
             order.push(occ.file.clone());
-            (0, occ.scope_classification)
+            let key = norm(&occ.file);
+            let mut file_scope = scope_classification(&occ.file, None);
+            if file_scope == ScopeClassification::Production
+                && files_by_norm_path.get(&key).is_some_and(|fa| fa.is_test)
+            {
+                file_scope = ScopeClassification::Test;
+            } else if file_scope == ScopeClassification::Unknown
+                && occ.scope_classification == ScopeClassification::Production
+            {
+                file_scope = ScopeClassification::Production;
+            }
+            (0, file_scope)
         });
         entry.0 += 1;
     }
 
-    // Forward (dependencies) and reverse (consumers) adjacency, keyed by a
-    // normalized path so `./`-prefixed and back-slashed edge paths still match
-    // the occurrence file paths.
-    let norm = |p: &str| p.trim_start_matches("./").replace('\\', "/");
     let mut imported_by: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     let mut imports: std::collections::HashMap<String, Vec<String>> =
@@ -3354,9 +3641,6 @@ fn file_contexts(snapshot: &Snapshot, occurrences: &[LiteralOccurrence]) -> Vec<
 
     let mut out = Vec::new();
     for file in order {
-        if out.len() >= MAX_FILE_CONTEXT_FILES {
-            break;
-        }
         let key = norm(&file);
         let (hit_count, scope) = hits
             .get(&file)
@@ -3368,17 +3652,13 @@ fn file_contexts(snapshot: &Snapshot, occurrences: &[LiteralOccurrence]) -> Vec<
         consumers.dedup();
         deps.sort();
         deps.dedup();
-        let truncated =
-            consumers.len() > MAX_FILE_CONTEXT_EDGES || deps.len() > MAX_FILE_CONTEXT_EDGES;
-        consumers.truncate(MAX_FILE_CONTEXT_EDGES);
-        deps.truncate(MAX_FILE_CONTEXT_EDGES);
         out.push(FileContext {
             file,
             scope_classification: scope,
             hits: hit_count,
             imported_by: consumers,
             imports: deps,
-            truncated,
+            truncated: false,
         });
     }
     out
@@ -3389,7 +3669,12 @@ struct SnapshotOccurrenceIndex {
     definition_candidates: Vec<SymbolAnchor>,
     local_bindings: std::collections::HashMap<String, Vec<SymbolAnchor>>,
     imports: std::collections::HashMap<String, SymbolAnchor>,
+    import_sites:
+        std::collections::HashMap<String, std::collections::BTreeMap<usize, Option<SymbolAnchor>>>,
     enclosing: std::collections::HashMap<String, Vec<SymbolAnchor>>,
+    /// Proven inclusive end line for each enclosing symbol, parallel to
+    /// `enclosing`. Missing or unproven extents own only the declaration line.
+    span_ends: std::collections::HashMap<String, Vec<Option<usize>>>,
     /// `FileAnalysis::language` per snapshot path. Used to gate the global
     /// same-name-uniqueness fallback in [`Self::resolve_occurrence`] so a
     /// shell `x=` never resolves to a same-named Python definition just
@@ -3402,11 +3687,58 @@ struct SnapshotOccurrenceIndex {
     edge_targets: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// `(occurrence_file, qualifier_identifier) -> target_file` for path-qualified
     /// call sites (`diff::analyze(x)` in a file with `mod diff;`). Built once
-    /// from every file's imports (including Rust `mod` declarations) via
+    /// from the queried sites' imports (including Rust `mod` declarations) via
     /// [`rust_import_target_path`] so [`Self::qualified_definition`] can narrow
     /// `definition_candidates` to the qualifier's own module before falling
     /// back to global same-name uniqueness (A2).
     qualifier_targets: std::collections::HashMap<(String, String), String>,
+}
+
+/// A Swift computed property (`var body: some View {`) owns a brace body even
+/// though its symbol kind is `var`. Only the declaration-line shape counts: a
+/// type annotation and an opening brace with no `=` initializer before it.
+/// Stored properties (`var count: Int = 0`, `var f: () -> Void = {}`) never
+/// qualify, so they cannot swallow the members that follow them.
+fn swift_computed_property_at(lines: Option<&[&str]>, line: usize) -> bool {
+    let Some(text) = lines.and_then(|lines| lines.get(line.checked_sub(1)?).copied()) else {
+        return false;
+    };
+    let Some(after_var) = text
+        .match_indices("var")
+        .find(|(at, _)| {
+            let before = text[..*at].chars().next_back();
+            let after = text[at + 3..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && after.is_some_and(char::is_whitespace)
+        })
+        .map(|(at, _)| &text[at + 3..])
+    else {
+        return false;
+    };
+    let Some(brace) = after_var.find('{') else {
+        return false;
+    };
+    let head = &after_var[..brace];
+    head.contains(':') && !head.contains('=')
+}
+
+fn symbol_owns_body(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function"
+            | "func"
+            | "method"
+            | "class"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "interface"
+            | "module"
+            | "type"
+            | "component"
+            | "closure"
+    )
 }
 
 impl SnapshotOccurrenceIndex {
@@ -3468,6 +3800,7 @@ impl SnapshotOccurrenceIndex {
                 // shapes as bindings too. Do not let an indexed private item
                 // create a fictitious `let` shadow for every later reference.
                 if derive_match_role(
+                    lang_of_path(&occ.file),
                     OccurrenceKind::Identifier,
                     &occ.context,
                     &occ.matched_text,
@@ -3506,17 +3839,41 @@ impl SnapshotOccurrenceIndex {
             });
         }
 
+        let mut queried_qualifiers: std::collections::HashMap<
+            &str,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        for occ in occurrences {
+            if let Some(column) = context_match_column(&occ.context, occ.column, &occ.matched_text)
+                && let Some(qualifier) = qualifier_before(&occ.context, column)
+            {
+                queried_qualifiers
+                    .entry(occ.file.as_str())
+                    .or_default()
+                    .insert(qualifier);
+            }
+        }
         let mut imports = std::collections::HashMap::new();
+        let mut import_sites: std::collections::HashMap<
+            String,
+            std::collections::BTreeMap<usize, Option<SymbolAnchor>>,
+        > = std::collections::HashMap::new();
         let mut qualifier_targets: std::collections::HashMap<(String, String), String> =
             std::collections::HashMap::new();
         for file in &snapshot.files {
             for import in &file.imports {
-                // Every symbol this import introduces (a `use` binding, or the
-                // declared identifier of a `mod x;`) can act as a `<qualifier>::`
-                // prefix at a call site; index all of them regardless of
-                // whether they happen to also mention `query` by name.
-                if let Some(target_path) = rust_import_target_path(snapshot, &file.path, import) {
+                // Resolve only qualifiers this query can consume, not every
+                // import in the snapshot through the Rust module fallback.
+                if let Some(qualifiers) = queried_qualifiers.get(file.path.as_str())
+                    && import.symbols.iter().any(|symbol| {
+                        qualifiers.contains(symbol.alias.as_deref().unwrap_or(&symbol.name))
+                    })
+                    && let Some(target_path) = rust_import_target_path(snapshot, &file.path, import)
+                {
                     for symbol in &import.symbols {
+                        if !qualifiers.contains(symbol.alias.as_deref().unwrap_or(&symbol.name)) {
+                            continue;
+                        }
                         let qualifier = symbol.alias.clone().unwrap_or_else(|| symbol.name.clone());
                         qualifier_targets
                             .entry((file.path.clone(), qualifier))
@@ -3524,10 +3881,22 @@ impl SnapshotOccurrenceIndex {
                     }
                 }
 
-                if !import_mentions(import, query) {
-                    continue;
+                let definition = import_mentions(import, query)
+                    .then(|| resolve_import_definition(snapshot, file, import, query))
+                    .flatten();
+                if let Some(line) = import.line {
+                    // A proven import hit belongs to its own declaration, not
+                    // the first same-name import elsewhere in the file. Keep
+                    // unresolved declarations as barriers; same-line clauses
+                    // cannot be distinguished by snapshot line facts alone.
+                    import_sites
+                        .entry(file.path.clone())
+                        .or_default()
+                        .entry(line)
+                        .and_modify(|site| *site = None)
+                        .or_insert_with(|| definition.clone());
                 }
-                if let Some(def) = resolve_import_definition(snapshot, file, import, query) {
+                if let Some(def) = definition {
                     imports.entry(file.path.clone()).or_insert(def);
                 }
             }
@@ -3553,21 +3922,91 @@ impl SnapshotOccurrenceIndex {
             definition_candidates,
             local_bindings,
             imports,
+            import_sites,
             enclosing,
             languages,
             edge_targets,
             qualifier_targets,
+            span_ends: std::collections::HashMap::new(),
+        }
+    }
+
+    fn bind_proven_spans(&mut self, files: &[String], roots: &[std::path::PathBuf]) {
+        for file in files {
+            // Many literal hits share a file. Bind its frozen source generation
+            // once for this query instead of re-parsing every body per hit.
+            if self.span_ends.contains_key(file) {
+                continue;
+            }
+            let Some(symbols) = self.enclosing.get(file) else {
+                continue;
+            };
+            let path = std::path::Path::new(file);
+            let content = if path.is_absolute() {
+                std::fs::read_to_string(path).ok()
+            } else {
+                roots
+                    .iter()
+                    .map(|root| root.join(path))
+                    .find(|candidate| candidate.is_file())
+                    .and_then(|candidate| std::fs::read_to_string(candidate).ok())
+                    .or_else(|| std::fs::read_to_string(path).ok())
+            };
+            let language = std::path::Path::new(file)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("");
+            // Split once per file. Every symbol below indexes into these
+            // lines; re-splitting per symbol cost symbols × lines.
+            let lines: Option<Vec<&str>> =
+                content.as_deref().map(|source| source.lines().collect());
+            let ends = symbols
+                .iter()
+                .map(|symbol| {
+                    let start = symbol.line?;
+                    if !symbol_owns_body(&symbol.kind)
+                        && !(language == "swift"
+                            && symbol.kind == "var"
+                            && swift_computed_property_at(lines.as_deref(), start))
+                    {
+                        return Some(start);
+                    }
+                    lines
+                        .as_deref()
+                        .and_then(|lines| crate::body::proven_body_end_line(lines, start, language))
+                        .or(Some(start))
+                })
+                .collect();
+            self.span_ends.insert(file.clone(), ends);
         }
     }
 
     fn enclosing_symbol(&self, occ: &LiteralOccurrence) -> Option<SymbolAnchor> {
-        let nearest = self.enclosing.get(&occ.file).and_then(|symbols| {
-            symbols
-                .iter()
-                .rfind(|symbol| symbol.line.is_some_and(|line| line <= occ.line))
-                .cloned()
-        });
-        nearest.or_else(|| {
+        let symbols = self.enclosing.get(&occ.file);
+        let ends = self.span_ends.get(&occ.file);
+        let mut best: Option<(usize, SymbolAnchor)> = None;
+        if let Some(symbols) = symbols {
+            for (index, symbol) in symbols.iter().enumerate() {
+                let Some(start) = symbol.line else {
+                    continue;
+                };
+                if start > occ.line {
+                    continue;
+                }
+                let end = ends
+                    .and_then(|ends| ends.get(index).copied())
+                    .flatten()
+                    .unwrap_or(start);
+                if occ.line > end {
+                    continue;
+                }
+                let span = end.saturating_sub(start);
+                if best.as_ref().is_none_or(|(best_span, _)| span < *best_span) {
+                    best = Some((span, symbol.clone()));
+                }
+            }
+        }
+        best.map(|(_, symbol)| symbol).or_else(|| {
             Some(SymbolAnchor {
                 name: occ.file.clone(),
                 file: occ.file.clone(),
@@ -3596,7 +4035,12 @@ impl SnapshotOccurrenceIndex {
                         .cloned()
                 }),
             MatchRole::LocalBinding => None,
-            MatchRole::Import => self.imports.get(&occ.file).cloned(),
+            MatchRole::Import => self
+                .import_sites
+                .get(&occ.file)
+                .and_then(|sites| sites.range(..=occ.line).next_back())
+                .map(|(_, definition)| definition.clone())
+                .unwrap_or_else(|| self.imports.get(&occ.file).cloned()),
             MatchRole::Reference | MatchRole::Mutation | MatchRole::FieldEmission => self
                 .qualified_definition(occ)
                 .or_else(|| self.local_binding_before(occ))
@@ -3768,6 +4212,7 @@ impl SnapshotOccurrenceIndex {
                 // A one-line private function can contain its own call.
                 // File+line identifies the item, not every same-name token.
                 if derive_match_role(
+                    lang_of_path(&occ.file),
                     OccurrenceKind::Identifier,
                     &occ.context,
                     &occ.matched_text,
@@ -3920,6 +4365,12 @@ fn resolve_import_definition(
         .and_then(|path| snapshot_path_for(snapshot, path))
         .or_else(|| rust_import_target_path(snapshot, &file.path, import));
     let target_path = target_path?;
+    let query = import
+        .symbols
+        .iter()
+        .find(|symbol| symbol.alias.as_deref() == Some(query))
+        .map(|symbol| symbol.name.as_str())
+        .unwrap_or(query);
     export_anchor(snapshot, &target_path, query)
         .or_else(|| reexport_anchor(snapshot, &target_path, query))
         .or_else(|| unique_module_export_anchor(snapshot, &target_path, query))
@@ -4229,6 +4680,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proven_spans_are_bound_once_per_query_for_all_hit_files() {
+        let fixture = tempfile::tempdir().expect("isolated span fixture");
+        let first = "fn first() {\n    new();\n    new();\n}\nfn second() {\n    new();\n}\nconst OUT: fn() = new;\n";
+        let second = "fn third() {\n    new();\n}\n";
+        std::fs::write(fixture.path().join("one.rs"), first).expect("isolated span fixture");
+        std::fs::write(fixture.path().join("two.rs"), second).expect("isolated span fixture");
+        let result = scan_files([("one.rs", first), ("two.rs", second)], "new");
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "metadata": {"roots": [fixture.path()]},
+            "files": [
+                {"path": "one.rs", "language": "rust", "local_symbols": [
+                    {"name": "first", "kind": "function", "line": 1},
+                    {"name": "second", "kind": "function", "line": 5}
+                ]},
+                {"path": "two.rs", "language": "rust", "local_symbols": [
+                    {"name": "third", "kind": "function", "line": 1}
+                ]}
+            ]
+        }))
+        .expect("isolated span fixture");
+        let roots = [fixture.path().to_path_buf()];
+        let files = ["one.rs", "one.rs", "two.rs", "one.rs", "two.rs"].map(str::to_string);
+        let mut index = SnapshotOccurrenceIndex::new(&snapshot, "new", &result.occurrences);
+        index.bind_proven_spans(&files, &roots);
+        let bound = index.span_ends.clone();
+        assert_eq!(bound["one.rs"], vec![Some(4), Some(7)]);
+        assert_eq!(bound["two.rs"], vec![Some(3)]);
+        assert_eq!(result.occurrences.len(), 5);
+        let owners = result
+            .occurrences
+            .iter()
+            .map(|hit| index.enclosing_symbol(hit).map(|owner| owner.name))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            owners,
+            [
+                Some("first"),
+                Some("first"),
+                Some("second"),
+                Some("one.rs"),
+                Some("third")
+            ]
+            .map(|name| name.map(str::to_string))
+        );
+        assert_eq!(
+            index
+                .enclosing_symbol(&result.occurrences[3])
+                .expect("outside-function hit retains its file anchor")
+                .kind,
+            "file"
+        );
+
+        // Later duplicate bindings must keep the source already bound for this
+        // query, even if its path is no longer readable as that generation.
+        std::fs::write(fixture.path().join("one.rs"), "").expect("isolated span fixture");
+        std::fs::write(fixture.path().join("two.rs"), "").expect("isolated span fixture");
+        index.bind_proven_spans(&files, &roots);
+        assert_eq!(index.span_ends, bound);
+
+        // The bound-source cache belongs to one query, never the next query.
+        let mut next = SnapshotOccurrenceIndex::new(&snapshot, "new", &result.occurrences);
+        next.bind_proven_spans(&files, &roots);
+        assert_ne!(next.span_ends, bound);
+    }
+
+    #[test]
     fn private_item_definition_is_not_a_local_let_binding() {
         let source =
             "struct StopCanvasRequest { value: u64 }\nfn use_it(stop: StopCanvasRequest) {}\n";
@@ -4359,6 +4876,101 @@ mod tests {
         // Non-ASCII prefix forces the char-based fallback; the reported column
         // remains a 1-based char column, not a byte offset.
         assert_eq!(occurrences_in_line("zażółć alpha", "alpha"), vec![8]);
+    }
+
+    #[test]
+    fn imported_type_before_default_value_is_not_a_mutation() {
+        let source = "import type { AgentSession } from './session';\nfunction load(source: AgentSession = this.session) {}\nAgentSession = replacement;\n";
+        let hits = scan_text("consumer.ts", source, "AgentSession");
+        assert_eq!(hits[0].match_role, MatchRole::Import);
+        assert_eq!(hits[1].match_role, MatchRole::Reference);
+        assert_eq!(hits[1].confidence, MatchConfidence::Medium);
+        assert_eq!(hits[2].match_role, MatchRole::Mutation);
+    }
+
+    #[test]
+    fn runtime_import_roles_are_not_field_emissions() {
+        let hits = scan_text(
+            "bench/event-fanout.bench.ts",
+            "import { AgentSession } from '../session/agent-session';\n",
+            "AgentSession",
+        );
+        assert_eq!(hits[0].match_role, MatchRole::Import);
+    }
+
+    #[test]
+    fn typescript_import_roles_do_not_masquerade_as_definitions_or_fields() {
+        let regex = regex::Regex::new("AgentSession").expect("literal import regex");
+        for source in [
+            "import {\n  type AgentSession,\n} from './session';\n",
+            "import { AgentSession } from './session';\n",
+            "import type {\n  AgentSession as Session,\n} from './session';\n",
+            "import { type AgentSession as Session } from './session';\n",
+            "import {\r\n  /* 🧪 */ type AgentSession,\r\n} from './session';\r\n",
+        ] {
+            let hits = scan_text("consumer.ts", source, "AgentSession");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].match_role, MatchRole::Import, "{source}");
+            assert_eq!(hits[0].occurrence_kind, OccurrenceKind::ImportLike);
+            assert_eq!(hits[0].confidence, MatchConfidence::High);
+            assert_eq!(
+                scan_text_regex("consumer.ts", source, &regex)[0].match_role,
+                MatchRole::Import,
+                "regex shares source-role evidence"
+            );
+        }
+
+        let source = "export class AgentSession {}\nexport type Session = AgentSession;\nconst event = { AgentSession };\nAgentSession = replacement;\n// type AgentSession,\nconst label = 'AgentSession';\n";
+        let hits = scan_text("session.ts", source, "AgentSession");
+        assert_eq!(
+            hits.iter().map(|hit| hit.match_role).collect::<Vec<_>>(),
+            vec![
+                MatchRole::Definition,
+                MatchRole::Reference,
+                MatchRole::FieldEmission,
+                MatchRole::Mutation,
+                MatchRole::Comment,
+                MatchRole::StringLiteral,
+            ]
+        );
+        assert_eq!(
+            scan_text("session.ts", source, "Session")[0].match_role,
+            MatchRole::Definition
+        );
+    }
+
+    #[test]
+    fn import_roles_preserve_python_controls_and_non_code_boundaries() {
+        let source = "from session import (\n    AgentSession as Session,\n)\nclass AgentSession:\n    pass\nAgentSession = replacement\n# AgentSession\nlabel = 'AgentSession'\n";
+        let hits = scan_text("consumer.py", source, "AgentSession");
+        assert_eq!(
+            hits.iter().map(|hit| hit.match_role).collect::<Vec<_>>(),
+            vec![
+                MatchRole::Import,
+                MatchRole::Definition,
+                MatchRole::Mutation,
+                MatchRole::Comment,
+                MatchRole::StringLiteral
+            ]
+        );
+
+        let source = "import {\n  /* type AgentSession,\n     AgentSession */\n  type AgentSession,\n} from './AgentSession';\nconst event = { AgentSession };\n";
+        let hits = scan_text("consumer.ts", source, "AgentSession");
+        assert_eq!(
+            hits.iter().map(|hit| hit.match_role).collect::<Vec<_>>(),
+            vec![
+                MatchRole::Comment,
+                MatchRole::Comment,
+                MatchRole::Import,
+                MatchRole::StringLiteral,
+                MatchRole::FieldEmission
+            ]
+        );
+        for source in ["import { type AgentSession,\n", "type AgentSession,\n"] {
+            let malformed = scan_text("consumer.ts", source, "AgentSession");
+            assert_eq!(malformed[0].match_role, MatchRole::Reference);
+            assert_eq!(malformed[0].confidence, MatchConfidence::Medium);
+        }
     }
 
     #[test]
@@ -4876,7 +5488,7 @@ mod tests {
 
     #[test]
     fn scan_files_with_regex_finds_pattern_and_labels_context() {
-        // loctree-feedback.md (2026-06-21): `--literal` false-cleans a regex query
+        // private contributor feedback (not exported) (2026-06-21): `--literal` false-cleans a regex query
         // like `100\.[0-9]+\.[0-9]+`. `--regex` actually evaluates the pattern.
         let re = regex::Regex::new(r"100\.[0-9]+\.[0-9]+\.[0-9]+").unwrap();
         let res = scan_files_with_regex(
@@ -5320,6 +5932,75 @@ mod tests {
         assert!(
             shell_hit.resolved_definition.is_none(),
             "a same-named Python def must not resolve a shell assignment without a shared language or import edge"
+        );
+    }
+
+    #[test]
+    fn qualifier_index_is_bounded_to_queried_sites() {
+        let import = |source: &str, name: &str, resolved: Option<&str>| {
+            serde_json::json!({
+                "line": 1, "source": source, "source_raw": source,
+                "kind": "Static", "resolved_path": resolved, "is_bare": true,
+                "symbols": [{"name": name, "alias": null, "is_default": false}],
+                "resolution": "Unknown", "is_type_checking": false, "raw_path": source
+            })
+        };
+        let export = serde_json::json!({
+            "name": "analyze", "kind": "function", "export_type": "named", "line": 1
+        });
+        let mut used_import = import("mod::used", "used", None);
+        used_import["symbols"][0]["alias"] = serde_json::json!("renamed");
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "metadata": {},
+            "files": [
+                {"path": "src/main.rs", "language": "rust", "imports": [
+                    used_import,
+                    import("mod::unused", "unused", None)
+                ]},
+                {"path": "src/used.rs", "language": "rust", "exports": [export]},
+                {"path": "src/unused.rs", "language": "rust", "exports": [export]},
+                {"path": "web/client.ts", "language": "ts", "imports": [
+                    import("helper", "analyze", Some("web/helper.ts"))
+                ]},
+                {"path": "web/helper.ts", "language": "ts", "exports": [export]},
+                {"path": "web/helper.rs", "language": "rust", "exports": [export]}
+            ]
+        }))
+        .expect("mixed-language snapshot deserializes");
+        let results = scan_files(
+            [
+                ("src/main.rs", "fn run() { renamed::analyze(); }\n"),
+                ("web/client.ts", "analyze();\n"),
+            ],
+            "analyze",
+        );
+        let index = SnapshotOccurrenceIndex::new(&snapshot, "analyze", &results.occurrences);
+        assert_eq!(
+            index.qualifier_targets.len(),
+            1,
+            "unqueried Rust modules and unqualified TypeScript imports need no qualifier lookup"
+        );
+        let qualified = results
+            .occurrences
+            .iter()
+            .find(|occ| occ.file == "src/main.rs")
+            .expect("qualified Rust call is present");
+        assert_eq!(
+            index
+                .qualified_definition(qualified)
+                .expect("the queried qualifier still resolves")
+                .file,
+            "src/used.rs"
+        );
+        assert_eq!(
+            index.imports["web/client.ts"].file, "web/helper.ts",
+            "ordinary imports retain their existing resolved target"
+        );
+        let unqualified = scan_files([("web/client.ts", "analyze();\n")], "analyze");
+        assert!(
+            SnapshotOccurrenceIndex::new(&snapshot, "analyze", &unqualified.occurrences)
+                .qualifier_targets
+                .is_empty()
         );
     }
 
@@ -6257,7 +6938,7 @@ class AgentConstraints {\n\
 
     #[test]
     fn expand_literal_patterns_splits_agent_pipe_or() {
-        // loctree-feedback: agents type A|B as one fixed_string → total 0 + grep.
+        // private contributor feedback: agents type A|B as one fixed_string → total 0 + grep.
         let patterns =
             expand_literal_patterns(&["global_async_runtime|get_tokio_runtime".to_string()]);
         assert_eq!(

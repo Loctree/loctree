@@ -25,7 +25,7 @@ pub(crate) use stdlib::python_stdlib_set;
 
 // Private imports from submodules
 use concurrency::detect_py_race_indicators;
-use decorators::{extract_decorator_type_usages, is_framework_decorator, parse_route_decorator};
+use decorators::{collect_python_routes, extract_decorator_type_usages, is_framework_decorator};
 use dynamic::{detect_dynamic_exec_templates, detect_sys_modules_injection};
 use exports::{extract_getattr_lazy_reexports, parse_all_list, read_all_from_resolved};
 use helpers::{is_valid_python_identifier, parse_module_const_target};
@@ -265,7 +265,7 @@ struct FromImportContext<'a> {
 /// that `resolve_python_relative` counts. A naive `trim_end_matches('.')`
 /// reduced a pure-dots module (`.`, `..`) to "" and dropped the whole import
 /// edge, so `from . import (CONST, ...)` recorded nothing and intra-package
-/// symbols looked dead (loctree-feedback.md, 2026-06-16). Only a stray trailing dot
+/// symbols looked dead (private contributor feedback (not exported), 2026-06-16). Only a stray trailing dot
 /// on the NON-dot remainder is trimmed (e.g. `pkg.` → `pkg`).
 fn normalize_relative_import_module(raw: &str) -> &str {
     let raw = raw.trim();
@@ -680,6 +680,45 @@ fn detect_pyproject_script_entrypoints(
     matched
 }
 
+/// Prefix before an unclosed triple-quoted string, plus the delimiter that
+/// opened it. Triples inside a comment or an ordinary quote are not openers.
+/// A balanced `"""..."""` on one line stays code. `PAYLOAD = """` yields the
+/// assignment prefix and `Some('"')` so later lines stay inside the string.
+fn split_unclosed_triple(line: &str) -> (&str, Option<char>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'#' {
+            return (line, None);
+        }
+        if ch == b'"' || ch == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == ch && bytes[i + 2] == ch {
+                let token: &str = if ch == b'"' { "\"\"\"" } else { "'''" };
+                if line[i..].matches(token).count() % 2 == 1 {
+                    return (&line[..i], Some(ch as char));
+                }
+                return (line, None);
+            }
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == ch {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (line, None)
+}
+
 /// Main entry point for Python file analysis.
 ///
 /// Analyzes a Python file and extracts:
@@ -705,9 +744,8 @@ pub(crate) fn analyze_py_file(
     let mut pending_callback_decorator = false;
     let mut pending_framework_decorator = false;
     let mut pending_fixture_decorator = false;
-    let mut pending_routes: Vec<crate::types::RouteInfo> = Vec::new();
     let mut pending_fixture_name: Option<String> = None;
-    let mut in_docstring = false;
+    let mut doc_quote: Option<char> = None;
     // State for multiline imports: (module, accumulated_symbols, start_line, is_type_checking, is_lazy)
     let mut pending_multiline_from: Option<(String, Vec<String>, usize, bool, bool)> = None;
     let is_package_init = path
@@ -720,17 +758,17 @@ pub(crate) fn analyze_py_file(
     analysis.is_typed_package = check_typed_package(path, root);
     analysis.is_namespace_package = check_namespace_package(path, root);
 
-    for (idx, line) in content.lines().enumerate() {
+    for (idx, source_line) in content.lines().enumerate() {
         let line_num = idx + 1;
-        let trimmed_leading = line.trim_start();
-
-        if in_docstring {
-            // End docstring on closing triple quotes
-            if trimmed_leading.contains("\"\"\"") || trimmed_leading.contains("'''") {
-                in_docstring = false;
+        if let Some(quote) = doc_quote {
+            let token: &str = if quote == '"' { "\"\"\"" } else { "'''" };
+            if source_line.contains(token) {
+                doc_quote = None;
             }
             continue;
         }
+        let (line, opened_string) = split_unclosed_triple(source_line);
+        let trimmed_leading = line.trim_start();
 
         // Skip docstring/comment blocks at the start of a line
         if trimmed_leading.starts_with("\"\"\"") || trimmed_leading.starts_with("'''") {
@@ -740,7 +778,11 @@ pub(crate) fn analyze_py_file(
                 occurrences += trimmed_leading.matches(token).count();
             }
             if occurrences < 2 {
-                in_docstring = true;
+                doc_quote = Some(if trimmed_leading.starts_with("'''") {
+                    '\''
+                } else {
+                    '"'
+                });
             }
             continue;
         }
@@ -758,6 +800,10 @@ pub(crate) fn analyze_py_file(
                     break;
                 }
             }
+        }
+
+        if doc_quote.is_none() {
+            doc_quote = opened_string;
         }
 
         let trimmed = without_comment.trim_start();
@@ -780,9 +826,6 @@ pub(crate) fn analyze_py_file(
             // Track framework decorators that mark functions as "used"
             if is_framework_decorator(trimmed) {
                 pending_framework_decorator = true;
-            }
-            if let Some(route) = parse_route_decorator(trimmed, line_num) {
-                pending_routes.push(route);
             }
             // pytest fixtures: treat next def as used
             if trimmed.contains("pytest.fixture") {
@@ -1040,16 +1083,6 @@ pub(crate) fn analyze_py_file(
                     analysis.local_uses.push(name.to_string());
                     pending_fixture_name = Some(name.to_string());
                 }
-                if valid_name && !pending_routes.is_empty() {
-                    for mut r in pending_routes.drain(..) {
-                        if r.name.is_none() {
-                            r.name = Some(name.to_string());
-                        }
-                        analysis.routes.push(r);
-                    }
-                } else {
-                    pending_routes.clear();
-                }
                 pending_callback_decorator = false;
                 pending_framework_decorator = false;
                 pending_fixture_decorator = false;
@@ -1079,9 +1112,15 @@ pub(crate) fn analyze_py_file(
 
                 // Reset decorator flags if we hit a non-decorator, non-def, non-class line
                 pending_framework_decorator = false;
-                pending_routes.clear();
                 pending_fixture_name = None;
             }
+        }
+    }
+
+    analysis.routes = collect_python_routes(content);
+    for route in &analysis.routes {
+        if let Some(name) = &route.name {
+            analysis.local_uses.push(name.clone());
         }
     }
 
@@ -1324,7 +1363,7 @@ pub(crate) fn analyze_py_file(
     if !analysis.local_uses.is_empty() {
         let usage_names: HashSet<String> = analysis.local_uses.iter().cloned().collect();
         let lines: Vec<&str> = content.lines().collect();
-        const MAX_USAGES_PER_FILE: usize = 1500;
+        const MAX_USAGES_PER_FILE: usize = usize::MAX;
         let usages = collect_symbol_usages_from_lines(&lines, &usage_names, MAX_USAGES_PER_FILE);
         if !usages.is_empty() {
             analysis.symbol_usages = usages;
@@ -1342,6 +1381,36 @@ mod tests {
 
     fn py_exts() -> HashSet<String> {
         ["py"].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn quoted_payload_and_closing_docstring_keep_real_defs() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        let content = "\"\"\"module docs\nstill docs\n\"\"\"\nimport os\n\ndef real_after_doc():\n    return 1\n\nPAYLOAD = \"\"\"\ndef ghost():\n    return 0\n\"\"\"\n\ndef real_after_payload():\n    return 2\n\n# \"\"\" not a string\nx = \"say \\\"\\\"\\\" hi\"\n";
+        let path = root.join("app.py");
+        let analysis = analyze_py_file(
+            content,
+            &path,
+            root,
+            Some(&py_exts()),
+            "app.py".to_string(),
+            &[],
+            &HashSet::new(),
+        );
+        let names: Vec<&str> = analysis.exports.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            names.contains(&"real_after_doc"),
+            "closer must release the module docstring: {names:?}"
+        );
+        assert!(
+            names.contains(&"real_after_payload"),
+            "payload closer must release the scanner: {names:?}"
+        );
+        assert!(
+            !names.contains(&"ghost"),
+            "def inside a triple must stay unindexed: {names:?}"
+        );
     }
 
     #[test]
@@ -1463,7 +1532,7 @@ import sys
 
     #[test]
     fn python_module_level_const_assignments_are_local_symbols() {
-        // Hak (loctree-feedback.md, 2026-06-15): `loct body FRAMEWORK_LAUNCHER_MARKERS`
+        // Hak (private contributor feedback (not exported), 2026-06-15): `loct body FRAMEWORK_LAUNCHER_MARKERS`
         // returned "(no source body found)" because module-level tuple/const
         // assignments were never recorded as symbols, so where-symbol/body found
         // nothing. They must land in local_symbols (NOT exports, to avoid new
@@ -1580,7 +1649,7 @@ import sys
 
     #[test]
     fn tracks_bare_dot_relative_import_edge() {
-        // loctree-feedback.md (2026-06-16): `from . import (CONST, ...)` (bare-dot
+        // private contributor feedback (not exported) (2026-06-16): `from . import (CONST, ...)` (bare-dot
         // relative import of package __init__ symbols) recorded NO import edge,
         // so intra-package consts were false dead. Root cause was
         // trim_end_matches('.') reducing module "." to "" → early return.

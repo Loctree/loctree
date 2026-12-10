@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::io::IsTerminal;
 use std::panic;
 
 use loctree::cli::entrypoint::{EntryOptions, run};
@@ -32,7 +31,7 @@ fn main() -> std::io::Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let wants_json = raw_args.iter().any(|a| a == "--json");
     let quiet = raw_args.iter().any(|a| a == "--quiet" || a == "-q");
-    let interactive = std::io::stderr().is_terminal();
+    let interactive = loctree::cli::stderr_is_interactive_human();
     if interactive && !wants_json && !quiet {
         eprintln!("\x1b[1;33m");
         eprintln!("  DEPRECATED: `loctree` will be removed in v1.0");

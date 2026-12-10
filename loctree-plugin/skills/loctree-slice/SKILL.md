@@ -34,11 +34,10 @@ Path may be relative to the repo root or absolute. If user passes a symbol or di
 
 After the slice arrives, surface to the user:
 
-1. **Hub status** — if `consumers.count >= 10`, lead with **⚠️ HIGH-IMPACT FILE: N consumers** before any other detail.
-2. **Direct consumers** — top 5 by name. If more, summarize "+N more files".
-3. **Direct dependencies** — top 5 imports.
-4. **Exported symbols** — names + kind (function/struct/const/etc.).
-5. **Internal edges** within the same directory if the slice surfaces them.
+1. **Hub status** — if `consumers >= 10`, lead with **⚠️ HIGH-IMPACT FILE: N consumers**.
+2. **Consumers & dependencies** — report the emitted `files[]` (`dependency` and `consumer` layers); pass `no_consumers=true` (`--no-consumers`) when you only want outgoing imports.
+3. **Exported symbols** — names + kind (`core_symbols`).
+4. **Freshness & depth** — pass `rescan=true` (`--rescan`) after creating new files and `depth` (`--depth N`, default `2`) to widen traversal. See [references/flags.md](references/flags.md).
 
 If the file has zero represented consumers, flag it for investigation. Check
 entrypoints, manifests, generated/dynamic wiring, language coverage, and tests

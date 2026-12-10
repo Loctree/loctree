@@ -51,7 +51,7 @@ use signals::{ignore_sigpipe, install_panic_hook, safe_stderr_log};
 
 use loctree::analyzer::classify::{detect_language, detect_language_from_filename};
 use loctree::analyzer::crowd::detect_crowd_with_edges;
-use loctree::analyzer::cycles::find_cycles;
+use loctree::analyzer::cycles::{ClassifiedCycle, find_cycles};
 use loctree::analyzer::dead_parrots::{DeadFilterConfig, find_dead_exports};
 use loctree::analyzer::occurrences::{
     FileScope, OccurrenceResults, ReportOptions, ScanOptions, enrich_with_snapshot,
@@ -64,7 +64,7 @@ use loctree::analyzer::search::{literal_fuzzy_suggestions, run_search};
 use loctree::analyzer::suppression_inventory::{
     SilencerKind, inventory as silencer_inventory, resolve_ignore_globs,
 };
-use loctree::analyzer::twins::{detect_exact_twins, twin_action};
+use loctree::analyzer::twins::{TwinSources, twin_action};
 use loctree::atlas::{
     ContextOptions, atlas_dir_for_project, compose_context_pack_from_snapshot,
     materialize_context_atlas, render_context_markdown,
@@ -80,10 +80,8 @@ use loctree::impact::{ImpactOptions, analyze_impact};
 use loctree::metrics::{repository_metrics, top_hubs_by_importers_direct};
 use loctree::query::{query_where_symbol, query_who_imports};
 use loctree::slicer::{HolographicSlice, SliceConfig};
-use loctree::snapshot::{
-    AcquireOptions, Snapshot, SnapshotReusePolicy, SnapshotRootStrategy, acquire_snapshot,
-    normalize_roots_for_scope_compare,
-};
+use loctree::snapshot::{Snapshot, normalize_roots_for_scope_compare};
+use loctree::tagmap::{collect_tagmap_facts, tagmap_matches, tagmap_normalize};
 
 // ============================================================================
 // Tool Parameter Types - All tools have optional `project` parameter
@@ -177,26 +175,6 @@ fn default_project() -> String {
     std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".to_string())
-}
-
-/// Strip a term to lowercase alphanumerics so `public-entry`, `public_entry`,
-/// and `PublicEntry` all collapse to one comparable key for tagmap recall.
-fn tagmap_normalize(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-/// Match a snapshot fact against a tagmap keyword, first on raw lowercase
-/// substring and then on the separator-stripped form, so a dashed query still
-/// recalls an underscored symbol.
-fn tagmap_matches(value: &str, keyword_lower: &str, keyword_normalized: &str) -> bool {
-    let value_lower = value.to_ascii_lowercase();
-    value_lower.contains(keyword_lower)
-        || (!keyword_normalized.is_empty()
-            && tagmap_normalize(&value_lower).contains(keyword_normalized))
 }
 
 /// Apply the caller's `file` narrowing through the shared occurrence scope
@@ -497,6 +475,9 @@ struct ContextParams {
     /// Optional: deterministic structural filter (repeatable; multiple = AND)
     #[serde(default, alias = "scopes")]
     scope: Vec<String>,
+    /// Combine repeated scope filters: "all" = AND (default), "any" = OR/union.
+    #[serde(default)]
+    scope_mode: Option<String>,
     /// Optional: limit to changed files (git-aware)
     #[serde(default)]
     changed: bool,
@@ -506,14 +487,17 @@ struct ContextParams {
     /// Opt-out of AICX (overrides with_aicx)
     #[serde(default)]
     no_aicx: bool,
+    /// Optional override for the AICX project identity (owner/repo or bucket name).
+    #[serde(default, alias = "aicx_bucket")]
+    aicx_project: Option<String>,
     /// Output format: json (default) or markdown.
     #[serde(default)]
     format: ContextFormat,
     /// (markdown format only) Zero-based section cursor for paginated reading.
     /// When the full markdown pack would exceed the MCP token cap, the response
     /// is split on its top-level `## ` sections; pass the `next_section` cursor
-    /// from the previous response to walk the pack card-at-a-time. Ignored for
-    /// JSON format and when the whole pack already fits the budget.
+    /// from the previous response to walk the pack card-at-a-time. Single
+    /// oversized sections are emitted intact without mid-section truncation.
     #[serde(default)]
     section: Option<usize>,
 }
@@ -543,6 +527,9 @@ struct SliceParams {
     /// Include consumer files (files that import this file)
     #[serde(default = "default_true")]
     consumers: bool,
+    /// Explicit inverse alias matching CLI `--no-consumers` semantics.
+    #[serde(default)]
+    no_consumers: bool,
     /// Maximum dependency/consumer traversal depth (default: 2).
     #[serde(
         default,
@@ -554,27 +541,37 @@ struct SliceParams {
     rescan: bool,
 }
 
-/// Inputs for `find` across all seven modes. Most fields are mode-specific and
+/// Inputs for `find` across all modes. Most fields are mode-specific and
 /// ignored elsewhere — the literal-mode tuning block in particular.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct FindParams {
+    /// Attach corroborated AICX decision memory (same as CLI --with-aicx).
+    #[serde(default)]
+    with_aicx: bool,
+    /// Explicit canonical AICX project identity (owner/repo).
+    #[serde(default)]
+    aicx_project: Option<String>,
     /// Project directory (default: current directory)
     #[serde(default = "default_project")]
     project: String,
     /// Allow non-git directories. Default false guards accidental scans outside a repo.
     #[serde(default)]
     force_no_git: bool,
-    /// Symbol name or regex pattern to search for
+    /// Symbol name or regex pattern. Optional with preset="cursor".
+    #[serde(default)]
     name: String,
-    /// Search mode: "symbols" (default), "who-imports", "where-symbol", "tagmap", "crowd", "literal", "regex"
-    #[serde(default = "default_find_mode")]
+    /// Add cursor identifiers and a Swift surface_authority audit. Supported preset: "cursor".
+    #[serde(default)]
+    preset: Option<String>,
+    /// Search mode: symbols (default), discover, who-imports, where-symbol, tagmap, crowd, literal, regex. A preset defaults to literal.
+    #[serde(default)]
     mode: String,
-    /// Maximum results to return (default: 50)
+    /// Optional maximum results to return (default: unlimited).
     #[serde(
-        default = "default_limit",
-        deserialize_with = "deserialize_usize_lenient::deserialize"
+        default,
+        deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
-    limit: usize,
+    limit: Option<usize>,
     /// Filter results by language extension (e.g. 'rs', 'ts', 'py')
     #[serde(default)]
     lang: Option<String>,
@@ -598,6 +595,9 @@ struct FindParams {
     /// default boundary is unchanged. Ignored outside `mode="literal"`.
     #[serde(default)]
     whole_token: bool,
+    /// Exclude test-scoped hits in literal, regex and symbols/discover modes.
+    #[serde(default)]
+    exclude_tests: bool,
     /// (literal/regex mode) Filter out generated and minified artifact files from results. Opt-in.
     #[serde(default)]
     no_generated: bool,
@@ -648,12 +648,22 @@ struct BodyParams {
     /// Optional repo-relative file/path suffix used to disambiguate definitions.
     #[serde(default)]
     file: Option<String>,
-    /// Maximum source lines per body (default: 200).
+    /// Explicit maximum source lines per body (default: unlimited).
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     line_cap: Option<usize>,
+    /// Explicit Unicode character cap per returned body (never analysis).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_usize_lenient::deserialize_option"
+    )]
+    max_chars: Option<usize>,
+    /// Opt into full monster lines. An explicit line_cap still applies;
+    /// mutually exclusive with max_chars.
+    #[serde(default)]
+    no_limit: bool,
     /// Force a fresh snapshot before resolving the symbol.
     #[serde(default)]
     rescan: bool,
@@ -663,6 +673,12 @@ struct BodyParams {
 /// generated or vendored exports count as changes.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct DiffParams {
+    /// Attach corroborated AICX decision memory (same as CLI --with-aicx).
+    #[serde(default)]
+    with_aicx: bool,
+    /// Explicit canonical AICX project identity (owner/repo).
+    #[serde(default)]
+    aicx_project: Option<String>,
     /// Project directory (default: current directory).
     #[serde(default = "default_project")]
     project: String,
@@ -671,6 +687,9 @@ struct DiffParams {
     force_no_git: bool,
     /// Snapshot path or git ref to compare from (for example HEAD~1).
     since: String,
+    /// Target snapshot path or git ref; omitted means fresh working tree.
+    #[serde(default)]
+    to: Option<String>,
     /// Include generated/vendored/template exports in symbol changes.
     #[serde(default)]
     include_artifacts: bool,
@@ -718,16 +737,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Result cap applied when `find` is called without `limit`.
-fn default_limit() -> usize {
-    50
-}
-
 /// Mode `find` falls back to when the caller does not name one.
-fn default_find_mode() -> String {
-    "symbols".to_string()
-}
-
 /// Run the literal occurrence scan over a snapshot's files, reading raw bytes
 /// from disk relative to `base`.
 ///
@@ -895,46 +905,6 @@ fn scan_regex_occurrences(
     Ok(matches)
 }
 
-/// Materialize a throwaway worktree at `reference`, scan it, then remove the
-/// worktree — this is how `diff` gets a base snapshot without disturbing the
-/// live checkout. A cleanup failure is reported even when the scan succeeded,
-/// so a leaked worktree is never silent.
-fn snapshot_at_git_ref(project: &Path, reference: &str) -> Result<(Snapshot, String), String> {
-    let repo = GitRepo::discover(project).map_err(|err| err.to_string())?;
-    let commit = repo
-        .get_commit_info(reference)
-        .map_err(|err| err.to_string())?;
-    let temp = tempfile::TempDir::new().map_err(|err| err.to_string())?;
-    let worktree = temp.path().join("loctree-mcp-diff-base");
-    repo.create_worktree(reference, &worktree)
-        .map_err(|err| err.to_string())?;
-
-    let acquired = acquire_snapshot(
-        std::slice::from_ref(&worktree),
-        SnapshotReusePolicy::Strict,
-        &AcquireOptions {
-            fresh: true,
-            quiet: true,
-            print_scan_summary: false,
-            strategy: SnapshotRootStrategy::Exact,
-            ..Default::default()
-        },
-    )
-    .map_err(|err| err.to_string());
-    let cleanup = repo
-        .remove_worktree(&worktree)
-        .map_err(|err| err.to_string());
-
-    match (acquired, cleanup) {
-        (Ok(snapshot), Ok(())) => Ok((snapshot, commit.hash)),
-        (Err(scan), Ok(())) => Err(scan),
-        (Ok(_), Err(cleanup)) => Err(format!("diff worktree cleanup failed: {cleanup}")),
-        (Err(scan), Err(cleanup)) => Err(format!(
-            "diff base scan failed: {scan}; cleanup also failed: {cleanup}"
-        )),
-    }
-}
-
 /// Freshness policy carried into every `get_snapshot` call: refuse to scan,
 /// refuse a stale snapshot, force a rescan, and whether a non-git root is
 /// acceptable.
@@ -979,8 +949,11 @@ const CONTEXT_DEADLINE_ENV: &str = "LOCT_MCP_CONTEXT_DEADLINE_SECS";
 /// to 90s. Zero and unparseable values fall back too, so a typo cannot disable
 /// the deadline.
 fn context_deadline() -> std::time::Duration {
-    let secs = std::env::var(CONTEXT_DEADLINE_ENV)
-        .ok()
+    context_deadline_from_value(std::env::var(CONTEXT_DEADLINE_ENV).ok().as_deref())
+}
+
+fn context_deadline_from_value(value: Option<&str>) -> std::time::Duration {
+    let secs = value
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(90);
@@ -990,7 +963,7 @@ fn context_deadline() -> std::time::Duration {
 /// Environment override for the markdown-body char budget applied to
 /// `context(format=markdown)`.
 ///
-/// loctree-feedback tail (2026-06-22, recurring ~6×): the full ContextPack markdown
+/// private contributor feedback tail (2026-06-22, recurring ~6×): the full ContextPack markdown
 /// hit 149,891 chars and was rejected by the MCP runtime token cap, forcing
 /// every agent off the recommended session-start surface onto a non-Loctree
 /// fallback exactly when structural orientation matters most. The default
@@ -1011,8 +984,11 @@ const CONTEXT_MARKDOWN_BUDGET_DEFAULT: usize = 38_000;
 /// 2,000 are rejected because a tiny budget would shred the pack into pages too
 /// small to be useful.
 fn context_markdown_budget() -> usize {
-    std::env::var(CONTEXT_MARKDOWN_BUDGET_ENV)
-        .ok()
+    context_markdown_budget_from_value(std::env::var(CONTEXT_MARKDOWN_BUDGET_ENV).ok().as_deref())
+}
+
+fn context_markdown_budget_from_value(value: Option<&str>) -> usize {
+    value
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| *n >= 2_000)
         .unwrap_or(CONTEXT_MARKDOWN_BUDGET_DEFAULT)
@@ -1022,9 +998,32 @@ fn context_markdown_budget() -> usize {
 /// a client can recognize the truncation envelope by schema rather than prose.
 const MCP_RESPONSE_BUDGET_PROTOCOL: &str = "loctree.mcp.response_budget.v1";
 
+/// Run optional decision retrieval off the asynchronous MCP executor.
+async fn find_memory(
+    snapshot: Arc<Snapshot>,
+    params: &FindParams,
+    preset: Option<loctree::analyzer::cursor_surface::FindPreset>,
+    symbols: Vec<String>,
+) -> Option<loctree::analyzer::search::FindMemory> {
+    if !params.with_aicx {
+        return None;
+    }
+    let query = preset.map_or_else(
+        || params.name.clone(),
+        |preset| preset.history_query().to_owned(),
+    );
+    let cli_project = params.aicx_project.clone();
+    Some(tokio::task::spawn_blocking(move || {
+        loctree::analyzer::search::resolve_find_memory(&query, &snapshot, cli_project, &symbols)
+            .map_err(|error| loctree::analyzer::search::aicx_memory_error(&error))
+    })
+    .await
+    .unwrap_or_else(|error| Err(serde_json::json!({"error_kind": "aicx_worker_failed", "message": error.to_string()}))))
+}
+
 /// Pretty-print a tool result and put it through the response budget. Every
-/// tool returns through here, so the cap is a property of the surface rather
-/// than of individual handlers.
+/// general tool returns through here. Explicit body reads instead honor their
+/// caller-selected limits and monster-line opt-in without this implicit cap.
 fn tool_json_response(tool: &str, project: Option<&Path>, value: serde_json::Value) -> String {
     touch_activity();
     match serde_json::to_string_pretty(&value) {
@@ -1228,48 +1227,15 @@ fn split_markdown_sections(full: &str) -> Vec<MarkdownSection> {
     sections
 }
 
-/// Hard-truncate a single over-budget section body on a line boundary,
-/// appending an honest tail that points at the on-disk atlas card so the agent
-/// never reads a silently clipped section as canonical truth.
-fn truncate_section_body(body: &str, budget: usize) -> String {
-    if body.len() <= budget {
-        return body.to_string();
-    }
-    let tail = "\n<!-- truncated: section exceeds the MCP markdown budget; \
-                read the matching card under .loctree/context-atlas/ or raise \
-                LOCT_MCP_CONTEXT_MAX_CHARS for the full section -->\n";
-    let keep = budget.saturating_sub(tail.len()).max(1);
-    let mut cut = 0usize;
-    for line in body.split_inclusive('\n') {
-        if cut + line.len() > keep {
-            break;
-        }
-        cut += line.len();
-    }
-    if cut == 0 {
-        // A single line longer than the budget — cut on a char boundary.
-        cut = body
-            .char_indices()
-            .take_while(|(idx, _)| *idx <= keep)
-            .last()
-            .map(|(idx, ch)| idx + ch.len_utf8())
-            .unwrap_or(0);
-    }
-    let mut out = String::with_capacity(cut + tail.len());
-    out.push_str(&body[..cut]);
-    out.push_str(tail);
-    out
-}
-
-/// Paginate rendered ContextPack markdown so a single response stays under the
-/// MCP token cap while preserving full fidelity via the `next_section` cursor.
+/// Paginate rendered ContextPack markdown into top-level `## ` sections via
+/// the `next_section` cursor without truncating any section body.
 ///
 /// - `section == None` and the whole pack fits `budget` → return it unchanged
 ///   (backward-compatible whole-pack response; no pagination).
-/// - otherwise → greedily pack as many consecutive top-level `## ` sections as
-///   fit `budget`, starting at the requested cursor (default 0), always
-///   emitting at least one section (hard-truncated if it alone overflows), and
-///   hand back the cursor to the next un-emitted section.
+/// - otherwise → pack as many consecutive top-level `## ` sections as fit
+///   `budget`, starting at the requested cursor (default 0), always emitting
+///   at least one complete section, and hand back the cursor to the next
+///   un-emitted section.
 fn paginate_context_markdown(full: &str, section: Option<usize>, budget: usize) -> MarkdownPage {
     let sections = split_markdown_sections(full);
     let total = sections.len();
@@ -1294,8 +1260,8 @@ fn paginate_context_markdown(full: &str, section: Option<usize>, budget: usize) 
     while idx < total {
         let body = &sections[idx].body;
         if emitted == 0 {
-            // Always emit the first section; truncate it if it alone overflows.
-            markdown.push_str(&truncate_section_body(body, budget));
+            // Always emit the first section intact without chopping content.
+            markdown.push_str(body);
             emitted += 1;
             idx += 1;
             continue;
@@ -1437,16 +1403,14 @@ struct FocusParams {
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     depth: Option<usize>,
+    /// Force a fresh snapshot before focusing so newly-created files are visible.
+    #[serde(default)]
+    rescan: bool,
 }
 
 /// Scope `follow` runs when the caller does not pick one — every trail at once.
 fn default_follow_scope() -> String {
     "all".to_string()
-}
-
-/// Trails returned per `follow` scope when the caller does not say.
-fn default_follow_limit() -> usize {
-    10
 }
 
 /// Parameters for the `suppressions` MCP tool.
@@ -1496,12 +1460,12 @@ struct FollowParams {
     /// Handler name for trace scope (e.g., "toggle_assistant")
     #[serde(default)]
     handler: Option<String>,
-    /// Max trails to return per scope (default: 10)
+    /// Optional max trails to return per scope (default: unlimited).
     #[serde(
-        default = "default_follow_limit",
-        deserialize_with = "deserialize_usize_lenient::deserialize"
+        default,
+        deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
-    limit: usize,
+    limit: Option<usize>,
     /// Twin class filter for the twins trail.
     /// CSV of EXACT, SHAPE_SIMILAR, NAME_COLLISION, IDIOM.
     /// Aliases: `structural` (EXACT + SHAPE_SIMILAR), `naming` (NAME_COLLISION + IDIOM).
@@ -1787,8 +1751,11 @@ impl LoctreeServer {
                 return Ok(snapshot);
             } else if load_options.fail_stale {
                 anyhow::bail!(
-                    "Snapshot is stale for {} and fail_stale=true",
-                    project.display()
+                    "Snapshot is stale for {} and fail_stale=true (analysis generation {:?}, expected {:?}, compatible={}). Run 'loct scan' to refresh.",
+                    project.display(),
+                    snapshot.metadata.analysis_generation,
+                    loctree::snapshot::ANALYSIS_GENERATION,
+                    snapshot.analysis_is_compatible()
                 );
             } else if load_options.no_scan {
                 debug!(
@@ -2025,6 +1992,7 @@ impl LoctreeServer {
             "core_loc": loc,
             "dependencies": 0,
             "consumers": 0,
+            "consumer_coverage": loctree::slicer::ConsumerCoverage::default(),
             "snapshot_exclusion": exclusion_note,
             "files": [{
                 "path": rel,
@@ -2180,6 +2148,14 @@ impl LoctreeServer {
             Err(e) => return json_error(e),
         };
 
+        let scope_mode = match params.scope_mode.as_deref() {
+            Some(raw) => match loctree::ScopeMode::parse_cli(raw) {
+                Ok(mode) => mode,
+                Err(err) => return json_error(err),
+            },
+            None => loctree::ScopeMode::All,
+        };
+
         let snapshot = match self.get_snapshot(&project, load_options).await {
             Ok(snapshot) => snapshot,
             Err(e) => return json_error(e),
@@ -2190,16 +2166,17 @@ impl LoctreeServer {
             changed: params.changed,
             task: params.task,
             scopes: params.scope,
-            scope_mode: loctree::ScopeMode::All,
+            scope_mode,
             with_aicx: params.with_aicx,
             no_aicx: params.no_aicx,
             project: Some(project.clone()),
-            aicx_project_override: None,
+            aicx_project_override: params.aicx_project,
             json: matches!(params.format, ContextFormat::Json),
             full: true,
             markdown: matches!(params.format, ContextFormat::Markdown),
             memory_hours: None,
             memory_limit: None,
+            root_strategy: loctree::snapshot::SnapshotRootStrategy::Project,
         };
 
         let pack = match compose_context_pack_from_snapshot(&opts, &project, &snapshot) {
@@ -2220,7 +2197,7 @@ impl LoctreeServer {
 
         if matches!(params.format, ContextFormat::Markdown) {
             // The full pack markdown can hit ~150k chars and blow past the MCP
-            // token cap (loctree-feedback tail, recurring). We NEVER truncate — that
+            // token cap (private contributor feedback tail, recurring). We NEVER truncate — that
             // strands agents on a head + "go read the cards" and breaks their
             // flow. Instead paginate on top-level `## ` sections under a char
             // budget; the whole pack still comes back in one response when it
@@ -2362,9 +2339,16 @@ impl LoctreeServer {
             .iter()
             .map(|e| (e.from.clone(), e.to.clone(), e.label.clone()))
             .collect();
-        let cycles = find_cycles(&edges);
+        let mut cycles = find_cycles(&edges);
+        let view = loctree::suppressions::ReviewedView::for_root(Path::new(&project));
+        cycles.retain(|nodes| !view.cycle_suppressed(nodes));
 
-        let twins = detect_exact_twins(&snapshot.files, false);
+        let twins = loctree::suppressions::ReviewedView::for_root(Path::new(&project)).twins(
+            &snapshot.files,
+            false,
+            None,
+            &mut TwinSources::for_request(&snapshot, std::path::Path::new(&project)),
+        );
 
         let top_hubs = top_hubs_by_importers_direct(&snapshot, 5);
 
@@ -2462,7 +2446,7 @@ impl LoctreeServer {
                 "loc": metric.loc
             })).collect::<Vec<_>>(),
             "quick_wins": {
-                "dead_to_remove": dead_high.iter().take(3).map(|d| serde_json::json!({
+                "dead_to_remove": dead_high.iter().map(|d| serde_json::json!({
                     "file": d.file,
                     "symbol": d.symbol
                 })).collect::<Vec<_>>(),
@@ -2521,7 +2505,7 @@ impl LoctreeServer {
             },
         };
         let config = SliceConfig {
-            include_consumers: params.consumers,
+            include_consumers: params.consumers && !params.no_consumers,
             max_depth: params.depth.unwrap_or(SliceConfig::default().max_depth),
         };
         let slice = match HolographicSlice::from_path(&snapshot, &target_path, &config) {
@@ -2578,6 +2562,7 @@ impl LoctreeServer {
             "core_loc": slice.stats.core_loc,
             "dependencies": slice.stats.deps_files,
             "consumers": slice.stats.consumers_files,
+            "consumer_coverage": slice.consumer_coverage,
             "files": files,
             "core_symbols": slice.core_symbols,
             "authority_labels": slice.authority_labels,
@@ -2587,10 +2572,10 @@ impl LoctreeServer {
         tool_json_response("slice", Some(&project), result)
     }
 
-    /// Retrieve a bounded symbol definition body from the shared library layer.
+    /// Retrieve a symbol definition body from the shared library layer.
     #[tool(
         name = "body",
-        description = "Return the bounded source body/range for a symbol. Uses the same loctree::body query as the CLI and reports extent/truncation metadata. Use after find(where-symbol), without falling back to offset-based file reads."
+        description = "Return the complete source body/range for a symbol by default (pass line_cap or max_chars to cap explicitly). Uses the same loctree::body query as the CLI and reports extent/truncation metadata. Use after find(where-symbol), without falling back to offset-based file reads."
     )]
     async fn body(&self, Parameters(params): Parameters<BodyParams>) -> String {
         touch_activity();
@@ -2613,27 +2598,62 @@ impl LoctreeServer {
             Err(err) => return json_error(err),
         };
 
-        let result = query_symbol_body(&snapshot, &params.symbol, params.line_cap)
+        let mut result = query_symbol_body(&snapshot, &params.symbol, params.line_cap)
             .filtered_to_file(params.file.as_deref());
-        tool_json_response(
-            "body",
-            Some(&project),
-            serde_json::json!({
-                "project": project.display().to_string(),
-                "file_filter": params.file,
-                "total": result.bodies.len(),
-                "result": result,
-            }),
-        )
+        if let Err(error) =
+            loctree::body::apply_read_limits(&mut result.bodies, params.max_chars, params.no_limit)
+        {
+            return serde_json::json!({ "error": error.message, "code": error.code, "details": error }).to_string();
+        }
+        // Body reads have explicit max_chars/no_limit choices. Do not apply
+        // the generic tool budget or create a second full payload on disk.
+        serde_json::to_string_pretty(&serde_json::json!({
+            "project": project.display().to_string(),
+            "file_filter": params.file,
+            "total": result.bodies.len(),
+            "result": result,
+        }))
+        .unwrap_or_else(json_error)
     }
 
     /// Find symbol definitions (supports multi-query: "foo|bar|baz")
     #[tool(
         name = "find",
-        description = "Find symbols, trace imports, or explore features. Modes: 'symbols' (default) — symbol/param search with regex. 'who-imports' — what files import this file (reverse deps). 'where-symbol' — where is this symbol defined. 'tagmap' — unified keyword search (files + crowd + dead). 'crowd' — functional clustering around a keyword. 'literal' — exact identifier-boundary occurrences over the indexed universe; coverage stated per query; 'not found' means not found, with fuzzy hints kept strictly separate. At parity with `loct occurrences` / `loct find --literal`. Multi-literal OR: pass simple identifiers as `NameA|NameB` (pipe) for exact-union (`match_mode: multi_literal`) — prefer this over shell grep for agent multi-pattern search. Literal-mode tuning (all opt-in, ignored otherwise): every occurrence carries a language-aware `occurrence_kind` (css_property, class_token, custom_property, comment, string_literal, data_attribute, identifier, plus the Rust role shapes; `unknown` only as honest fallback); `whole_token=true` treats '-' as token-internal so e.g. 'backdrop' stops matching inside 'overlay-backdrop'/'--vista-z-overlay-backdrop'; `no_generated=true` filters out generated/minified artifact files from results; `group_by_file=true` adds a per-file `by_file` count rollup; `count_only`/`slim=true` suppresses the full occurrence list (keeping `total`/`files_matched`/`by_file`) for token economy."
+        description = "Find symbols, trace imports, or explore features. Use preset=cursor for cursor identifiers and a Swift surface_authority audit; name is optional with the preset. Set exclude_tests=true to omit test hits in literal, regex and symbols/discover searches. Set with_aicx=true for optional decision memory (symbols/discover, literal, regex); aicx_project overrides owner/repo. Modes: 'symbols' (default) — symbol/param search with regex. 'who-imports' — what files import this file (reverse deps). 'where-symbol' — where is this symbol defined. 'tagmap' — unified keyword search (files + crowd + dead). 'crowd' — functional clustering around a keyword. 'literal' — exact identifier-boundary occurrences over the indexed universe; coverage stated per query; 'not found' means not found, with fuzzy hints kept strictly separate. At parity with `loct occurrences` / `loct find --literal`. Multi-literal OR: pass simple identifiers as `NameA|NameB` (pipe) for exact-union (`match_mode: multi_literal`) — prefer this over shell grep for agent multi-pattern search. Literal-mode tuning (all opt-in, ignored otherwise): every occurrence carries a language-aware `occurrence_kind` (css_property, class_token, custom_property, comment, string_literal, data_attribute, identifier, plus the Rust role shapes; `unknown` only as honest fallback); `whole_token=true` treats '-' as token-internal so e.g. 'backdrop' stops matching inside 'overlay-backdrop'/'--vista-z-overlay-backdrop'; `no_generated=true` filters out generated/minified artifact files from results; `group_by_file=true` adds a per-file `by_file` count rollup; `count_only`/`slim=true` suppresses the full occurrence list (keeping `total`/`files_matched`/`by_file`) for token economy."
     )]
-    async fn find(&self, Parameters(params): Parameters<FindParams>) -> String {
+    async fn find(&self, Parameters(mut params): Parameters<FindParams>) -> String {
+        use loctree::analyzer::cursor_surface::{FindPreset, cursor_surface_authority};
         touch_activity();
+        let preset = match params
+            .preset
+            .as_deref()
+            .map(str::parse::<FindPreset>)
+            .transpose()
+        {
+            Ok(preset) => preset,
+            Err(error) => return json_error(&error),
+        };
+        let mode = if params.mode.is_empty() {
+            if preset.is_some() {
+                "literal".into()
+            } else {
+                "symbols".into()
+            }
+        } else {
+            params.mode.to_lowercase()
+        };
+        if !matches!(mode.as_str(), "symbols" | "discover" | "literal" | "regex")
+            && (params.with_aicx || params.exclude_tests || preset.is_some())
+        {
+            return json_error(
+                "with_aicx, exclude_tests and preset support symbols/discover, literal and regex modes",
+            );
+        }
+        if let Some(preset) = preset {
+            params.name = preset.expand(&params.name, mode == "regex");
+        } else if params.name.trim().is_empty() {
+            return json_error("find requires name or preset");
+        }
         let project = match Self::resolve_project(&params.project, params.force_no_git) {
             Ok(p) => p,
             Err(e) => return format!("Error: {}", e),
@@ -2653,7 +2673,7 @@ impl LoctreeServer {
             Err(e) => return format!("Error loading project: {}", e),
         };
 
-        let mode = params.mode.to_lowercase();
+        let surface = preset.map(|_| cursor_surface_authority(&snapshot));
 
         // Mode: who-imports - reverse dependency query
         if mode == "who-imports" {
@@ -2712,6 +2732,7 @@ impl LoctreeServer {
             }
 
             let total = result.results.len();
+            let take_n = params.limit.unwrap_or(total);
             return tool_json_response(
                 "find",
                 Some(&project),
@@ -2720,7 +2741,7 @@ impl LoctreeServer {
                     "query": params.name,
                     "project": project.display().to_string(),
                     "file_filter": params.file,
-                    "results": result.results.iter().take(params.limit).map(|m| serde_json::json!({
+                    "results": result.results.iter().take(take_n).map(|m| serde_json::json!({
                         "file": m.file,
                         "line": m.line,
                         "context": m.context.clone()
@@ -2733,10 +2754,11 @@ impl LoctreeServer {
         // Mode: crowd - functional clustering around keyword
         if mode == "crowd" {
             let crowd = detect_crowd_with_edges(&snapshot.files, &params.name, &snapshot.edges);
+            let take_n = params.limit.unwrap_or(crowd.members.len());
             let members: Vec<_> = crowd
                 .members
                 .iter()
-                .take(params.limit)
+                .take(take_n)
                 .map(|m| {
                     serde_json::json!({
                         "file": m.file,
@@ -2775,7 +2797,7 @@ impl LoctreeServer {
                 .files
                 .iter()
                 .filter(|f| tagmap_matches(&f.path, &keyword_lower, &keyword_normalized))
-                .take(params.limit)
+                .take(params.limit.unwrap_or(snapshot.files.len()))
                 .map(|f| {
                     serde_json::json!({
                         "path": f.path,
@@ -2784,119 +2806,15 @@ impl LoctreeServer {
                 })
                 .collect();
 
-            // 2) indexed code facts matching keyword in symbols, imports,
-            // usages, and literals. This is intentionally literal-only:
-            // tagmap should recall terms already present in the snapshot,
-            // not perform semantic enrichment.
-            let mut fact_matches = Vec::new();
-            'files: for file in &snapshot.files {
-                for export in &file.exports {
-                    if tagmap_matches(&export.name, &keyword_lower, &keyword_normalized)
-                        || tagmap_matches(&export.kind, &keyword_lower, &keyword_normalized)
-                        || tagmap_matches(&export.export_type, &keyword_lower, &keyword_normalized)
-                    {
-                        fact_matches.push(serde_json::json!({
-                            "kind": "export",
-                            "file": file.path,
-                            "name": export.name,
-                            "symbol_kind": export.kind,
-                            "line": export.line
-                        }));
-                    }
-                    if fact_matches.len() >= params.limit {
-                        break 'files;
-                    }
-                }
-
-                for local in &file.local_symbols {
-                    if tagmap_matches(&local.name, &keyword_lower, &keyword_normalized)
-                        || tagmap_matches(&local.kind, &keyword_lower, &keyword_normalized)
-                        || tagmap_matches(&local.context, &keyword_lower, &keyword_normalized)
-                    {
-                        fact_matches.push(serde_json::json!({
-                            "kind": "local-symbol",
-                            "file": file.path,
-                            "name": local.name,
-                            "symbol_kind": local.kind,
-                            "line": local.line,
-                            "context": local.context
-                        }));
-                    }
-                    if fact_matches.len() >= params.limit {
-                        break 'files;
-                    }
-                }
-
-                for usage in &file.symbol_usages {
-                    if tagmap_matches(&usage.name, &keyword_lower, &keyword_normalized)
-                        || tagmap_matches(&usage.context, &keyword_lower, &keyword_normalized)
-                    {
-                        fact_matches.push(serde_json::json!({
-                            "kind": "symbol-usage",
-                            "file": file.path,
-                            "name": usage.name,
-                            "line": usage.line,
-                            "context": usage.context
-                        }));
-                    }
-                    if fact_matches.len() >= params.limit {
-                        break 'files;
-                    }
-                }
-
-                for import in &file.imports {
-                    if tagmap_matches(&import.source, &keyword_lower, &keyword_normalized)
-                        || tagmap_matches(&import.source_raw, &keyword_lower, &keyword_normalized)
-                        || import.resolved_path.as_ref().is_some_and(|path| {
-                            tagmap_matches(path, &keyword_lower, &keyword_normalized)
-                        })
-                    {
-                        fact_matches.push(serde_json::json!({
-                            "kind": "import-source",
-                            "file": file.path,
-                            "source": import.source,
-                            "source_raw": import.source_raw,
-                            "line": import.line
-                        }));
-                    }
-                    if fact_matches.len() >= params.limit {
-                        break 'files;
-                    }
-
-                    for symbol in &import.symbols {
-                        if tagmap_matches(&symbol.name, &keyword_lower, &keyword_normalized)
-                            || symbol.alias.as_ref().is_some_and(|alias| {
-                                tagmap_matches(alias, &keyword_lower, &keyword_normalized)
-                            })
-                        {
-                            fact_matches.push(serde_json::json!({
-                                "kind": "import-symbol",
-                                "file": file.path,
-                                "name": symbol.name,
-                                "alias": symbol.alias,
-                                "source": import.source,
-                                "line": import.line
-                            }));
-                        }
-                        if fact_matches.len() >= params.limit {
-                            break 'files;
-                        }
-                    }
-                }
-
-                for literal in &file.string_literals {
-                    if tagmap_matches(&literal.value, &keyword_lower, &keyword_normalized) {
-                        fact_matches.push(serde_json::json!({
-                            "kind": "string-literal",
-                            "file": file.path,
-                            "value": literal.value,
-                            "line": literal.line
-                        }));
-                    }
-                    if fact_matches.len() >= params.limit {
-                        break 'files;
-                    }
-                }
+            // 2) Rank and deduplicate the complete shared fact universe first.
+            let mut fact_matches = collect_tagmap_facts(&snapshot.files, keyword);
+            let fact_count = fact_matches.len();
+            let facts_omitted = params
+                .limit
+                .map(|limit| fact_count.saturating_sub(limit))
+                .unwrap_or(0);
+            if let Some(limit) = params.limit {
+                fact_matches.truncate(limit);
             }
 
             // 3) crowd analysis
@@ -2904,7 +2822,7 @@ impl LoctreeServer {
             let crowd_members: Vec<_> = crowd
                 .members
                 .iter()
-                .take(params.limit)
+                .take(params.limit.unwrap_or(crowd.members.len()))
                 .map(|m| {
                     serde_json::json!({
                         "file": m.file,
@@ -2917,14 +2835,15 @@ impl LoctreeServer {
 
             // 4) dead exports related to keyword
             let config = DeadFilterConfig::default();
-            let dead = find_dead_exports(&snapshot.files, true, None, config);
+            let mut dead = find_dead_exports(&snapshot.files, true, None, config);
+            loctree::suppressions::ReviewedView::for_root(Path::new(&project)).dead(&mut dead);
             let related_dead: Vec<_> = dead
                 .iter()
                 .filter(|d| {
                     tagmap_matches(&d.file, &keyword_lower, &keyword_normalized)
                         || tagmap_matches(&d.symbol, &keyword_lower, &keyword_normalized)
                 })
-                .take(params.limit)
+                .take(params.limit.unwrap_or(dead.len()))
                 .map(|d| {
                     serde_json::json!({
                         "file": d.file,
@@ -2947,7 +2866,8 @@ impl LoctreeServer {
                         "matches": matching_files
                     },
                     "facts": {
-                        "count": fact_matches.len(),
+                        "count": fact_count,
+                        "omitted_by_limit": if facts_omitted > 0 { Some(facts_omitted) } else { None },
                         "matches": fact_matches
                     },
                     "crowd": {
@@ -2991,35 +2911,44 @@ impl LoctreeServer {
                     );
                 }
             };
+            if params.exclude_tests {
+                regex_matches.exclude_test_hits(&snapshot);
+            }
+            let symbols = if params.with_aicx {
+                loctree::analyzer::search::occurrence_memory_symbols(&snapshot, &regex_matches)
+            } else {
+                Vec::new()
+            };
+            let memory = find_memory(snapshot.clone(), &params, preset, symbols).await;
             regex_matches.apply_report(ReportOptions {
                 group_by_file: params.group_by_file,
                 count_only: params.count_only,
                 offset: params.offset,
-                limit: Some(params.limit),
+                limit: params.limit,
             });
             let total = regex_matches.total;
-            return tool_json_response(
-                "find",
-                Some(&project),
-                serde_json::json!({
-                    "mode": "regex",
-                    "query": params.name,
-                    "project": project.display().to_string(),
-                    "file_filter": params.file,
-                    "regex_matches": &regex_matches,
-                    "matches": &regex_matches,
-                    "regex_trust": {
-                        "matched_as_regex": true,
-                        "absence_trustworthy": true,
-                    },
-                    "scope": regex_matches.scope,
-                    "total": total,
-                }),
-            );
+            let mut payload = serde_json::json!({
+                "mode": "regex",
+                "query": params.name,
+                "project": project.display().to_string(),
+                "file_filter": params.file,
+                "matches": &regex_matches,
+                "regex_trust": {
+                    "matched_as_regex": true,
+                    "absence_trustworthy": true,
+                },
+                "scope": regex_matches.scope,
+                "total": total,
+            });
+            loctree::analyzer::search::attach_find_memory(&mut payload, memory.as_ref());
+            if let Some(surface) = surface {
+                payload["surface_authority"] = surface;
+            }
+            return tool_json_response("find", Some(&project), payload);
         }
 
         // Mode: literal - exact identifier-boundary scan (W1 literal truth layer).
-        // Reuses the shared multi-literal scanner, so `literal_matches` is
+        // Reuses the shared multi-literal scanner, so `matches` is
         // byte-for-byte identical to `loct occurrences` / `loct find --literal`
         // for the same snapshot (including agent pipe-OR `A|B`). Fuzzy
         // name-similarity hints ride along in a strictly separate
@@ -3038,57 +2967,68 @@ impl LoctreeServer {
                     file: params.file.as_deref(),
                 },
             );
+            if params.exclude_tests {
+                literal_matches.exclude_test_hits(&snapshot);
+            }
+            let symbols = if params.with_aicx {
+                loctree::analyzer::search::occurrence_memory_symbols(&snapshot, &literal_matches)
+            } else {
+                Vec::new()
+            };
+            let memory = find_memory(snapshot.clone(), &params, preset, symbols).await;
             literal_matches.apply_report(ReportOptions {
                 group_by_file: params.group_by_file,
                 count_only: params.count_only,
                 offset: params.offset,
-                limit: Some(params.limit),
+                limit: params.limit,
             });
             let total = literal_matches.total;
             let multi_literal = matches!(
                 literal_matches.match_mode,
                 loctree::analyzer::occurrences::MatchMode::MultiLiteral
             ) || params.name.contains('|');
+            let fuzzy_files =
+                loctree::analyzer::occurrences::search_files(&snapshot.files, params.exclude_tests);
             let fuzzy_suggestions = if multi_literal {
                 let patterns = loctree::analyzer::occurrences::expand_literal_patterns(
                     std::slice::from_ref(&params.name),
                 );
                 let mut all = Vec::new();
                 for pattern in &patterns {
-                    all.extend(literal_fuzzy_suggestions(pattern, &snapshot.files));
+                    all.extend(literal_fuzzy_suggestions(pattern, &fuzzy_files));
                 }
                 all
             } else {
-                literal_fuzzy_suggestions(params.name.trim(), &snapshot.files)
+                literal_fuzzy_suggestions(params.name.trim(), &fuzzy_files)
             };
-            return tool_json_response(
-                "find",
-                Some(&project),
-                serde_json::json!({
-                    "mode": "literal",
-                    "query": literal_matches.query,
-                    "project": project.display().to_string(),
-                    "file_filter": params.file,
-                    "literal_matches": &literal_matches,
-                    "matches": &literal_matches,
-                    "fuzzy_suggestions": fuzzy_suggestions,
-                    "literal_trust": {
-                        "multi_literal": multi_literal,
-                        "matched_as_exact_string": true,
-                    },
-                    "scope": literal_matches.scope,
-                    "total": total
-                }),
-            );
+            let mut payload = serde_json::json!({
+                "mode": "literal",
+                "query": literal_matches.query,
+                "project": project.display().to_string(),
+                "file_filter": params.file,
+                "matches": &literal_matches,
+                "fuzzy_suggestions": fuzzy_suggestions,
+                "literal_trust": {
+                    "multi_literal": multi_literal,
+                    "matched_as_exact_string": true,
+                },
+                "scope": literal_matches.scope,
+                "total": total
+            });
+            loctree::analyzer::search::attach_find_memory(&mut payload, memory.as_ref());
+            if let Some(surface) = surface {
+                payload["surface_authority"] = surface;
+            }
+            return tool_json_response("find", Some(&project), payload);
         }
 
-        if mode != "symbols" {
+        if mode != "symbols" && mode != "discover" {
             return tool_json_response(
                 "find",
                 Some(&project),
                 serde_json::json!({
                     "error": format!("Unsupported find mode: {}", params.mode),
-                    "supported_modes": ["symbols", "who-imports", "where-symbol", "tagmap", "crowd", "literal", "regex"]
+                    "supported_modes": ["symbols", "discover", "who-imports", "where-symbol", "tagmap", "crowd", "literal", "regex"]
                 }),
             );
         }
@@ -3113,13 +3053,34 @@ impl LoctreeServer {
         };
 
         // Use the same search infrastructure as CLI
+        let search_files =
+            loctree::analyzer::occurrences::search_files(&snapshot.files, params.exclude_tests);
         let search_results = run_search(
             &query,
-            &snapshot.files,
+            &search_files,
             snapshot.metadata.roots.first().map(std::path::Path::new),
         );
 
-        // Convert symbol matches to JSON format (with limit)
+        let symbols = if params.with_aicx {
+            search_results.memory_symbols(&snapshot)
+        } else {
+            Vec::new()
+        };
+        let memory = find_memory(snapshot.clone(), &params, preset, symbols).await;
+
+        // Convert symbol matches to JSON format (bounded only when limit is explicitly set)
+        let total_symbol_matches: usize = search_results
+            .symbol_matches
+            .files
+            .iter()
+            .filter(|f| {
+                params
+                    .file
+                    .as_deref()
+                    .is_none_or(|filter| path_filter_matches(&f.file, filter))
+            })
+            .map(|f| f.matches.len())
+            .sum();
         let symbol_matches: Vec<_> = search_results
             .symbol_matches
             .files
@@ -3141,14 +3102,18 @@ impl LoctreeServer {
                     })
                 })
             })
-            .take(params.limit)
+            .take(params.limit.unwrap_or(total_symbol_matches))
             .collect();
 
         // Convert param matches to JSON format
+        let param_limit = params
+            .limit
+            .map(|limit| limit.saturating_sub(symbol_matches.len()))
+            .unwrap_or(search_results.param_matches.len());
         let param_matches: Vec<_> = search_results
             .param_matches
             .iter()
-            .take(params.limit.saturating_sub(symbol_matches.len()))
+            .take(param_limit)
             .map(|pm| {
                 serde_json::json!({
                     "file": pm.file,
@@ -3164,7 +3129,6 @@ impl LoctreeServer {
         let semantic_matches: Vec<_> = search_results
             .semantic_matches
             .iter()
-            .take(20)
             .map(|sm| {
                 serde_json::json!({
                     "symbol": sm.symbol,
@@ -3178,7 +3142,6 @@ impl LoctreeServer {
         let cross_matches: Vec<_> = search_results
             .cross_matches
             .iter()
-            .take(20)
             .map(|cm| {
                 let terms: Vec<_> = cm
                     .matched_terms
@@ -3216,7 +3179,6 @@ impl LoctreeServer {
         let suppression_matches: Vec<_> = search_results
             .suppression_matches
             .iter()
-            .take(20)
             .map(|sm| {
                 serde_json::json!({
                     "file": sm.file,
@@ -3260,6 +3222,10 @@ impl LoctreeServer {
         let no_primary_matches =
             symbol_matches.is_empty() && param_matches.is_empty() && semantic_matches.is_empty();
         let mut result = result;
+        loctree::analyzer::search::attach_find_memory(&mut result, memory.as_ref());
+        if let Some(surface) = surface {
+            result["surface_authority"] = surface;
+        }
         if no_primary_matches && let Some(obj) = result.as_object_mut() {
             obj.insert(
                 "suggestions".to_string(),
@@ -3393,18 +3359,21 @@ impl LoctreeServer {
             "risk_level": risk,
             "direct_consumers": {
                 "count": direct.len(),
-                "files": direct.iter().take(20).map(|entry| &entry.file).collect::<Vec<_>>(),
-                "entries": direct.iter().take(20).collect::<Vec<_>>()
+                "files": direct.iter().map(|entry| &entry.file).collect::<Vec<_>>(),
+                "entries": direct
             },
             "transitive_consumers": {
                 "count": transitive.len(),
-                "files": transitive.iter().take(10).map(|entry| &entry.file).collect::<Vec<_>>(),
-                "entries": transitive.iter().take(10).collect::<Vec<_>>()
+                "files": transitive.iter().map(|entry| &entry.file).collect::<Vec<_>>(),
+                "entries": transitive
             },
             // Fail closed: the graph cannot prove removal safety until
             // GraphCoverage surfaces are accounted for (trust-repair W2-A).
             "safe_to_delete": false,
-            "removal_assessment": removal_assessment
+            "removal_assessment": removal_assessment,
+            // Walk accounting: `mod` declarers listed but not expanded,
+            // unrestricted reach, per-depth counts.
+            "propagation": impact.propagation
         });
 
         tool_json_response("impact", Some(&project), result)
@@ -3413,7 +3382,7 @@ impl LoctreeServer {
     /// Compare the live project snapshot with a snapshot materialized from a git ref.
     #[tool(
         name = "diff",
-        description = "Compare the current live project snapshot with a git ref such as HEAD~1. Materializes the base through the shared snapshot/diff library, includes dirty working-tree structure in the current side, and returns file/graph/export/impact changes."
+        description = "Compare the current live project snapshot with a git ref such as HEAD~1. Materializes the base through the shared snapshot/diff library, includes dirty working-tree structure in the current side, and returns file/graph/export/impact changes. Set with_aicx=true to attach hunk-bound decision memory; aicx_project optionally overrides owner/repo."
     )]
     async fn diff(&self, Parameters(params): Parameters<DiffParams>) -> String {
         touch_activity();
@@ -3425,49 +3394,65 @@ impl LoctreeServer {
             return json_error("diff requires git history; force_no_git is not supported");
         }
 
-        let current = match self
-            .get_snapshot(
-                &project,
-                SnapshotLoadOptions {
-                    fresh: true,
-                    force_no_git: false,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(err) => return json_error(err),
-        };
-
         let base_project = project.clone();
         let since = params.since.clone();
-        let (base, from_commit) =
-            match tokio::task::spawn_blocking(move || snapshot_at_git_ref(&base_project, &since))
-                .await
-            {
-                Ok(Ok(value)) => value,
-                Ok(Err(err)) => return json_error(err),
-                Err(err) => return json_error(format!("diff worker failed: {err}")),
-            };
-
+        let target = params.to.clone();
+        let acquired = tokio::task::spawn_blocking(move || {
+            loctree::git_snapshot::resolve_pair(&base_project, &since, target.as_deref())
+        })
+        .await;
+        let (base, current) = match acquired {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => return json_error(err),
+            Err(err) => return json_error(format!("diff worker failed: {err}")),
+        };
         let repo = match GitRepo::discover(&project) {
             Ok(repo) => repo,
             Err(err) => return json_error(err),
         };
-        let changed_files = repo
-            .changed_files(&params.since, "HEAD")
-            .unwrap_or_default();
-        let to_commit = repo.get_commit_info("HEAD").ok();
-        let from_info = repo.get_commit_info(&params.since).ok();
-        let diff = SnapshotDiff::compare_fenced(
-            &base,
-            &current,
-            from_info,
-            to_commit,
+        let changed_files = if let Some(from) = &base.commit {
+            let changes = match &current.commit {
+                Some(to) => repo.changed_files(&from.hash, &to.hash),
+                None if params.to.is_none() => repo.changed_files_in_worktree(&from.hash),
+                None => Ok(vec![]),
+            };
+            match changes {
+                Ok(files) => files,
+                Err(err) => return json_error(err),
+            }
+        } else {
+            vec![]
+        };
+        let from_commit = base.commit.as_ref().map(|commit| commit.hash.clone());
+        let mut diff = SnapshotDiff::compare_fenced(
+            &base.snapshot,
+            &current.snapshot,
+            base.commit,
+            current.commit,
             &changed_files,
             params.include_artifacts,
         );
+
+        let current_authority = current.snapshot.authority_report(&project);
+        if params.with_aicx {
+            if params.to.is_some() && diff.to_commit.is_none() {
+                return json_error("with_aicx requires a git-backed target or the working tree");
+            }
+            let memory_project = project.clone();
+            let cli_project = params.aicx_project.clone();
+            let include_artifacts = params.include_artifacts;
+            diff = match tokio::task::spawn_blocking(move || {
+                let repo = GitRepo::discover(&memory_project).map_err(|error| serde_json::json!({"error_kind": "git_error", "message": error.to_string()}))?;
+                diff.enrich_aicx_memory(
+                    &repo, &base.snapshot, &current.snapshot, cli_project, include_artifacts,
+                )?;
+                Ok::<_, serde_json::Value>(diff)
+            }).await {
+                Ok(Ok(diff)) => diff,
+                Ok(Err(error)) => return tool_json_response("diff", Some(&project), error),
+                Err(error) => return json_error(format!("AICX diff worker failed: {error}")),
+            };
+        }
 
         tool_json_response(
             "diff",
@@ -3476,7 +3461,7 @@ impl LoctreeServer {
                 "project": project.display().to_string(),
                 "since": params.since,
                 "from_commit": from_commit,
-                "current_snapshot": current.authority_report(&project),
+                "current_snapshot": current_authority,
                 "diff": diff,
             }),
         )
@@ -3618,7 +3603,7 @@ impl LoctreeServer {
     /// Focus on a specific directory
     #[tool(
         name = "focus",
-        description = "Focus on a directory: files, exports, dependencies and optional consumers. Supports depth and consumers/no_consumers, matching CLI traversal controls."
+        description = "Focus on a directory: files, exports, dependencies and optional consumers. Supports depth, consumers/no_consumers, and rescan, matching CLI traversal controls."
     )]
     async fn focus(&self, Parameters(params): Parameters<FocusParams>) -> String {
         touch_activity();
@@ -3631,6 +3616,7 @@ impl LoctreeServer {
             .get_snapshot(
                 &project,
                 SnapshotLoadOptions {
+                    fresh: params.rescan,
                     force_no_git: params.force_no_git,
                     ..Default::default()
                 },
@@ -3650,7 +3636,7 @@ impl LoctreeServer {
             None => {
                 let suggestions = suggest_directories(&snapshot, &params.directory, 3);
                 // A correct path can still yield no files if .loctignore parks it
-                // outside the snapshot (loctree-feedback.md: vista docs/). Surface that
+                // outside the snapshot (private contributor feedback (not exported): vista docs/). Surface that
                 // precise cause instead of the blanket "Check the path."
                 let ignore_hint =
                     loctree::fs_utils::loctignore_exclusion_hint(&project, &params.directory);
@@ -3682,6 +3668,7 @@ impl LoctreeServer {
             "directory": focus.target,
             "project": project.display().to_string(),
             "depth": config.max_depth,
+            "rescan": params.rescan,
             "consumers_included": config.include_consumers,
             "summary": {
                 "files": focus.core.len(),
@@ -3705,9 +3692,9 @@ impl LoctreeServer {
                 "exports": exports
                 })
             }).collect::<Vec<_>>(),
-            "external_dependencies": focus.deps.iter().take(20).map(|f| &f.path).collect::<Vec<_>>(),
-            "external_consumers": focus.consumers.iter().take(20).map(|f| &f.path).collect::<Vec<_>>(),
-            "module_consumers": focus.consumers.iter().take(20).map(|f| serde_json::json!({
+            "external_dependencies": focus.deps.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            "external_consumers": focus.consumers.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            "module_consumers": focus.consumers.iter().map(|f| serde_json::json!({
                 "path": f.path,
                 "loc": f.loc,
                 "language": f.language,
@@ -3754,12 +3741,13 @@ impl LoctreeServer {
         // Dead exports trail
         if scope == "dead" || scope == "all" {
             let config = DeadFilterConfig::default();
-            let dead = find_dead_exports(&snapshot.files, true, None, config);
+            let mut dead = find_dead_exports(&snapshot.files, true, None, config);
+            loctree::suppressions::ReviewedView::for_root(Path::new(&project)).dead(&mut dead);
 
             // Find nearest candidate consumers for each dead export
             let signals: Vec<_> = dead
                 .iter()
-                .take(limit)
+                .take(limit.unwrap_or(dead.len()))
                 .map(|d| {
                     // Find files that import from the same directory (potential wiring candidates)
                     let dir = Path::new(&d.file)
@@ -3773,7 +3761,6 @@ impl LoctreeServer {
                         .map(|e| e.from.clone())
                         .collect::<std::collections::HashSet<_>>()
                         .into_iter()
-                        .take(3)
                         .collect();
 
                     let loc = snapshot
@@ -3812,11 +3799,13 @@ impl LoctreeServer {
                 .iter()
                 .map(|e| (e.from.clone(), e.to.clone(), e.label.clone()))
                 .collect();
-            let cycles = find_cycles(&edges);
+            let mut cycles = find_cycles(&edges);
+            let view = loctree::suppressions::ReviewedView::for_root(Path::new(&project));
+            cycles.retain(|nodes| !view.cycle_suppressed(nodes));
 
             let signals: Vec<_> = cycles
                 .iter()
-                .take(limit)
+                .take(limit.unwrap_or(cycles.len()))
                 .map(|chain| {
                     // Calculate total LOC in cycle
                     let total_loc: usize = chain
@@ -3863,11 +3852,15 @@ impl LoctreeServer {
                                 "to": to,
                                 "symbols_crossed": sym
                             }),
-                            "break at weakest link",
+                            {
+                                let cycle = ClassifiedCycle::new(chain.clone(), &edges);
+                                format!("{}; {}", cycle.compilability.description(),
+                                    cycle.suggestion.as_deref().unwrap_or("Review coupling before refactoring"))
+                            },
                         ),
                         None => (
                             serde_json::json!(null),
-                            "graph anomaly: all chain edges have symbols_crossed == 0; verify analyzer edges",
+                            "graph anomaly: all chain edges have symbols_crossed == 0; verify analyzer edges".to_string(),
                         ),
                     };
 
@@ -3914,7 +3907,13 @@ impl LoctreeServer {
                 }
                 _ => Vec::new(),
             };
-            let mut twins = detect_exact_twins(&snapshot.files, false);
+            let mut twins = loctree::suppressions::ReviewedView::for_root(Path::new(&project))
+                .twins(
+                    &snapshot.files,
+                    false,
+                    None,
+                    &mut TwinSources::for_request(&snapshot, std::path::Path::new(&project)),
+                );
             loctree::analyzer::twins::order_twins_for_page(&mut twins);
             loctree::analyzer::twins::retain_twin_classes(&mut twins, &class_filter);
 
@@ -3928,7 +3927,7 @@ impl LoctreeServer {
             let windows = loctree::analyzer::twins::page_family_windows(
                 &[exact_total, route_total],
                 params.offset,
-                Some(limit),
+                limit,
             );
             let signals: Vec<_> = twins
                 .iter()
@@ -3953,7 +3952,7 @@ impl LoctreeServer {
                 })
                 .collect();
 
-            // loctree-feedback hak 2026-05-18 #6 + 2026-05-23 #13 (L9 closure):
+            // private contributor feedback hak 2026-05-18 #6 + 2026-05-23 #13 (L9 closure):
             // CLI `loct twins` returns both exact_twins AND route_twins
             // (since marbles-L8). MCP `follow(scope='twins')` was only
             // returning exact_twins, leaving agents blind to runtime
@@ -3998,7 +3997,8 @@ impl LoctreeServer {
 
         // Hotspots trail (files with most direct importer files)
         if scope == "hotspots" || scope == "all" {
-            let hubs = top_hubs_by_importers_direct(&snapshot, limit);
+            let hubs =
+                top_hubs_by_importers_direct(&snapshot, limit.unwrap_or(snapshot.files.len()));
 
             let signals: Vec<_> = hubs
                 .iter()
@@ -4057,7 +4057,7 @@ impl LoctreeServer {
                 .command_bridges
                 .iter()
                 .filter(|b| b.name.to_lowercase().contains(&handler_lower))
-                .take(limit)
+                .take(limit.unwrap_or(snapshot.command_bridges.len()))
                 .map(|b| {
                     serde_json::json!({
                         "name": b.name,
@@ -4146,11 +4146,15 @@ impl LoctreeServer {
 
         // Events trail - event emit/listen flow
         if scope == "events" {
-            let ghosts: Vec<_> = snapshot
-                .event_bridges
+            let mut event_bridges = snapshot.event_bridges.clone();
+            let excluded = loctree::analyzer::classify::filter_event_bridges(
+                &mut event_bridges,
+                &snapshot.files,
+            );
+            let ghosts: Vec<_> = event_bridges
                 .iter()
                 .filter(|e| e.listens.is_empty() || e.emits.is_empty())
-                .take(limit)
+                .take(limit.unwrap_or(event_bridges.len()))
                 .map(|e| {
                     let status = if e.emits.is_empty() {
                         "listen_only"
@@ -4178,9 +4182,8 @@ impl LoctreeServer {
                 })
                 .collect();
 
-            let total_events = snapshot.event_bridges.len();
-            let ghost_count = snapshot
-                .event_bridges
+            let total_events = event_bridges.len();
+            let ghost_count = event_bridges
                 .iter()
                 .filter(|e| e.listens.is_empty() || e.emits.is_empty())
                 .count();
@@ -4190,7 +4193,10 @@ impl LoctreeServer {
                 serde_json::json!({
                     "total": total_events,
                     "ghost_events": ghost_count,
-                    "signals": ghosts
+                    "signals": ghosts,
+                    "excluded": excluded,
+                    "action": "REVIEW",
+                    "evidence_scope": "indexed emit/listen references; verify runtime consumers"
                 }),
             );
         }
@@ -4324,7 +4330,7 @@ impl LoctreeServer {
 /// Build-time identity stamp (populated by `build.rs`). Surfaced in the MCP
 /// `initialize` handshake so an agent can detect that the running binary lags
 /// its repo's source HEAD straight from `serverInfo.version` / `instructions`,
-/// without reverse-engineering the tool schema. See `loctree-feedback.md`
+/// without reverse-engineering the tool schema. See `private contributor feedback (not exported)`
 /// ("live binary predates the committed fix").
 const BUILD_VERSION: &str = env!("LOCTREE_MCP_BUILD_VERSION");
 /// Short commit the binary was built from, or `unknown` outside a checkout.
@@ -4350,7 +4356,7 @@ const INSTRUCTIONS_BODY: &str = "Loctree MCP provides one sharp agent surface: 1
                  - repo-view(project) - Overview: files, LOC, languages, health, top hubs.\n\
                  - focus(directory) - Understand a module. Files, internal edges, external deps.\n\
                  - slice(file) - Before modifying. File + dependencies + consumers in one call.\n\
-                 - body(symbol) - Bounded source body/range with extent and truncation metadata.\n\
+                 - body(symbol) - Complete source body/range by default (opt-in line_cap/max_chars) with extent and truncation metadata.\n\
                  - find(name) - Before creating. Modes: symbols, who-imports, where-symbol, tagmap, crowd, literal, regex (raw text with coverage accounting).\n\
                  - impact(file) - Before deleting. Direct + transitive consumers (blast radius).\n\
                  - diff(since) - Compare the current live snapshot with a git ref such as HEAD~1.\n\
@@ -4801,6 +4807,18 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diff_params_accept_historical_target_and_keep_default_worktree() {
+        let current: super::DiffParams =
+            serde_json::from_value(serde_json::json!({"since":"HEAD~1"}))
+                .expect("default diff parameters");
+        assert!(current.to.is_none());
+        let historical: super::DiffParams =
+            serde_json::from_value(serde_json::json!({"since":"v1", "to":"v2"}))
+                .expect("historical diff parameters");
+        assert_eq!(historical.to.as_deref(), Some("v2"));
+    }
+
     use std::fs;
     use std::path::Path;
 
@@ -4984,43 +5002,32 @@ mod tests {
         assert_eq!(diagnostic.authority, "refused");
     }
 
-    /// Single env-sensitive test for context_deadline() — consolidated to
-    /// avoid the parallel race that would happen if these three branches
-    /// ran as independent #[test]s mutating the same process-global env var.
+    /// Parse explicit values without changing the process environment.
     #[test]
     fn context_deadline_env_matrix() {
-        // SAFETY: this is the only test that touches CONTEXT_DEADLINE_ENV;
-        // all scenarios run sequentially inside a single test function so
-        // there is no race with another #[test] reading the variable.
-        crate::test_env::remove_var(CONTEXT_DEADLINE_ENV);
         assert_eq!(
-            context_deadline(),
+            context_deadline_from_value(None),
             std::time::Duration::from_secs(90),
             "default applies when env var is unset"
         );
 
-        crate::test_env::set_var(CONTEXT_DEADLINE_ENV, "30");
         assert_eq!(
-            context_deadline(),
+            context_deadline_from_value(Some("30")),
             std::time::Duration::from_secs(30),
             "valid override is honored"
         );
 
-        crate::test_env::set_var(CONTEXT_DEADLINE_ENV, "0");
         assert_eq!(
-            context_deadline(),
+            context_deadline_from_value(Some("0")),
             std::time::Duration::from_secs(90),
             "zero falls back to default"
         );
 
-        crate::test_env::set_var(CONTEXT_DEADLINE_ENV, "not-a-number");
         assert_eq!(
-            context_deadline(),
+            context_deadline_from_value(Some("not-a-number")),
             std::time::Duration::from_secs(90),
             "garbage falls back to default"
         );
-
-        crate::test_env::remove_var(CONTEXT_DEADLINE_ENV);
     }
 
     #[test]
@@ -5130,9 +5137,11 @@ pub fn public_entry() {
             file: None,
             task: None,
             scope: Vec::new(),
+            scope_mode: None,
             changed: false,
             with_aicx: true,
             no_aicx: true,
+            aicx_project: None,
             format: ContextFormat::Json,
             section: None,
         }
@@ -5186,6 +5195,88 @@ pub fn public_entry() {
     }
 
     #[tokio::test]
+    async fn slice_consumer_coverage_survives_tool_serialization() {
+        for (barrel, unrelated, expected_status) in [
+            ("export { a as alias } from './target';", "", "modeled"),
+            (
+                "export { a as alias } from './target';",
+                "export { missing } from './absent';",
+                "modeled",
+            ),
+            (
+                "export * from './target'; export { missing } from './absent';",
+                "",
+                "partial",
+            ),
+        ] {
+            let project = TempDir::new().expect("project");
+            for (path, source) in [
+                ("target.ts", "export const a = 1;"),
+                ("barrel.ts", barrel),
+                (
+                    "user.ts",
+                    "import { alias, a } from './barrel'; console.log(alias, a);",
+                ),
+                ("unrelated.ts", unrelated),
+            ] {
+                fs::write(project.path().join(path), source).expect("fixture source");
+            }
+            let server = LoctreeServer::new();
+            let output = server
+                .slice(Parameters(SliceParams {
+                    project: project.path().display().to_string(),
+                    force_no_git: true,
+                    file: "target.ts".to_string(),
+                    consumers: true,
+                    no_consumers: false,
+                    depth: Some(1),
+                    rescan: false,
+                }))
+                .await;
+            let value: Value = serde_json::from_str(&output).expect("slice tool JSON");
+            let coverage = &value["consumer_coverage"];
+            assert_eq!(coverage["status"], expected_status, "{output}");
+            assert_eq!(coverage["compiler_complete"], false);
+            assert!(
+                value["files"]
+                    .as_array()
+                    .expect("files")
+                    .iter()
+                    .any(|row| row["path"] == "user.ts" && row["depth"] == 2),
+                "{output}"
+            );
+            let diagnostics = coverage["diagnostics"].as_array().expect("diagnostics");
+            if barrel.contains("absent") || !unrelated.is_empty() {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|row| row["reason"] == "unresolved_reexports"
+                            && row["scope"] == "snapshot_global"
+                            && row["count"] == 1),
+                    "{output}"
+                );
+            }
+            if barrel.contains("export *") {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|row| row["reason"] == "wildcard_reexports"
+                            && row["scope"] == "target_reachable"
+                            && row["count"] == 1),
+                    "{output}"
+                );
+            } else {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|row| row["scope"] == "snapshot_global"),
+                    "{output}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn slice_refreshes_when_existing_file_is_missing_from_cached_snapshot() {
         let project = fixture_project();
         let server = LoctreeServer::new();
@@ -5205,6 +5296,7 @@ pub fn public_entry() {
                 force_no_git: true,
                 file: "CONTRIBUTING.md".to_string(),
                 consumers: false,
+                no_consumers: false,
                 depth: None,
                 rescan: false,
             }))
@@ -5244,6 +5336,7 @@ pub fn public_entry() {
                 force_no_git: true,
                 file: "fixtures/local.rs".to_string(),
                 consumers: false,
+                no_consumers: false,
                 depth: None,
                 rescan: false,
             }))
@@ -5373,6 +5466,7 @@ pub fn public_entry() {
                 force_no_git: true,
                 file: "Makefile".to_string(),
                 consumers: false,
+                no_consumers: false,
                 depth: None,
                 rescan: false,
             }))
@@ -5387,6 +5481,7 @@ pub fn public_entry() {
                 force_no_git: true,
                 file: "scripts/version-bump.sh".to_string(),
                 consumers: false,
+                no_consumers: false,
                 depth: None,
                 rescan: false,
             }))
@@ -5410,6 +5505,7 @@ pub fn public_entry() {
                 force_no_git: true,
                 file: "src/lib.rs".to_string(),
                 consumers: true,
+                no_consumers: false,
                 depth: None,
                 rescan: false,
             }))
@@ -5474,6 +5570,7 @@ pub fn public_entry() {
                 consumers: true,
                 no_consumers: false,
                 depth: None,
+                rescan: false,
             }))
             .await;
         let value: Value = serde_json::from_str(&output).expect("focus output JSON");
@@ -5533,7 +5630,7 @@ pub fn public_entry() {
                 force_no_git: true,
                 scope: "cycles".to_string(),
                 handler: None,
-                limit: 10,
+                limit: None,
                 class: None,
                 offset: 0,
             }))
@@ -5564,6 +5661,105 @@ pub fn public_entry() {
     }
 
     #[tokio::test]
+    async fn tagmap_first_page_prefers_identity_and_collapses_context() {
+        let project = tempfile::TempDir::new().expect("tagmap fixture");
+        for (name, source) in [
+            (
+                "aaa_context.py",
+                include_str!("../../loctree-rs/tests/fixtures/tagmap_discovery/aaa_context.py"),
+            ),
+            (
+                "bbb_import.py",
+                include_str!("../../loctree-rs/tests/fixtures/tagmap_discovery/bbb_import.py"),
+            ),
+            (
+                "zzz_owner.py",
+                include_str!("../../loctree-rs/tests/fixtures/tagmap_discovery/zzz_owner.py"),
+            ),
+        ] {
+            fs::write(project.path().join(name), source).expect("write tagmap fixture");
+        }
+        let server = LoctreeServer::new();
+        for (keyword, limit) in [
+            ("glyph", 2),
+            ("lunar-key", 1),
+            ("GLYPH-ENGINE", 1),
+            ("RenderGlyph", 1),
+            ("notpresentatall987", 1),
+            ("glyph", 0),
+        ] {
+            let output = server
+                .find(Parameters(FindParams {
+                    preset: None,
+                    exclude_tests: false,
+                    with_aicx: false,
+                    aicx_project: None,
+                    project: project.path().display().to_string(),
+                    force_no_git: true,
+                    name: keyword.to_string(),
+                    mode: "tagmap".to_string(),
+                    limit: Some(limit),
+                    lang: None,
+                    exported_only: false,
+                    dead_only: false,
+                    min_score: None,
+                    similar: None,
+                    file: None,
+                    whole_token: false,
+                    no_generated: false,
+                    group_by_file: false,
+                    count_only: false,
+                    offset: 0,
+                }))
+                .await;
+            let value: serde_json::Value = serde_json::from_str(&output).expect("tagmap JSON");
+            let facts = value["facts"]["matches"].as_array().expect("facts");
+            let snapshot = server
+                .get_snapshot(
+                    project.path(),
+                    SnapshotLoadOptions {
+                        force_no_git: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("fixture snapshot");
+            let expected = collect_tagmap_facts(&snapshot.files, keyword);
+            assert_eq!(value["facts"]["count"], expected.len());
+            assert_eq!(
+                facts,
+                &expected.iter().take(limit).cloned().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                value["facts"]["omitted_by_limit"].as_u64().unwrap_or(0),
+                expected.len().saturating_sub(limit) as u64
+            );
+            match keyword {
+                "glyph" if limit > 0 => {
+                    assert!(
+                        facts.iter().any(|f| f["name"] == "glyph_engine"),
+                        "{output}"
+                    );
+                    assert!(
+                        facts
+                            .iter()
+                            .any(|f| f["kind"] == "import-source" || f["kind"] == "import-symbol"),
+                        "{output}"
+                    );
+                }
+                "lunar-key" => {
+                    assert_eq!(value["facts"]["count"], 1, "{output}");
+                    assert_eq!(facts[0]["kind"], "symbol-usage-context");
+                    assert_eq!(facts[0]["confidence"], "low");
+                }
+                "GLYPH-ENGINE" => assert_eq!(facts[0]["name"], "glyph_engine"),
+                "RenderGlyph" => assert_eq!(facts[0]["kind"], "import-symbol"),
+                _ => assert!(facts.is_empty(), "{output}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn tagmap_recalls_symbols_with_dash_underscore_normalization() {
         let project = fixture_project();
         let server = LoctreeServer::new();
@@ -5573,11 +5769,15 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "public-entry".to_string(),
                 mode: "tagmap".to_string(),
-                limit: 20,
+                limit: Some(20),
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -5636,11 +5836,15 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "context_receipt_payload".to_string(),
                 mode: "tagmap".to_string(),
-                limit: 20,
+                limit: Some(20),
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -5710,11 +5914,15 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "async fn find".to_string(),
                 mode: "where-symbol".to_string(),
-                limit: 20,
+                limit: Some(20),
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -5752,6 +5960,55 @@ pub fn public_entry() {
     }
 
     #[tokio::test]
+    async fn cursor_preset_accepts_omitted_name_and_preserves_results_without_history() {
+        let project = fixture_project();
+        let server = LoctreeServer::new();
+        fs::write(
+            project.path().join("src/Surface.swift"),
+            "class CursorHost: NSHostingView<Text> { override func cursorUpdate(with event: NSEvent) {} }\nlet view = NSHostingView(rootView: Text(\"view\"))\n",
+        ).expect("production source");
+        fs::create_dir(project.path().join("AppUITests")).expect("test target");
+        fs::write(
+            project.path().join("AppUITests/Helpers.swift"),
+            "func cursorUpdate() {}\n",
+        )
+        .expect("test helper");
+        for mode in [None, Some("regex"), Some("symbols")] {
+            let mut request = serde_json::json!({
+                "project": project.path(), "force_no_git": true, "preset": "cursor",
+                "exclude_tests": true, "with_aicx": true,
+            });
+            if let Some(mode) = mode {
+                request["mode"] = serde_json::json!(mode);
+            }
+            let params = serde_json::from_value::<FindParams>(request).expect("find preset schema");
+            let output = server.find(Parameters(params)).await;
+            let response: serde_json::Value = serde_json::from_str(&output).expect("find response");
+            assert_eq!(response["aicx_status"]["ok"], false, "{output}");
+            assert!(response["aicx_status"]["error"].is_string());
+            assert_eq!(
+                response["surface_authority"]["wrapper_bypasses"][0]["callsites"][0]["line"], 2,
+                "{output}"
+            );
+            if mode != Some("symbols") {
+                assert_eq!(response["matches"]["files_matched"], 1, "{output}");
+                assert_eq!(response["matches"]["tests_skipped"], 1, "{output}");
+            } else {
+                assert!(
+                    response["symbol_matches"]["matches"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty())
+                );
+                assert!(
+                    !response["symbol_matches"]
+                        .to_string()
+                        .contains("AppUITests")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn find_param_parity_literal_mode_returns_occurrence_role_truth_at_cli_parity() {
         // The codescribe `utterance_id` failure class: a local binding plus an
         // increment plus a struct-field emission buried inside a function body.
@@ -5778,11 +6035,15 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "utterance_id".to_string(),
                 mode: "literal".to_string(),
-                limit: 50,
+                limit: None,
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -5800,26 +6061,23 @@ pub fn public_entry() {
         let value: serde_json::Value =
             serde_json::from_str(&output).expect("literal output should be valid JSON");
         assert_eq!(value["mode"], "literal", "mode echo: {output}");
-        assert_eq!(value["literal_matches"]["source"], "literal");
-        assert_eq!(value["literal_matches"]["query_kind"], "identifier");
-        assert_eq!(
-            value["literal_matches"]["match_mode"],
-            "identifier_boundary"
-        );
+        assert_eq!(value["matches"]["source"], "literal");
+        assert_eq!(value["matches"]["query_kind"], "identifier");
+        assert_eq!(value["matches"]["match_mode"], "identifier_boundary");
         assert!(
-            value["literal_matches"]["coverage_line"]
+            value["matches"]["coverage_line"]
                 .as_str()
                 .is_some_and(|line| line.contains("scanned")),
             "literal response should expose CLI coverage text: {output}"
         );
         assert!(
-            value["literal_matches"]["scope"]["files_scanned"]
+            value["matches"]["scope"]["files_scanned"]
                 .as_u64()
                 .is_some_and(|count| count > 0),
             "literal response should expose scan scope stats: {output}"
         );
 
-        let occ = value["literal_matches"]["occurrences"]
+        let occ = value["matches"]["occurrences"]
             .as_array()
             .expect("occurrences array");
         // 4 literal sites: binding, increment, field shorthand, plain read.
@@ -5870,7 +6128,7 @@ pub fn public_entry() {
                 .all(|o| o["scope_classification"] == "production"),
             "MCP literal mode must expose file-scope classification per occurrence: {output}"
         );
-        let suggested_next = value["literal_matches"]["suggested_next"]
+        let suggested_next = value["matches"]["suggested_next"]
             .as_array()
             .expect("suggested_next array");
         assert!(
@@ -5898,7 +6156,7 @@ pub fn public_entry() {
             group_by_file: false,
             count_only: false,
             offset: 0,
-            limit: Some(50),
+            limit: None,
         });
         let mut expected_json =
             serde_json::to_value(&expected).expect("serialize expected OccurrenceResults");
@@ -5906,7 +6164,7 @@ pub fn public_entry() {
         // scanner oracle intentionally receives only the one source file whose
         // occurrence rows are compared below.
         if let Some(obj) = expected_json.as_object_mut()
-            && let Some(real_obj) = value["literal_matches"].as_object()
+            && let Some(real_obj) = value["matches"].as_object()
         {
             if let Some(cov) = real_obj.get("coverage_line") {
                 obj.insert("coverage_line".to_string(), cov.clone());
@@ -5922,7 +6180,7 @@ pub fn public_entry() {
         // `enrich_with_snapshot` pass the CLI applies, so snapshot-joined
         // fields exist on top of the raw scanner rows. Assert the enrichment
         // is present, then strip those keys and byte-compare the scanner core.
-        let mut actual = value["literal_matches"].clone();
+        let mut actual = value["matches"].clone();
         assert!(
             actual.get("file_context").is_some(),
             "MCP literal mode must carry snapshot enrichment (file_context): {output}"
@@ -5947,7 +6205,7 @@ pub fn public_entry() {
         }
         assert_eq!(
             actual, expected_json,
-            "MCP literal_matches (minus enrichment) must be byte-for-byte identical to the shared scanner output"
+            "MCP matches (minus enrichment) must be byte-for-byte identical to the shared scanner output"
         );
     }
 
@@ -5972,11 +6230,15 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "checkout-success".to_string(),
                 mode: "literal".to_string(),
-                limit: 50,
+                limit: None,
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -5994,7 +6256,7 @@ pub fn public_entry() {
         let value: serde_json::Value =
             serde_json::from_str(&output).expect("literal output should be valid JSON");
         assert_eq!(value["file_filter"], "src/styles.css");
-        let lit = &value["literal_matches"];
+        let lit = &value["matches"];
         assert_eq!(lit["files_matched"], 1);
         assert_eq!(lit["total"], 2);
         let occ = lit["occurrences"].as_array().expect("occurrences array");
@@ -6032,11 +6294,15 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "global_async_runtime|get_tokio_runtime".to_string(),
                 mode: "literal".to_string(),
-                limit: 50,
+                limit: None,
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -6055,7 +6321,7 @@ pub fn public_entry() {
             serde_json::from_str(&output).expect("multi-literal output should be valid JSON");
         assert_eq!(value["mode"], "literal");
         assert_eq!(
-            value["literal_matches"]["match_mode"], "multi_literal",
+            value["matches"]["match_mode"], "multi_literal",
             "pipe OR must set multi_literal match_mode: {output}"
         );
         assert_eq!(
@@ -6067,7 +6333,7 @@ pub fn public_entry() {
             total >= 2,
             "expected both pattern hits, got total={total}: {output}"
         );
-        let texts: Vec<&str> = value["literal_matches"]["occurrences"]
+        let texts: Vec<&str> = value["matches"]["occurrences"]
             .as_array()
             .expect("occurrences")
             .iter()
@@ -6092,12 +6358,12 @@ pub fn public_entry() {
             FileScope { file: None },
         );
         assert_eq!(
-            value["literal_matches"]["match_mode"],
+            value["matches"]["match_mode"],
             serde_json::to_value(expected.match_mode).unwrap(),
             "MCP multi-literal match_mode must match engine"
         );
         assert_eq!(
-            value["literal_matches"]["total"].as_u64().unwrap(),
+            value["matches"]["total"].as_u64().unwrap(),
             expected.total as u64,
             "MCP total must match engine multi-literal total"
         );
@@ -6125,11 +6391,15 @@ pub fn public_entry() {
         // 1) Default (no_generated = false): both files matched
         let output_default = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "banner_marker".to_string(),
                 mode: "literal".to_string(),
-                limit: 50,
+                limit: None,
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -6150,11 +6420,15 @@ pub fn public_entry() {
         // 2) Opt-in (no_generated = true): minified file filtered
         let output_filtered = server
             .find(Parameters(FindParams {
+                preset: None,
+                exclude_tests: false,
+                with_aicx: false,
+                aicx_project: None,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 name: "banner_marker".to_string(),
                 mode: "literal".to_string(),
-                limit: 50,
+                limit: None,
                 lang: None,
                 exported_only: false,
                 dead_only: false,
@@ -6171,15 +6445,13 @@ pub fn public_entry() {
         let val_filtered: serde_json::Value =
             serde_json::from_str(&output_filtered).expect("valid JSON");
         assert_eq!(val_filtered["total"], 1);
-        let occurrences = val_filtered["literal_matches"]["occurrences"]
+        let occurrences = val_filtered["matches"]["occurrences"]
             .as_array()
             .expect("occurrences");
         assert_eq!(occurrences.len(), 1);
         assert_eq!(occurrences[0]["file"], "src/banner.rs");
-        assert_eq!(val_filtered["literal_matches"]["generated_skipped"], 1);
-        let cov = val_filtered["literal_matches"]["coverage_line"]
-            .as_str()
-            .unwrap();
+        assert_eq!(val_filtered["matches"]["generated_skipped"], 1);
+        let cov = val_filtered["matches"]["coverage_line"].as_str().unwrap();
         assert!(
             cov.contains("generated_skipped: 1"),
             "coverage line must include generated_skipped: 1, got {cov}"
@@ -6226,7 +6498,7 @@ pub fn public_entry() {
                 force_no_git: true,
                 scope: "twins".to_string(),
                 handler: None,
-                limit: 10,
+                limit: None,
                 class: None,
                 offset: 0,
             }))
@@ -6246,7 +6518,7 @@ pub fn public_entry() {
         assert_eq!(marker["action"], "consolidate into single module");
     }
 
-    /// Regression for loctree-feedback hak 2026-05-23 #13 (L9 closure): MCP
+    /// Regression for private contributor feedback hak 2026-05-23 #13 (L9 closure): MCP
     /// `follow(scope='twins')` must include route-level twins (FastAPI /
     /// Flask / Tauri duplicate `(method, path)` registrations) to match
     /// CLI `loct twins` since marbles-L8. Before this fix MCP returned
@@ -6292,7 +6564,7 @@ def transcribe_voice():
                 force_no_git: true,
                 scope: "twins".to_string(),
                 handler: None,
-                limit: 10,
+                limit: None,
                 class: None,
                 offset: 0,
             }))
@@ -6354,6 +6626,7 @@ pub fn page() {
                 consumers: true,
                 no_consumers: false,
                 depth: None,
+                rescan: false,
             }))
             .await;
 
@@ -6432,56 +6705,38 @@ pub fn page() {
         assert!(value.get("read_cards_hint").is_none());
     }
 
-    /// Single env-sensitive test for context_markdown_budget() — consolidated to
-    /// avoid the parallel race that would occur if multiple #[test]s mutated the
-    /// same process-global env var.
+    /// Parse explicit values without changing the process environment.
     #[test]
     fn context_markdown_budget_env_matrix() {
-        // SAFETY: this is the only test that touches CONTEXT_MARKDOWN_BUDGET_ENV;
-        // all scenarios run sequentially inside this single test function, so
-        // there is no race with another #[test] reading the variable.
-        crate::test_env::remove_var(CONTEXT_MARKDOWN_BUDGET_ENV);
         assert_eq!(
-            context_markdown_budget(),
+            context_markdown_budget_from_value(None),
             CONTEXT_MARKDOWN_BUDGET_DEFAULT,
             "default applies when env var is unset"
         );
 
-        // Use a value ABOVE the default so a concurrent context() call (e.g.
-        // context_format_markdown_returns_pill) just sees a larger single page
-        // from this test's transient env mutation — the getter logic is
-        // identical regardless of the magnitude.
-        crate::test_env::set_var(CONTEXT_MARKDOWN_BUDGET_ENV, "60000");
         assert_eq!(
-            context_markdown_budget(),
+            context_markdown_budget_from_value(Some("60000")),
             60_000,
             "valid override is honored"
         );
 
-        // Below the 2_000 floor is rejected (a tiny budget would shred the pack
-        // into uselessly small pages).
-        crate::test_env::set_var(CONTEXT_MARKDOWN_BUDGET_ENV, "1500");
         assert_eq!(
-            context_markdown_budget(),
+            context_markdown_budget_from_value(Some("1500")),
             CONTEXT_MARKDOWN_BUDGET_DEFAULT,
             "sub-floor value is rejected and falls back to the default"
         );
 
-        crate::test_env::set_var(CONTEXT_MARKDOWN_BUDGET_ENV, "0");
         assert_eq!(
-            context_markdown_budget(),
+            context_markdown_budget_from_value(Some("0")),
             CONTEXT_MARKDOWN_BUDGET_DEFAULT,
             "zero is rejected and falls back to the default"
         );
 
-        crate::test_env::set_var(CONTEXT_MARKDOWN_BUDGET_ENV, "not-a-number");
         assert_eq!(
-            context_markdown_budget(),
+            context_markdown_budget_from_value(Some("not-a-number")),
             CONTEXT_MARKDOWN_BUDGET_DEFAULT,
             "non-numeric is rejected and falls back to the default"
         );
-
-        crate::test_env::remove_var(CONTEXT_MARKDOWN_BUDGET_ENV);
     }
 
     #[test]
@@ -6640,24 +6895,20 @@ pub fn page() {
     }
 
     #[test]
-    fn paginate_truncates_single_oversized_section_with_marker() {
-        // A section far bigger than the budget must still be emitted when it
-        // is the first on the page, but hard-truncated with an honest tail
-        // rather than overflowing. Section 0 lives at index 1 (index 0 is the
-        // small "Overview" title block), so aim the cursor straight at it.
+    fn paginate_emits_single_oversized_section_intact() {
         let md = synthetic_pack_markdown(1, 20_000);
         let budget = 4_000;
         let page = paginate_context_markdown(&md, Some(1), budget);
         assert!(page.paginated);
+        assert_eq!(page.sections_emitted, 1);
         assert!(
-            page.markdown.len() <= budget,
-            "truncated page {} must fit budget {budget}",
+            page.markdown.len() >= 20_000,
+            "oversized single section must be emitted intact, got {} bytes",
             page.markdown.len()
         );
         assert!(
-            page.markdown
-                .contains("truncated: section exceeds the MCP markdown budget"),
-            "truncation must be explicit, not silent"
+            !page.markdown.contains("truncated:"),
+            "section body must not be mid-section truncated"
         );
     }
 
@@ -6736,6 +6987,56 @@ pub fn page() {
         let value: Value = serde_json::from_str(&output).expect("error should be json-safe");
 
         assert!(value["error"].as_str().unwrap().contains("no_scan=true"));
+    }
+
+    #[tokio::test]
+    async fn incompatible_generation_is_stale_in_memory_and_fail_stale_refuses() {
+        let project = fixture_project();
+        let server = LoctreeServer::new();
+        let mut snapshot = Snapshot::new(vec![project.path().display().to_string()]);
+        snapshot.metadata.analysis_generation = "future-generation".into();
+        snapshot
+            .save(project.path())
+            .expect("persist incompatible facts");
+        let mut params = params_for(project.path());
+        params.no_scan = true;
+        params.no_aicx = true;
+        let stale: Value =
+            serde_json::from_str(&server.context(Parameters(params)).await).expect("stale JSON");
+        assert_eq!(stale["receipt"]["snapshot"]["analysis_compatible"], false);
+        assert_eq!(stale["receipt"]["snapshot"]["staleness"]["stale"], true);
+        assert_eq!(stale["data"]["risk"]["stale_snapshot"], true);
+        assert_ne!(stale["data"]["risk"]["snapshot_health"], "fresh");
+        let mut strict = params_for(project.path());
+        strict.no_scan = true;
+        strict.fail_stale = true;
+        let refused: Value =
+            serde_json::from_str(&server.context(Parameters(strict)).await).expect("refusal JSON");
+        assert!(
+            refused["error"]
+                .as_str()
+                .expect("error")
+                .contains("analysis generation")
+        );
+        assert!(
+            refused["error"]
+                .as_str()
+                .expect("error")
+                .contains("loct scan")
+        );
+        // The same resident obsolete snapshot must be rebuilt by an ordinary read.
+        let fresh = server
+            .get_snapshot(
+                project.path(),
+                SnapshotLoadOptions {
+                    force_no_git: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("default upgrade");
+        assert!(fresh.analysis_is_compatible());
+        assert!(!fresh.files.is_empty());
     }
 
     #[test]
@@ -7098,7 +7399,7 @@ pub fn page() {
         // surface-area decision; rename or update the assertion deliberately.
         //
         // `suppressions` joined on 2026-05-17 to close the silencer-surface
-        // gap recorded in `~/internal-artifacts/loctree/loctree-feedback.md` (existing
+        // gap recorded in `private contributor feedback (not exported)` (existing
         // logic under `analyzer/search.rs::search_suppressions` was invisible
         // agent-side; this tool exposes it). Free-tier scope is locked to
         // literal detection. Semantic enrichment is paid-tier Wave 7+.
@@ -7147,7 +7448,7 @@ pub fn page() {
     /// stay literal-only in its public description. If a future change
     /// adds semantic enrichment without an explicit feature-flag boundary,
     /// this test fails loudly. This protects the free-tier promise (see
-    /// `~/internal-artifacts/loctree/loctree-feedback.md` 2026-05-17 addendum +
+    /// `private contributor feedback (not exported)` 2026-05-17 addendum +
     /// `loctree::analyzer::suppression_inventory` module docs).
     #[test]
     fn suppressions_mcp_tool_description_advertises_literal_only_free_tier() {
@@ -7193,23 +7494,248 @@ pub fn page() {
              Found: {description_line}"
         );
     }
-}
 
-/// Test-only environment mutation — the one audited `unsafe` for
-/// `std::env::set_var` / `remove_var` in this binary. Callers must be
-/// serialised with every other test touching the same variables.
-#[cfg(test)]
-mod test_env {
-    use std::ffi::OsStr;
+    #[tokio::test]
+    async fn context_parses_and_applies_scope_mode_and_aicx_project() {
+        let project = fixture_project();
+        fs::create_dir_all(project.path().join("src/mod_a")).expect("create mod_a");
+        fs::create_dir_all(project.path().join("src/mod_b")).expect("create mod_b");
+        fs::write(project.path().join("src/mod_a/a.rs"), "pub fn fn_a() {}\n").expect("write a.rs");
+        fs::write(project.path().join("src/mod_b/b.rs"), "pub fn fn_b() {}\n").expect("write b.rs");
 
-    pub(crate) fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
-        // SAFETY: test-only; callers are serialised, so no other thread
-        // observes the environment while it changes.
-        unsafe { std::env::set_var(key, value) }
+        let server = LoctreeServer::new();
+        let params: ContextParams = serde_json::from_value(serde_json::json!({
+            "project": project.path().display().to_string(),
+            "force_no_git": true,
+            "no_aicx": true,
+            "scope": ["path:src/mod_a", "path:src/mod_b"],
+            "scope_mode": "any",
+            "aicx_project": "Vetcoders/custom-bucket"
+        }))
+        .expect("deserialize ContextParams with scope_mode and aicx_project");
+        assert_eq!(params.scope_mode.as_deref(), Some("any"));
+        assert_eq!(
+            params.aicx_project.as_deref(),
+            Some("Vetcoders/custom-bucket")
+        );
+
+        let output = server.context(Parameters(params)).await;
+        let value: Value = serde_json::from_str(&output).expect("valid context json");
+        let paths: Vec<&str> = value["data"]["structural"]["files"]
+            .as_array()
+            .expect("structural.files")
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"src/mod_a/a.rs") && paths.contains(&"src/mod_b/b.rs"),
+            "scope_mode=any should union disjoint path scopes, got: {paths:?}"
+        );
+
+        let bad_params: ContextParams = serde_json::from_value(serde_json::json!({
+            "project": project.path().display().to_string(),
+            "force_no_git": true,
+            "no_aicx": true,
+            "scope": ["path:src/mod_a"],
+            "scope_mode": "invalid"
+        }))
+        .expect("deserialize ContextParams with invalid scope_mode");
+        let err_output = server.context(Parameters(bad_params)).await;
+        let err_val: Value = serde_json::from_str(&err_output).expect("error JSON");
+        assert!(
+            err_val["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown --scope-mode 'invalid'"),
+            "invalid scope_mode should fail loudly: {err_output}"
+        );
     }
 
-    pub(crate) fn remove_var<K: AsRef<OsStr>>(key: K) {
-        // SAFETY: as for `set_var`.
-        unsafe { std::env::remove_var(key) }
+    #[tokio::test]
+    async fn slice_no_consumers_and_focus_rescan_work_as_cli_parity() {
+        let project = fixture_project();
+        let server = LoctreeServer::new();
+
+        // Prime initial snapshot
+        let _ = server.context(Parameters(params_for(project.path()))).await;
+
+        let slice_out = server
+            .slice(Parameters(SliceParams {
+                project: project.path().display().to_string(),
+                force_no_git: true,
+                file: "src/foo.rs".to_string(),
+                consumers: true,
+                no_consumers: true,
+                depth: None,
+                rescan: false,
+            }))
+            .await;
+        let slice_val: Value = serde_json::from_str(&slice_out).expect("slice JSON");
+        assert_eq!(slice_val["consumers_included"], false);
+        assert!(
+            slice_val["files"]
+                .as_array()
+                .expect("files")
+                .iter()
+                .all(|f| f["layer"] != "consumer"),
+            "no_consumers=true must suppress consumer entries: {slice_out}"
+        );
+
+        // Create a brand new module directory after snapshot was primed
+        fs::create_dir_all(project.path().join("src/fresh_mod")).expect("create fresh_mod");
+        fs::write(
+            project.path().join("src/fresh_mod/item.rs"),
+            "pub fn fresh_fn() {}\n",
+        )
+        .expect("write fresh item.rs");
+
+        let focus_out = server
+            .focus(Parameters(FocusParams {
+                project: project.path().display().to_string(),
+                force_no_git: true,
+                directory: "src/fresh_mod".to_string(),
+                consumers: true,
+                no_consumers: false,
+                depth: None,
+                rescan: true,
+            }))
+            .await;
+        let focus_val: Value = serde_json::from_str(&focus_out).expect("focus JSON");
+        assert_eq!(focus_val["rescan"], true);
+        assert_eq!(focus_val["summary"]["files"], 1);
+    }
+
+    #[tokio::test]
+    async fn focus_find_and_follow_default_unlimited_and_honor_explicit_limit() {
+        let project = fixture_project();
+        fs::create_dir_all(project.path().join("src/deps")).expect("create deps");
+        fs::create_dir_all(project.path().join("src/hub")).expect("create hub");
+
+        let mut hub_src = String::new();
+        for idx in 0..24 {
+            let file_name = format!("src/deps/d{idx}.ts");
+            fs::write(
+                project.path().join(&file_name),
+                format!("export const dep_{idx} = {idx};\n"),
+            )
+            .expect("write dep");
+            hub_src.push_str(&format!("import {{ dep_{idx} }} from '../deps/d{idx}';\n"));
+        }
+        // Generate > 55 literal occurrences of `dup_item` and > 15 dead exports
+        for idx in 0..60 {
+            hub_src.push_str(&format!("export const dead_{idx} = dup_item_{idx};\n"));
+            hub_src.push_str("const _use_dup = dup_item;\n");
+        }
+        hub_src.push_str("export const dup_item = 1;\n");
+        fs::write(project.path().join("src/hub/index.ts"), &hub_src).expect("write hub");
+
+        let server = LoctreeServer::new();
+        let _ = server.context(Parameters(params_for(project.path()))).await;
+
+        // 1) focus emits all 24 external_dependencies without a 20-item chop
+        let focus_out = server
+            .focus(Parameters(FocusParams {
+                project: project.path().display().to_string(),
+                force_no_git: true,
+                directory: "src/hub".to_string(),
+                consumers: true,
+                no_consumers: false,
+                depth: None,
+                rescan: false,
+            }))
+            .await;
+        let focus_val: Value = serde_json::from_str(&focus_out).expect("focus JSON");
+        assert_eq!(
+            focus_val["external_dependencies"]
+                .as_array()
+                .expect("external_dependencies")
+                .len(),
+            24
+        );
+
+        // 2) find without `limit` emits all 61 literal occurrences (>50)
+        let find_unbounded: FindParams = serde_json::from_value(serde_json::json!({
+            "project": project.path().display().to_string(),
+            "force_no_git": true,
+            "name": "dup_item",
+            "mode": "literal"
+        }))
+        .expect("deserialize FindParams without limit");
+        assert!(find_unbounded.limit.is_none());
+        let find_out = server.find(Parameters(find_unbounded)).await;
+        let find_val_raw: Value = serde_json::from_str(&find_out).expect("find JSON");
+        let find_val = if let Some(path) = find_val_raw
+            .pointer("/full_payload/path")
+            .and_then(|v| v.as_str())
+        {
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(path).expect("read spilled find payload"),
+            )
+            .expect("parse spilled find payload")
+        } else {
+            find_val_raw
+        };
+        assert_eq!(find_val["matches"]["total"], 61);
+        assert_eq!(
+            find_val["matches"]["occurrences"]
+                .as_array()
+                .expect("occurrences")
+                .len(),
+            61
+        );
+        assert_eq!(find_val["matches"]["truncated"], false);
+
+        // Explicit limit still caps
+        let find_capped: FindParams = serde_json::from_value(serde_json::json!({
+            "project": project.path().display().to_string(),
+            "force_no_git": true,
+            "name": "dup_item",
+            "mode": "literal",
+            "limit": 5
+        }))
+        .expect("deserialize FindParams with explicit limit");
+        let find_cap_out = server.find(Parameters(find_capped)).await;
+        let find_cap_val: Value = serde_json::from_str(&find_cap_out).expect("find capped JSON");
+        assert_eq!(
+            find_cap_val["matches"]["occurrences"]
+                .as_array()
+                .expect("occurrences")
+                .len(),
+            5
+        );
+        assert_eq!(find_cap_val["matches"]["truncated"], true);
+
+        // 3) follow without `limit` emits >10 dead signals, whereas explicit limit=3 caps at 3
+        let follow_unbounded: FollowParams = serde_json::from_value(serde_json::json!({
+            "project": project.path().display().to_string(),
+            "force_no_git": true,
+            "scope": "dead"
+        }))
+        .expect("deserialize FollowParams without limit");
+        assert!(follow_unbounded.limit.is_none());
+        let follow_out = server.follow(Parameters(follow_unbounded)).await;
+        let follow_val: Value = serde_json::from_str(&follow_out).expect("follow JSON");
+        let shown = follow_val["trails"]["dead_exports"]["shown"]
+            .as_u64()
+            .expect("shown");
+        let total = follow_val["trails"]["dead_exports"]["total"]
+            .as_u64()
+            .expect("total");
+        assert_eq!(shown, total);
+        assert!(
+            shown > 10,
+            "expected >10 dead exports without limit, got {shown}"
+        );
+
+        let follow_capped: FollowParams = serde_json::from_value(serde_json::json!({
+            "project": project.path().display().to_string(),
+            "force_no_git": true,
+            "scope": "dead",
+            "limit": 3
+        }))
+        .expect("deserialize FollowParams with limit=3");
+        let follow_cap_out = server.follow(Parameters(follow_capped)).await;
+        let follow_cap_val: Value = serde_json::from_str(&follow_cap_out).expect("follow cap JSON");
+        assert_eq!(follow_cap_val["trails"]["dead_exports"]["shown"], 3);
     }
 }

@@ -26,11 +26,22 @@
 //!
 //! When neither transport can produce data, the wrapper returns an empty result.
 
+#[cfg(test)]
+use crate::test_env as env;
+#[cfg(not(test))]
+use std::env;
+
 #[cfg(feature = "aicx-inprocess")]
 mod inprocess;
 mod intent_source;
 pub mod intents;
 mod mcp;
+pub mod memory_link;
+pub use memory_link::{
+    AcceptedDecision, AicxMemoryPayload, CandidateDisposition, ChangedSymbol, ExcerptSource,
+    ImpactClaims, MemoryLink, MemoryLinkError, SnapshotSide, SuppressedCandidate,
+    SymbolUseLocation,
+};
 pub mod overlay;
 pub mod redact;
 mod shell;
@@ -46,7 +57,7 @@ pub use intents::{
     resolve_authority, score_intent,
 };
 pub use mcp::{AICX_MCP_BINARY_ENV, AICX_MODE_ENV};
-pub use shell::{AICX_BINARY_ENV, AICX_TIMEOUT_ENV, DEFAULT_TIMEOUT};
+pub use shell::{AICX_BINARY_ENV, AICX_TIMEOUT_ENV, DEFAULT_TIMEOUT, invocation_timeout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySummary {
@@ -393,6 +404,222 @@ pub struct AicxSearchResult {
     pub oracle_status: Option<OracleStatus>,
 }
 
+/// Additive transport DTO. `path` is a session extract, NEVER a repository target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AicxSearchWireItem {
+    pub score: i64,
+    pub label: Option<String>,
+    pub project: String,
+    pub agent: String,
+    pub date: String,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(default)]
+    pub frame_kind: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub matches: Vec<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_status: Option<OracleStatus>,
+    #[serde(default)]
+    pub excerpt_source: Option<ExcerptSource>,
+    #[serde(default)]
+    pub candidate_disposition: Option<CandidateDisposition>,
+    #[serde(default)]
+    pub abstention_reason: Option<String>,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    #[serde(default)]
+    pub evidence_score: Option<i64>,
+    #[serde(default)]
+    pub base_score: Option<i64>,
+    #[serde(default)]
+    pub evidence_reasons: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetrievalStatus {
+    pub requested_mode: Option<String>,
+    pub executed_path: Option<String>,
+    pub completeness: Option<String>,
+    pub examined_count: Option<usize>,
+    pub matched_count: Option<usize>,
+    pub stale_evidence: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexSnapshot {
+    pub freshness: Option<String>,
+    pub freshness_reason: Option<String>,
+    pub freshness_verified: Option<bool>,
+    pub verification_scope: Option<String>,
+    pub source_chunks: Option<usize>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AicxSearchOutcome {
+    Success {
+        results: usize,
+        scanned: usize,
+        items: Vec<AicxSearchWireItem>,
+        oracle_status: Option<Box<OracleStatus>>,
+        index_snapshot: Option<IndexSnapshot>,
+        transport: String,
+    },
+    AmbiguousProject {
+        requested_project: String,
+        candidates: Vec<String>,
+        message: String,
+    },
+    ProjectNotFound {
+        requested_project: String,
+        message: String,
+    },
+    SemanticSearchUnavailable {
+        cause: String,
+        message: String,
+    },
+    Unavailable {
+        reason: String,
+    },
+    TimedOut {
+        timeout: Duration,
+    },
+}
+
+/// Explicit privacy policy for the additive search API.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchProjection {
+    #[default]
+    Excerpt,
+    MetadataOnly,
+}
+
+impl AicxSearchOutcome {
+    /// Shared CLI/MCP envelope parser; empty items never erase metadata.
+    pub fn from_json(value: serde_json::Value, transport: &str) -> Self {
+        let error = value
+            .get("error")
+            .and_then(|e| e.get("data"))
+            .or_else(|| value.get("data").filter(|d| d.get("error_kind").is_some()))
+            .unwrap_or(&value);
+        if let Some(kind) = error.get("error_kind").and_then(|v| v.as_str()) {
+            #[derive(Deserialize)]
+            struct Failure {
+                message: String,
+                requested_project: Option<String>,
+                candidates: Option<Vec<String>>,
+                cause: Option<String>,
+            }
+            if let Ok(failure) = serde_json::from_value::<Failure>(error.clone()) {
+                if failure.message.trim().is_empty() {
+                    return Self::Unavailable {
+                        reason: "empty domain error message".into(),
+                    };
+                }
+                match (
+                    kind,
+                    failure.requested_project,
+                    failure.candidates,
+                    failure.cause,
+                ) {
+                    ("ambiguous_project", Some(requested_project), Some(candidates), _)
+                        if !candidates.is_empty()
+                            && candidates.iter().all(|c| !c.trim().is_empty()) =>
+                    {
+                        return Self::AmbiguousProject {
+                            requested_project,
+                            candidates,
+                            message: failure.message,
+                        };
+                    }
+                    ("project_not_found", Some(requested_project), _, _) => {
+                        return Self::ProjectNotFound {
+                            requested_project,
+                            message: failure.message,
+                        };
+                    }
+                    ("semantic_search_unavailable", _, _, Some(cause))
+                        if !cause.trim().is_empty() =>
+                    {
+                        return Self::SemanticSearchUnavailable {
+                            cause,
+                            message: failure.message,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            return Self::Unavailable {
+                reason: "unrecognized or malformed AICX domain error".into(),
+            };
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum SearchItems {
+            Envelope {
+                results: Option<usize>,
+                scanned: Option<usize>,
+                items: Vec<serde_json::Value>,
+                oracle_status: Option<Box<OracleStatus>>,
+                index_snapshot: Option<Box<IndexSnapshot>>,
+            },
+            Legacy(Vec<serde_json::Value>),
+        }
+        let parse = || -> serde_json::Result<Self> {
+            let (rows, results, scanned, oracle_status, index_snapshot) =
+                match serde_json::from_value::<SearchItems>(value)? {
+                    SearchItems::Envelope {
+                        items,
+                        results,
+                        scanned,
+                        oracle_status,
+                        index_snapshot,
+                    } => (items, results, scanned, oracle_status, index_snapshot),
+                    SearchItems::Legacy(items) => (items, None, None, None, None),
+                };
+            let items = rows
+                .into_iter()
+                .map(|mut row| {
+                    // AICX 0.17 evidence rows report retrieval and evidence scores
+                    // separately. Keep the retrieval score in the legacy field.
+                    if let Some(fields) = row.as_object_mut()
+                        && !fields.contains_key("score")
+                        && let Some(score) = fields
+                            .get("base_score")
+                            .or_else(|| fields.get("evidence_score"))
+                            .cloned()
+                    {
+                        fields.insert("score".into(), score);
+                    }
+                    serde_json::from_value(row)
+                })
+                .collect::<Result<Vec<AicxSearchWireItem>, _>>()?;
+            Ok(Self::Success {
+                results: results.unwrap_or(items.len()),
+                scanned: scanned
+                    .or_else(|| oracle_status.as_ref().map(|status| status.scanned_count))
+                    .unwrap_or_default(),
+                items,
+                oracle_status,
+                index_snapshot: index_snapshot.map(|snapshot| *snapshot),
+                transport: transport.into(),
+            })
+        };
+        parse().unwrap_or_else(|_| Self::Unavailable {
+            reason: "invalid AICX search envelope".into(),
+        })
+    }
+}
+
 /// Loctree-side mirror of `aicx::oracle::OracleStatus`.
 ///
 /// AICX exposes this struct at the top of `aicx_search` and `aicx_intents`
@@ -449,6 +676,16 @@ pub struct OracleStatus {
     /// only).
     #[serde(default)]
     pub loctree_scope_safe: bool,
+    #[serde(default)]
+    pub retrieval: Option<RetrievalStatus>,
+    #[serde(default)]
+    pub manifest_generation_id: Option<String>,
+    #[serde(default)]
+    pub dense_count: Option<usize>,
+    #[serde(default)]
+    pub lexical_doc_count: Option<usize>,
+    #[serde(default)]
+    pub fusion_algorithm: Option<String>,
 }
 
 /// Backend kind that served an AICX response (mirror of
@@ -467,6 +704,8 @@ pub enum OracleBackend {
     ContentSemantic,
     /// Hybrid retrieval (multiple backends combined).
     Hybrid,
+    HybridRrf,
+    LexicalTantivy,
     /// Forward-compat catch-all so a new AICX backend variant does not
     /// fail loctree parsing — the consumer treats this as `unknown`.
     #[default]
@@ -485,6 +724,7 @@ pub enum OracleIndexKind {
     CanonicalChunks,
     ContentChunks,
     OnionContent,
+    LexicalTantivy,
     /// Forward-compat catch-all (see [`OracleBackend::Unknown`]).
     #[default]
     #[serde(other)]
@@ -508,6 +748,8 @@ impl OracleBackend {
             Self::SteerMetadata => "steer_metadata",
             Self::ContentSemantic => "embedded_semantic",
             Self::Hybrid => "hybrid",
+            Self::HybridRrf => "hybrid_rrf",
+            Self::LexicalTantivy => "lexical_tantivy",
             Self::Unknown => "unknown",
         }
     }
@@ -522,7 +764,7 @@ impl OracleStatus {
 
     /// Classify this oracle response into one of three operator-meaningful
     /// readiness states: ready (semantic backend served the answer and the
-    /// scope is safe), degraded (canonical / steer / hybrid backend or stale
+    /// scope is safe), degraded (canonical / steer / lexical backend or stale
     /// index — still usable, but not the semantic oracle), or unsafe (fuzzy
     /// fallback or explicit `loctree_scope_safe == false` — must not be used
     /// to narrow Loctree scope, only as routing evidence).
@@ -540,7 +782,15 @@ impl OracleStatus {
                     .unwrap_or_else(|| self.backend.as_retrieval_mode().to_string()),
             };
         }
-        if matches!(self.backend, OracleBackend::ContentSemantic) && !self.stale_or_unknown {
+        if matches!(
+            self.backend,
+            OracleBackend::ContentSemantic | OracleBackend::Hybrid | OracleBackend::HybridRrf
+        ) && !self.stale_or_unknown
+            && !self
+                .retrieval
+                .as_ref()
+                .is_some_and(|r| r.stale_evidence == Some(true))
+        {
             return SemanticReadiness::Ready;
         }
         let reason = self
@@ -562,7 +812,7 @@ impl OracleStatus {
 /// - [`SemanticReadiness::Ready`] — `backend == ContentSemantic` and
 ///   `loctree_scope_safe == true` and `stale_or_unknown == false`. The
 ///   embedded semantic index served the request.
-/// - [`SemanticReadiness::Degraded`] — canonical / steer / hybrid backend,
+/// - [`SemanticReadiness::Degraded`] — canonical / steer / lexical backend,
 ///   or any answer flagged `stale_or_unknown == true`. The retrieval is
 ///   trustworthy enough to inform scope, but is not a semantic oracle.
 /// - [`SemanticReadiness::Unsafe`] — `backend == FilesystemFuzzy` or
@@ -891,7 +1141,7 @@ enum AicxMode {
 
 impl AicxMode {
     fn from_env() -> Self {
-        match std::env::var(AICX_MODE_ENV)
+        match env::var(AICX_MODE_ENV)
             .ok()
             .map(|raw| raw.trim().to_ascii_lowercase())
             .as_deref()
@@ -1297,6 +1547,57 @@ impl AicxClient {
         parsed
     }
 
+    /// One bounded search attempt. No retry across transports: MemoryLink's
+    /// invocation cap counts actual producer calls, including failures.
+    pub fn search_outcome(
+        &self,
+        project: &str,
+        query: &str,
+        projection: SearchProjection,
+    ) -> AicxSearchOutcome {
+        if projection == SearchProjection::MetadataOnly {
+            // 0.16.1 does not advertise projection support. Do not request or
+            // relay private excerpts, diagnostics, paths or nested metadata.
+            return AicxSearchOutcome::Unavailable {
+                reason: "metadata_only projection support is unverified".into(),
+            };
+        }
+        let cap = match self.transport_cap() {
+            Ok(cap) => cap,
+            Err(()) => {
+                return AicxSearchOutcome::TimedOut {
+                    timeout: Duration::ZERO,
+                };
+            }
+        };
+        if self.test_blocked {
+            return AicxSearchOutcome::Unavailable {
+                reason: "AICX transport disabled in tests".into(),
+            };
+        }
+        let outcome = if let Some(client) = &self.mcp {
+            client.search_outcome(project, query, cap)
+        } else if self.mode == AicxMode::Mcp {
+            if self.transport_timed_out() {
+                AicxSearchOutcome::TimedOut {
+                    timeout: cap.unwrap_or(DEFAULT_TIMEOUT),
+                }
+            } else {
+                AicxSearchOutcome::Unavailable {
+                    reason: "MCP transport unavailable".into(),
+                }
+            }
+        } else {
+            // The optional in-process adapter exposes legacy rows only;
+            // select CLI for the envelope contract rather than lose metadata.
+            shell::search_outcome(project, query, cap)
+        };
+        if matches!(outcome, AicxSearchOutcome::TimedOut { .. }) {
+            self.note_timeout();
+        }
+        outcome
+    }
+
     fn cli_fallback(&self, args: &[&str]) -> Option<String> {
         // Overlay wall-clock budget exhausted — skip the spawn entirely.
         // Checked FIRST (latching spawns nothing) so the exhausted path
@@ -1586,7 +1887,7 @@ where
 // `compose_context_pack_from_snapshot(with_aicx: true)` →
 // `AicxClient::new(bucket)`. This unconditional spawn happens during
 // `run_init`, which many lib tests trigger transitively
-// (`load_or_scan_src`, `ensure_snapshot`, `try_load_snapshot_with_auto_scan`).
+// (`load_or_scan_src`, `acquire_snapshot`, `try_load_snapshot_with_auto_scan`).
 //
 // Those production-path tests are **not** in the `aicx_env` serial
 // group. When they ran concurrently with an `aicx_env` test that had
@@ -1682,8 +1983,7 @@ mod tests {
     }
 
     fn clear_aicx_env() {
-        // Tests in this module are serialised on the `aicx_env` group because
-        // they mutate process-global env vars; `test_env` holds the unsafe.
+        // Clear this test thread's injected transport settings.
         {
             crate::test_env::remove_var(AICX_BINARY_ENV);
             crate::test_env::remove_var(AICX_MODE_ENV);
@@ -1904,8 +2204,6 @@ done
     #[serial_test::serial(aicx_env)]
     fn client_returns_empty_when_aicx_not_installed() {
         // Point the wrapper at a path that cannot be spawned.
-        // SAFETY: tests in this module are serialised on the `aicx_env` group
-        // because they mutate process-global env vars.
         {
             clear_aicx_env();
             enable_aicx_for_test();

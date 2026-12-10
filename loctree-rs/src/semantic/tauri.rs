@@ -164,6 +164,11 @@ impl TauriSemantics {
 
         for file in files {
             for event in &file.event_emits {
+                if !event_is_tauri(file, event)
+                    || crate::analyzer::classify::event_source_class(file, event).is_artifact()
+                {
+                    continue;
+                }
                 let symbol_id = event_symbol_id(file, "emit", event);
                 if let Some(entry) = emit_idiom {
                     push_tag(
@@ -182,6 +187,11 @@ impl TauriSemantics {
             }
 
             for event in &file.event_listens {
+                if !event_is_tauri(file, event)
+                    || crate::analyzer::classify::event_source_class(file, event).is_artifact()
+                {
+                    continue;
+                }
                 let symbol_id = event_symbol_id(file, "listen", event);
                 if let Some(entry) = listen_idiom {
                     push_tag(
@@ -217,6 +227,63 @@ impl TauriSemantics {
             }
         }
     }
+}
+
+/// Call ownership comes from the imported binding, never a receiver spelling
+/// such as `app`, `window`, or `event` in an otherwise unrelated module.
+pub(crate) fn tauri_event_call_is_owned(
+    file: &FileAnalysis,
+    callee: &str,
+    receiver: Option<&str>,
+) -> bool {
+    if !matches!(callee, "emit" | "emitTo" | "listen" | "once") {
+        return false;
+    }
+    file.imports.iter().any(|import| {
+        let source = import.source_raw.as_str();
+        let event_api = source == "@tauri-apps/api/event";
+        let window_api = matches!(
+            source,
+            "@tauri-apps/api/window" | "@tauri-apps/api/webviewWindow"
+        );
+        if !event_api && !window_api {
+            return false;
+        }
+        import.symbols.iter().any(|symbol| {
+            let local = symbol.alias.as_deref().unwrap_or(&symbol.name);
+            match receiver {
+                None => {
+                    event_api
+                        && local == callee
+                        && matches!(symbol.name.as_str(), "emit" | "emitTo" | "listen" | "once")
+                }
+                Some(object) => {
+                    (event_api && symbol.name == "*" && object == local)
+                        || (window_api && symbol.name == "appWindow" && object == local)
+                        || (window_api
+                            && matches!(
+                                symbol.name.as_str(),
+                                "getCurrentWindow" | "getCurrentWebviewWindow"
+                            )
+                            && object == format!("{local}()"))
+                }
+            }
+        })
+    })
+}
+
+/// Shared transport evidence for semantic Tauri edges and event review output.
+/// Unconfirmed/external event references remain available as indexed facts.
+pub(crate) fn event_is_tauri(file: &FileAnalysis, event: &crate::types::EventRef) -> bool {
+    if !crate::analyzer::classify::event_is_indexed(event) {
+        return false;
+    }
+    event.kind.split('_').any(|part| part == "tauri")
+        || (matches!(file.language.as_str(), "rs" | "rust")
+            && file
+                .imports
+                .iter()
+                .any(|i| i.source_raw == "tauri" || i.source_raw.starts_with("tauri::")))
 }
 
 #[derive(Debug, Clone)]
@@ -449,7 +516,7 @@ mod tests {
             raw_name: Some("patient-updated".into()),
             name: "patient-updated".into(),
             line: 4,
-            kind: "emit_literal".into(),
+            kind: "emit_tauri_literal".into(),
             awaited: false,
             payload: None,
             is_dynamic: false,
@@ -461,7 +528,7 @@ mod tests {
             raw_name: Some("patient-updated".into()),
             name: "patient-updated".into(),
             line: 9,
-            kind: "listen_literal".into(),
+            kind: "listen_tauri_literal".into(),
             awaited: false,
             payload: None,
             is_dynamic: false,
@@ -480,5 +547,56 @@ mod tests {
                 && edge.handler_file.as_deref() == Some("src/listener.ts")
                 && edge.handler_symbol == "event:patient-updated"
         }));
+    }
+    #[test]
+    fn d30_receiver_spelling_and_unrelated_import_are_not_tauri_transport() {
+        use crate::analyzer::ast_js::{CommandDetectionConfig, analyze_js_file_ast};
+        use std::path::Path;
+        let analyze = |content| {
+            analyze_js_file_ast(
+                content,
+                Path::new("src/events.ts"),
+                Path::new("src"),
+                None,
+                None,
+                "src/events.ts".into(),
+                &CommandDetectionConfig::default(),
+            )
+        };
+        let foreign = analyze(
+            r#"import { invoke } from '@tauri-apps/api/core';
+            const app = new EventEmitter(); app.emit('ready'); app.listen('ready', () => {});"#,
+        );
+        let mut facts = SemanticFacts::default();
+        TauriSemantics
+            .analyze(
+                &[foreign],
+                &IdiomRegistry::load_defaults().expect("D30 fixture contract"),
+                &mut facts,
+            )
+            .expect("D30 fixture contract");
+        assert!(
+            !facts
+                .dispatch_edges
+                .iter()
+                .any(|e| e.dispatch_kind == DispatchKind::TauriEvent)
+        );
+        let authored = analyze(
+            r#"import { emit, listen } from '@tauri-apps/api/event'; emit('ready'); listen('ready', () => {});"#,
+        );
+        let mut facts = SemanticFacts::default();
+        TauriSemantics
+            .analyze(
+                &[authored],
+                &IdiomRegistry::load_defaults().expect("D30 fixture contract"),
+                &mut facts,
+            )
+            .expect("D30 fixture contract");
+        assert!(
+            facts
+                .dispatch_edges
+                .iter()
+                .any(|e| e.dispatch_kind == DispatchKind::TauriEvent)
+        );
     }
 }

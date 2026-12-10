@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::cli::command::{AtlasOptions, GlobalOptions, InventoryOptions, SnapshotPathOptions};
 use crate::snapshot::{Snapshot, project_cache_dir};
 
-use super::super::DispatchResult;
+use super::super::{DispatchResult, load_or_create_snapshot};
 
 pub const SNAPSHOT_PATH_PROTOCOL: &str = "loctree.snapshot-path.v1";
 pub const INVENTORY_PROTOCOL: &str = "loctree.inventory.v1";
@@ -408,7 +408,25 @@ fn build_receipt(
     }
 }
 
-pub fn handle_inventory(opts: &InventoryOptions) -> DispatchResult {
+/// Snapshot for the receipt-bearing report commands, served by the same
+/// freshness authority as every query command (`acquire_snapshot`): cached
+/// when fresh, scanned when missing or stale, read-only under `--no-scan`.
+/// `None` means the snapshot is genuinely unavailable — acquisition refused
+/// (no git checkout, `--no-scan` over an empty cache) — and the caller keeps
+/// its documented "no snapshot" exit code for that case.
+fn acquire_report_snapshot(command: &str, root: &Path, global: &GlobalOptions) -> Option<Snapshot> {
+    match load_or_create_snapshot(root, global) {
+        Ok(snapshot) => Some(snapshot),
+        Err(err) => {
+            if !global.quiet {
+                eprintln!("[loct][{command}] snapshot unavailable: {err}");
+            }
+            None
+        }
+    }
+}
+
+pub fn handle_inventory(opts: &InventoryOptions, global: &GlobalOptions) -> DispatchResult {
     let root = match resolve_project_root(opts.project.as_ref()) {
         Ok(p) => p,
         Err(err) => {
@@ -418,14 +436,7 @@ pub fn handle_inventory(opts: &InventoryOptions) -> DispatchResult {
     };
 
     let snapshot_path = resolve_snapshot_path(&root);
-    let snapshot = match Snapshot::load(&root) {
-        Ok(s) => Some(s),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            eprintln!("[loct][inventory] failed to load snapshot: {err}");
-            return DispatchResult::Exit(1);
-        }
-    };
+    let snapshot = acquire_report_snapshot("inventory", &root, global);
 
     let receipt = build_receipt(&root, &snapshot_path, snapshot.as_ref());
 
@@ -531,14 +542,7 @@ pub fn handle_atlas(opts: &AtlasOptions, global: &GlobalOptions) -> DispatchResu
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| project_cache_dir(&root));
-    let snapshot = match Snapshot::load(&root) {
-        Ok(s) => Some(s),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            eprintln!("[loct][atlas] failed to load snapshot: {err}");
-            return DispatchResult::Exit(1);
-        }
-    };
+    let snapshot = acquire_report_snapshot("atlas", &root, global);
     let receipt = build_receipt(&root, &snapshot_path, snapshot.as_ref());
     let artifacts = artifact_status(&artifacts_dir);
     let git = Snapshot::git_context_for(&root);

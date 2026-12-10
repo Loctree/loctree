@@ -11,7 +11,7 @@ use crate::args::ParsedArgs;
 use crate::fs_utils::{GitIgnoreChecker, gather_files};
 use crate::snapshot::Snapshot;
 use crate::types::{
-    ColorMode, ExportIndex, FileAnalysis, ImportKind, Options, OutputMode, PayloadMap,
+    ColorMode, ExportIndex, FileAnalysis, ImportEntry, ImportKind, Options, OutputMode, PayloadMap,
 };
 
 use super::classify::is_dev_file;
@@ -20,8 +20,8 @@ use super::resolvers::{
     resolve_python_relative, resolve_rust_import,
 };
 use super::scan::{
-    AnalyzeContext, analyze_file, matches_focus, resolve_event_constants_across_files,
-    strip_excluded,
+    AnalyzeContext, analyze_file, file_content_hash_within_root, matches_focus,
+    resolve_event_constants_across_files, strip_excluded,
 };
 use super::{DupLocation, DupSeverity, RankedDup, coverage::CommandUsage, twins};
 
@@ -124,10 +124,53 @@ struct SingleRootResult {
 /// Maximum number of roots to scan in parallel (bounded parallelism)
 const MAX_PARALLEL_ROOTS: usize = 4;
 
+/// True for a Makefile recipe line naming a script path (`$(PY) tools/x.py`):
+/// the H8 dispatch class, labelled `call` whichever pass resolved it.
+pub(crate) fn is_makefile_recipe_ref(path: &str, import: &ImportEntry) -> bool {
+    let file_name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    crate::analyzer::makefile::is_makefile_name(file_name)
+        && crate::analyzer::makefile::is_recipe_script_source(&import.source)
+}
+
+/// Project known import semantics into the shared snapshot edge vocabulary.
+/// Type edges remain dependencies for navigation; runtime cycle consumers
+/// exclude them through `find_cycles_with_lazy`.
+pub(crate) fn import_edge_label(import: &ImportEntry) -> &'static str {
+    if import.is_mod_declaration {
+        "mod"
+    } else if import.is_type_checking || import.kind == ImportKind::Type {
+        "type_import"
+    } else if import.is_lazy {
+        "lazy_import"
+    } else {
+        match import.kind {
+            ImportKind::Static | ImportKind::SideEffect => "import",
+            ImportKind::Dynamic => "dynamic_import",
+            ImportKind::Type => unreachable!("type imports handled before lazy imports"),
+        }
+    }
+}
+
 pub fn scan_roots(cfg: ScanConfig<'_>) -> io::Result<ScanResults> {
+    scan_roots_with_cache(cfg, None)
+}
+
+/// Watch-owned, pre-finalization analyses, keyed by canonical root and file.
+/// Never seed this from a persisted snapshot: cross-file reduction mutates facts.
+pub(crate) type RawAnalysisCache = Mutex<HashMap<(PathBuf, PathBuf), FileAnalysis>>;
+
+pub(crate) fn scan_roots_with_cache(
+    cfg: ScanConfig<'_>,
+    raw_cache: Option<&RawAnalysisCache>,
+) -> io::Result<ScanResults> {
+    let _rust_resolver_cache_scope = super::resolvers::enter_rust_resolver_scan_scope();
+
     // For single root, skip parallelization overhead
     if cfg.roots.len() <= 1 {
-        return scan_roots_sequential(cfg);
+        return scan_roots_sequential(cfg, raw_cache);
     }
 
     // Parallel scanning with bounded concurrency
@@ -139,7 +182,7 @@ pub fn scan_roots(cfg: ScanConfig<'_>) -> io::Result<ScanResults> {
         for chunk in cfg.roots.chunks(MAX_PARALLEL_ROOTS) {
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|root_path| s.spawn(|| scan_single_root(root_path, &cfg)))
+                .map(|root_path| s.spawn(|| scan_single_root(root_path, &cfg, raw_cache)))
                 .collect();
 
             for (handle, root_path) in handles.into_iter().zip(chunk.iter()) {
@@ -262,7 +305,10 @@ pub fn scan_roots(cfg: ScanConfig<'_>) -> io::Result<ScanResults> {
 }
 
 /// Sequential scanning (original implementation, used for single root)
-fn scan_roots_sequential(cfg: ScanConfig<'_>) -> io::Result<ScanResults> {
+fn scan_roots_sequential(
+    cfg: ScanConfig<'_>,
+    raw_cache: Option<&RawAnalysisCache>,
+) -> io::Result<ScanResults> {
     let mut contexts: Vec<RootContext> = Vec::new();
     let mut global_fe_commands: CommandUsage = HashMap::new();
     let mut global_be_commands: CommandUsage = HashMap::new();
@@ -273,7 +319,7 @@ fn scan_roots_sequential(cfg: ScanConfig<'_>) -> io::Result<ScanResults> {
     let mut all_py_roots: Vec<String> = Vec::new();
 
     for root_path in cfg.roots.iter() {
-        let result = scan_single_root(root_path, &cfg)?;
+        let result = scan_single_root(root_path, &cfg, raw_cache)?;
 
         contexts.push(result.context);
         for (name, entries) in result.fe_commands {
@@ -336,6 +382,7 @@ fn path_matches_ignore(matchers: &crate::fs_utils::IgnoreMatchers, path: &std::p
 fn scan_single_root(
     root_path: &std::path::Path,
     cfg: &ScanConfig<'_>,
+    raw_cache: Option<&RawAnalysisCache>,
 ) -> io::Result<SingleRootResult> {
     let ignore_matchers =
         crate::fs_utils::build_ignore_matchers(&cfg.parsed.ignore_patterns, root_path);
@@ -520,8 +567,9 @@ fn scan_single_root(
     };
 
     for file in files {
-        // Get current file mtime and size for incremental scanning
-        // Using both mtime + size avoids FP on fast edits (sub-second granularity)
+        // Stat metadata rejects obvious misses cheaply. Whole-second mtime
+        // and size cannot prove equality: editors can replace same-size source
+        // multiple times inside one second (or preserve an older timestamp).
         let metadata = std::fs::metadata(&file).ok();
         let current_mtime = metadata
             .as_ref()
@@ -538,54 +586,36 @@ fn scan_single_root(
             .unwrap_or_else(|_| file.to_string_lossy().to_string())
             .replace('\\', "/");
 
-        // Check if we can use cached analysis (mtime + size must both match)
-        let mut analysis = if let Some(cache) = cfg.cached_analyses {
-            if let Some(cached) = cache.get(&rel_path) {
-                let mtime_matches = cached.mtime > 0 && cached.mtime == current_mtime;
-                let size_matches = cached.size == current_size;
-                if mtime_matches && size_matches {
-                    // File unchanged - reuse cached analysis
-                    cached_hits += 1;
-                    cached.clone()
-                } else {
-                    // File changed - re-analyze
-                    fresh_scans += 1;
-                    match analyze_file(&file, &analyze_ctx) {
-                        Ok(mut a) => {
-                            a.mtime = current_mtime;
-                            a.size = current_size;
-                            a
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                            // Skip binary files or invalid UTF-8
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            } else {
-                // New file - analyze
-                fresh_scans += 1;
-                match analyze_file(&file, &analyze_ctx) {
-                    Ok(mut a) => {
-                        a.mtime = current_mtime;
-                        a.size = current_size;
-                        a
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        // Skip binary files or invalid UTF-8
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
+        let cache_key = (root_canon.clone(), file.clone());
+        let cached_raw = raw_cache.and_then(|cache| {
+            cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&cache_key).cloned())
+        });
+        let cached = cached_raw
+            .as_ref()
+            .or_else(|| cfg.cached_analyses.and_then(|cache| cache.get(&rel_path)));
+        let reusable = match cached {
+            Some(cached)
+                if !cached.content_hash.is_empty()
+                    && cached.mtime > 0
+                    && cached.mtime == current_mtime
+                    && cached.size == current_size =>
+            {
+                (file_content_hash_within_root(&root_canon, &file)? == cached.content_hash)
+                    .then_some(cached)
             }
+            _ => None,
+        };
+        let mut analysis = if let Some(cached) = reusable {
+            cached_hits += 1;
+            cached.clone()
         } else {
-            // No cache - fresh scan
             fresh_scans += 1;
             match analyze_file(&file, &analyze_ctx) {
                 Ok(mut a) => {
                     a.mtime = current_mtime;
-                    a.size = current_size;
                     a
                 }
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -595,6 +625,12 @@ fn scan_single_root(
                 Err(e) => return Err(e),
             }
         };
+        if let Some(cache) = raw_cache {
+            cache
+                .lock()
+                .map_err(|_| io::Error::other("raw analysis cache poisoned"))?
+                .insert(cache_key, analysis.clone());
+        }
         let abs_for_match = root_canon.join(&analysis.path);
         // Tag `.loctignore`-excluded files surfaced by `--include-ignored`.
         // Always reset (cache reuse must not carry a stale flag): only the
@@ -678,7 +714,9 @@ fn scan_single_root(
                     // resolver the import loop below already calls; it
                     // already strips trailing item/brace segments down to the
                     // owning module file (G4.3/G4.4).
-                    resolve_rust_import(spec, &file, root_path, root_path)
+                    let crate_root = super::resolvers::find_rust_crate_root(&file)
+                        .unwrap_or_else(|| root_path.to_path_buf());
+                    resolve_rust_import(spec, &file, &crate_root, root_path)
                 } else {
                     None
                 };
@@ -694,6 +732,56 @@ fn scan_single_root(
                     target.clone(),
                     "reexport".to_string(),
                 ));
+                if file.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let mut re_symbols: Vec<String> = match &re.kind {
+                        crate::types::ReexportKind::Named(pairs) => {
+                            pairs.iter().map(|(orig, _)| orig.clone()).collect()
+                        }
+                        crate::types::ReexportKind::Star => Vec::new(),
+                    };
+                    if re_symbols.is_empty()
+                        && !matches!(re.kind, crate::types::ReexportKind::Star)
+                        && let Some(last) = re.source.rsplit("::").next()
+                    {
+                        let trimmed = last
+                            .split_once(" as ")
+                            .map(|(s, _)| s)
+                            .unwrap_or(last)
+                            .trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with('{') && trimmed != "*" {
+                            re_symbols.push(trimmed.to_string());
+                        }
+                    }
+                    for def_target in super::resolvers::resolve_rust_reexport_targets(
+                        target,
+                        &re_symbols,
+                        root_path,
+                    ) {
+                        if def_target != analysis.path {
+                            graph_edges.push((
+                                analysis.path.clone(),
+                                def_target,
+                                "reexport".to_string(),
+                            ));
+                        }
+                    }
+                    let crate_root = super::resolvers::find_rust_crate_root(&file)
+                        .unwrap_or_else(|| root_path.to_path_buf());
+                    for hop in super::resolvers::rust_reexport_module_hops(
+                        &re.source,
+                        &file,
+                        &crate_root,
+                        root_path,
+                    ) {
+                        if hop != analysis.path
+                            && !graph_edges
+                                .iter()
+                                .any(|(from, to, _)| from == &analysis.path && to == &hop)
+                        {
+                            graph_edges.push((analysis.path.clone(), hop, "reexport".to_string()));
+                        }
+                    }
+                }
             }
         }
         if !analysis.dynamic_imports.is_empty() {
@@ -742,32 +830,87 @@ fn scan_single_root(
                                 .and_then(|r| r.resolve(&imp.source, options.extensions.as_ref()))
                         }
                     }
-                    "rs" => resolve_rust_import(&imp.source, &file, root_path, root_path),
+                    "rs" => {
+                        let crate_root = super::resolvers::find_rust_crate_root(&file)
+                            .unwrap_or_else(|| root_path.to_path_buf());
+                        let spec = if (imp.source == "super" || imp.source.ends_with("::super"))
+                            && imp.raw_path.contains('{')
+                        {
+                            &imp.raw_path
+                        } else {
+                            &imp.source
+                        };
+                        resolve_rust_import(spec, &file, &crate_root, root_path)
+                    }
                     _ => None,
                 });
                 if let Some(target) = resolved {
-                    let label = if imp.is_mod_declaration {
-                        // Rust `mod foo;` declarations create parent->child module relationships
-                        // These are NOT import edges and should not contribute to cycle detection
-                        "mod"
-                    } else if imp.is_type_checking {
-                        "type_import"
-                    } else if imp.is_lazy {
-                        "lazy_import"
+                    // A Makefile recipe script ref is a dispatch fact, not an
+                    // include. H8 below labels it `call` on a fresh scan and
+                    // persists the resolution; the cached analysis must
+                    // re-derive the same label on an incremental scan, or
+                    // `loct diff` reports every recipe edge as removed+added.
+                    let label = if is_makefile_recipe_ref(&analysis.path, imp) {
+                        "call"
                     } else {
-                        match imp.kind {
-                            ImportKind::Static | ImportKind::Type | ImportKind::SideEffect => {
-                                "import"
-                            }
-                            ImportKind::Dynamic => "dynamic_import",
-                        }
+                        import_edge_label(imp)
                     };
-                    if label == "type_import" {
-                        continue;
-                    }
                     // Use full paths for edges (slice module needs exact paths)
                     // Note: normalize_module_id strips /index suffix which breaks slice lookups
-                    graph_edges.push((analysis.path.clone(), target, label.to_string()));
+                    graph_edges.push((analysis.path.clone(), target.clone(), label.to_string()));
+                    if ext == "rs" {
+                        let mut imp_symbols: Vec<String> =
+                            imp.symbols.iter().map(|s| s.name.clone()).collect();
+                        if imp_symbols.is_empty()
+                            && !imp.raw_path.contains('{')
+                            && let Some(last) = imp.raw_path.rsplit("::").next()
+                        {
+                            let trimmed = last
+                                .split_once(" as ")
+                                .map(|(s, _)| s)
+                                .unwrap_or(last)
+                                .trim();
+                            if !trimmed.is_empty() && trimmed != "*" && trimmed != "self" {
+                                imp_symbols.push(trimmed.to_string());
+                            }
+                        }
+                        for def_target in super::resolvers::resolve_rust_reexport_targets(
+                            &target,
+                            &imp_symbols,
+                            root_path,
+                        ) {
+                            if def_target != analysis.path {
+                                graph_edges.push((
+                                    analysis.path.clone(),
+                                    def_target,
+                                    label.to_string(),
+                                ));
+                            }
+                        }
+                        let crate_root = super::resolvers::find_rust_crate_root(&file)
+                            .unwrap_or_else(|| root_path.to_path_buf());
+                        let hop_spec = if (imp.source == "super" || imp.source.ends_with("::super"))
+                            && imp.raw_path.contains('{')
+                        {
+                            imp.raw_path.as_str()
+                        } else {
+                            imp.source.as_str()
+                        };
+                        for hop in super::resolvers::rust_reexport_module_hops(
+                            hop_spec,
+                            &file,
+                            &crate_root,
+                            root_path,
+                        ) {
+                            if hop != analysis.path
+                                && !graph_edges
+                                    .iter()
+                                    .any(|(from, to, _)| from == &analysis.path && to == &hop)
+                            {
+                                graph_edges.push((analysis.path.clone(), hop, label.to_string()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -998,7 +1141,7 @@ fn scan_single_root(
         // more same-language exporters (nested `enum Error` in several files,
         // same type name across Xcode targets) the edge target is a guess,
         // and guessing wrong floods fan-in with module-sized clusters
-        // (loctree-feedback.md 2026-07-25, blinksh/blink).
+        // (private contributor feedback (not exported) 2026-07-25, blinksh/blink).
         let mut implicit_exporter_count: HashMap<(&str, &str), usize> = HashMap::new();
         for (name, path) in &implicit_symbol_exports {
             if let Some(lang) = path_language.get(path.as_str()) {
@@ -1010,28 +1153,37 @@ fn scan_single_root(
         let mut implicit_edges = HashSet::new();
         for analysis in &analyses {
             if analysis.language == "swift" {
-                for usage in &analysis.symbol_usages {
+                // Distinct names, not the bounded `symbol_usages` list. A
+                // name that first appears after the stored cap still gets
+                // an edge. Sorted so edge order does not follow HashSet.
+                let mut names: Vec<&str> = analysis
+                    .symbol_usage_names
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                names.sort_unstable();
+                for name in names {
                     // Bare usages of stdlib/framework-shadowed names (Error,
                     // State, Task, ...) resolve to the framework symbol, never
                     // to a repo file that happens to export the same name.
-                    if crate::analyzer::swift::is_swift_shadowed_stdlib_name(&usage.name) {
+                    if crate::analyzer::swift::is_swift_shadowed_stdlib_name(name) {
                         continue;
                     }
                     if implicit_exporter_count
-                        .get(&(usage.name.as_str(), analysis.language.as_str()))
+                        .get(&(name, analysis.language.as_str()))
                         .copied()
                         .unwrap_or(0)
                         != 1
                     {
                         continue;
                     }
-                    if let Some(target_files) = export_index.get(&usage.name) {
+                    if let Some(target_files) = export_index.get(name) {
                         for target in target_files {
                             if target != &analysis.path
                                 && path_language.get(target.as_str())
                                     == Some(&analysis.language.as_str())
                                 && implicit_symbol_exports
-                                    .contains(&(usage.name.clone(), target.clone()))
+                                    .contains(&(name.to_string(), target.clone()))
                                 && implicit_edges.insert((analysis.path.clone(), target.clone()))
                             {
                                 graph_edges.push((
@@ -1047,17 +1199,8 @@ fn scan_single_root(
         }
     }
 
-    // G1: Rust path-qualified calls (`crate::foo::bar()`, `Type::method()`)
-    // never go through a `use` statement, so they never land in
-    // `analysis.imports` — only the leaf identifiers ("foo", "bar") land in
-    // `local_uses`/`symbol_usages` (rust/usages.rs::extract_path_qualified_calls).
-    // Without a `use`, the import-edge loop above never sees these callers,
-    // so `impact`/`slice` on the defining file miss them entirely. Turn
-    // unambiguous usages into `call` edges, mirroring the Swift
-    // implicit_symbol guard above: only fires when exactly one file in the
-    // whole scan exports that name (a common name with several exporters is
-    // a guess, not a fact — the same G8-class noise this file already fixed
-    // once for Swift).
+    // G1: Qualified Rust calls can bypass `use`. Require an actual callee
+    // leaf and its module/type owner; global name uniqueness is not identity.
     if cfg.collect_edges
         || (cfg.parsed.graph && options.report_path.is_some())
         || options.impact.is_some()
@@ -1068,62 +1211,77 @@ fn scan_single_root(
             .iter()
             .map(|(from, to, _)| (from.clone(), to.clone()))
             .collect();
-        // Only a Rust file can be the target of a Rust path-qualified call:
-        // counting exporters across every language let a lone Python `def
-        // widget()` claim a Rust caller (audit 2026-09-27, N02/P0).
-        let rust_paths: HashSet<&str> = analyses
+        let rust_files: HashMap<&str, &FileAnalysis> = analyses
             .iter()
             .filter(|a| a.language == "rs")
-            .map(|a| a.path.as_str())
+            .map(|a| (a.path.as_str(), a))
             .collect();
         let mut rust_call_edges: HashSet<(String, String)> = HashSet::new();
-        for analysis in &analyses {
-            if analysis.language != "rs" {
+        for analysis in rust_files.values() {
+            let file = root_canon.join(&analysis.path);
+            let Ok(content) = crate::fs_utils::read_to_string_within(&root_canon, &file) else {
                 continue;
-            }
-            for usage in &analysis.symbol_usages {
-                // `symbol_usages` holds every identifier mention, local
-                // variables included. Only a usage whose context shows the
-                // name as a `::` path segment is a path-qualified-call fact;
-                // anything else is a bare-name guess (audit N02).
-                if !path_qualified_in_context(&usage.context, &usage.name) {
+            };
+            let mut seen_calls: HashSet<(Vec<String>, Vec<String>)> = HashSet::new();
+            for (path, visible_imports) in super::rust::qualified_call_paths(&content) {
+                if !seen_calls.insert((path.clone(), visible_imports.clone())) {
                     continue;
                 }
-                let Some(target_files) = export_index.get(&usage.name) else {
+                let Some(target) =
+                    rust_call_targets(&path, &visible_imports, analysis, &rust_files, &root_canon)
+                else {
                     continue;
                 };
-                let rust_targets: Vec<&String> = target_files
+                if target == analysis.path
+                    || existing_edge_pairs.contains(&(analysis.path.clone(), target.clone()))
+                {
+                    continue;
+                }
+                if rust_call_edges.insert((analysis.path.clone(), target.clone())) {
+                    graph_edges.push((analysis.path.clone(), target, "call".to_string()));
+                }
+            }
+        }
+        for analysis in rust_files.values() {
+            let file = root_canon.join(&analysis.path);
+            let crate_root =
+                super::resolvers::find_rust_crate_root(&file).unwrap_or_else(|| root_canon.clone());
+            for imp in &analysis.imports {
+                if !imp.symbols.iter().any(|s| s.name == "*") {
+                    continue;
+                }
+                let segs: Vec<&str> = imp.source.split("::").map(str::trim).collect();
+                if segs.is_empty() || !segs.iter().all(|s| *s == "super") {
+                    continue;
+                }
+                let mut parent_mod = Some(file.clone());
+                for _ in 0..segs.len() {
+                    parent_mod = parent_mod.as_deref().and_then(|f| {
+                        super::resolvers::find_declaring_parent_module(f, &crate_root)
+                    });
+                }
+                let Some(parent_file) = parent_mod else {
+                    continue;
+                };
+                let Ok(rel) = parent_file.strip_prefix(&root_canon) else {
+                    continue;
+                };
+                let parent_rel = rel.to_string_lossy().replace('\\', "/");
+                if parent_rel == analysis.path
+                    || existing_edge_pairs.contains(&(analysis.path.clone(), parent_rel.clone()))
+                {
+                    continue;
+                }
+                let parent_defines_items = rust_files
+                    .get(parent_rel.as_str())
+                    .is_some_and(|pa| !pa.exports.is_empty() || !pa.local_symbols.is_empty());
+                let resolved_via_call = rust_call_edges
                     .iter()
-                    .filter(|t| rust_paths.contains(t.as_str()))
-                    .collect();
-                let unambiguous = rust_targets.len() == 1;
-                for target in rust_targets {
-                    if target.as_str() == analysis.path {
-                        continue;
-                    }
-                    // Several same-language exporters: the qualifier right
-                    // before the leaf decides which file the call names —
-                    // `crate::diff::analyze()` is diff.rs even when perf.rs
-                    // also exports `analyze`. No matching qualifier, no fact.
-                    if !unambiguous {
-                        let Some(qualifier) = path_qualifier_before(&usage.context, &usage.name)
-                        else {
-                            continue;
-                        };
-                        if !module_path_matches(target, qualifier) {
-                            continue;
-                        }
-                    }
-                    if existing_edge_pairs.contains(&(analysis.path.clone(), target.clone())) {
-                        continue;
-                    }
-                    if rust_call_edges.insert((analysis.path.clone(), target.clone())) {
-                        graph_edges.push((
-                            analysis.path.clone(),
-                            target.clone(),
-                            "call".to_string(),
-                        ));
-                    }
+                    .any(|(from, _)| from == &analysis.path);
+                if (parent_defines_items || !resolved_via_call)
+                    && rust_call_edges.insert((analysis.path.clone(), parent_rel.clone()))
+                {
+                    graph_edges.push((analysis.path.clone(), parent_rel, "import".to_string()));
                 }
             }
         }
@@ -1308,7 +1466,7 @@ fn scan_single_root(
     let tsconfig_summary = super::tsconfig::summarize_tsconfig(root_path, &analyses);
 
     // Log incremental scan stats if verbose
-    if options.verbose && cfg.cached_analyses.is_some() {
+    if options.verbose && (cfg.cached_analyses.is_some() || raw_cache.is_some()) {
         let total = cached_hits + fresh_scans;
         eprintln!(
             "[loctree][incremental] {} cached, {} fresh ({} total files)",
@@ -1805,12 +1963,24 @@ fn extract_crate_root(path: &str) -> String {
 pub fn is_implicit_symbol_export(export: &crate::types::ExportSymbol) -> bool {
     matches!(
         export.kind.as_str(),
-        "class" | "struct" | "enum" | "trait" | "type" | "union" | "interface"
+        "class"
+            | "struct"
+            | "enum"
+            | "protocol"
+            | "actor"
+            | "trait"
+            | "type"
+            | "union"
+            | "interface"
     ) && export
         .name
         .chars()
         .next()
         .is_some_and(|ch| ch.is_ascii_uppercase())
+        // `private` / `fileprivate` are invisible outside the declaring file,
+        // including when a nested type only inherits that access. Counting
+        // them turns the one visible declaration of the name into "ambiguous".
+        && !matches!(export.access.as_str(), "private" | "fileprivate")
 }
 
 /// Check if symbol name matches DTO whitelist
@@ -2027,7 +2197,7 @@ fn dedupe_file_list(files: &[String]) -> Vec<String> {
 }
 
 /// Rank duplicates by severity (helper for snapshot conversion)
-fn rank_duplicates(
+pub(crate) fn rank_duplicates(
     export_index: &ExportIndex,
     analyses: &[FileAnalysis],
     ignore_exact: &HashSet<String>,
@@ -2240,82 +2410,265 @@ pub(crate) fn build_py_roots(root_canon: &Path, extra_roots: &[PathBuf]) -> Vec<
     roots
 }
 
-/// Build cascades (re-export chains) from analyses
-/// True when `name` appears in `context` as a segment of a `::` path
-/// (`name::…` or `…::name`), on identifier boundaries. This is the G1
-/// call-shape gate: a bare mention of the name never counts (audit N02).
-fn path_qualified_in_context(context: &str, name: &str) -> bool {
-    if name.is_empty() {
-        return false;
+/// Resolve only the source identities supported by the Rust import/module
+/// resolver and definition facts. Its tolerant import fallback is not enough:
+/// the entire namespace and (for associated calls) receiver must also agree.
+fn rust_call_targets(
+    call: &[String],
+    visible_imports: &[String],
+    caller: &FileAnalysis,
+    files: &HashMap<&str, &FileAnalysis>,
+    root: &Path,
+) -> Option<String> {
+    use super::resolvers::{
+        find_declaring_parent_module, find_rust_crate_root, get_file_mod_declarations,
+        has_local_mod_declaration, is_declared_external_dependency, resolve_cross_crate_import,
+        resolve_exact_rust_module_path, rust_module_parts_for_file,
+    };
+
+    fn module_parts(file: &Path, crate_root: &Path) -> Option<Vec<String>> {
+        if let Some(parts) = rust_module_parts_for_file(file, crate_root) {
+            return Some(parts);
+        }
+        let relative = file.strip_prefix(crate_root).ok()?;
+        let mut parts: Vec<String> = relative
+            .parent()?
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let stem = relative.file_stem()?.to_str()?;
+        if !matches!(stem, "lib" | "main" | "mod") {
+            parts.push(stem.to_string());
+        }
+        Some(parts)
     }
-    let bytes = context.as_bytes();
-    let mut from = 0;
-    while let Some(pos) = context[from..].find(name) {
-        let begin = from + pos;
-        let end = begin + name.len();
-        let before_boundary =
-            begin == 0 || !(bytes[begin - 1].is_ascii_alphanumeric() || bytes[begin - 1] == b'_');
-        let after_boundary =
-            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if before_boundary && after_boundary {
-            let qualified_left = begin >= 2 && bytes[begin - 1] == b':' && bytes[begin - 2] == b':';
-            let qualified_right =
-                end + 1 < bytes.len() && bytes[end] == b':' && bytes[end + 1] == b':';
-            if qualified_left || qualified_right {
-                return true;
+
+    let file = root.join(&caller.path);
+    let crate_root =
+        find_rust_crate_root(&file).unwrap_or_else(|| file.parent().unwrap_or(root).to_path_buf());
+    let head = call.first()?;
+    let mut aliases = Vec::new();
+    for import in visible_imports {
+        if let Some((prefix, body)) = super::rust::split_use_prefix_and_braces(import) {
+            for (source_path, _original, alias) in super::rust::expand_use_brace_paths(prefix, body)
+            {
+                if &alias != head {
+                    continue;
+                }
+                let mut path: Vec<String> = source_path
+                    .split("::")
+                    .filter(|s| !s.is_empty() && *s != "self")
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                path.extend_from_slice(&call[1..]);
+                aliases.push(path);
+            }
+        } else {
+            if import.ends_with("::*") {
+                continue;
+            }
+            let (source, alias) = import
+                .split_once(" as ")
+                .map(|(source, alias)| (source.trim(), alias.trim()))
+                .unwrap_or_else(|| {
+                    (
+                        import.as_str(),
+                        import.rsplit("::").next().unwrap_or(import),
+                    )
+                });
+            if alias != head {
+                continue;
+            }
+            let mut path: Vec<String> = source.split("::").map(|s| s.trim().to_string()).collect();
+            path.extend_from_slice(&call[1..]);
+            aliases.push(path);
+        }
+    }
+    if aliases.is_empty() {
+        for import in visible_imports {
+            let trimmed = import.trim();
+            let Some(prefix) = trimmed.strip_suffix("::*") else {
+                continue;
+            };
+            let segs: Vec<&str> = prefix.split("::").map(str::trim).collect();
+            if segs.is_empty() || !segs.iter().all(|s| *s == "super") {
+                continue;
+            }
+            let mut parent_mod = Some(file.clone());
+            for _ in 0..segs.len() {
+                parent_mod = parent_mod
+                    .as_deref()
+                    .and_then(|f| find_declaring_parent_module(f, &crate_root));
+            }
+            let Some(parent_mod_file) = parent_mod else {
+                continue;
+            };
+            let decls = get_file_mod_declarations(&parent_mod_file);
+            if decls.declared_names.contains(head) {
+                let mut path: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
+                path.extend_from_slice(call);
+                aliases.push(path);
+            } else if let Some(imp_src) = decls.use_imports.get(head) {
+                let imp_parts: Vec<String> = imp_src
+                    .split("::")
+                    .filter(|s| !s.is_empty() && *s != "self")
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                if imp_parts.is_empty() {
+                    continue;
+                }
+                let mut path = if imp_parts[0] == "crate" {
+                    imp_parts
+                } else if imp_parts[0] == "self" {
+                    let mut p = vec!["crate".to_string()];
+                    if let Some(pp) = module_parts(&parent_mod_file, &crate_root) {
+                        p.extend(pp);
+                    }
+                    p.extend_from_slice(&imp_parts[1..]);
+                    p
+                } else if imp_parts[0] == "super" {
+                    let mut pp = module_parts(&parent_mod_file, &crate_root).unwrap_or_default();
+                    let mut idx = 0;
+                    while idx < imp_parts.len() && imp_parts[idx] == "super" {
+                        let _ = pp.pop();
+                        idx += 1;
+                    }
+                    let mut p = vec!["crate".to_string()];
+                    p.extend(pp);
+                    p.extend_from_slice(&imp_parts[idx..]);
+                    p
+                } else if decls.declared_names.contains(&imp_parts[0]) {
+                    let mut p = vec!["crate".to_string()];
+                    if let Some(pp) = module_parts(&parent_mod_file, &crate_root) {
+                        p.extend(pp);
+                    }
+                    p.extend(imp_parts);
+                    p
+                } else {
+                    imp_parts
+                };
+                path.extend_from_slice(&call[1..]);
+                aliases.push(path);
             }
         }
-        from = begin + 1;
     }
-    false
-}
-
-/// For `X::name` in `context`, return `X` — the path segment immediately
-/// qualifying `name`. Used to resolve same-language homonym exporters.
-fn path_qualifier_before<'a>(context: &'a str, name: &str) -> Option<&'a str> {
-    if name.is_empty() {
+    aliases.sort();
+    aliases.dedup();
+    let path = match aliases.len() {
+        0 => call,
+        1 => &aliases[0],
+        _ => return None,
+    };
+    let head = path.first()?.as_str();
+    let mut owner_root = crate_root.clone();
+    let mut namespace = module_parts(&file, &crate_root)?;
+    let mut tail = path;
+    match head {
+        "crate" => {
+            namespace.clear();
+            tail = &path[1..];
+        }
+        "self" => tail = &path[1..],
+        "super" => {
+            while tail.first().is_some_and(|s| s == "super") {
+                namespace.pop()?;
+                tail = &tail[1..];
+            }
+        }
+        "std" | "core" | "alloc" | "Self" => return None,
+        _ if is_declared_external_dependency(head, &crate_root, root) => {
+            let entry = resolve_cross_crate_import(head, &file, &crate_root, root)?;
+            let entry_abs = root.join(&entry);
+            owner_root = find_rust_crate_root(&entry_abs)
+                .or_else(|| entry_abs.parent().map(Path::to_path_buf))?;
+            namespace.clear();
+            tail = &path[1..];
+        }
+        _ if !has_local_mod_declaration(head, &crate_root) => {
+            if let Some(entry) = resolve_cross_crate_import(head, &file, &crate_root, root) {
+                let entry_abs = root.join(&entry);
+                owner_root = find_rust_crate_root(&entry_abs)
+                    .or_else(|| entry_abs.parent().map(Path::to_path_buf))?;
+                namespace.clear();
+                tail = &path[1..];
+            }
+        }
+        _ => {}
+    }
+    namespace.extend_from_slice(tail);
+    let leaf = namespace.pop()?;
+    let source = format!(
+        "crate::{}",
+        namespace
+            .iter()
+            .chain(std::iter::once(&leaf))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("::")
+    );
+    let target = resolve_rust_import(&source, &file, &owner_root, root).or_else(|| {
+        // Root-level functions/types have no module segment for the import
+        // resolver to consume. Only accept an indexed crate entry surface.
+        let entries: Vec<_> = ["lib.rs", "main.rs"]
+            .iter()
+            .filter_map(|name| {
+                owner_root
+                    .join(name)
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            })
+            .filter(|p| files.contains_key(p.as_str()))
+            .collect();
+        (entries.len() == 1).then(|| entries[0].clone())
+    })?;
+    let definition = files.get(target.as_str())?;
+    let target_namespace = module_parts(&root.join(&target), &owner_root)?;
+    let namespace_matches_target = |ns: &[String]| -> bool {
+        if ns == target_namespace.as_slice() {
+            return true;
+        }
+        if ns.is_empty() {
+            return false;
+        }
+        resolve_exact_rust_module_path(&ns.join("::"), &owner_root, root)
+            .is_some_and(|resolved| resolved == target)
+    };
+    if namespace_matches_target(&namespace) {
+        let functions: Vec<_> = definition
+            .exports
+            .iter()
+            .filter(|export| {
+                export.name == leaf
+                    && export.kind == "function"
+                    && !definition
+                        .impl_methods
+                        .iter()
+                        .any(|method| method.line == export.line)
+            })
+            .collect();
+        return (functions.len() == 1).then_some(target);
+    }
+    let receiver = namespace.pop()?;
+    if !namespace_matches_target(&namespace) {
         return None;
     }
-    let bytes = context.as_bytes();
-    let mut from = 0;
-    while let Some(pos) = context[from..].find(name) {
-        let begin = from + pos;
-        let end = begin + name.len();
-        let after_boundary =
-            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if after_boundary && begin >= 2 && bytes[begin - 1] == b':' && bytes[begin - 2] == b':' {
-            let qualifier_end = begin - 2;
-            let mut qualifier_start = qualifier_end;
-            while qualifier_start > 0
-                && (bytes[qualifier_start - 1].is_ascii_alphanumeric()
-                    || bytes[qualifier_start - 1] == b'_')
-            {
-                qualifier_start -= 1;
-            }
-            if qualifier_start < qualifier_end {
-                return Some(&context[qualifier_start..qualifier_end]);
-            }
-        }
-        from = begin + 1;
-    }
-    None
-}
-
-/// Does `target` (a root-relative file path) define the module named
-/// `qualifier`? `diff.rs` and `diff/mod.rs` both answer to `diff`.
-fn module_path_matches(target: &str, qualifier: &str) -> bool {
-    let path = std::path::Path::new(target);
-    let stem = path.file_stem().and_then(|s| s.to_str());
-    match stem {
-        Some("mod") | Some("lib") | Some("main") => {
-            path.parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                == Some(qualifier)
-        }
-        Some(stem) => stem == qualifier,
-        None => false,
-    }
+    let defines_receiver = definition
+        .exports
+        .iter()
+        .any(|e| e.name == receiver && matches!(e.kind.as_str(), "struct" | "enum" | "type"))
+        || definition
+            .local_symbols
+            .iter()
+            .any(|s| s.name == receiver && matches!(s.kind.as_str(), "struct" | "enum" | "type"));
+    let methods: Vec<_> = definition
+        .impl_methods
+        .iter()
+        .filter(|method| {
+            method.name == leaf && method.qualifier == receiver && method.trait_qualifier.is_none()
+        })
+        .collect();
+    (defines_receiver && methods.len() == 1).then_some(target)
 }
 
 fn build_cascades(analyses: &[FileAnalysis]) -> Vec<(String, String)> {
@@ -2334,33 +2687,220 @@ fn build_cascades(analyses: &[FileAnalysis]) -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn path_qualified_gate_accepts_segments_and_rejects_bare_names() {
-        assert!(path_qualified_in_context(
-            "crate::diff::analyze(ctx)",
-            "analyze"
-        ));
-        assert!(path_qualified_in_context(
-            "crate::diff::analyze(ctx)",
-            "diff"
-        ));
-        assert!(!path_qualified_in_context("let widget = 1;", "widget"));
-        assert!(!path_qualified_in_context(
-            "crate::diff::analyzer(ctx)",
-            "analyze"
-        ));
+    fn write_same_second_source(path: &Path, source: &str, milliseconds: u64) {
+        let modified = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000)
+            + std::time::Duration::from_millis(milliseconds);
+        std::fs::write(path, source).expect("source fixture");
+        std::fs::File::open(path)
+            .expect("source file")
+            .set_modified(modified)
+            .expect("set subsecond timestamp");
+        assert_eq!(
+            std::fs::metadata(path)
+                .expect("metadata")
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_secs(),
+            1_700_000_000
+        );
     }
 
     #[test]
-    fn qualifier_before_returns_the_segment_naming_the_module() {
-        assert_eq!(
-            path_qualifier_before("crate::diff::analyze(ctx)", "analyze"),
-            Some("diff")
+    fn acquire_reparses_same_second_same_size_source_edits() {
+        use crate::snapshot::{
+            AcquireOptions, SnapshotReusePolicy, SnapshotRootStrategy, acquire_snapshot,
+        };
+        let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path().canonicalize().expect("root");
+        let source = root.join("entry.ts");
+        let before = "export function alpha() {}\n";
+        let after = "export function bravo() {}\n";
+        assert_eq!(before.len(), after.len());
+        write_same_second_source(&source, before, 100);
+        let repo = git2::Repository::init(&root).expect("repository");
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new("entry.ts")).expect("track source");
+        index.write().expect("persist index");
+        let tree = repo
+            .find_tree(index.write_tree().expect("tree id"))
+            .expect("tree");
+        let signature =
+            git2::Signature::now("Loctree test", "test@example.invalid").expect("signature");
+        repo.commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
+            .expect("commit fixture");
+        let options = AcquireOptions {
+            strategy: SnapshotRootStrategy::Exact,
+            quiet: true,
+            ..Default::default()
+        };
+        let first = acquire_snapshot(
+            std::slice::from_ref(&root),
+            SnapshotReusePolicy::Strict,
+            &options,
+        )
+        .expect("initial acquisition");
+        let first_file = first
+            .files
+            .iter()
+            .find(|file| file.path == "entry.ts")
+            .expect("initial source facts");
+        assert!(
+            first_file
+                .exports
+                .iter()
+                .any(|export| export.name == "alpha")
         );
-        assert_eq!(path_qualifier_before("analyze(ctx)", "analyze"), None);
-        assert!(module_path_matches("app/diff.rs", "diff"));
-        assert!(module_path_matches("app/diff/mod.rs", "diff"));
-        assert!(!module_path_matches("app/perf.rs", "diff"));
+        assert!(!first_file.content_hash.is_empty());
+        write_same_second_source(&source, after, 200);
+        assert!(
+            repo.status_file(Path::new("entry.ts"))
+                .expect("source status")
+                .contains(git2::Status::WT_MODIFIED)
+        );
+        assert!(
+            !first
+                .reuse_fence_matches(&root)
+                .expect("exact content fence"),
+            "Git's whole-second stat cache cannot certify equal source bytes"
+        );
+        let second = acquire_snapshot(
+            std::slice::from_ref(&root),
+            SnapshotReusePolicy::Strict,
+            &options,
+        )
+        .expect("changed acquisition");
+        let second_file = second
+            .files
+            .iter()
+            .find(|file| file.path == "entry.ts")
+            .expect("changed source facts");
+        assert_eq!(
+            first_file.mtime, second_file.mtime,
+            "whole-second stat remains identical"
+        );
+        assert_eq!(first_file.size, second_file.size, "size remains identical");
+        assert_ne!(first_file.content_hash, second_file.content_hash);
+        assert!(
+            second_file
+                .exports
+                .iter()
+                .any(|export| export.name == "bravo"),
+            "new bytes must produce new exported symbols"
+        );
+        assert!(
+            !second_file
+                .exports
+                .iter()
+                .any(|export| export.name == "alpha")
+        );
+    }
+
+    #[test]
+    fn raw_cache_requires_content_hash_even_when_stat_metadata_matches() {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path().canonicalize().expect("root");
+        git2::Repository::init(&root).expect("isolated repository");
+        let source = root.join("entry.ts");
+        write_same_second_source(&source, "export function alpha() {}\n", 100);
+        let roots = vec![root.clone()];
+        let parsed = crate::snapshot::unified_scan_args(&root, false);
+        let py_stdlib = HashSet::new();
+        let focus = None;
+        let exclude = None;
+        let configuration = || ScanConfig {
+            roots: &roots,
+            parsed: &parsed,
+            extensions: parsed.extensions.clone(),
+            focus_set: &focus,
+            exclude_set: &exclude,
+            ignore_exact: HashSet::new(),
+            ignore_prefixes: Vec::new(),
+            py_stdlib: &py_stdlib,
+            cached_analyses: None,
+            collect_edges: true,
+            custom_command_macros: &[],
+            command_detection: Default::default(),
+        };
+        let raw = RawAnalysisCache::default();
+        let first = scan_roots_with_cache(configuration(), Some(&raw)).expect("initial raw scan");
+        assert!(
+            first
+                .global_analyses
+                .iter()
+                .any(|file| file.exports.iter().any(|export| export.name == "alpha"))
+        );
+        write_same_second_source(&source, "export function bravo() {}\n", 200);
+        let changed = scan_roots_with_cache(configuration(), Some(&raw)).expect("changed raw scan");
+        assert!(
+            changed
+                .global_analyses
+                .iter()
+                .any(|file| file.exports.iter().any(|export| export.name == "bravo"))
+        );
+        // Unknown legacy provenance must never certify fabricated cached facts.
+        for cached in raw.lock().expect("raw cache").values_mut() {
+            cached.content_hash.clear();
+            for export in &mut cached.exports {
+                export.name = "obsolete".into();
+            }
+        }
+        let repaired =
+            scan_roots_with_cache(configuration(), Some(&raw)).expect("unknown hash reparsed");
+        assert!(
+            repaired
+                .global_analyses
+                .iter()
+                .any(|file| file.exports.iter().any(|export| export.name == "bravo"))
+        );
+        assert!(
+            !repaired
+                .global_analyses
+                .iter()
+                .any(|file| file.exports.iter().any(|export| export.name == "obsolete"))
+        );
+    }
+
+    #[test]
+    fn path_qualified_gate_requires_a_call_leaf() {
+        assert_eq!(
+            super::super::rust::qualified_call_paths("crate::diff::analyze(ctx)")
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect::<Vec<_>>(),
+            vec![vec!["crate", "diff", "analyze"]]
+        );
+        for non_call in [
+            "let widget = 1;",
+            "analyze(ctx)",
+            "use crate::diff::analyze;",
+            "let _: crate::diff::analyze;",
+            "#[crate::diff::analyze(ctx)]",
+            "// crate::diff::analyze(ctx)",
+            "\"crate::diff::analyze(ctx)\"",
+        ] {
+            assert!(
+                super::super::rust::qualified_call_paths(non_call).is_empty(),
+                "{non_call}"
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_call_paths_preserve_namespace_and_receiver() {
+        assert_eq!(
+            super::super::rust::qualified_call_paths(
+                "crate :: diff :: analyze::<Vec<u8>>() ; platform::Worker::run();\ncrate::diff::\nanalyze();"
+            ).into_iter().map(|(path, _)| path).collect::<Vec<_>>(),
+            vec![
+                vec!["crate", "diff", "analyze"],
+                vec!["platform", "Worker", "run"],
+                vec!["crate", "diff", "analyze"]
+            ]
+        );
     }
     use tempfile::tempdir;
 

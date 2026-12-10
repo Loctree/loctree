@@ -32,10 +32,8 @@ Structure the report:
 1. **Module summary** — file count, total LOC, languages, dominant role
 2. **Coupling evidence** — internal and external edge counts, without inventing a
    health score the tool did not return.
-3. **Top 3 hubs within the module** by internal importer count — these are candidate "core" files for the module.
-4. **External dependencies** — top 5 by file count of imports.
-5. **External consumers** — top 5 by importer count. Zero represented consumers
-   is not permission to refactor freely; verify manifests and runtime boundaries.
+3. **Top hubs within the module** by internal importer count — candidate "core" files for the module.
+4. **External dependencies & consumers** — emitted completely without arbitrary 20-item clipping (`no_consumers=true` to omit consumers, `depth` to adjust traversal, `rescan=true` after adding files). See [references/flags.md](references/flags.md).
 
 ## Pair with
 

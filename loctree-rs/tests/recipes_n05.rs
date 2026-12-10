@@ -153,3 +153,68 @@ fn makefile_recipe_script_paths_become_call_edges_only_when_the_script_exists() 
         "a missing script must not become an edge target, got: {edges:#?}"
     );
 }
+
+/// The `call` label must survive an incremental rescan. The first scan
+/// persists the recipe resolution (`resolved_path`) into the cached analysis;
+/// `--fresh` reuses that analysis and used to re-derive the edge as a plain
+/// `import`, so `loct diff --auto-scan-base` reported every recipe edge as
+/// removed+added (codescribe 2026-10-16: 62 Makefile edges flipping per diff).
+#[test]
+fn makefile_recipe_call_edges_keep_their_label_across_an_incremental_rescan() {
+    let fixture = fixtures_path().join("recipes_h8_makefile_dispatch");
+    let cache = TempDir::new().expect("temp cache");
+    let makefile_edges = || -> Vec<(String, String)> {
+        let output = loct()
+            .current_dir(&fixture)
+            .env("LOCT_CACHE_DIR", cache.path())
+            .arg("[.edges[]]")
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let edges: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("[.edges[]] must be JSON");
+        let mut edges: Vec<(String, String)> = edges
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.get("from").and_then(serde_json::Value::as_str) == Some("Makefile"))
+            .map(|e| {
+                (
+                    e.get("to")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    e.get("label")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect();
+        edges.sort();
+        edges
+    };
+
+    let fresh = makefile_edges();
+    // A plain `loct scan` over an existing snapshot is the incremental path:
+    // every unchanged file comes back from the cached analysis.
+    loct()
+        .current_dir(&fixture)
+        .env("LOCT_CACHE_DIR", cache.path())
+        .args(["scan", "--quiet"])
+        .assert()
+        .success();
+    let incremental = makefile_edges();
+    for (pass, edges) in [("fresh", &fresh), ("incremental", &incremental)] {
+        assert!(
+            edges.contains(&("tools/probe_runner.py".to_string(), "call".to_string())),
+            "{pass} scan labels the recipe dispatch `call`, got: {edges:?}"
+        );
+    }
+    assert_eq!(
+        fresh, incremental,
+        "an incremental rescan must not relabel Makefile recipe edges"
+    );
+}

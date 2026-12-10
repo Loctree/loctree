@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use globset::GlobSet;
 use serde_json::json;
 
+use crate::analyzer::classify::{ArtifactFenceStats, event_is_indexed, event_source_class};
 use crate::analyzer::coverage::CommandUsage;
 use crate::types::{FileAnalysis, PayloadMap};
 use once_cell::sync::Lazy;
@@ -111,6 +112,9 @@ pub fn build_pipeline_summary(
         line: usize,
         awaited: bool,
         payload: Option<String>,
+        dynamic: bool,
+        value_kind: String,
+        tauri: bool,
     }
 
     #[derive(Default, Clone)]
@@ -122,15 +126,31 @@ pub fn build_pipeline_summary(
 
     let mut events: HashMap<String, EventRecord> = HashMap::new();
     let mut path_emit_map: HashMap<String, Vec<Site>> = HashMap::new();
+    let mut spelling_groups: HashMap<String, HashSet<String>> = HashMap::new();
 
+    let mut excluded = ArtifactFenceStats::default();
     for analysis in analyses {
         let path = analysis.path.clone();
         if !is_in_scope(&path, focus, exclude) {
             continue;
         }
         for ev in &analysis.event_emits {
+            if !event_is_indexed(ev) {
+                continue;
+            }
+            let class = event_source_class(analysis, ev);
+            if class.is_artifact() {
+                excluded.record(class);
+                continue;
+            }
             let raw_display = ev.raw_name.clone().unwrap_or_else(|| ev.name.clone());
-            let norm = normalize_event(&ev.name);
+            spelling_groups
+                .entry(normalize_event(&ev.name))
+                .or_default()
+                .insert(ev.name.clone());
+            // Event identities are exact (apart from explicit user aliases).
+            // A punctuation/case near miss may warrant review, never a match.
+            let norm = resolve_event_alias(&ev.name);
             let site = Site {
                 norm: norm.clone(),
                 raw: raw_display.clone(),
@@ -138,6 +158,9 @@ pub fn build_pipeline_summary(
                 line: ev.line,
                 awaited: ev.awaited,
                 payload: ev.payload.clone(),
+                dynamic: ev.is_dynamic,
+                value_kind: ev.kind.clone(),
+                tauri: crate::semantic::tauri::event_is_tauri(analysis, ev),
             };
             path_emit_map
                 .entry(path.clone())
@@ -148,8 +171,22 @@ pub fn build_pipeline_summary(
             rec.emitters.push(site);
         }
         for ev in &analysis.event_listens {
+            if !event_is_indexed(ev) {
+                continue;
+            }
+            let class = event_source_class(analysis, ev);
+            if class.is_artifact() {
+                excluded.record(class);
+                continue;
+            }
             let raw_display = ev.raw_name.clone().unwrap_or_else(|| ev.name.clone());
-            let norm = normalize_event(&ev.name);
+            spelling_groups
+                .entry(normalize_event(&ev.name))
+                .or_default()
+                .insert(ev.name.clone());
+            // Event identities are exact (apart from explicit user aliases).
+            // A punctuation/case near miss may warrant review, never a match.
+            let norm = resolve_event_alias(&ev.name);
             let site = Site {
                 norm: norm.clone(),
                 raw: raw_display.clone(),
@@ -157,6 +194,9 @@ pub fn build_pipeline_summary(
                 line: ev.line,
                 awaited: ev.awaited,
                 payload: ev.payload.clone(),
+                dynamic: ev.is_dynamic,
+                value_kind: ev.kind.clone(),
+                tauri: crate::semantic::tauri::event_is_tauri(analysis, ev),
             };
             let rec = events.entry(norm).or_default();
             rec.raw_names.insert(raw_display);
@@ -205,18 +245,17 @@ pub fn build_pipeline_summary(
     let mut ghost_emits = Vec::new();
     let mut orphan_listeners = Vec::new();
     let mut risks = Vec::new();
+    for (normalized, names) in spelling_groups {
+        if names.len() > 1 {
+            let mut aliases: Vec<_> = names.into_iter().collect();
+            aliases.sort();
+            risks.push(
+                json!({"type": "name_mismatch", "normalized": normalized, "aliases": aliases}),
+            );
+        }
+    }
     let mut call_payloads: PayloadMap = HashMap::new();
     let mut handler_payloads: PayloadMap = HashMap::new();
-    let mut string_literals_by_path: HashMap<String, Vec<(String, usize)>> = HashMap::new();
-    for analysis in analyses {
-        let lits: Vec<(String, usize)> = analysis
-            .string_literals
-            .iter()
-            .map(|s| (normalize_event(&s.value), s.line))
-            .collect();
-        string_literals_by_path.insert(analysis.path.clone(), lits);
-    }
-
     for (name, entries) in fe_payloads {
         call_payloads
             .entry(name.clone())
@@ -238,34 +277,12 @@ pub fn build_pipeline_summary(
 
         let has_emit = !emitters.is_empty();
         let has_listen = !listeners.is_empty();
-        let mut status = match (has_emit, has_listen) {
+        let status = match (has_emit, has_listen) {
             (true, true) => "ok",
             (true, false) => "ghost",
             (false, true) => "orphan",
             _ => "unknown",
         };
-
-        // Heuristic: if only listeners exist but the same file contains the event literal,
-        // synthesize a self-emitter to avoid noisy orphan for runtime-patched/self emissions.
-        if status == "orphan" {
-            for site in &listeners {
-                if let Some(lits) = string_literals_by_path.get(&site.path)
-                    && let Some((_, line)) = lits.iter().find(|(lit, _)| lit == norm).cloned()
-                {
-                    emitters.push(Site {
-                        norm: norm.clone(),
-                        raw: site.raw.clone(),
-                        path: site.path.clone(),
-                        line,
-                        awaited: false,
-                        payload: None,
-                    });
-                }
-            }
-            if !emitters.is_empty() {
-                status = "ok";
-            }
-        }
 
         let mut aliases: Vec<String> = rec.raw_names.iter().cloned().collect();
         aliases.sort();
@@ -279,17 +296,22 @@ pub fn build_pipeline_summary(
 
         if status == "ghost" {
             for site in &emitters {
-                let mut confidence = "high";
-                let mut recommendation = "safe_to_remove";
+                let mut confidence = if site.tauri && !site.dynamic {
+                    "medium"
+                } else {
+                    "low"
+                };
+                let mut recommendation = "verify_runtime_consumers";
 
-                let is_literal = site.raw.starts_with('"') || site.raw.starts_with('\'');
+                let is_literal =
+                    site.value_kind.ends_with("_literal") || site.value_kind.ends_with("_const");
                 let is_tauri = site.raw.contains("tauri://");
                 let is_template = !is_literal && site.raw.contains('`');
 
                 if is_tauri {
                     confidence = "low";
                     recommendation = "check_system_docs";
-                } else if is_template || site.raw.contains("${") {
+                } else if site.dynamic || is_template || site.raw.contains("${") {
                     confidence = "low";
                     recommendation = "verify_dynamic_value";
                 } else if !is_literal {
@@ -306,6 +328,9 @@ pub fn build_pipeline_summary(
                     "payload": site.payload,
                     "confidence": confidence,
                     "recommendation": recommendation,
+                    "action": "REVIEW",
+                    "evidence": "no indexed listener found",
+                    "transport": if site.tauri { "tauri" } else { "unconfirmed" },
                 }));
             }
         }
@@ -320,6 +345,10 @@ pub fn build_pipeline_summary(
                     "line": site.line,
                     "normalized": norm,
                     "awaited": site.awaited,
+                    "confidence": "low",
+                    "action": "REVIEW",
+                    "evidence": "no indexed emitter found",
+                    "recommendation": "verify_runtime_emitters",
                 }));
             }
         }
@@ -516,6 +545,97 @@ pub fn build_pipeline_summary(
         a_name.cmp(b_name)
     });
 
+    // Rust channels: file-local lexical endpoints. Cross-file names and types
+    // never establish transport identity. A channel
+    // is the backend's own event bus; a send with no indexed receiver is the
+    // Rust twin of a ghost emit.
+    #[derive(Default)]
+    struct ChannelRecord {
+        flavor: String,
+        inferred: bool,
+        creators: Vec<serde_json::Value>,
+        senders: Vec<serde_json::Value>,
+        receivers: Vec<serde_json::Value>,
+    }
+    let mut channel_records: std::collections::BTreeMap<(String, String), ChannelRecord> =
+        std::collections::BTreeMap::new();
+    let mut unresolved_channel_ops = Vec::new();
+    for analysis in analyses {
+        if !is_in_scope(&analysis.path, focus, exclude) {
+            continue;
+        }
+        for op in &analysis.channel_ops {
+            let site = json!({
+                "path": analysis.path,
+                "line": op.line,
+                "binding": op.binding,
+                "method": op.method,
+                "payload": op.payload,
+                "inferred": op.inferred,
+                "flavor": op.flavor,
+                "evidence": if op.inferred { "unresolved_endpoint_observation" } else { "lexical_endpoint_observation" },
+                "runtime_proven": false,
+            });
+            if op.inferred || op.name.starts_with("channel:?") {
+                let mut unresolved = site;
+                unresolved["op"] = json!(op.op);
+                unresolved["name"] = json!(op.name);
+                unresolved_channel_ops.push(unresolved);
+                continue;
+            }
+            let record = channel_records
+                .entry((analysis.path.clone(), op.name.clone()))
+                .or_default();
+            if record.flavor.is_empty() || record.flavor == "unknown" {
+                record.flavor = op.flavor.clone();
+            }
+            record.inferred |= op.inferred;
+            match op.op.as_str() {
+                "create" => record.creators.push(site),
+                "send" => record.senders.push(site),
+                _ => record.receivers.push(site),
+            }
+        }
+    }
+    let mut channel_items = Vec::new();
+    let (mut ok_count, mut send_only, mut recv_only, mut created_only) =
+        (0usize, 0usize, 0usize, 0usize);
+    for ((path, name), record) in channel_records {
+        let status = if !record.senders.is_empty() && !record.receivers.is_empty() {
+            ok_count += 1;
+            "observed_both"
+        } else if !record.senders.is_empty() {
+            send_only += 1;
+            "send_only"
+        } else if !record.receivers.is_empty() {
+            recv_only += 1;
+            "recv_only"
+        } else {
+            created_only += 1;
+            "created_only"
+        };
+        channel_items.push(json!({
+            "name": name,
+            "path": path,
+            "evidence": "lexical_endpoint_observations",
+            "runtime_proven": false,
+            "flavor": record.flavor,
+            "status": status,
+            "inferred": record.inferred,
+            "creators": record.creators,
+            "senders": record.senders,
+            "receivers": record.receivers,
+        }));
+    }
+    let channel_stats = json!({
+        "channels": channel_items.len(),
+        "observedBoth": ok_count,
+        "sendOnly": send_only,
+        "recvOnly": recv_only,
+        "createdOnly": created_only,
+        "unresolved": unresolved_channel_ops.len(),
+    });
+
     let stats = json!({
         "emitters": merged_events.values().map(|r| r.emitters.len()).sum::<usize>(),
         "listeners": merged_events.values().map(|r| r.listeners.len()).sum::<usize>(),
@@ -532,6 +652,7 @@ pub fn build_pipeline_summary(
             "ghostEmits": ghost_emits,
             "orphanListeners": orphan_listeners,
             "stats": stats,
+            "excluded": excluded,
         },
         "commands": {
             "chains": chains,
@@ -540,6 +661,11 @@ pub fn build_pipeline_summary(
                 "withCalls": fe_commands.len(),
                 "withHandlers": be_commands.len(),
             }
+        },
+        "channels": {
+            "items": channel_items,
+            "unresolved": unresolved_channel_ops,
+            "stats": channel_stats,
         },
         "risks": risks,
     })
@@ -561,6 +687,77 @@ mod tests {
             is_dynamic: false,
             receiver: None,
         }
+    }
+
+    fn mk_channel(name: &str, op: &str, line: usize, binding: &str) -> crate::types::ChannelRef {
+        crate::types::ChannelRef {
+            name: name.to_string(),
+            op: op.to_string(),
+            flavor: "mpsc".to_string(),
+            binding: Some(binding.to_string()),
+            method: None,
+            line,
+            payload: None,
+            inferred: false,
+        }
+    }
+
+    /// File-local observations never pair by cross-file names or payload types.
+    /// A send with no local receiver stays send_only; inferred sites are listed
+    /// under unresolved, retaining raw navigation without claiming closure.
+    #[test]
+    fn channels_do_not_pair_across_files_and_name_send_only() {
+        let fe_commands: HashMap<String, Vec<(String, usize, String)>> = HashMap::new();
+        let be_commands: HashMap<String, Vec<(String, usize, String)>> = HashMap::new();
+        let fe_payloads: HashMap<String, Vec<(String, usize, Option<String>)>> = HashMap::new();
+        let be_payloads: HashMap<String, Vec<(String, usize, Option<String>)>> = HashMap::new();
+
+        let mut producer = FileAnalysis::new("src/producer.rs".into());
+        producer
+            .channel_ops
+            .push(mk_channel("channel:take", "create", 3, "take_tx, take_rx"));
+        producer
+            .channel_ops
+            .push(mk_channel("channel:take", "send", 9, "take_tx"));
+        producer
+            .channel_ops
+            .push(mk_channel("channel:ghost", "send", 12, "ghost_tx"));
+        producer
+            .channel_ops
+            .push(mk_channel("channel:?tx", "send", 15, "tx"));
+        let mut consumer = FileAnalysis::new("src/consumer.rs".into());
+        consumer
+            .channel_ops
+            .push(mk_channel("channel:take", "recv", 20, "take_rx"));
+
+        let summary = build_pipeline_summary(
+            &[producer, consumer],
+            &None,
+            &None,
+            &fe_commands,
+            &be_commands,
+            &fe_payloads,
+            &be_payloads,
+        );
+        let channels = &summary["channels"];
+        assert_eq!(channels["stats"]["channels"], 3, "{channels}");
+        assert_eq!(channels["stats"]["observedBoth"], 0);
+        assert_eq!(channels["stats"]["sendOnly"], 2);
+        assert_eq!(channels["stats"]["unresolved"], 1);
+        let items = channels["items"].as_array().expect("items");
+        let take = items
+            .iter()
+            .find(|c| c["name"] == "channel:take" && c["path"] == "src/producer.rs")
+            .expect("take channel");
+        assert_eq!(take["status"], "send_only");
+        assert_eq!(take["senders"][0]["path"], "src/producer.rs");
+        assert!(take["receivers"].as_array().expect("receivers").is_empty());
+        let ghost = items
+            .iter()
+            .find(|c| c["name"] == "channel:ghost")
+            .expect("ghost channel");
+        assert_eq!(ghost["status"], "send_only");
+        assert_eq!(channels["unresolved"][0]["name"], "channel:?tx");
     }
 
     #[test]
@@ -934,6 +1131,63 @@ mod tests {
             !orphans
                 .iter()
                 .any(|o| o["name"] == "tauri://window-created")
+        );
+    }
+    #[test]
+    fn d30_gaps_are_review_evidence_and_artifacts_do_not_close_product_gaps() {
+        let mut app = FileAnalysis::new("src/events.ts".into());
+        app.event_emits
+            .push(mk_event("ready", 1, "emit_literal", false));
+        app.event_emits
+            .push(mk_event("paired", 2, "emit_literal", false));
+        app.event_listens
+            .push(mk_event("paired", 3, "listen_literal", false));
+        app.event_listens
+            .push(mk_event("only-listen", 4, "listen_literal", false));
+        app.string_literals.push(crate::types::StringLiteral {
+            value: "only-listen".into(),
+            line: 4,
+        });
+        let mut vendor = FileAnalysis::new("vendor/bundle.min.js".into());
+        vendor
+            .event_listens
+            .push(mk_event("ready", 1, "listen_literal", false));
+        vendor
+            .event_emits
+            .push(mk_event("vendor-noise", 2, "emit_literal", false));
+        let empty = HashMap::new();
+        let empty_payloads = HashMap::new();
+        let summary = build_pipeline_summary(
+            &[app, vendor],
+            &None,
+            &None,
+            &empty,
+            &empty,
+            &empty_payloads,
+            &empty_payloads,
+        );
+        let events = &summary["events"];
+        let ghosts = events["ghostEmits"]
+            .as_array()
+            .expect("D30 fixture contract");
+        assert_eq!(ghosts.len(), 1, "{summary}");
+        assert_eq!(ghosts[0]["name"], "ready");
+        assert_eq!(ghosts[0]["recommendation"], "verify_runtime_consumers");
+        assert_ne!(ghosts[0]["confidence"], "high");
+        assert_eq!(ghosts[0]["evidence"], "no indexed listener found");
+        assert_eq!(
+            events["orphanListeners"]
+                .as_array()
+                .expect("D30 fixture contract")
+                .len(),
+            1
+        );
+        assert!(
+            events["items"]
+                .as_array()
+                .expect("D30 fixture contract")
+                .iter()
+                .any(|e| e["name"] == "paired" && e["status"] == "ok")
         );
     }
 }

@@ -57,12 +57,14 @@ class LoctreeQueryRouterTest {
     }
 
     @Test
-    fun routesBodyWithBoundedPreviewDefaults() {
+    fun routesBodyWithoutImplicitReadLimits() {
         val request = LoctreeQueryRouter.requestFor(QueryMode.Body, "resolveServerBinary")
 
         assertEquals("loctree/body", request.method)
         assertEquals("resolveServerBinary", request.params["symbol"])
-        assertEquals(80, request.params["max_lines"])
+        assertTrue(!request.params.containsKey("max_lines"))
+        assertTrue(!request.params.containsKey("max_chars"))
+        assertTrue(!request.params.containsKey("no_limit"))
     }
 
     @Test

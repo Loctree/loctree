@@ -1,4 +1,5 @@
 // Rust analyzer module structure
+mod channels;
 mod imports;
 mod includes;
 mod naming;
@@ -8,29 +9,38 @@ mod usages;
 
 // Re-export public items
 pub use imports::CrateModuleMap;
+pub(crate) use usages::qualified_call_paths;
 
 // Imports from submodules
-use imports::{parse_rust_brace_names, split_use_prefix_and_braces};
+pub(crate) use imports::{
+    expand_use_brace_paths, parse_rust_brace_names, split_use_prefix_and_braces,
+};
 use naming::exposed_command_name;
 use preprocess::{
-    find_balanced_bracket, strip_cfg_attributes, strip_cfg_test_modules, strip_function_body_uses,
-    strip_string_spans,
+    cfg_test_external_mod_decls, cfg_test_external_module_names, file_super_scope,
+    find_balanced_bracket, inline_mod_depth_at, retreat_inline_supers, strip_cfg_attributes,
+    strip_function_body_uses,
+};
+pub(crate) use preprocess::{
+    cfg_test_external_mod_decls as cfg_test_external_mod_declarations, strip_cfg_test_modules,
+    strip_quote_macro_bodies, strip_string_spans,
 };
 use tauri::{extract_plugin_identifier, extract_plugin_name};
 use usages::{
     collect_identifier_mentions, collect_rust_signature_uses, extract_bare_function_calls,
     extract_function_arguments, extract_identifier_usages, extract_path_qualified_calls,
-    extract_struct_field_types, extract_type_alias_qualified_paths,
+    extract_struct_field_type_paths, extract_struct_field_types,
+    extract_type_alias_qualified_paths,
 };
 
 // External imports
-use super::offset_to_line;
 use super::regexes::{
     regex_custom_command_fn, regex_event_const_rust, regex_event_emit_rust,
     regex_event_listen_rust, regex_rust_async_main_attr, regex_rust_fn_main, regex_rust_mod_decl,
     regex_rust_pub_use, regex_rust_use, regex_tauri_command_fn, regex_tauri_generate_handler,
     rust_pub_const_regexes, rust_pub_decl_regexes,
 };
+use super::{index_lines, offset_to_line};
 use crate::semantic::rust::{parse_impl_blocks, strip_comments};
 use crate::types::{
     CommandRef, EventRef, ExportSymbol, FileAnalysis, ImplMethod, ImportEntry, ImportKind,
@@ -304,6 +314,7 @@ fn rust_log_level(macro_name: &str) -> LogLevel {
 
 fn collect_impl_methods(content: &str) -> Vec<ImplMethod> {
     let stripped = strip_comments(content);
+    let _lines = index_lines(&stripped);
     let mut out = Vec::new();
     for block in parse_impl_blocks(&stripped) {
         for method in block.methods {
@@ -322,6 +333,7 @@ fn collect_impl_methods(content: &str) -> Vec<ImplMethod> {
 }
 
 fn collect_rust_log_messages(content: &str) -> Vec<LogMessage> {
+    let _lines = index_lines(content);
     let functions: Vec<(usize, String)> = rust_fn_context_regex()
         .captures_iter(content)
         .filter_map(|caps| {
@@ -359,6 +371,7 @@ fn collect_rust_log_messages(content: &str) -> Vec<LogMessage> {
 }
 
 fn collect_rust_local_symbols(content: &str, exported_names: &HashSet<String>) -> Vec<LocalSymbol> {
+    let _indexed = index_lines(content);
     let lines: Vec<&str> = content.lines().collect();
     let mut locals = Vec::new();
     const SKIP_NAMES: &[&str] = &["fn"];
@@ -394,6 +407,7 @@ fn collect_rust_enum_variants(content: &str) -> Vec<LocalSymbol> {
             .expect("valid rust enum head regex")
     });
     let stripped = strip_comments(content);
+    let _lines = index_lines(&stripped);
     let bytes = stripped.as_bytes();
     let mut variants = Vec::new();
 
@@ -576,6 +590,7 @@ pub(crate) fn analyze_rust_file(
     relative: String,
     custom_command_macros: &[String],
 ) -> FileAnalysis {
+    let _content_lines = index_lines(content);
     let mut analysis = FileAnalysis::new(relative.clone());
     let mut event_emits = Vec::new();
     let mut event_listens = Vec::new();
@@ -587,13 +602,27 @@ pub(crate) fn analyze_rust_file(
     let plugin_identifier = extract_plugin_identifier(content, &relative);
 
     // Strip #[cfg(test)] modules and inline function-body imports to avoid false positive cycles
-    let production_content = strip_function_body_uses(&strip_cfg_test_modules(content));
+    let event_scan_content = strip_cfg_test_modules(content);
+    let production_content = strip_function_body_uses(&event_scan_content);
+    let _production_lines = index_lines(&production_content);
+    let super_scope = file_super_scope(content);
 
     for caps in regex_rust_use().captures_iter(&production_content) {
-        let source = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-        if source.is_empty() {
+        let matched = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+        if matched.is_empty() {
             continue;
         }
+        // Inside N inline `mod` blocks the first N `super` segments stay in
+        // this file. A path that climbs only to the file itself is not an edge.
+        let at = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let Some(source_owned) = retreat_inline_supers(
+            matched,
+            inline_mod_depth_at(&production_content, at),
+            &super_scope,
+        ) else {
+            continue;
+        };
+        let source = source_owned.as_str();
 
         let mut imp = ImportEntry::new(source.to_string(), ImportKind::Static);
         imp.line = Some(offset_to_line(
@@ -671,25 +700,30 @@ pub(crate) fn analyze_rust_file(
     }
 
     for caps in regex_rust_pub_use().captures_iter(content) {
-        let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-        if raw.is_empty() {
+        let matched = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+        if matched.is_empty() {
             continue;
         }
+        let at = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let Some(raw_owned) =
+            retreat_inline_supers(matched, inline_mod_depth_at(content, at), &super_scope)
+        else {
+            continue;
+        };
+        let raw = raw_owned.as_str();
 
         if raw.contains('{') && raw.contains('}') {
-            let mut parts = raw.splitn(2, '{');
-            let _prefix = parts.next().unwrap_or("").trim().trim_end_matches("::");
-            let braces = parts.next().unwrap_or("").trim_end_matches('}').trim();
-            let names = parse_rust_brace_names(braces);
-            analysis.reexports.push(ReexportEntry {
-                source: raw.to_string(),
-                kind: ReexportKind::Named(names.clone()),
-                resolved: None,
-            });
-            for (_, exported) in names {
-                analysis
-                    .exports
-                    .push(ExportSymbol::new(exported, "reexport", "named", None));
+            if let Some((prefix, braces)) = split_use_prefix_and_braces(raw) {
+                for (item_source, original, exported) in expand_use_brace_paths(prefix, braces) {
+                    analysis.reexports.push(ReexportEntry {
+                        source: item_source,
+                        kind: ReexportKind::Named(vec![(original, exported.clone())]),
+                        resolved: None,
+                    });
+                    analysis
+                        .exports
+                        .push(ExportSymbol::new(exported, "reexport", "named", None));
+                }
             }
         } else if raw.ends_with("::*") {
             analysis.reexports.push(ReexportEntry {
@@ -735,35 +769,121 @@ pub(crate) fn analyze_rust_file(
     // CrateModuleMap resolution + our strip pass-through, this emits the true
     // consumer edges so impact/slice/who-imports report the real importer set
     // (e.g. the CLI handler for watch.rs). Dupe guard prevents double-count.
-    // See loctree-feedback.md:2900,3144 and AGENTS "fix the ENGINE".
+    // `#[cfg(test)]` modules stay in this pass: crate-name imports such as
+    // `use loctree::types::...` live there and still produce file edges.
+    // `super` is counted from the inline module that contains the `use`, not
+    // from the file. A file-level `use super::*` is already on the first pass;
+    // the glob climber owns that parent edge.
+    // See private contributor feedback (not exported):2900,3144 and AGENTS "fix the ENGINE".
     for caps in regex_rust_use().captures_iter(content) {
-        let source = caps
+        let original = caps
             .get(1)
             .map(|m| m.as_str())
             .unwrap_or("")
             .trim()
             .to_string();
-        if source.is_empty() {
+        if original.is_empty() {
             continue;
         }
-        if analysis
-            .imports
-            .iter()
-            .any(|e| e.source == source || e.raw_path == source)
+        let at = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let depth = inline_mod_depth_at(content, at);
+        let Some(adjusted) = retreat_inline_supers(&original, depth, &super_scope) else {
+            continue;
+        };
+        if adjusted == "super::*" && depth == 0 {
+            continue;
+        }
+        if analysis.imports.iter().any(|entry| {
+            entry.source == adjusted
+                || entry.raw_path == adjusted
+                || entry.source == original
+                || entry.raw_path == original
+        }) {
+            continue;
+        }
+        let mut imp = ImportEntry::new(adjusted.clone(), ImportKind::Static);
+        imp.line = Some(offset_to_line(content, at));
+        imp.raw_path = adjusted.clone();
+        imp.is_crate_relative = adjusted.starts_with("crate::");
+        imp.is_super_relative = adjusted.starts_with("super::") || adjusted == "super";
+        imp.is_self_relative = adjusted.starts_with("self::");
+        if let Some(prefix) = adjusted.strip_suffix("::*")
+            && !prefix.is_empty()
+            && prefix.split("::").all(|segment| segment == "super")
         {
-            continue;
+            imp.source = prefix.to_string();
+            imp.symbols.push(crate::types::ImportSymbol {
+                name: "*".to_string(),
+                alias: None,
+                is_default: false,
+            });
         }
-        let mut imp = ImportEntry::new(source.clone(), ImportKind::Static);
-        imp.line = Some(offset_to_line(
-            content,
-            caps.get(0).map(|m| m.start()).unwrap_or(0),
-        ));
-        imp.raw_path = source.clone();
-        imp.is_crate_relative = source.starts_with("crate::");
-        imp.is_super_relative = source.starts_with("super::");
-        imp.is_self_relative = source.starts_with("self::");
-        // (symbols parsing elided in harvest; sufficient for consumer wiring)
         analysis.imports.push(imp);
+    }
+
+    // Qualified trait or type paths in `impl <Trait> for <Type>` headers
+    // (e.g. `impl codescribe_core::ai_formatting::FormattingAgent for MaxConsultation`)
+    // reference modules without a separate `use` statement.
+    let impl_blocks = if production_content.contains("impl") && production_content.contains("::") {
+        let impl_scan_content = strip_comments(&strip_string_spans(&production_content));
+        parse_impl_blocks(&impl_scan_content)
+    } else {
+        Vec::new()
+    };
+    for block in impl_blocks {
+        for path_str in block
+            .trait_name
+            .as_deref()
+            .into_iter()
+            .chain(std::iter::once(block.type_name.as_str()))
+        {
+            if !path_str.contains("::")
+                || path_str.starts_with("std::")
+                || path_str.starts_with("core::")
+                || path_str.starts_with("alloc::")
+            {
+                continue;
+            }
+            let head = path_str.split("::").next().unwrap_or(path_str);
+            let is_stdlib_alias = analysis.imports.iter().any(|imp| {
+                (imp.source.starts_with("std")
+                    || imp.source.starts_with("core")
+                    || imp.source.starts_with("alloc")
+                    || imp.raw_path.starts_with("std::")
+                    || imp.raw_path.starts_with("core::")
+                    || imp.raw_path.starts_with("alloc::"))
+                    && imp
+                        .symbols
+                        .iter()
+                        .any(|s| s.name == head || s.alias.as_deref() == Some(head))
+            });
+            if is_stdlib_alias {
+                continue;
+            }
+            if analysis
+                .imports
+                .iter()
+                .any(|e| e.source == path_str || e.raw_path == path_str)
+            {
+                continue;
+            }
+            let mut imp = ImportEntry::new(path_str.to_string(), ImportKind::Static);
+            imp.raw_path = path_str.to_string();
+            imp.is_crate_relative = path_str.starts_with("crate::");
+            imp.is_super_relative = path_str.starts_with("super::");
+            imp.is_self_relative = path_str.starts_with("self::");
+            if let Some(last) = path_str.rsplit("::").next()
+                && !last.is_empty()
+                && last != "self"
+            {
+                imp.symbols.push(crate::types::ImportSymbol {
+                    name: last.to_string(),
+                    alias: None,
+                    is_default: false,
+                });
+            }
+            analysis.imports.push(imp);
+        }
     }
 
     // Parse `mod foo;` declarations as imports
@@ -808,6 +928,34 @@ pub(crate) fn analyze_rust_file(
         }
     }
 
+    // `strip_cfg_test_modules` removes an external `#[cfg(test)] mod name;`
+    // so its `#[path]` cannot bind to the next declaration. The declaration
+    // is still a file the parent names, so it keeps a `mod` edge. The
+    // cfg-test marker stays, and a later pass can mark that file test-only.
+    for decl in cfg_test_external_mod_decls(content) {
+        let source = if let Some(path) = &decl.path {
+            format!("mod::path:{path}")
+        } else {
+            format!("mod::{}", decl.name)
+        };
+        let mut imp = ImportEntry::new(source.clone(), ImportKind::Static);
+        imp.raw_path = source;
+        imp.line = Some(offset_to_line(content, decl.name_offset));
+        imp.is_mod_declaration = true;
+        imp.symbols.push(crate::types::ImportSymbol {
+            name: decl.name.clone(),
+            alias: None,
+            is_default: false,
+        });
+        analysis.imports.push(imp);
+    }
+    for name in cfg_test_external_module_names(content) {
+        let source = format!("cfg-test-mod::{name}");
+        let mut imp = ImportEntry::new(source.clone(), ImportKind::Static);
+        imp.raw_path = source;
+        analysis.imports.push(imp);
+    }
+
     // W5-03: Extract include_str!, include_bytes!, include!, and build.rs reads
     let stripped_for_includes = strip_comments(content);
     let includes = includes::extract_rust_includes(&stripped_for_includes, &relative);
@@ -838,6 +986,8 @@ pub(crate) fn analyze_rust_file(
     // literal BODIES only, preserving line numbers, so the pub-decl loop and
     // the local-symbol/enum-variant collectors below never see fixture text.
     let string_stripped_content = strip_string_spans(content);
+    let decl_scan_content = strip_quote_macro_bodies(&string_stripped_content);
+    let _string_lines = index_lines(&decl_scan_content);
 
     // public items - process with proper kind detection
     // rust_pub_decl_regexes() returns [fn, struct, enum, trait, type, union] in order
@@ -846,16 +996,16 @@ pub(crate) fn analyze_rust_file(
     // N1 (round-2): members of `extern "C" { ... }` blocks match the pub-fn
     // regex but are FFI declarations, not Rust functions with a testable body.
     // Compute extern-block byte spans (string bodies are already blanked in
-    // `string_stripped_content`, so braces inside literals cannot unbalance
+    // `decl_scan_content`, so braces inside literals cannot unbalance
     // the match) and tag those exports `kind: "extern"` so coverage layers
     // can exclude them. `pub extern "C" fn foo() {}` (a real function with a
     // body) does NOT match: after the ABI string comes `fn`, not `{`.
     let extern_spans: Vec<(usize, usize)> = {
-        let bytes = string_stripped_content.as_bytes();
+        let bytes = decl_scan_content.as_bytes();
         let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         let mut spans = Vec::new();
         let mut cursor = 0usize;
-        while let Some(rel) = string_stripped_content[cursor..].find("extern") {
+        while let Some(rel) = decl_scan_content[cursor..].find("extern") {
             let kw = cursor + rel;
             let kw_end = kw + "extern".len();
             cursor = kw_end;
@@ -871,7 +1021,7 @@ pub(crate) fn analyze_rust_file(
                 i += 1;
             }
             if i < bytes.len() && bytes[i] == b'"' {
-                if let Some(close) = string_stripped_content[i + 1..].find('"') {
+                if let Some(close) = decl_scan_content[i + 1..].find('"') {
                     i += close + 2;
                 }
                 while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -911,16 +1061,16 @@ pub(crate) fn analyze_rust_file(
     };
 
     for (regex, kind) in rust_pub_decl_regexes().iter().zip(kinds.iter()) {
-        for caps in regex.captures_iter(&string_stripped_content) {
+        for caps in regex.captures_iter(&decl_scan_content) {
             if let Some(name) = caps.get(1) {
-                let line = offset_to_line(&string_stripped_content, name.start());
+                let line = offset_to_line(&decl_scan_content, name.start());
                 let name_str = name.as_str().to_string();
                 let is_extern = *kind == "function" && in_extern_block(name.start());
                 let kind: &str = if is_extern { "extern" } else { kind };
 
                 // Extract params for functions (FFI externs declare them too)
                 let params = if kind == "function" || is_extern {
-                    extract_rust_fn_params(&string_stripped_content, name.end())
+                    extract_rust_fn_params(&decl_scan_content, name.end())
                 } else {
                     Vec::new()
                 };
@@ -937,9 +1087,9 @@ pub(crate) fn analyze_rust_file(
     }
 
     for regex in rust_pub_const_regexes() {
-        for caps in regex.captures_iter(content) {
+        for caps in regex.captures_iter(&decl_scan_content) {
             if let Some(name) = caps.get(1) {
-                let line = offset_to_line(content, name.start());
+                let line = offset_to_line(&decl_scan_content, name.start());
                 analysis.exports.push(ExportSymbol::new(
                     name.as_str().to_string(),
                     "decl",
@@ -951,8 +1101,8 @@ pub(crate) fn analyze_rust_file(
     }
 
     let exported_names: HashSet<String> = analysis.exports.iter().map(|e| e.name.clone()).collect();
-    let mut locals = collect_rust_local_symbols(&string_stripped_content, &exported_names);
-    locals.extend(collect_rust_enum_variants(&string_stripped_content));
+    let mut locals = collect_rust_local_symbols(&decl_scan_content, &exported_names);
+    locals.extend(collect_rust_enum_variants(&decl_scan_content));
     locals.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.name.cmp(&b.name)));
     locals.dedup_by(|a, b| a.line == b.line && a.name == b.name);
     if !locals.is_empty() {
@@ -964,12 +1114,90 @@ pub(crate) fn analyze_rust_file(
 
     collect_rust_signature_uses(&production_content, &mut analysis);
 
+    let qualified_type_paths: Vec<String> = extract_struct_field_type_paths(&production_content)
+        .into_iter()
+        .chain(
+            analysis
+                .signature_uses
+                .iter()
+                .map(|s| s.type_name.clone())
+                .filter(|t| {
+                    t.starts_with("crate::")
+                        || t.starts_with("super::")
+                        || t.starts_with("self::")
+                        || t.matches("::").count() >= 2
+                }),
+        )
+        .collect();
+    for path_str in qualified_type_paths {
+        let Some(first_char) = path_str.chars().next() else {
+            continue;
+        };
+        if !(first_char.is_ascii_lowercase() || first_char == '_') {
+            continue;
+        }
+        if path_str.starts_with("std::")
+            || path_str.starts_with("core::")
+            || path_str.starts_with("alloc::")
+        {
+            continue;
+        }
+        let head = path_str.split("::").next().unwrap_or(&path_str);
+        let is_stdlib_alias = analysis.imports.iter().any(|imp| {
+            (imp.source.starts_with("std")
+                || imp.source.starts_with("core")
+                || imp.source.starts_with("alloc")
+                || imp.raw_path.starts_with("std::")
+                || imp.raw_path.starts_with("core::")
+                || imp.raw_path.starts_with("alloc::"))
+                && imp
+                    .symbols
+                    .iter()
+                    .any(|s| s.name == head || s.alias.as_deref() == Some(head))
+        });
+        if is_stdlib_alias {
+            continue;
+        }
+        if analysis
+            .imports
+            .iter()
+            .any(|e| e.source == path_str || e.raw_path == path_str)
+        {
+            continue;
+        }
+        let mut imp = ImportEntry::new(path_str.clone(), ImportKind::Static);
+        imp.raw_path = path_str.clone();
+        imp.is_crate_relative = path_str.starts_with("crate::");
+        imp.is_super_relative = path_str.starts_with("super::");
+        imp.is_self_relative = path_str.starts_with("self::");
+        if let Some(last) = path_str.rsplit("::").next()
+            && !last.is_empty()
+            && last != "self"
+        {
+            imp.symbols.push(crate::types::ImportSymbol {
+                name: last.to_string(),
+                alias: None,
+                is_default: false,
+            });
+        }
+        analysis.imports.push(imp);
+    }
+
     // H1-rust-events: run the event regexes against comment/cfg-test-stripped
     // content so a doc comment (`/// window.emit("foo", ());`) or a
     // `#[cfg(test)] mod tests { ... }` body stops producing real events.
     // NOT string-stripped: a literal event name payload like `.emit("foo")`
     // must stay intact for `resolve_event`'s literal-detection branch.
-    let event_scan_content = strip_comments(&strip_cfg_test_modules(content));
+    let _event_lines = index_lines(&event_scan_content);
+    // Inspect the call's code position using owned source masks, but resolve
+    // its argument from the original text. Blanking all strings before regex
+    // matching would also erase genuine literal event names.
+    let event_code = strip_comments(&strip_string_spans(&event_scan_content));
+    let event_code_starts: HashSet<usize> = event_scan_content
+        .char_indices()
+        .zip(event_code.chars())
+        .filter_map(|((offset, _), code)| (code == '.').then_some(offset))
+        .collect();
 
     for caps in regex_event_const_rust().captures_iter(&event_scan_content) {
         if let (Some(name), Some(val)) = (caps.get(1), caps.get(2)) {
@@ -1114,6 +1342,12 @@ pub(crate) fn analyze_rust_file(
     const CANONICAL_EMIT_METHODS: &[&str] = &["emit", "emit_to", "emit_all", "emit_filter"];
 
     for caps in regex_event_emit_rust().captures_iter(&event_scan_content) {
+        if !caps
+            .get(0)
+            .is_some_and(|m| event_code_starts.contains(&m.start()))
+        {
+            continue;
+        }
         if let Some(target) = caps.name("target") {
             // Skip if resolve_event filters out this identifier
             if let Some((name, raw_name, source_kind, is_dynamic)) = resolve_event(target.as_str())
@@ -1158,6 +1392,12 @@ pub(crate) fn analyze_rust_file(
         }
     }
     for caps in regex_event_listen_rust().captures_iter(&event_scan_content) {
+        if !caps
+            .get(0)
+            .is_some_and(|m| event_code_starts.contains(&m.start()))
+        {
+            continue;
+        }
         if let Some(target) = caps.name("target") {
             // Skip if resolve_event filters out this identifier
             if let Some((name, raw_name, source_kind, is_dynamic)) = resolve_event(target.as_str())
@@ -1309,11 +1549,11 @@ pub(crate) fn analyze_rust_file(
     }
 
     analysis.event_emits = event_emits;
+    analysis.channel_ops = channels::collect_channel_ops(content);
     analysis.event_listens = event_listens;
 
-    // Axum route registrations (H3a) — the detector scans the stripped
-    // event buffer so routes inside doc comments / #[cfg(test)] don't count.
-    analysis.routes = crate::semantic::rust::rust_routes::detect_axum_routes(&event_scan_content);
+    // Route syntax spans must refer to the original, unshortened source.
+    analysis.routes = crate::semantic::rust::rust_routes::detect_axum_routes(content);
 
     // Detect Rust entry points using proper regex (not contains - avoids false positives in comments/strings)
     if regex_rust_fn_main().is_match(content) {
@@ -1390,7 +1630,7 @@ pub(crate) fn analyze_rust_file(
         // SymbolUsage. Line numbers stay correct because both stripping
         // passes preserve line boundaries.
         let lines: Vec<&str> = usage_scan_content.lines().collect();
-        const MAX_USAGES_PER_FILE: usize = 1500;
+        const MAX_USAGES_PER_FILE: usize = usize::MAX;
         let usages = collect_symbol_usages_from_lines(&lines, &usage_names, MAX_USAGES_PER_FILE);
         if !usages.is_empty() {
             analysis.symbol_usages = usages;
@@ -2148,5 +2388,65 @@ impl S {
             "emit_status(\"ready\") must not fabricate a Tauri event, got: {:?}",
             analysis.event_emits
         );
+    }
+    #[test]
+    fn d30_event_regex_source_is_not_runtime_calls() {
+        let analysis =
+            analyze_rust_file(include_str!("../regexes.rs"), "src/regexes.rs".into(), &[]);
+        assert!(
+            analysis.event_emits.is_empty(),
+            "{:?}",
+            analysis.event_emits
+        );
+        assert!(
+            analysis.event_listens.is_empty(),
+            "{:?}",
+            analysis.event_listens
+        );
+        let content = r###"// app.emit("comment", ());
+const PATTERN: &str = r#".listen("raw-noise", |_| {})"#;
+#[cfg(test)]
+mod tests {
+    fn fake() { app.emit("test-noise", ()); }
+}
+fn real(app: tauri::AppHandle) {
+    let s = "zażółć \" .emit(\"string-noise\", ())";
+    app.emit("ready", ());
+    app.listen("ready", |_| {});
+}
+"###;
+        let analysis = analyze_rust_file(content, "src/events.rs".into(), &[]);
+        assert_eq!(analysis.event_emits.len(), 1, "{:?}", analysis.event_emits);
+        assert_eq!(
+            analysis.event_listens.len(),
+            1,
+            "{:?}",
+            analysis.event_listens
+        );
+        assert_eq!(analysis.event_emits[0].name, "ready");
+        assert_eq!(analysis.event_emits[0].line, 9);
+        assert_eq!(analysis.event_listens[0].line, 10);
+    }
+
+    #[test]
+    fn parse_quote_templates_do_not_emit_false_rust_exports() {
+        let content = r#"
+use syn::parse_quote;
+
+fn spec() {
+    let _expected = parse_quote!(
+        pub async fn paste_text_from_overlay(&self) {}
+    );
+}
+
+pub fn check_file() {}
+"#;
+        let analysis = analyze_rust_file(content, "tools/ast.rs".into(), &[]);
+        let export_names: Vec<(&str, Option<usize>)> = analysis
+            .exports
+            .iter()
+            .map(|e| (e.name.as_str(), e.line))
+            .collect();
+        assert_eq!(export_names, vec![("check_file", Some(10))]);
     }
 }

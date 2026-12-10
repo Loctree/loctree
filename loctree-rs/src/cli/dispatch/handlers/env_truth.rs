@@ -12,9 +12,9 @@ use crate::analyzer::env_truth::{
     self, ComputeConfig, DEFAULT_STALE_THRESHOLD_DAYS, EnvTruthReport, FailOnKind, RenderOptions,
 };
 use crate::cli::command::{EnvTruthOptions, GlobalOptions};
-use crate::snapshot::{Snapshot, resolve_snapshot_root};
+use crate::snapshot::resolve_snapshot_root;
 
-use super::super::DispatchResult;
+use super::super::{DispatchResult, load_or_create_snapshot_for_roots};
 
 pub fn run(opts: &EnvTruthOptions, global: &GlobalOptions) -> DispatchResult {
     let roots: Vec<PathBuf> = if opts.roots.is_empty() {
@@ -24,14 +24,18 @@ pub fn run(opts: &EnvTruthOptions, global: &GlobalOptions) -> DispatchResult {
     };
     let snapshot_root = resolve_snapshot_root(&roots);
 
-    // Best-effort snapshot load — env-truth does not require a snapshot,
-    // but uses it for the read-side cross-reference when available.
-    let snapshot = match Snapshot::load(&snapshot_root) {
+    // Same freshness authority as every query command: reuse the cached
+    // snapshot, scan when it is missing or stale, honour --fresh/--no-scan/
+    // --fail-stale. The audit still runs without a snapshot (declaration-only,
+    // no read-side cross-reference), but only when acquisition refuses — no
+    // git checkout, --no-scan over an empty cache — never because nobody ran
+    // `loct scan` first.
+    let snapshot = match load_or_create_snapshot_for_roots(&roots, global) {
         Ok(s) => Some(s),
         Err(err) => {
             if !global.quiet {
                 eprintln!(
-                    "[loct][env-truth] snapshot not loaded ({err}); proceeding with declaration-only audit"
+                    "[loct][env-truth] snapshot unavailable ({err}); proceeding with declaration-only audit"
                 );
             }
             None

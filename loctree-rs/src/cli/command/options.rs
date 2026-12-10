@@ -183,6 +183,15 @@ impl Default for SliceOptions {
 /// Supports regex filtering on metadata fields for AI agent queries.
 #[derive(Debug, Clone, Default)]
 pub struct FindOptions {
+    /// Expand a domain query and audit its Swift authority.
+    pub preset: Option<crate::analyzer::cursor_surface::FindPreset>,
+    /// Exclude test-scoped matches before counting or paging.
+    pub exclude_tests: bool,
+    /// Attach AICX memory and corroborated decisions (opt-in).
+    pub with_aicx: bool,
+    /// Explicit canonical project identity for AICX queries (owner/repo).
+    pub aicx_project: Option<String>,
+
     /// Search query (can be regex pattern)
     pub query: Option<String>,
 
@@ -264,6 +273,10 @@ pub struct FindOptions {
     /// (`slim`). Ignored outside `--literal`.
     pub count_only: bool,
 
+    /// Literal/regex: print unique matching file paths only (`--paths-only`,
+    /// grep `-l`); `--limit`/`--offset` page over files, not occurrences.
+    pub paths_only: bool,
+
     /// Literal-mode: terse path:line human output (`--compact`).
     pub compact: bool,
 
@@ -293,11 +306,13 @@ impl FindOptions {
 
 /// Options for the `occurrences` command — literal exact-identifier scan.
 ///
-/// Unlike `find`, this never consults the AST/tagmap and never promotes a
-/// fuzzy suggestion. It walks raw snapshot file bytes and reports every
-/// identifier-boundary occurrence so that "not found" means not found.
+/// Literal inclusion walks raw snapshot file bytes, independently of symbol
+/// extraction, and never promotes fuzzy suggestions. Qualified role metadata
+/// may use source AST spans and snapshot anchors without widening that matching.
 #[derive(Debug, Clone, Default)]
 pub struct OccurrencesOptions {
+    /// Exclude test-scoped matches before counting or paging.
+    pub exclude_tests: bool,
     /// The exact identifier to scan for.
     pub ident: String,
 
@@ -314,6 +329,10 @@ pub struct OccurrencesOptions {
 
     /// Suppress the full occurrence list, keep only counters (`slim`).
     pub count_only: bool,
+
+    /// Print unique matching file paths only (`--paths-only`, grep `-l`);
+    /// `--limit`/`--offset` page over files, not occurrences.
+    pub paths_only: bool,
 
     /// Emit terse human output: `path:line context` per occurrence.
     pub compact: bool,
@@ -407,6 +426,10 @@ pub struct CyclesOptions {
 
     /// Disable the artifact fence (report fixture/vendored cycles in the main section)
     pub include_artifacts: bool,
+
+    /// Global result bound. `None` keeps the standalone `cycles` command complete.
+    /// `follow cycles --limit` sets this; it is not a per-family multiplier.
+    pub limit: Option<usize>,
 }
 
 /// Options for the `trace` command (Tauri/IPC handler tracing).
@@ -693,6 +716,11 @@ impl Default for PrismOptions {
 /// Options for the `diff` command.
 #[derive(Debug, Clone, Default)]
 pub struct DiffOptions {
+    /// Attach AICX memory and corroborated decisions (opt-in).
+    pub with_aicx: bool,
+    /// Explicit canonical project identity for AICX queries (owner/repo).
+    pub aicx_project: Option<String>,
+
     /// Snapshot ID or path to compare against (from)
     pub since: Option<String>,
 
@@ -963,22 +991,22 @@ impl Default for FocusOptions {
 }
 
 /// Options for the `hotspots` command.
-/// Shows import frequency heatmap - which files are core vs peripheral.
+/// Shows static dependency degree bands, not architectural roles.
 #[derive(Debug, Clone, Default)]
 pub struct HotspotsOptions {
     /// Root directory (defaults to current directory)
     pub root: Option<PathBuf>,
 
-    /// Minimum import count to show (default: 1)
+    /// Minimum distinct known-file incoming degree (default: 0)
     pub min_imports: Option<usize>,
 
     /// Maximum files to show (default: 50)
     pub limit: Option<usize>,
 
-    /// Show only files with zero importers (leaf nodes)
+    /// Show only zero incoming degree; overrides min_imports
     pub leaves_only: bool,
 
-    /// Show coupling score (out-degree / files that import many others)
+    /// Include distinct known-file outgoing degree in text output
     pub coupling: bool,
 }
 
@@ -1207,7 +1235,7 @@ pub struct EnvTruthOptions {
     pub fail_on: Vec<String>,
 
     /// Full per-declaration Markdown dump. Default is the "Top problems"
-    /// view (real conflicts + template drift + capped orphan lists).
+    /// view (real conflicts + template drift + full orphan lists).
     pub all: bool,
 
     /// Show `sha256:` value hashes in Markdown output (hidden by default).
@@ -1263,8 +1291,14 @@ pub struct BodyOptions {
     /// Symbol name to retrieve the body for.
     pub symbol: String,
 
-    /// Maximum source lines to return per body (None = default cap).
+    /// Maximum source lines to return per body (None = unlimited).
     pub line_cap: Option<usize>,
+
+    /// Explicit Unicode character cap on returned source (never analysis).
+    pub max_chars: Option<usize>,
+
+    /// Opt into full output, including monster lines.
+    pub no_limit: bool,
 
     /// Optional file qualification (repo-relative path or path suffix) to
     /// disambiguate a symbol defined in more than one file.
@@ -1351,4 +1385,21 @@ pub struct AtlasOptions {
 
     /// Emit machine-readable pointer JSON to stdout.
     pub json: bool,
+}
+
+/// Bounded Git timeline, optionally scoped to one file.
+#[derive(Debug, Clone)]
+pub struct HistoryOptions {
+    pub file: Option<String>,
+    pub at: String,
+    pub limit: usize,
+}
+impl Default for HistoryOptions {
+    fn default() -> Self {
+        Self {
+            file: None,
+            at: "HEAD".to_owned(),
+            limit: 20,
+        }
+    }
 }

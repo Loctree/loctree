@@ -308,7 +308,6 @@ pub fn find_similar(query: &str, analyses: &[FileAnalysis]) -> Vec<SimilarityCan
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     candidates.dedup_by(|a, b| a.symbol == b.symbol && a.file == b.file);
-    candidates.truncate(20);
 
     candidates
 }

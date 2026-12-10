@@ -425,6 +425,7 @@ mod tests {
                 params: Vec::new(),
 
                 symbol_id: crate::types::SymbolIdV1::default(),
+                access: String::new(),
             }],
             ..Default::default()
         }

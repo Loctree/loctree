@@ -1,5 +1,8 @@
 //! Handler for `loct doctor` cache identity and scope diagnostics.
 
+#[cfg(test)]
+use crate::test_env as env;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -188,9 +191,7 @@ pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
                 }
             },
             Err(FixError::NeedsTty) => {
-                eprintln!(
-                    "[loct][doctor] --fix requires either a TTY or --yes flag for non-interactive use"
-                );
+                eprintln!("{FIX_NEEDS_TTY_MESSAGE}");
                 return DispatchResult::Exit(2);
             }
             Err(FixError::Other(err)) => {
@@ -464,6 +465,9 @@ fn project_id_for(root: &Path) -> String {
         .unwrap_or_default()
 }
 
+const FIX_NEEDS_TTY_MESSAGE: &str =
+    "[loct][doctor] --fix requires either a TTY or --yes flag for non-interactive use";
+
 /// Internal error type for `run_fix`. Distinguishes the "needs a TTY"
 /// non-interactive failure (exit code 2 — recoverable by the operator
 /// adding `--yes`) from generic IO/parse errors (exit code 1).
@@ -495,8 +499,6 @@ impl From<anyhow::Error> for FixError {
 ///   `FixError::NeedsTty` so the caller can exit with code 2 instead of
 ///   silently auto-purging. No accidental purges in CI.
 fn run_fix(report: &DoctorReport, opts: &DoctorOptions) -> std::result::Result<(), FixError> {
-    #[cfg(not(test))]
-    use std::io::IsTerminal;
     use std::io::Write;
 
     let mismatches: Vec<&CacheEntry> = report
@@ -511,7 +513,7 @@ fn run_fix(report: &DoctorReport, opts: &DoctorOptions) -> std::result::Result<(
     }
 
     #[cfg(not(test))]
-    let is_tty = std::io::stdin().is_terminal();
+    let is_tty = crate::cli::stdin_is_interactive_human();
     #[cfg(test)]
     let is_tty = false;
     if !is_tty && !opts.yes {
@@ -941,7 +943,7 @@ mod tests {
         fn set_path(key: &'static str, value: &Path) -> Self {
             let guard = Self {
                 key,
-                original: std::env::var_os(key),
+                original: env::var_os(key),
             };
             set_env_var(key, value.as_os_str());
             guard
@@ -1010,7 +1012,8 @@ mod tests {
         let snapshot_path = snapshot_dir.join("snapshot.json");
         let body = serde_json::json!({
             "metadata": {
-                "schema_version": env!("CARGO_PKG_VERSION"),
+                "schema_version": crate::snapshot::SNAPSHOT_SCHEMA_VERSION,
+                "analysis_generation": crate::snapshot::ANALYSIS_GENERATION,
                 "generated_at": "2026-04-25T18:00:00.000000000Z",
                 "roots": roots,
                 "languages": [],
@@ -1502,6 +1505,14 @@ mod tests {
         let project = TempDir::new().expect("create temp project");
         let canonical_root = project.path().canonicalize().expect("canonicalize");
         let project_id = project_id_for(&canonical_root);
+        let subtree = canonical_root.join("sub");
+        std::fs::create_dir_all(&subtree).expect("create subtree dir");
+        let flat_dir = cache.path().join("projects").join(&project_id);
+        std::fs::create_dir_all(&flat_dir).expect("create cache bucket");
+        let snapshot_path =
+            write_snapshot_at(&canonical_root, vec![subtree.display().to_string()], None);
+        std::fs::copy(&snapshot_path, flat_dir.join("snapshot.json"))
+            .expect("copy cache flat snapshot");
 
         let report = DoctorReport {
             schema_version: "1.0".to_string(),
@@ -1512,7 +1523,7 @@ mod tests {
                 &canonical_root,
                 ScopeState::ScopeMismatch {
                     expected: vec![canonical_root.display().to_string()],
-                    actual: vec![canonical_root.join("sub").display().to_string()],
+                    actual: vec![subtree.display().to_string()],
                 },
             )],
         };
@@ -1527,6 +1538,22 @@ mod tests {
         assert!(
             matches!(outcome, Err(FixError::NeedsTty)),
             "non-interactive --fix without --yes must return NeedsTty, got: {outcome:?}"
+        );
+        assert!(FIX_NEEDS_TTY_MESSAGE.contains("--yes"));
+
+        let command_opts = DoctorOptions {
+            fix: true,
+            yes: false,
+            scope: true,
+            project: Some(canonical_root),
+            ..DoctorOptions::default()
+        };
+        assert!(
+            matches!(
+                run(&command_opts, &GlobalOptions::default()),
+                DispatchResult::Exit(2)
+            ),
+            "doctor --fix without TTY or --yes must exit with code 2 and instruct caller to pass --yes"
         );
     }
 

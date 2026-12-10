@@ -184,8 +184,6 @@ fn recently_committed(root: &Path, hours: u64) -> Vec<String> {
     }
     files.sort();
     files.dedup();
-    // Keep recent slice tight — pill budget cares about ranking, not volume.
-    files.truncate(20);
     files
 }
 
@@ -237,7 +235,7 @@ fn capitalize_word(word: &str) -> String {
 }
 
 fn top_hubs_by_importer(snapshot: &Snapshot, limit: usize) -> Vec<HubEntry> {
-    // loctree-feedback hak 2026-05-23 #1: test fixtures must not be
+    // private contributor feedback hak 2026-05-23 #1: test fixtures must not be
     // promoted to repo-root hub status. A fixture file with internal
     // edges (`tests/fixtures/tauri_app/src/App.tsx` ↔
     // `tests/fixtures/tauri_app/src/components/...`) was being
@@ -296,10 +294,7 @@ pub fn is_fixture_path(path: &str) -> bool {
         }
     }
     // Bare top-level `fixtures/` or `mocks/` (no leading slash) also count.
-    if normalized.starts_with("fixtures/") || normalized.starts_with("mocks/") {
-        return true;
-    }
-    false
+    normalized.starts_with("fixtures/") || normalized.starts_with("mocks/")
 }
 
 #[cfg(test)]
@@ -358,7 +353,7 @@ mod tests {
         assert!(parse_branch_hint("feat/").is_none());
     }
 
-    /// loctree-feedback hak 2026-05-23 #1 regression: fixture files (under
+    /// private contributor feedback hak 2026-05-23 #1 regression: fixture files (under
     /// `tests/fixtures/`, `__snapshots__/`, etc.) must NOT enter the hub
     /// ranking that drives `loct context` scope selection. A pure-fixture
     /// edge graph must produce an empty top-hubs list.

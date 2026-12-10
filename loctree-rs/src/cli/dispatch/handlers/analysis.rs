@@ -21,7 +21,7 @@ pub fn handle_follow_command(opts: &FollowOptions, global: &GlobalOptions) -> Di
 
     // File paths are scope filters under the enclosing git (or parent) root —
     // never scan roots. Passing a file used to force a refresh with
-    // "Not a directory (os error 20)" (loctree-feedback 2026-08-11).
+    // "Not a directory (os error 20)" (private contributor feedback 2026-08-11).
     let default_root = [PathBuf::from(".")];
     let requested = if opts.roots.is_empty() {
         default_root.as_slice()
@@ -44,6 +44,7 @@ pub fn handle_follow_command(opts: &FollowOptions, global: &GlobalOptions) -> Di
         "cycles" => handle_cycles_command(
             &CyclesOptions {
                 roots,
+                limit: opts.limit,
                 ..Default::default()
             },
             global,
@@ -207,7 +208,7 @@ fn build_follow_all_report(
 ) -> serde_json::Value {
     use crate::analyzer::cycles::find_cycles_classified_with_lazy;
     use crate::analyzer::dead_parrots::compute_dead_truth;
-    use crate::analyzer::twins::{detect_exact_twins_with_frameworks, find_dead_parrots};
+    use crate::analyzer::twins::find_dead_parrots;
     use std::collections::HashMap;
 
     // Dead exports (canonical pipeline — same number as repo-view/health/twins).
@@ -222,13 +223,21 @@ fn build_follow_all_report(
         .iter()
         .map(|e| (e.from.clone(), e.to.clone(), e.label.clone()))
         .collect();
-    let (cycles, _lazy) = find_cycles_classified_with_lazy(&edges);
+    let (mut cycles, _lazy) = find_cycles_classified_with_lazy(&edges);
+    let view = crate::suppressions::ReviewedView::for_snapshot(snapshot);
+    cycles.retain(|cycle| !view.cycle_suppressed(&cycle.nodes));
     let cycle_top: Vec<_> = cycles.iter().take(remaining).collect();
     remaining = remaining.saturating_sub(cycle_top.len());
 
     // Structural twin signals.
-    let exact_twins = detect_exact_twins_with_frameworks(&snapshot.files, false, None);
-    let dead_parrots = find_dead_parrots(&snapshot.files, false, false).dead_parrots;
+    let exact_twins = view.twins(
+        &snapshot.files,
+        false,
+        None,
+        &mut crate::analyzer::twins::TwinSources::for_snapshot(snapshot),
+    );
+    let mut dead_parrots = find_dead_parrots(&snapshot.files, false, false).dead_parrots;
+    view.parrots(&mut dead_parrots);
 
     // Import hotspots (in/out degree), mirroring `handle_hotspots_command`.
     let mut in_degree: HashMap<&str, usize> = HashMap::new();
@@ -558,6 +567,10 @@ pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions)
             .map(|v| v.len())
             .unwrap_or(0);
 
+        let channel_stats = &pipeline_summary["channels"]["stats"];
+        let channels = channel_stats["channels"].as_u64().unwrap_or(0);
+        let channels_unresolved = channel_stats["unresolved"].as_u64().unwrap_or(0);
+
         println!("Pipeline Summary:");
         println!(
             "  Events: {} emitted, {} listened, {} matched",
@@ -569,6 +582,17 @@ pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions)
             "  Commands: {} total ({} FE calls, {} handlers)",
             total_cmds, calls, handlers
         );
+        if channels > 0 || channels_unresolved > 0 {
+            println!(
+                "  Rust channels: {} ({} with both sides observed, {} send-only, {} recv-only, {} created-only, {} unresolved endpoints; lexical observations, runtime unproven) — `loct pipelines --json` → channels",
+                channels,
+                channel_stats["observedBoth"].as_u64().unwrap_or(0),
+                channel_stats["sendOnly"].as_u64().unwrap_or(0),
+                channel_stats["recvOnly"].as_u64().unwrap_or(0),
+                channel_stats["createdOnly"].as_u64().unwrap_or(0),
+                channels_unresolved
+            );
+        }
         println!("  Risks: {}", risks);
     }
 
@@ -783,12 +807,25 @@ pub fn handle_cycles_command(opts: &CyclesOptions, global: &GlobalOptions) -> Di
         .collect();
 
     // Find and classify cycles
-    let (mut classified_cycles, classified_lazy_cycles) = find_cycles_classified_with_lazy(&edges);
+    let (mut classified_cycles, mut classified_lazy_cycles) =
+        find_cycles_classified_with_lazy(&edges);
+    let view = crate::suppressions::ReviewedView::for_snapshot(&snapshot);
+    classified_cycles.retain(|cycle| !view.cycle_suppressed(&cycle.nodes));
+    classified_lazy_cycles.retain(|cycle| !view.cycle_suppressed(&cycle.nodes));
 
     // Filter to breaking-only if requested
     if opts.breaking_only {
         classified_cycles.retain(|c| c.compilability == CycleCompilability::Breaking);
     }
+
+    // `follow cycles --limit` bounds the whole classified universe, including
+    // fixture and diamond families. Standalone `cycles` leaves limit unset.
+    let cycle_total = classified_cycles.len();
+    if opts.limit.is_some() {
+        classified_cycles.sort_by(|a, b| a.nodes.cmp(&b.nodes).then(a.pattern.cmp(&b.pattern)));
+        classified_cycles.truncate(opts.limit.unwrap_or(cycle_total));
+    }
+    let cycle_returned = classified_cycles.len();
 
     // Artifact fence (default-on, human output): cycles living entirely in
     // fixtures/vendored/generated files are intentional test inputs, not
@@ -844,10 +881,34 @@ pub fn handle_cycles_command(opts: &CyclesOptions, global: &GlobalOptions) -> Di
     // Output results
     let json_output = global.json;
 
-    if opts.legacy_format {
-        print_cycles_classified_legacy(&classified_cycles, json_output);
+    if json_output {
+        let mut payload = serde_json::json!({ "classifiedCycles": classified_cycles });
+        if let Some(limit) = opts.limit {
+            payload["page"] = serde_json::json!({
+                "semantics": "global",
+                "limit": limit,
+                "returned": cycle_returned,
+                "total": cycle_total,
+                "omitted": cycle_total.saturating_sub(cycle_returned),
+                "has_more": cycle_returned < cycle_total,
+            });
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+        );
     } else {
-        print_cycles_classified(&classified_cycles, json_output);
+        if opts.limit.is_some() {
+            println!(
+                "Cycle selection: {cycle_returned} of {cycle_total} (global --limit; {} omitted)",
+                cycle_total.saturating_sub(cycle_returned)
+            );
+        }
+        if opts.legacy_format {
+            print_cycles_classified_legacy(&classified_cycles, false);
+        } else {
+            print_cycles_classified(&classified_cycles, false);
+        }
     }
 
     // Fenced fixture/artifact cycles: separate section, never silent.
@@ -1225,35 +1286,17 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
     // location sits in vendored/minified/fixture/generated files are parser
     // noise (e.g. `.emit(` tokens inside cytoscape.min.js), not product
     // event flow. `--include-artifacts` restores them.
-    let mut fence = crate::analyzer::classify::ArtifactFenceStats::default();
-    if !opts.include_artifacts {
-        use crate::analyzer::classify::artifact_class;
-        snapshot.event_bridges.retain(|bridge| {
-            let mut first_artifact = None;
-            for path in bridge
-                .emits
-                .iter()
-                .map(|(f, _, _)| f.as_str())
-                .chain(bridge.listens.iter().map(|(f, _)| f.as_str()))
-            {
-                let class = artifact_class(path, None);
-                if !class.is_artifact() {
-                    return true;
-                }
-                first_artifact.get_or_insert(class);
-            }
-            match first_artifact {
-                Some(class) => {
-                    fence.record(class);
-                    false
-                }
-                // No locations at all — keep, nothing to judge by.
-                None => true,
-            }
-        });
-    }
+    let fence = if opts.include_artifacts {
+        crate::analyzer::classify::ArtifactFenceStats::default()
+    } else {
+        crate::analyzer::classify::filter_event_bridges(
+            &mut snapshot.event_bridges,
+            &snapshot.files,
+        )
+    };
 
     let mut symbol_events = collect_symbol_runtime_events(&snapshot);
+    let channel_summary = summarize_channels(&snapshot);
     let total_events = snapshot.event_bridges.len() + symbol_events.len();
     let mut nested_events_truncated = false;
     if let Some(limit) = opts.limit {
@@ -1289,6 +1332,7 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
             serde_json::json!({
                 "event_bridges": snapshot.event_bridges,
                 "symbol_events": symbol_events,
+                "channels": channel_summary,
                 "page": {
                     "semantics": "global",
                     "limit": limit,
@@ -1305,6 +1349,7 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
             serde_json::json!({
                 "event_bridges": snapshot.event_bridges,
                 "symbol_events": symbol_events,
+                "channels": channel_summary,
             })
         };
         match serde_json::to_string_pretty(&payload) {
@@ -1453,10 +1498,10 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
 
                         // Highlight potential issues (not FE↔FE sync)
                         if event.emits.is_empty() {
-                            println!("    [!] No emitters found (orphan listener?)");
+                            println!("    [!] No indexed emitter found; REVIEW runtime emitters");
                         }
                         if event.listens.is_empty() {
-                            println!("    [!] No listeners found (orphan emitter?)");
+                            println!("    [!] No indexed listener found; REVIEW runtime consumers");
                         }
 
                         println!();
@@ -1482,6 +1527,20 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
         }
     }
 
+    // Rust channels are the backend's own bus; name them next to the
+    // Tauri bridges instead of letting `loct events` read as "no events".
+    if !global.json && (channel_summary.channels > 0 || channel_summary.unresolved > 0) {
+        println!(
+            "Rust channels: {} tracked ({} with both sides observed, {} send-only, {} recv-only, {} created-only, {} unresolved endpoints; lexical observations, runtime unproven) — endpoints: `loct pipelines --json` → channels",
+            channel_summary.channels,
+            channel_summary.observed_both,
+            channel_summary.send_only,
+            channel_summary.recv_only,
+            channel_summary.created_only,
+            channel_summary.unresolved
+        );
+    }
+
     // Zero silent cuts: always surface what the artifact fence removed.
     if !fence.is_empty() {
         if global.json {
@@ -1495,6 +1554,50 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
     }
 
     DispatchResult::Exit(0)
+}
+
+/// Snapshot-wide Rust channel accounting for `loct events`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct ChannelSummary {
+    channels: usize,
+    observed_both: usize,
+    send_only: usize,
+    recv_only: usize,
+    created_only: usize,
+    unresolved: usize,
+}
+
+fn summarize_channels(snapshot: &crate::snapshot::Snapshot) -> ChannelSummary {
+    use std::collections::BTreeMap;
+    // name → (sends, recvs)
+    let mut by_name: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
+    let mut summary = ChannelSummary::default();
+    for file in &snapshot.files {
+        for op in &file.channel_ops {
+            if op.inferred || op.name.starts_with("channel:?") {
+                summary.unresolved += 1;
+                continue;
+            }
+            let entry = by_name
+                .entry((file.path.as_str(), op.name.as_str()))
+                .or_default();
+            match op.op.as_str() {
+                "send" => entry.0 += 1,
+                "recv" => entry.1 += 1,
+                _ => {}
+            }
+        }
+    }
+    summary.channels = by_name.len();
+    for (sends, recvs) in by_name.values() {
+        match (sends > &0, recvs > &0) {
+            (true, true) => summary.observed_both += 1,
+            (true, false) => summary.send_only += 1,
+            (false, true) => summary.recv_only += 1,
+            (false, false) => summary.created_only += 1,
+        }
+    }
+    summary
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1795,7 +1898,7 @@ pub fn handle_focus_command(opts: &FocusOptions, global: &GlobalOptions) -> Disp
         Some(f) => f,
         None => {
             // Distinguish a genuine wrong path from a correct path that is simply
-            // parked outside the snapshot by .loctignore (loctree-feedback.md: example-app
+            // parked outside the snapshot by .loctignore (private contributor feedback (not exported): example-app
             // docs/). When the latter, lead with the precise cause instead of
             // telling the user to "check the path".
             let ignore_hint = crate::fs_utils::loctignore_exclusion_hint(root, &opts.target);
@@ -1840,7 +1943,7 @@ pub fn handle_focus_command(opts: &FocusOptions, global: &GlobalOptions) -> Disp
     DispatchResult::Exit(0)
 }
 
-/// Distinct-importer degree rows for hotspot detection: `(path, in_degree,
+/// Distinct known-file dependency degree rows for hotspot detection: `(path, in_degree,
 /// out_degree, loc)`, one row per file that exists in the snapshot.
 ///
 /// F8 fixes three quiet bugs in what used to be inlined directly in
@@ -1895,13 +1998,13 @@ fn compute_hotspot_rows(
         .collect()
 }
 
-/// Handle the hotspots command - show import frequency heatmap
+/// Handle the hotspots command - show static dependency degree bands
 pub fn handle_hotspots_command(opts: &HotspotsOptions, global: &GlobalOptions) -> DispatchResult {
     use std::path::Path;
 
     // Show spinner unless in quiet/json mode
     let spinner = if !global.quiet && !global.json {
-        Some(Spinner::new("Analyzing import hotspots..."))
+        Some(Spinner::new("Analyzing dependency hotspots..."))
     } else {
         None
     };
@@ -1971,7 +2074,19 @@ pub fn handle_hotspots_command(opts: &HotspotsOptions, global: &GlobalOptions) -
         );
     } else {
         println!();
-        println!("Import Hotspots ({} files analyzed)", snapshot.files.len());
+        println!(
+            "Dependency Hotspots ({} files analyzed)",
+            snapshot.files.len()
+        );
+        println!(
+            "Static indexed graph: distinct known-file incoming/outgoing neighbors, all edge kinds."
+        );
+        println!(
+            "Degree bands only. High degree suggests impact/follow inspection; low degree can include important entry points."
+        );
+        println!(
+            "No runtime call counts, hot paths, performance scores, dead-code proof or refactoring safety certificate."
+        );
         println!();
 
         // Group by category
@@ -1993,7 +2108,7 @@ pub fn handle_hotspots_command(opts: &HotspotsOptions, global: &GlobalOptions) -
             .collect();
 
         if !core.is_empty() {
-            println!("CORE (10+ importers):");
+            println!("CORE (10+ incoming neighbors):");
             for (path, in_deg, out_deg, _loc) in &core {
                 if opts.coupling {
                     println!("  [in:{:<3} out:{:<3}] {}", in_deg, out_deg, path);
@@ -2005,7 +2120,7 @@ pub fn handle_hotspots_command(opts: &HotspotsOptions, global: &GlobalOptions) -
         }
 
         if !shared.is_empty() {
-            println!("SHARED (3-9 importers):");
+            println!("SHARED (3-9 incoming neighbors):");
             for (path, in_deg, out_deg, _loc) in &shared {
                 if opts.coupling {
                     println!("  [in:{:<3} out:{:<3}] {}", in_deg, out_deg, path);
@@ -2017,7 +2132,7 @@ pub fn handle_hotspots_command(opts: &HotspotsOptions, global: &GlobalOptions) -
         }
 
         if !peripheral.is_empty() {
-            println!("PERIPHERAL (1-2 importers):");
+            println!("PERIPHERAL (1-2 incoming neighbors):");
             for (path, in_deg, out_deg, _loc) in &peripheral {
                 if opts.coupling {
                     println!("  [in:{:<3} out:{:<3}] {}", in_deg, out_deg, path);
@@ -2029,7 +2144,7 @@ pub fn handle_hotspots_command(opts: &HotspotsOptions, global: &GlobalOptions) -
         }
 
         if !leaves.is_empty() {
-            println!("LEAF (0 importers):");
+            println!("LEAF (0 incoming neighbors):");
             for (path, _, out_deg, _loc) in &leaves {
                 if opts.coupling {
                     println!("  [in:0   out:{:<3}] {}", out_deg, path);
@@ -2053,9 +2168,9 @@ pub fn handle_hotspots_command(opts: &HotspotsOptions, global: &GlobalOptions) -
             limit
         );
         if opts.leaves_only {
-            println!("Filtered to leaf nodes only (--leaves)");
+            println!("Filtered to zero incoming degree (--leaves; overrides --min)");
         } else if min_imports > 0 {
-            println!("Filtered to files with {} + importers (--min)", min_imports);
+            println!("Filtered to incoming degree >= {} (--min)", min_imports);
         }
     }
 
@@ -2228,7 +2343,7 @@ fn print_layoutmap_human(findings: &[crate::layoutmap::LayoutFinding], opts: &La
 /// Handle the zombie command - find all zombie code
 pub fn handle_zombie_command(opts: &ZombieOptions, global: &GlobalOptions) -> DispatchResult {
     use crate::analyzer::dead_parrots::DeadFilterConfig;
-    use crate::analyzer::health_inputs::canonical_exact_twins;
+    use crate::analyzer::health_inputs::canonical_exact_twins_with_sources;
     use crate::analyzer::twins::build_symbol_registry;
     use std::collections::HashMap;
     use std::path::Path;
@@ -2326,10 +2441,11 @@ pub fn handle_zombie_command(opts: &ZombieOptions, global: &GlobalOptions) -> Di
     orphan_files.sort_by_key(|b| std::cmp::Reverse(b.1));
 
     // 3. Find shadow exports (same symbol exported by multiple files where some have 0 imports)
-    let twins = canonical_exact_twins(
+    let twins = canonical_exact_twins_with_sources(
         &snapshot.files,
         snapshot.semantic_facts.as_ref(),
         opts.include_tests,
+        &mut crate::analyzer::twins::TwinSources::for_request(&snapshot, root),
     );
     let registry = build_symbol_registry(&snapshot.files, opts.include_tests);
 
@@ -2499,7 +2615,7 @@ fn is_entry_point(path: &str) -> bool {
 pub fn handle_health_command(opts: &HealthOptions, global: &GlobalOptions) -> DispatchResult {
     use crate::analyzer::cycles::{CycleCompilability, find_cycles_classified_with_lazy};
     use crate::analyzer::dead_parrots::DeadFilterConfig;
-    use crate::analyzer::health_inputs::canonical_exact_twins;
+    use crate::analyzer::health_inputs::canonical_exact_twins_with_sources;
     use crate::colors::Painter;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -2539,7 +2655,9 @@ pub fn handle_health_command(opts: &HealthOptions, global: &GlobalOptions) -> Di
         .map(|e| (e.from.clone(), e.to.clone(), e.label.clone()))
         .collect();
 
-    let (classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let (mut classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let view = crate::suppressions::ReviewedView::for_snapshot(&snapshot);
+    classified_cycles.retain(|cycle| !view.cycle_suppressed(&cycle.nodes));
 
     let high_risk_cycles = classified_cycles
         .iter()
@@ -2595,10 +2713,11 @@ pub fn handle_health_command(opts: &HealthOptions, global: &GlobalOptions) -> Di
         .collect();
 
     // 3. Twins analysis
-    let twins = canonical_exact_twins(
+    let twins = canonical_exact_twins_with_sources(
         &snapshot.files,
         snapshot.semantic_facts.as_ref(),
         opts.include_tests,
+        &mut crate::analyzer::twins::TwinSources::for_request(&snapshot, root),
     );
     let twin_count = twins.len();
     let mut twin_examples: Vec<(String, usize)> = twins
@@ -2626,7 +2745,7 @@ pub fn handle_health_command(opts: &HealthOptions, global: &GlobalOptions) -> Di
 
     // Output results
     if global.json {
-        // loctree-feedback hak 2026-05-18 Screenscribe #1: `loct health` must
+        // private contributor feedback hak 2026-05-18 Screenscribe #1: `loct health` must
         // not return silent `OK` while `loct findings`, `loct insights`,
         // and broad `loct twins` (barrel chaos + missing index.ts +
         // inconsistent paths) report real issues in the same snapshot.
@@ -2707,7 +2826,7 @@ pub fn handle_health_command(opts: &HealthOptions, global: &GlobalOptions) -> Di
         }
 
         println!();
-        // loctree-feedback hak 2026-05-18 Screenscribe #1: `health` must
+        // private contributor feedback hak 2026-05-18 Screenscribe #1: `health` must
         // tell the operator what it did NOT check, so a green narrow-OK
         // never reads as a green broad-OK. Footer enumerates the broader
         // surfaces explicitly.
@@ -2951,7 +3070,7 @@ pub fn handle_audit_command(opts: &AuditOptions, global: &GlobalOptions) -> Disp
 pub fn handle_doctor_command(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
     use crate::analyzer::cycles::{CycleCompilability, find_cycles_classified_with_lazy};
     use crate::analyzer::dead_parrots::DeadFilterConfig;
-    use crate::analyzer::health_inputs::canonical_exact_twins;
+    use crate::analyzer::health_inputs::canonical_exact_twins_with_sources;
     use crate::colors::Painter;
     use std::path::Path;
 
@@ -2988,7 +3107,9 @@ pub fn handle_doctor_command(opts: &DoctorOptions, global: &GlobalOptions) -> Di
         .map(|e| (e.from.clone(), e.to.clone(), e.label.clone()))
         .collect();
 
-    let (classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let (mut classified_cycles, _) = find_cycles_classified_with_lazy(&edges);
+    let view = crate::suppressions::ReviewedView::for_snapshot(&snapshot);
+    classified_cycles.retain(|cycle| !view.cycle_suppressed(&cycle.nodes));
 
     let high_risk_cycles: Vec<_> = classified_cycles
         .iter()
@@ -3028,10 +3149,11 @@ pub fn handle_doctor_command(opts: &DoctorOptions, global: &GlobalOptions) -> Di
         .collect();
 
     // 3. Twins analysis
-    let twins = canonical_exact_twins(
+    let twins = canonical_exact_twins_with_sources(
         &snapshot.files,
         snapshot.semantic_facts.as_ref(),
         opts.include_tests,
+        &mut crate::analyzer::twins::TwinSources::for_request(&snapshot, root),
     );
 
     // 4. Categorize findings

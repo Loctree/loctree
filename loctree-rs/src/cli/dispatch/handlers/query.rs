@@ -9,8 +9,6 @@ use super::super::{
     DispatchResult, GlobalOptions, load_or_create_query_snapshot_for_roots, load_or_create_snapshot,
 };
 
-const DEFAULT_WHERE_SYMBOL_LIMIT: usize = 25;
-
 /// Standalone `find --file` searches indexed paths, including files without
 /// exported symbols. With a positional query, --file remains a content scope.
 pub fn handle_find_files_command(opts: &FindOptions, global: &GlobalOptions) -> DispatchResult {
@@ -53,7 +51,7 @@ pub fn handle_find_files_command(opts: &FindOptions, global: &GlobalOptions) -> 
     let limit = if opts.all {
         total
     } else {
-        opts.limit.unwrap_or(50)
+        opts.limit.unwrap_or(total)
     };
     let files: Vec<_> = files.into_iter().skip(opts.offset).take(limit).collect();
     let emitted = files.len();
@@ -113,11 +111,8 @@ pub fn handle_find_where_symbol_command(
         }
     };
 
-    let result = query_where_symbol(&snapshot, &target).bounded(if opts.all {
-        None
-    } else {
-        Some(opts.limit.unwrap_or(DEFAULT_WHERE_SYMBOL_LIMIT))
-    });
+    let result =
+        query_where_symbol(&snapshot, &target).bounded(if opts.all { None } else { opts.limit });
 
     // Output results
     if global.json {
@@ -151,9 +146,136 @@ pub fn handle_find_where_symbol_command(
     DispatchResult::Exit(0)
 }
 
-/// Handle the `body` command - bounded symbol source retrieval.
+/// Recognize only a final `:START-END` suffix, leaving `Type::method` alone.
+fn parse_body_range_target(target: &str) -> Result<Option<(&str, usize, usize)>, String> {
+    let Some((file, suffix)) = target.rsplit_once(':') else {
+        return Ok(None);
+    };
+    if file.ends_with(':') || !suffix.contains('-') {
+        return Ok(None);
+    }
+    let invalid = || {
+        format!("invalid body range '{target}': expected FILE:START-END with positive line numbers")
+    };
+    let (start, end) = suffix.split_once('-').ok_or_else(invalid)?;
+    if file.is_empty()
+        || start.is_empty()
+        || end.is_empty()
+        || !start.bytes().all(|b| b.is_ascii_digit())
+        || !end.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let start: usize = start.parse().map_err(|_| invalid())?;
+    let end: usize = end.parse().map_err(|_| invalid())?;
+    if start == 0 || end == 0 {
+        return Err(invalid());
+    }
+    if end < start {
+        return Err(format!(
+            "reversed body range '{target}': end line {end} precedes start line {start}"
+        ));
+    }
+    Ok(Some((file, start, end)))
+}
+
+/// Coordinates are CLI-only; the indexed universe is checked before any read.
+fn handle_body_range(
+    snapshot: &crate::snapshot::Snapshot,
+    opts: &BodyOptions,
+    global: &GlobalOptions,
+    file: &str,
+    start: usize,
+    end: usize,
+) -> DispatchResult {
+    if opts.file.is_some() {
+        eprintln!("[loct][error] --file qualifies symbols; a body range already names its file");
+        return DispatchResult::Exit(1);
+    }
+    let Some(indexed) = snapshot
+        .files
+        .iter()
+        .find(|entry| entry.path == file.trim_start_matches("./"))
+    else {
+        eprintln!("[loct][error] '{file}' is outside the snapshot boundary (indexed=false)");
+        return DispatchResult::Exit(1);
+    };
+    let Some(content) = crate::body::read_source(snapshot, &indexed.path) else {
+        eprintln!(
+            "[loct][error] cannot read indexed source '{}' from snapshot roots",
+            indexed.path
+        );
+        return DispatchResult::Exit(1);
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if start > lines.len() || end > lines.len() {
+        eprintln!(
+            "[loct][error] body range {start}-{end} is out of range: '{}' has {} lines",
+            indexed.path,
+            lines.len()
+        );
+        return DispatchResult::Exit(1);
+    }
+    let cap = opts.line_cap.unwrap_or(usize::MAX).max(1);
+    let total_lines = end - start + 1;
+    let returned_lines = total_lines.min(cap);
+    let returned_end = start + returned_lines - 1;
+    let mut body = crate::body::SymbolBody {
+        symbol: opts.symbol.clone(),
+        file: indexed.path.clone(),
+        start_line: start,
+        end_line: returned_end,
+        language: indexed.language.clone(),
+        source: lines[start - 1..returned_end].join("\n"),
+        truncated: returned_lines < total_lines,
+        total_lines,
+        line_cap: opts.line_cap.map(|cap| cap.max(1)),
+        extent: "range".to_string(),
+        read_limit: None,
+    };
+    if let Err(error) = crate::body::apply_read_limits(
+        std::slice::from_mut(&mut body),
+        opts.max_chars,
+        opts.no_limit,
+    ) {
+        eprintln!("[loct][warning] {error}");
+        return DispatchResult::Exit(1);
+    }
+    report_body_character_limit(&body);
+    if global.json {
+        match serde_json::to_string_pretty(&body) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("[loct][error] Failed to serialize results: {error}");
+                return DispatchResult::Exit(1);
+            }
+        }
+    } else {
+        println!(
+            "── range [{}] {}:{}-{} ──",
+            body.language, body.file, body.start_line, body.end_line
+        );
+        println!("{}", body.source);
+        if body.truncated && body.read_limit.is_none() {
+            println!(
+                "  … truncated: showing {returned_lines} of {total_lines} lines (cap {cap}). Use --max-lines to widen."
+            );
+        }
+    }
+    DispatchResult::Exit(0)
+}
+
+/// Handle the `body` command - bounded symbol or coordinate source retrieval.
 pub fn handle_body_command(opts: &BodyOptions, global: &GlobalOptions) -> DispatchResult {
     use crate::body::query_symbol_body;
+
+    let range = match parse_body_range_target(&opts.symbol) {
+        Ok(range) => range,
+        Err(error) => {
+            eprintln!("[loct][error] {error}");
+            return DispatchResult::Exit(1);
+        }
+    };
 
     let roots = opts
         .root
@@ -169,9 +291,22 @@ pub fn handle_body_command(opts: &BodyOptions, global: &GlobalOptions) -> Dispat
         }
     };
 
+    if let Some((file, start, end)) = range {
+        return handle_body_range(&snapshot, opts, global, file, start, end);
+    }
+
     let unfiltered = query_symbol_body(&snapshot, &opts.symbol, opts.line_cap);
     let had_candidates = !unfiltered.bodies.is_empty();
-    let result = unfiltered.filtered_to_file(opts.file.as_deref());
+    let mut result = unfiltered.filtered_to_file(opts.file.as_deref());
+    if let Err(error) =
+        crate::body::apply_read_limits(&mut result.bodies, opts.max_chars, opts.no_limit)
+    {
+        eprintln!("[loct][warning] {error}");
+        return DispatchResult::Exit(1);
+    }
+    for body in &result.bodies {
+        report_body_character_limit(body);
+    }
 
     if global.json {
         match serde_json::to_string_pretty(&result) {
@@ -242,18 +377,27 @@ pub fn handle_body_command(opts: &BodyOptions, global: &GlobalOptions) -> Dispat
                  was not confirmed (truncated: true).",
                 body.end_line - body.start_line + 1
             );
-        } else if body.truncated {
+        } else if body.truncated && body.read_limit.is_none() {
             println!(
                 "  … truncated: showing {} of {} lines (cap {}). Use --max-lines to widen.",
                 body.end_line - body.start_line + 1,
                 body.total_lines,
-                body.line_cap
+                body.line_cap.unwrap_or(body.total_lines)
             );
         }
         println!();
     }
 
     DispatchResult::Exit(0)
+}
+
+fn report_body_character_limit(body: &crate::body::SymbolBody) {
+    if let Some(limit) = &body.read_limit {
+        eprintln!(
+            "[loct][warning] Explicit --max-chars limited {} to {} of {} characters. Use --no-limit for full output.",
+            body.file, limit.returned_chars, limit.total_chars
+        );
+    }
 }
 
 /// Render the `body` answer for a name that turned out to be a module.
@@ -420,11 +564,7 @@ pub fn handle_query_command(opts: &QueryOptions, global: &GlobalOptions) -> Disp
         QueryKind::SwiftTypes => unreachable!("swift-types handled before QueryResult path"),
     };
     let result = if matches!(opts.kind, QueryKind::WhereSymbol) {
-        result.bounded(if opts.all {
-            None
-        } else {
-            Some(opts.limit.unwrap_or(DEFAULT_WHERE_SYMBOL_LIMIT))
-        })
+        result.bounded(if opts.all { None } else { opts.limit })
     } else {
         result
     };
@@ -856,6 +996,8 @@ mod project_root_tests {
         let body_opts_a = BodyOptions {
             symbol: "UNIQUE_BODY_SYM_AAA".into(),
             line_cap: None,
+            max_chars: None,
+            no_limit: false,
             file: None,
             root: Some(sibling_a.clone()),
         };
@@ -869,6 +1011,8 @@ mod project_root_tests {
         let body_opts_b = BodyOptions {
             symbol: "UNIQUE_BODY_SYM_AAA".into(),
             line_cap: None,
+            max_chars: None,
+            no_limit: false,
             file: None,
             root: Some(sibling_b.clone()),
         };

@@ -795,7 +795,7 @@ export function registerCommands(
         await vscode.window.showTextDocument(doc, { preview: true });
         outputChannel.appendLine(
             `body ${symbol}: ${body.file}:${body.start_line}-${body.end_line}` +
-            (body.truncated ? ` (truncated, ${body.total_lines} total, cap ${body.line_cap})` : '')
+            (body.truncated ? ` (truncated, ${body.total_lines} total, cap ${body.line_cap ?? 'unlimited'})` : '')
         );
     });
 }

@@ -53,7 +53,7 @@ fn split_top_level_commas(raw: &str) -> Vec<&str> {
 /// a naive `.trim_end_matches('}')` on the tail after the first `{` eats
 /// both, corrupting the nested group into `{Command` / `Stdio` fragments
 /// (H4-brace). Returns `None` when the group is unbalanced.
-pub(super) fn split_use_prefix_and_braces(source: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_use_prefix_and_braces(source: &str) -> Option<(&str, &str)> {
     let open = source.find('{')?;
     let prefix = source[..open].trim().trim_end_matches("::");
     let mut depth: i32 = 0;
@@ -83,47 +83,79 @@ pub(super) fn split_use_prefix_and_braces(source: &str) -> Option<(&str, &str)> 
 /// last-segment semantics used for a plain nested path like `models::Visit`.
 /// Any item whose extracted name would still contain `{`/`}` (unbalanced or
 /// otherwise malformed input) is dropped rather than emitted (H4-brace).
-pub(super) fn parse_rust_brace_names(raw: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_rust_brace_names(raw: &str) -> Vec<(String, String)> {
+    expand_use_brace_paths("", raw)
+        .into_iter()
+        .map(|(_full_source, original, exported)| (original, exported))
+        .collect()
+}
+
+/// Expand a braced `use` / `pub use` group into `(full_source_path, original_name, exported_name)`
+/// triples so each item can resolve to its own defining submodule or symbol path.
+pub(crate) fn expand_use_brace_paths(prefix: &str, raw: &str) -> Vec<(String, String, String)> {
+    let prefix = prefix.trim().trim_end_matches("::");
     split_top_level_commas(raw)
         .into_iter()
         .flat_map(|item| {
             let trimmed = item.trim();
-            if trimmed.is_empty() || trimmed == "self" {
+            if trimmed.is_empty() {
                 return Vec::new();
             }
 
-            if let Some(open) = trimmed.find('{') {
-                return match trimmed.rfind('}') {
-                    Some(close) if close > open => {
-                        parse_rust_brace_names(&trimmed[open + 1..close])
-                    }
-                    // Unbalanced nested group — never surface a name with a
-                    // stray brace in it.
-                    _ => Vec::new(),
-                };
+            if trimmed.contains('{') {
+                if let Some((sub_prefix, sub_braces)) = split_use_prefix_and_braces(trimmed) {
+                    let combined = match (prefix.is_empty(), sub_prefix.is_empty()) {
+                        (true, _) => sub_prefix.to_string(),
+                        (_, true) => prefix.to_string(),
+                        (false, false) => format!("{prefix}::{sub_prefix}"),
+                    };
+                    return expand_use_brace_paths(&combined, sub_braces);
+                }
+                return Vec::new();
             }
 
-            let pair = if let Some((original, alias)) = trimmed.split_once(" as ") {
-                let original_name = original
-                    .trim()
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(original.trim());
-                (original_name.to_string(), alias.trim().to_string())
-            } else {
-                // Extract the last segment for nested paths like `models::Visit`
-                let last_segment = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
-                if last_segment.is_empty() {
-                    return Vec::new();
-                }
-                // No alias - original and exported are the same
-                (last_segment.to_string(), last_segment.to_string())
+            let (orig_path, alias) = match trimmed.split_once(" as ") {
+                Some((orig, al)) => (orig.trim(), Some(al.trim())),
+                None => (trimmed, None),
             };
 
-            if pair.0.contains(['{', '}']) || pair.1.contains(['{', '}']) {
+            if orig_path == "self" {
+                if prefix.is_empty() {
+                    return Vec::new();
+                }
+                let orig_name = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+                let exp_name = alias.unwrap_or(orig_name).trim();
+                if orig_name.is_empty()
+                    || exp_name.is_empty()
+                    || prefix.contains(['{', '}'])
+                    || exp_name.contains(['{', '}'])
+                {
+                    return Vec::new();
+                }
+                return vec![(
+                    prefix.to_string(),
+                    orig_name.to_string(),
+                    exp_name.to_string(),
+                )];
+            }
+
+            let orig_name = orig_path.rsplit("::").next().unwrap_or(orig_path).trim();
+            let exp_name = alias.unwrap_or(orig_name).trim();
+            if orig_name.is_empty() || exp_name.is_empty() {
                 return Vec::new();
             }
-            vec![pair]
+            let full_source = if prefix.is_empty() {
+                orig_path.to_string()
+            } else {
+                format!("{prefix}::{orig_path}")
+            };
+            if full_source.contains(['{', '}'])
+                || orig_name.contains(['{', '}'])
+                || exp_name.contains(['{', '}'])
+            {
+                return Vec::new();
+            }
+            vec![(full_source, orig_name.to_string(), exp_name.to_string())]
         })
         .collect()
 }

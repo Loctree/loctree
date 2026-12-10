@@ -27,10 +27,16 @@ use serde::{Deserialize, Serialize};
 pub struct BodyParams {
     /// Symbol name to retrieve the bounded source body for.
     pub symbol: String,
-    /// Maximum number of source lines per body. Defaults to the engine's
-    /// [`loctree::body::DEFAULT_BODY_LINE_CAP`] when omitted.
+    /// Explicit maximum source lines per body. Omitted means unlimited.
     #[serde(default)]
     pub max_lines: Option<usize>,
+    /// Explicit character cap per body; Unicode safe and reported in read_limit.
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    /// Allow full monster lines. An explicit max_lines still applies.
+    /// Mutually exclusive with max_chars.
+    #[serde(default)]
+    pub no_limit: bool,
     /// Optional file filter (repo-relative path) to disambiguate when the
     /// symbol is defined in more than one file. When present, only bodies
     /// whose `file` ends with this path are returned.
@@ -79,6 +85,8 @@ mod tests {
         let params: BodyParams = serde_json::from_value(json).expect("minimal params parse");
         assert_eq!(params.symbol, "resolveServerBinary");
         assert!(params.max_lines.is_none());
+        assert!(params.max_chars.is_none());
+        assert!(!params.no_limit);
         assert!(params.file.is_none());
         assert!(params.project.is_none());
     }
@@ -88,10 +96,12 @@ mod tests {
         let json = serde_json::json!({
             "symbol": "resolveServerBinary",
             "max_lines": 40,
+            "max_chars": 80,
             "file": "src/server.rs",
         });
         let params: BodyParams = serde_json::from_value(json).expect("full params parse");
         assert_eq!(params.max_lines, Some(40));
+        assert_eq!(params.max_chars, Some(80));
         assert_eq!(params.file.as_deref(), Some("src/server.rs"));
     }
 
@@ -105,8 +115,9 @@ mod tests {
             source: "fn f() {}".into(),
             truncated: false,
             total_lines: 3,
-            line_cap: 200,
+            line_cap: Some(200),
             extent: loctree::body::EXTENT_BRACE.into(),
+            read_limit: None,
         }
     }
 

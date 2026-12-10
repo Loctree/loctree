@@ -77,6 +77,35 @@ impl GraphCoverage {
     }
 }
 
+/// Edge labels that declare containment rather than usage. A Rust
+/// `mod x;` line binds `x.rs` into the crate tree; the declaring file must
+/// change when `x.rs` goes, but nothing that imports the declaring file
+/// consumes `x.rs` through that line. Walking through such an edge turns
+/// every module's radius into the whole crate (340 of 415 files for each
+/// codescribe module, private contributor feedback (not exported) 2026-10-16).
+pub const DECLARATION_EDGE_LABELS: &[&str] = &["mod"];
+
+/// True when the reverse walk must list the consumer but not expand it.
+pub fn is_declaration_edge(label: &str) -> bool {
+    DECLARATION_EDGE_LABELS.contains(&label)
+}
+
+/// How the reverse walk propagated, so a reader can tell a real consumer
+/// radius from crate saturation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactPropagation {
+    /// Consumers listed through declaration (`mod`) edges. The declaration
+    /// route is never expanded; an independent usage route can still expand
+    /// the same file.
+    pub declaration_consumers: usize,
+    /// Files an unrestricted reverse walk reports — the pre-fence
+    /// `total_affected`. Equals `total_affected` when no declaration edge
+    /// was fenced; a much larger number names crate saturation, not usage.
+    pub unrestricted_reach: usize,
+    /// Affected files per depth; index 0 is depth 1.
+    pub depth_histogram: Vec<usize>,
+}
+
 /// Result of impact analysis for a file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactResult {
@@ -101,6 +130,10 @@ pub struct ImpactResult {
     /// proven `true`; otherwise absence of consumers is unknown, not safety.
     #[serde(default)]
     pub coverage: GraphCoverage,
+    /// Walk accounting: declaration edges fenced, unrestricted reach, depth
+    /// histogram.
+    #[serde(default)]
+    pub propagation: ImpactPropagation,
 }
 
 /// Single file in the impact chain
@@ -147,73 +180,21 @@ impl Default for ImpactOptions {
 /// # Returns
 /// Impact analysis result with direct and transitive consumers
 pub fn analyze_impact(snapshot: &Snapshot, target: &str, options: &ImpactOptions) -> ImpactResult {
-    let mut direct_consumers = Vec::new();
-    let mut transitive_consumers = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
-    let mut max_depth = 0;
-
     // Build reverse dependency map for efficient lookup
     let reverse_deps = build_reverse_dependency_map(snapshot);
 
     // Normalize target path (handles absolute paths, ./ prefix, backslashes)
     let normalized_target = normalize_path(&snapshot.normalize_path(target));
 
-    // Start BFS from target file
-    queue.push_back((
-        normalized_target.clone(),
-        0,
-        vec![normalized_target.clone()],
-    ));
-    visited.insert(normalized_target.clone());
-
-    while let Some((current, depth, chain)) = queue.pop_front() {
-        // Check depth limit
-        if let Some(max) = options.max_depth
-            && depth >= max
-        {
-            continue;
-        }
-
-        // Find all files that import the current file
-        if let Some(importers) = reverse_deps.get(&current) {
-            for (importer, import_type) in importers {
-                if visited.contains(importer) {
-                    continue;
-                }
-
-                visited.insert(importer.clone());
-                let new_depth = depth + 1;
-                max_depth = max_depth.max(new_depth);
-
-                let mut new_chain = chain.clone();
-                new_chain.push(importer.clone());
-
-                let entry = ImpactEntry {
-                    file: importer.clone(),
-                    depth: new_depth,
-                    import_type: import_type.clone(),
-                    chain: new_chain.clone(),
-                };
-
-                // Categorize as direct or transitive
-                if new_depth == 1 {
-                    direct_consumers.push(entry);
-                } else {
-                    transitive_consumers.push(entry);
-                }
-
-                // Continue traversal
-                queue.push_back((importer.clone(), new_depth, new_chain));
-            }
-        }
-    }
-
-    // Sort by depth, then by file path
-    direct_consumers.sort_by(|a, b| a.file.cmp(&b.file));
-    transitive_consumers.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file)));
-
-    let total_affected = direct_consumers.len() + transitive_consumers.len();
+    let walk = walk_reverse(&reverse_deps, &normalized_target, options, true);
+    let total_affected = walk.direct_consumers.len() + walk.transitive_consumers.len();
+    // The open walk is only needed to name what the fence removed.
+    let unrestricted_reach = if walk.declaration_consumers == 0 {
+        total_affected
+    } else {
+        let open = walk_reverse(&reverse_deps, &normalized_target, options, false);
+        open.direct_consumers.len() + open.transitive_consumers.len()
+    };
 
     let target_ignored = snapshot
         .files
@@ -222,15 +203,106 @@ pub fn analyze_impact(snapshot: &Snapshot, target: &str, options: &ImpactOptions
 
     ImpactResult {
         target: target.to_string(),
-        direct_consumers,
-        transitive_consumers,
+        direct_consumers: walk.direct_consumers,
+        transitive_consumers: walk.transitive_consumers,
         total_affected,
-        max_depth,
+        max_depth: walk.max_depth,
         target_ignored,
         // The snapshot import graph does not yet prove manifests, build
         // scripts, workflows, test harnesses, or framework dispatch, so
         // coverage stays all-false until dedicated analyzers land.
         coverage: GraphCoverage::default(),
+        propagation: ImpactPropagation {
+            declaration_consumers: walk.declaration_consumers,
+            unrestricted_reach,
+            depth_histogram: walk.depth_histogram,
+        },
+    }
+}
+
+struct ReverseWalk {
+    direct_consumers: Vec<ImpactEntry>,
+    transitive_consumers: Vec<ImpactEntry>,
+    max_depth: usize,
+    declaration_consumers: usize,
+    depth_histogram: Vec<usize>,
+}
+
+/// Breadth-first reverse walk from `target`. With `fence_declarations` a
+/// consumer reached over a declaration edge is recorded but not expanded.
+fn walk_reverse(
+    reverse_deps: &HashMap<String, Vec<(String, String)>>,
+    target: &str,
+    options: &ImpactOptions,
+    fence_declarations: bool,
+) -> ReverseWalk {
+    let mut entries: HashMap<String, ImpactEntry> = HashMap::new();
+    // Inclusion and expansion are separate: a declaration can list a file
+    // before an independent usage path reaches it and must not poison that path.
+    let mut expanded = HashSet::from([target.to_string()]);
+    let mut queue = VecDeque::from([(target.to_string(), 0, vec![target.to_string()])]);
+    while let Some((current, depth, chain)) = queue.pop_front() {
+        if options.max_depth.is_some_and(|max| depth >= max) {
+            continue;
+        }
+        let Some(importers) = reverse_deps.get(&current) else {
+            continue;
+        };
+        for (importer, import_type) in importers {
+            if importer == target {
+                continue;
+            }
+            let mut new_chain = chain.clone();
+            new_chain.push(importer.clone());
+            let new_depth = depth + 1;
+            let entry = ImpactEntry {
+                file: importer.clone(),
+                depth: new_depth,
+                import_type: import_type.clone(),
+                chain: new_chain.clone(),
+            };
+            match entries.get(importer) {
+                Some(old)
+                    if old.depth < new_depth
+                        || (old.depth == new_depth && !is_declaration_edge(&old.import_type)) => {}
+                _ => {
+                    entries.insert(importer.clone(), entry);
+                }
+            }
+            if fence_declarations && is_declaration_edge(import_type) {
+                continue;
+            }
+            if expanded.insert(importer.clone()) {
+                queue.push_back((importer.clone(), new_depth, new_chain));
+            }
+        }
+    }
+    let mut direct_consumers = Vec::new();
+    let mut transitive_consumers = Vec::new();
+    let mut depth_histogram = Vec::new();
+    let mut max_depth = 0;
+    let mut declaration_consumers = 0;
+    for entry in entries.into_values() {
+        max_depth = max_depth.max(entry.depth);
+        depth_histogram.resize(max_depth, 0);
+        depth_histogram[entry.depth - 1] += 1;
+        declaration_consumers +=
+            usize::from(fence_declarations && is_declaration_edge(&entry.import_type));
+        if entry.depth == 1 {
+            direct_consumers.push(entry);
+        } else {
+            transitive_consumers.push(entry);
+        }
+    }
+    direct_consumers.sort_by(|a: &ImpactEntry, b| a.file.cmp(&b.file));
+    transitive_consumers
+        .sort_by(|a: &ImpactEntry, b| a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file)));
+    ReverseWalk {
+        direct_consumers,
+        transitive_consumers,
+        max_depth,
+        declaration_consumers,
+        depth_histogram,
     }
 }
 
@@ -351,12 +423,36 @@ pub fn format_impact_text(result: &ImpactResult) -> String {
         output.push('\n');
     }
 
+    output.push_str(&format_propagation_line(&result.propagation));
+
     output.push_str(&format!(
         "[!] Removing this file would affect {} files (max depth: {})\n",
         result.total_affected, result.max_depth
     ));
 
     output
+}
+
+/// One line naming what the reverse walk fenced, so a reader can tell a
+/// usage radius from crate saturation. Empty when nothing was fenced.
+pub fn format_propagation_line(propagation: &ImpactPropagation) -> String {
+    let histogram = propagation
+        .depth_histogram
+        .iter()
+        .enumerate()
+        .map(|(idx, count)| format!("d{}={}", idx + 1, count))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if propagation.declaration_consumers == 0 {
+        if histogram.is_empty() {
+            return String::new();
+        }
+        return format!("Propagation: depth histogram {histogram}\n");
+    }
+    format!(
+        "Propagation: {} declaration consumer(s) (`mod`) listed, not expanded; an unrestricted walk would report {} files; depth histogram {}\n",
+        propagation.declaration_consumers, propagation.unrestricted_reach, histogram
+    )
 }
 
 #[cfg(test)]
@@ -392,6 +488,45 @@ mod tests {
         });
 
         snapshot
+    }
+
+    #[test]
+    fn reception_real_use_survives_containment_and_alternate_route() {
+        for edges in [
+            vec![
+                ("owner.rs", "leaf.rs", "mod"),
+                ("owner.rs", "leaf.rs", "use"),
+                ("app.rs", "owner.rs", "use"),
+            ],
+            vec![
+                ("owner.rs", "leaf.rs", "mod"),
+                ("middle.rs", "leaf.rs", "use"),
+                ("owner.rs", "middle.rs", "use"),
+                ("app.rs", "owner.rs", "use"),
+            ],
+        ] {
+            let mut snapshot = Snapshot::new(vec![".".into()]);
+            snapshot.edges = edges
+                .into_iter()
+                .map(|(from, to, label)| GraphEdge {
+                    from: from.into(),
+                    to: to.into(),
+                    label: label.into(),
+                })
+                .collect();
+            let result = analyze_impact(&snapshot, "leaf.rs", &ImpactOptions::default());
+            assert!(
+                result
+                    .transitive_consumers
+                    .iter()
+                    .any(|c| c.file == "app.rs"),
+                "{result:?}"
+            );
+            assert_eq!(
+                result.total_affected,
+                result.propagation.depth_histogram.iter().sum::<usize>()
+            );
+        }
     }
 
     #[test]
@@ -448,6 +583,93 @@ mod tests {
 
         assert_eq!(result.total_affected, 4); // 2 direct + 2 transitive
         assert_eq!(result.max_depth, 2);
+        assert_eq!(result.propagation.depth_histogram, vec![2, 2]);
+        assert_eq!(result.propagation.declaration_consumers, 0);
+        assert_eq!(result.propagation.unrestricted_reach, 4);
+    }
+
+    /// A Rust `mod` declaration binds the module into the crate; the
+    /// declaring file is a consumer, but its importers are not affected by
+    /// the declared module. Walking through the declaration made every
+    /// module's radius equal the whole crate.
+    #[test]
+    fn test_mod_declaration_edges_are_listed_but_not_expanded() {
+        let mut snapshot = Snapshot::new(vec!["src".to_string()]);
+        // lib.rs declares `mod commands;`; app.rs and main.rs use lib.rs.
+        snapshot.edges.push(GraphEdge {
+            from: "src/lib.rs".to_string(),
+            to: "src/commands.rs".to_string(),
+            label: "mod".to_string(),
+        });
+        snapshot.edges.push(GraphEdge {
+            from: "src/app.rs".to_string(),
+            to: "src/lib.rs".to_string(),
+            label: "import".to_string(),
+        });
+        snapshot.edges.push(GraphEdge {
+            from: "src/main.rs".to_string(),
+            to: "src/app.rs".to_string(),
+            label: "import".to_string(),
+        });
+        // A real importer of the module still propagates.
+        snapshot.edges.push(GraphEdge {
+            from: "src/handler.rs".to_string(),
+            to: "src/commands.rs".to_string(),
+            label: "import".to_string(),
+        });
+        snapshot.edges.push(GraphEdge {
+            from: "src/server.rs".to_string(),
+            to: "src/handler.rs".to_string(),
+            label: "import".to_string(),
+        });
+
+        let result = analyze_impact(&snapshot, "src/commands.rs", &ImpactOptions::default());
+
+        let direct: Vec<(&str, &str)> = result
+            .direct_consumers
+            .iter()
+            .map(|e| (e.file.as_str(), e.import_type.as_str()))
+            .collect();
+        assert_eq!(
+            direct,
+            vec![("src/handler.rs", "import"), ("src/lib.rs", "mod")],
+            "declarer stays a listed direct consumer"
+        );
+        let transitive: Vec<&str> = result
+            .transitive_consumers
+            .iter()
+            .map(|e| e.file.as_str())
+            .collect();
+        assert_eq!(
+            transitive,
+            vec!["src/server.rs"],
+            "importers of the declaring file must not be counted: {transitive:?}"
+        );
+        assert_eq!(result.total_affected, 3);
+        assert_eq!(result.propagation.declaration_consumers, 1);
+        assert_eq!(
+            result.propagation.unrestricted_reach, 5,
+            "the open walk names what the fence removed"
+        );
+        assert_eq!(result.propagation.depth_histogram, vec![2, 1]);
+
+        let text = format_impact_text(&result);
+        assert!(text.contains("1 declaration consumer(s) (`mod`) listed, not expanded"));
+        assert!(text.contains("an unrestricted walk would report 5 files"));
+        assert!(text.contains("would affect 3 files"));
+    }
+
+    #[test]
+    fn test_impact_json_carries_propagation() {
+        let snapshot = mock_snapshot();
+        let result = analyze_impact(&snapshot, "src/utils.ts", &ImpactOptions::default());
+        let json = serde_json::to_value(&result).expect("serializes");
+        assert_eq!(json["propagation"]["declaration_consumers"], 0);
+        assert_eq!(json["propagation"]["unrestricted_reach"], 4);
+        assert_eq!(
+            json["propagation"]["depth_histogram"],
+            serde_json::json!([2, 2])
+        );
     }
 
     #[test]

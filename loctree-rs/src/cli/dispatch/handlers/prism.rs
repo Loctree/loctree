@@ -62,6 +62,10 @@ pub struct PrismTaskSummary {
     /// serialization — it is not part of the `loctree.prism.v1.1` contract.
     #[serde(skip_serializing)]
     pub file_set: BTreeSet<String>,
+    /// True when `likely_tests` is the top-hub fallback, not scope evidence.
+    /// Internal: closure scoring discounts it; not part of the v1.1 wire.
+    #[serde(skip_serializing)]
+    pub likely_tests_fallback: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -210,14 +214,27 @@ fn summarize_task(task: &str, pack: &ContextPack, limit: usize) -> PrismTaskSumm
         .filter(|entry| entry.low_lexical_match)
         .count();
 
+    let likely_tests_fallback = pack.action.likely_tests_source.is_fallback();
+    let closure_tests = if likely_tests_fallback {
+        0
+    } else {
+        pack.action.likely_tests.len()
+    };
     let surface_kinds = surface_kinds(
         &files,
         runtime_signal_count,
         memory_entry_count,
-        pack.action.verification_gates.len() + pack.action.likely_tests.len(),
+        pack.action.verification_gates.len() + closure_tests,
     );
     let authority_labels = authority_labels(&pack.authority);
-    let top_files = rank_top_files_by_fan_in(&files, &pack.structural.imports, limit);
+    let targets: Vec<String> = pack
+        .structural
+        .files
+        .iter()
+        .filter(|file| matches!(file.role, crate::pack::StructuralRole::Target))
+        .map(|file| file.path.clone())
+        .collect();
+    let top_files = rank_top_files(&files, &targets, &pack.structural.imports, limit);
 
     PrismTaskSummary {
         task: task.to_string(),
@@ -246,7 +263,30 @@ fn summarize_task(task: &str, pack: &ContextPack, limit: usize) -> PrismTaskSumm
         stale_snapshot: pack.risk.stale_snapshot,
         dirty_worktree: pack.risk.dirty_worktree,
         file_set: files,
+        likely_tests_fallback,
     }
+}
+
+/// The framing's own targets — what the task names, per the context ranker —
+/// lead `top_files`; fan-in only orders the hubs behind them. A hub with
+/// thirty importers (`acoustic_ledger.rs`) is central to the neighbourhood,
+/// but a reader asks prism which files this framing is *about*, and that is
+/// the file declaring the named identifier even when nothing imports it.
+fn rank_top_files(
+    files: &BTreeSet<String>,
+    targets: &[String],
+    imports: &[StructuralImport],
+    limit: usize,
+) -> Vec<String> {
+    let ranked = rank_top_files_by_fan_in(files, imports, files.len());
+    let mut ordered: Vec<String> = ranked
+        .iter()
+        .filter(|file| targets.contains(file))
+        .cloned()
+        .collect();
+    ordered.extend(ranked.into_iter().filter(|file| !targets.contains(file)));
+    ordered.truncate(limit);
+    ordered
 }
 
 /// H7: `top_files` used to be `files.iter().take(limit)` straight off a
@@ -502,7 +542,20 @@ fn score_drift_risk(summaries: &[PrismTaskSummary], overlap: &PrismOverlap) -> P
 
 fn score_closure_evidence(summaries: &[PrismTaskSummary]) -> PrismAxisScore {
     let gates = union_strings(summaries.iter().flat_map(|s| s.verification_gates.iter()));
-    let tests = union_strings(summaries.iter().flat_map(|s| s.likely_tests.iter()));
+    // Hub-fallback tests are the same list for every framing; counting them
+    // as closure evidence inflated the axis for tasks with no real test.
+    let tests = union_strings(
+        summaries
+            .iter()
+            .filter(|s| !s.likely_tests_fallback)
+            .flat_map(|s| s.likely_tests.iter()),
+    );
+    let fallback_tests = union_strings(
+        summaries
+            .iter()
+            .filter(|s| s.likely_tests_fallback)
+            .flat_map(|s| s.likely_tests.iter()),
+    );
     let total = gates.len() + tests.len();
     let score = match total {
         0 => 0,
@@ -510,13 +563,20 @@ fn score_closure_evidence(summaries: &[PrismTaskSummary]) -> PrismAxisScore {
         3..=5 => 2,
         _ => 3,
     };
+    let mut evidence = vec![
+        format!("verification gates: {}", gates.len()),
+        format!("likely tests: {}", tests.len()),
+    ];
+    if !fallback_tests.is_empty() {
+        evidence.push(format!(
+            "hub-fallback tests not counted: {}",
+            fallback_tests.len()
+        ));
+    }
     PrismAxisScore {
         axis: "closure_evidence".to_string(),
         score,
-        evidence: vec![
-            format!("verification gates: {}", gates.len()),
-            format!("likely tests: {}", tests.len()),
-        ],
+        evidence,
     }
 }
 
@@ -639,6 +699,9 @@ fn format_markdown(report: &PrismReport) -> String {
             join_or_none(&summary.authority_labels),
             summary.cache_scope
         ));
+        if summary.likely_tests_fallback {
+            out.push_str("- Likely tests: top-hub fallback, not scope evidence\n");
+        }
         if !summary.top_files.is_empty() {
             out.push_str("- Top files:\n");
             for file in &summary.top_files {
@@ -676,7 +739,35 @@ mod tests {
             stale_snapshot: false,
             dirty_worktree: false,
             file_set: files.iter().map(|s| s.to_string()).collect(),
+            likely_tests_fallback: false,
         }
+    }
+
+    /// Hub-fallback tests must not score as closure evidence.
+    #[test]
+    fn closure_evidence_discounts_hub_fallback_tests() {
+        let mut fallback = summary("auth", &["a.rs"], &["code"], &["repo_verified"]);
+        fallback.likely_tests = (0..10)
+            .map(|n| format!("tests/generic_hub_{n}.rs"))
+            .collect();
+        fallback.likely_tests_fallback = true;
+        let axis = score_closure_evidence(&[fallback.clone()]);
+        assert_eq!(
+            axis.score, 0,
+            "fallback tests alone are no closure evidence: {axis:?}"
+        );
+        assert!(
+            axis.evidence
+                .iter()
+                .any(|e| e == "hub-fallback tests not counted: 10"),
+            "{axis:?}"
+        );
+
+        let mut real = fallback;
+        real.likely_tests_fallback = false;
+        let axis = score_closure_evidence(&[real]);
+        assert_eq!(axis.score, 3);
+        assert_eq!(axis.evidence.len(), 2, "no fallback note without fallback");
     }
 
     #[test]
@@ -731,6 +822,28 @@ mod tests {
             ranked.first().map(String::as_str),
             Some("z_hub.rs"),
             "the file with higher fan-in must rank first despite sorting later alphabetically, got: {ranked:?}"
+        );
+    }
+
+    /// A framing's targets lead `top_files`: `t_target.rs` has no importers
+    /// and `a_hub.rs` has three, yet the target ranks first because the task
+    /// names it; the hub follows as the first non-target.
+    #[test]
+    fn top_files_lead_with_the_framings_targets_before_hubs() {
+        let files: BTreeSet<String> = ["a_hub.rs", "t_target.rs", "z_leaf.rs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let imports = vec![
+            import_edge("consumer1.rs", "a_hub.rs"),
+            import_edge("consumer2.rs", "a_hub.rs"),
+            import_edge("consumer3.rs", "a_hub.rs"),
+        ];
+        let ranked = rank_top_files(&files, &["t_target.rs".to_string()], &imports, 2);
+        assert_eq!(
+            ranked,
+            vec!["t_target.rs".to_string(), "a_hub.rs".to_string()],
+            "targets lead, then hubs by fan-in"
         );
     }
 

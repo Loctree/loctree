@@ -76,6 +76,10 @@ pub struct PillInput<'a> {
     pub snapshot_edges: usize,
     pub elapsed: std::time::Duration,
     pub aicx_status: AicxRenderStatus,
+    /// Bare `loct context` may show the snapshot importer ranking when the
+    /// selected neighborhood has no hotspots. `--file`, `--changed`, scope,
+    /// and task requests leave this false so that ranking stays out.
+    pub bare_orientation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +114,7 @@ struct Section {
 #[derive(Debug, Default)]
 struct Metrics {
     hub_count: usize,
+    hubs_are_snapshot_wide: bool,
     cycles_status: MeasurementStatus,
     dead_exports: DeadExportsStatus,
     twins_status: MeasurementStatus,
@@ -205,6 +210,20 @@ fn render_tldr(input: &PillInput<'_>, m: &Metrics) -> Section {
     lines.push(what);
     lines.push(String::new());
 
+    let qualified: Vec<_> = input
+        .pack
+        .structural
+        .consumer_coverage
+        .iter()
+        .filter(|(_, coverage)| !coverage.diagnostics.is_empty())
+        .collect();
+    for (target, coverage) in &qualified {
+        lines.push(format!(
+            "`{target}`: {} (LoctreeDerived).",
+            coverage.notes().join(" ")
+        ));
+    }
+
     // Where you stand
     let branch = input.scope.branch.as_deref().unwrap_or("<detached>");
     let stand = if git_is_unknown(input) {
@@ -232,7 +251,6 @@ fn render_tldr(input: &PillInput<'_>, m: &Metrics) -> Section {
                 .scope
                 .commit_hints
                 .iter()
-                .take(3)
                 .map(|c| format!("`{c}`"))
                 .collect::<Vec<_>>()
                 .join(" · "),
@@ -300,8 +318,13 @@ fn render_tldr(input: &PillInput<'_>, m: &Metrics) -> Section {
                 .to_string(),
         );
     } else {
+        let hub_label = if m.hubs_are_snapshot_wide {
+            "snapshot-wide hubs"
+        } else {
+            "selected-neighborhood hubs"
+        };
         lines.push(format!(
-            "**Snapshot facts.** {hubs} hubs · {idiom} idiom tag(s) · {dispatch} dispatch edge(s) · {env} env contract(s) · {mem} memory entr{plural} · {auth} authority claim(s).",
+            "**Snapshot facts.** {hubs} {hub_label} · {idiom} idiom tag(s) · {dispatch} dispatch edge(s) · {env} env contract(s) · {mem} memory entr{plural} · {auth} authority claim(s).",
             hubs = m.hub_count,
             idiom = m.idiom_tag_count,
             dispatch = m.dispatch_edge_count,
@@ -365,17 +388,18 @@ fn top_three_warnings(input: &PillInput<'_>, m: &Metrics) -> Vec<String> {
             "Hub `{}` has {} importers — touching it = wide blast radius (of {} ranked hubs). (LoctreeDerived)",
             top_hub.file, top_hub.importers, m.hub_count
         ));
-    } else if input.pack.scope.is_none()
+    } else if input.bare_orientation
+        && input.pack.scope.is_none()
         && input.pack.task.is_none()
         && let Some(top_hub) = input.scope.top_hubs.first()
     {
         out.push(format!(
-            "Hub `{}` has {} importers — touching it = wide blast radius (of {} ranked hubs). (LoctreeDerived)",
+            "Snapshot-wide hub `{}` has {} importers — repository ranking, not selected-neighborhood membership (of {} snapshot-wide hubs). (LoctreeDerived)",
             top_hub.file, top_hub.importers, m.hub_count
         ));
     } else {
         out.push(
-            "_no high-leverage hub detected in current snapshot scope._ (LoctreeDerived)"
+            "_no high-leverage hub in the selected neighborhood; this is not a snapshot-wide census._ (LoctreeDerived)"
                 .to_string(),
         );
     }
@@ -457,7 +481,6 @@ fn top_three_warnings(input: &PillInput<'_>, m: &Metrics) -> Vec<String> {
                 .to_string(),
         );
     }
-    out.truncate(3);
     out
 }
 
@@ -552,16 +575,21 @@ fn render_where_you_are(input: &PillInput<'_>) -> Section {
     let mut buf = String::new();
     buf.push_str("## Where You Are\n\n");
 
-    // Hubs
-    buf.push_str("### Neighborhood hubs — selected targets, dependencies and consumers\n\n");
-    let fallback_hubs = if input.pack.scope.is_some() || input.pack.task.is_some() {
-        &[][..]
+    // Hubs. Selected hotspots stay under the neighborhood heading. The
+    // snapshot ranking is a different scope and is shown only for a bare
+    // orientation, under its own heading.
+    let fallback_hubs = snapshot_wide_hub_fallback(input);
+    let showing_snapshot = input.pack.risk.hotspots.is_empty() && !fallback_hubs.is_empty();
+    if showing_snapshot {
+        buf.push_str("### Snapshot-wide hubs — not members of the selected neighborhood\n\n");
+        buf.push_str(
+            "These rows are the repository importer ranking. They are not selected-neighborhood membership.\n\n",
+        );
     } else {
-        &input.scope.top_hubs
-    };
-    let hub_lines = render_hub_table(&input.pack.risk, fallback_hubs);
-    let hubs_capped = truncate_with_tail(hub_lines, hubs_budget());
-    buf.push_str(&render_lines(&hubs_capped));
+        buf.push_str("### Neighborhood hubs — selected targets, dependencies and consumers\n\n");
+    }
+    let hub_lines = render_hub_table(&input.pack.risk, fallback_hubs, !showing_snapshot);
+    buf.push_str(&render_lines(&hub_lines));
     buf.push('\n');
 
     // Cycles
@@ -578,11 +606,9 @@ fn render_where_you_are(input: &PillInput<'_>) -> Section {
             .scope
             .recent_files
             .iter()
-            .take(10)
             .map(|f| format!("- `{f}` (RepoVerified)"))
             .collect();
-        let recent_capped = truncate_with_tail(recent_lines, 10);
-        buf.push_str(&render_lines(&recent_capped));
+        buf.push_str(&render_lines(&recent_lines));
         buf.push('\n');
     }
 
@@ -604,22 +630,18 @@ fn render_where_you_are(input: &PillInput<'_>) -> Section {
         input.pack.risk.cache_scope, input.pack.risk.cache_scope_authority
     ));
     if input.pack.risk.high_fan_in.is_empty() {
-        buf.push_str("- high_fan_in: 0 over threshold 10 (LoctreeDerived)\n");
+        buf.push_str(
+            "- high_fan_in: 0 over threshold 10 in the selected neighborhood (not a snapshot-wide census) (LoctreeDerived)\n",
+        );
     } else {
         buf.push_str(&format!(
-            "- high_fan_in: {} files over threshold 10 (LoctreeDerived)\n",
+            "- high_fan_in: {} files over threshold 10 in the selected neighborhood (LoctreeDerived)\n",
             input.pack.risk.high_fan_in.len()
         ));
     }
     buf.push('\n');
 
     enforce_section_cap(buf, Budget::WHERE_CAP)
-}
-
-fn hubs_budget() -> usize {
-    // Inside Where-You-Are, hubs may eat at most this many lines (header
-    // + table fits inside 200-line section).
-    50
 }
 
 fn derive_cycles_status() -> MeasurementStatus {
@@ -629,19 +651,31 @@ fn derive_cycles_status() -> MeasurementStatus {
     MeasurementStatus::NotMeasured("run `loct cycles` for current measurement".to_string())
 }
 
-fn render_hub_table(risk: &RiskSlice, fallback_hubs: &[HubEntry]) -> Vec<String> {
+fn snapshot_wide_hub_fallback<'a>(input: &'a PillInput<'_>) -> &'a [HubEntry] {
+    if input.bare_orientation
+        && input.pack.scope.is_none()
+        && input.pack.task.is_none()
+        && input.pack.risk.hotspots.is_empty()
+    {
+        input.scope.top_hubs.as_slice()
+    } else {
+        &[]
+    }
+}
+
+fn render_hub_table(
+    risk: &RiskSlice,
+    fallback_hubs: &[HubEntry],
+    selected_neighborhood: bool,
+) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     lines.push("| File | Importers | Authority |".to_string());
     lines.push("|---|---:|---|".to_string());
 
-    // Ranked rendering with a tail-line cap, so noisy snapshots still respect
-    // the section budget. Caps below leave headroom for the two header lines
-    // already pushed above; `hubs_budget()` is the per-section ceiling.
-    let cap = hubs_budget().saturating_sub(2).max(1);
     if !risk.hotspots.is_empty() {
         let ranked = rank_and_render(
             risk.hotspots.clone(),
-            cap,
+            usize::MAX,
             |h| h.importers as i64,
             |h| format!("| `{}` | {} | LoctreeDerived |", h.file, h.importers),
         );
@@ -649,11 +683,16 @@ fn render_hub_table(risk: &RiskSlice, fallback_hubs: &[HubEntry]) -> Vec<String>
     } else if !fallback_hubs.is_empty() {
         let ranked = rank_and_render(
             fallback_hubs.to_vec(),
-            cap.min(10),
+            usize::MAX,
             |h| h.importers as i64,
             |h| format!("| `{}` | {} | LoctreeDerived |", h.file, h.importers),
         );
         lines.extend(ranked);
+    } else if selected_neighborhood {
+        lines.push(
+            "| _no high-leverage hub in the selected neighborhood; not a snapshot-wide census_ | — | LoctreeDerived |"
+                .to_string(),
+        );
     } else {
         lines.push("| _no import hubs in scope_ | — | LoctreeDerived |".to_string());
     }
@@ -669,8 +708,8 @@ fn render_whats_live(input: &PillInput<'_>) -> Section {
     buf.push_str("## What's Live\n\n");
 
     // Idiom tag clusters
-    buf.push_str("### Idiom tag clusters (top 10 by hit count)\n\n");
-    let tags = top_idiom_tags(&input.pack.runtime, 10);
+    buf.push_str("### Idiom tag clusters (by hit count)\n\n");
+    let tags = top_idiom_tags(&input.pack.runtime);
     if tags.is_empty() {
         buf.push_str("- _no named semantic-spine idioms in scope_ (LoctreeDerived)\n");
     } else {
@@ -684,11 +723,11 @@ fn render_whats_live(input: &PillInput<'_>) -> Section {
     buf.push('\n');
 
     // Dispatch edges
-    buf.push_str("### Dispatch edges (top 5 by reach)\n\n");
+    buf.push_str("### Dispatch edges\n\n");
     if input.pack.runtime.dispatch_edges.is_empty() {
         buf.push_str("- _no dispatch edges in scope_ (LoctreeDerived)\n");
     } else {
-        for edge in input.pack.runtime.dispatch_edges.iter().take(5) {
+        for edge in &input.pack.runtime.dispatch_edges {
             buf.push_str(&format!(
                 "- `{}`:{} → `{}` (`{}`) ({:?})\n",
                 edge.from_file,
@@ -706,7 +745,7 @@ fn render_whats_live(input: &PillInput<'_>) -> Section {
     if input.pack.runtime.env_contracts.is_empty() {
         buf.push_str("- _no env vars surfaced in scope_ (LoctreeDerived)\n");
     } else {
-        for env in input.pack.runtime.env_contracts.iter().take(10) {
+        for env in &input.pack.runtime.env_contracts {
             buf.push_str(&format!(
                 "- `{}` — used in {} file(s) ({:?})\n",
                 env.name,
@@ -718,7 +757,7 @@ fn render_whats_live(input: &PillInput<'_>) -> Section {
     buf.push('\n');
 
     // Reachability — surface widely-reached and unreached symbols separately
-    buf.push_str("### Reachability (top 5 widely-reached symbols)\n\n");
+    buf.push_str("### Reachability (widely-reached symbols)\n\n");
     let mut reached: Vec<&crate::pack::RuntimeReachability> = input
         .pack
         .runtime
@@ -730,7 +769,7 @@ fn render_whats_live(input: &PillInput<'_>) -> Section {
     if reached.is_empty() {
         buf.push_str("- _no reachability claims in scope_ (LoctreeDerived)\n");
     } else {
-        for r in reached.iter().take(5) {
+        for r in &reached {
             buf.push_str(&format!(
                 "- `{}` — reason: `{}` ({:?})\n",
                 r.symbol, r.reason, r.authority
@@ -750,7 +789,7 @@ struct IdiomCluster {
     authority: &'static str,
 }
 
-fn top_idiom_tags(runtime: &RuntimeSlice, limit: usize) -> Vec<IdiomCluster> {
+fn top_idiom_tags(runtime: &RuntimeSlice) -> Vec<IdiomCluster> {
     use std::collections::HashMap;
     let mut counts: HashMap<String, (usize, AuthorityLabel, Vec<String>)> = HashMap::new();
     for tag in &runtime.idiom_tags {
@@ -780,7 +819,6 @@ fn top_idiom_tags(runtime: &RuntimeSlice, limit: usize) -> Vec<IdiomCluster> {
     });
     ranked
         .into_iter()
-        .take(limit)
         .map(|(label, count, auth, samples)| IdiomCluster {
             summary: idiom_cluster_summary(&label, &samples),
             label,
@@ -970,12 +1008,10 @@ fn render_memory(input: &PillInput<'_>) -> Section {
             // explicit so a future refactor cannot silently drop the arm.
         }
         AicxRenderStatus::EnabledWithRows => {
-            buf.push_str(
-                "### Recent decisions / intents / outcomes (last 168h, top by relevance)\n\n",
-            );
+            buf.push_str("### Recent decisions / intents / outcomes (last 168h, by relevance)\n\n");
             let entries = &input.pack.memory.entries;
             let mut lines: Vec<String> = Vec::new();
-            for (idx, entry) in entries.iter().enumerate().take(15) {
+            for (idx, entry) in entries.iter().enumerate() {
                 let auth = authority_label_str(entry.authority);
                 let date = if entry.date.is_empty() {
                     "<no-date>"
@@ -997,8 +1033,7 @@ fn render_memory(input: &PillInput<'_>) -> Section {
             if entries.is_empty() {
                 buf.push_str("_No in-scope intents._ (StaleOrUnknown)\n\n");
             } else {
-                let capped = truncate_with_tail(lines, 80);
-                buf.push_str(&render_lines(&capped));
+                buf.push_str(&render_lines(&lines));
                 buf.push('\n');
             }
             if !input.pack.memory.source_chunks.is_empty() {
@@ -1050,9 +1085,7 @@ fn render_overlay_memory(buf: &mut String, overlay: &crate::aicx::overlay::Overl
         return;
     }
 
-    let lines: Vec<String> = overlay.theses.clone();
-    let capped = truncate_with_tail(lines, 80);
-    buf.push_str(&render_lines(&capped));
+    buf.push_str(&render_lines(&overlay.theses));
     buf.push('\n');
 }
 
@@ -1066,29 +1099,18 @@ fn render_action(input: &PillInput<'_>) -> Section {
 
     if !input.pack.action.power_path.is_empty() {
         buf.push_str("### Power Path (suggested next steps)\n\n");
-        // File context has four useful steps: slice, impact, body, follow.
-        // Keep the body visible without dropping the structural follow-up.
-        for sug in input.pack.action.power_path.iter().take(3).chain(
-            input
-                .pack
-                .action
-                .power_path
-                .iter()
-                .skip(3)
-                .filter(|step| step.command == "loct follow")
-                .take(1),
-        ) {
+        for sug in &input.pack.action.power_path {
             buf.push_str(&format!("- `{}`: {}\n", sug.command, sug.reason));
         }
         buf.push('\n');
     }
 
-    buf.push_str("### Next safe commands (grounded, ≤3)\n\n");
+    buf.push_str("### Next safe commands (grounded)\n\n");
     if input.pack.action.next_safe_commands.is_empty() {
         buf.push_str("_No specific suggestion for the current scope._ (SemanticGuess)\n\n");
     } else {
         buf.push_str("```bash\n");
-        for cmd in input.pack.action.next_safe_commands.iter().take(3) {
+        for cmd in &input.pack.action.next_safe_commands {
             buf.push_str(cmd);
             buf.push('\n');
         }
@@ -1103,7 +1125,7 @@ fn render_action(input: &PillInput<'_>) -> Section {
             "- _no gate inferred; read the repository verification contract._ (StaleOrUnknown)\n\n",
         );
     } else {
-        for gate in input.pack.action.verification_gates.iter().take(8) {
+        for gate in &input.pack.action.verification_gates {
             buf.push_str(&format!("- `{gate}` (SemanticGuess)\n"));
         }
         buf.push('\n');
@@ -1115,8 +1137,19 @@ fn render_action(input: &PillInput<'_>) -> Section {
             "- _no likely test candidates returned; coverage is unknown._ (StaleOrUnknown)\n\n",
         );
     } else {
-        for test in input.pack.action.likely_tests.iter().take(10) {
-            buf.push_str(&format!("- `{test}` (LoctreeDerived)\n"));
+        let fallback = input.pack.action.likely_tests_source.is_fallback();
+        if fallback {
+            buf.push_str(&format!(
+                "- _source: {} — not evidence about this scope._\n",
+                input.pack.action.likely_tests_source.label()
+            ));
+        }
+        for test in &input.pack.action.likely_tests {
+            if fallback {
+                buf.push_str(&format!("- `{test}` (SemanticGuess, hub fallback)\n"));
+            } else {
+                buf.push_str(&format!("- `{test}` (LoctreeDerived)\n"));
+            }
         }
         buf.push('\n');
     }
@@ -1194,35 +1227,13 @@ fn render_lines(lines: &[String]) -> String {
     buf
 }
 
-fn enforce_section_cap(body: String, cap: usize) -> Section {
+fn enforce_section_cap(body: String, _cap: usize) -> Section {
     let line_count = count_lines(&body);
-    if line_count <= cap {
-        return Section { body, line_count };
-    }
-    // Split, keep first `cap - 1` lines, append tail.
-    let mut lines: Vec<&str> = body.lines().collect();
-    lines.truncate(cap.saturating_sub(1));
-    let mut new_body = lines.join("\n");
-    new_body.push('\n');
-    new_body.push_str("+ section truncated, run `loct context --full` for full data\n");
-    let new_count = count_lines(&new_body);
-    Section {
-        body: new_body,
-        line_count: new_count,
-    }
+    Section { body, line_count }
 }
 
 fn enforce_total_ceiling(body: String) -> String {
-    let lc = count_lines(&body);
-    if lc <= Budget::TOTAL_CEILING {
-        return body;
-    }
-    let mut lines: Vec<&str> = body.lines().collect();
-    lines.truncate(Budget::TOTAL_CEILING.saturating_sub(1));
-    let mut shrunk = lines.join("\n");
-    shrunk.push('\n');
-    shrunk.push_str("+ pill exceeded global ceiling, run `loct context --full` for full data\n");
-    shrunk
+    body
 }
 
 fn collect_metrics(
@@ -1231,17 +1242,16 @@ fn collect_metrics(
     live_section: &Section,
     memory_section: &Section,
 ) -> Metrics {
+    let snapshot_fallback = snapshot_wide_hub_fallback(input);
+    let hubs_are_snapshot_wide =
+        input.pack.risk.hotspots.is_empty() && !snapshot_fallback.is_empty();
     Metrics {
-        hub_count: if input.pack.scope.is_some() || input.pack.task.is_some() {
-            input.pack.risk.hotspots.len()
+        hub_count: if hubs_are_snapshot_wide {
+            snapshot_fallback.len()
         } else {
-            input
-                .pack
-                .risk
-                .hotspots
-                .len()
-                .max(input.scope.top_hubs.len())
+            input.pack.risk.hotspots.len()
         },
+        hubs_are_snapshot_wide,
         cycles_status: derive_cycles_status(),
         dead_exports: DeadExportsStatus::default(),
         twins_status: MeasurementStatus::NotMeasured(
@@ -1250,7 +1260,12 @@ fn collect_metrics(
         idiom_tag_count: input.pack.runtime.idiom_tags.len(),
         dispatch_edge_count: input.pack.runtime.dispatch_edges.len(),
         env_contract_count: input.pack.runtime.env_contracts.len(),
-        memory_entry_count: input.pack.memory.entries.len(),
+        memory_entry_count: input
+            .pack
+            .memory
+            .overlay
+            .as_ref()
+            .map_or(input.pack.memory.entries.len(), |o| o.theses.len()),
         authority_total: total_authority_claims(&input.pack.authority),
         where_lines: where_section.line_count,
         live_lines: live_section.line_count,
@@ -1271,6 +1286,7 @@ pub struct PillRenderMetadata {
     pub snapshot_edges: usize,
     pub elapsed_start: Instant,
     pub aicx_status: AicxRenderStatus,
+    pub bare_orientation: bool,
 }
 
 /// Build a `PillInput` for the renderer given the raw pack + auto-scope
@@ -1289,6 +1305,7 @@ pub fn build_input<'a>(
         snapshot_edges: metadata.snapshot_edges,
         elapsed: metadata.elapsed_start.elapsed(),
         aicx_status: metadata.aicx_status,
+        bare_orientation: metadata.bare_orientation,
     }
 }
 
@@ -1297,7 +1314,7 @@ mod tests {
     use super::*;
     use crate::cli::dispatch::handlers::context::scope::{AutoScope, HubEntry};
     use crate::pack::{
-        AuthorityLabel, ContextPack, MemoryEntry, MemorySlice, ProjectIdentity,
+        AuthorityLabel, ContextPack, HotspotFile, MemoryEntry, MemorySlice, ProjectIdentity,
         RuntimeDispatchEdge, RuntimeEnvContract, RuntimeIdiomTag,
     };
 
@@ -1353,6 +1370,7 @@ mod tests {
             snapshot_edges: 421,
             elapsed: std::time::Duration::from_millis(120),
             aicx_status: aicx,
+            bare_orientation: true,
         }
     }
 
@@ -1383,18 +1401,46 @@ mod tests {
     }
 
     #[test]
-    fn pill_total_line_count_under_ceiling() {
+    fn pill_preserves_evidence_specific_consumer_qualification() {
+        use crate::slicer::{
+            ConsumerCoverage, ConsumerDiagnostic, ConsumerDiagnosticReason, ConsumerDiagnosticScope,
+        };
+
+        let mut pack = fixture_pack();
+        let scope = fixture_scope();
+        assert!(
+            !render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled))
+                .contains("Consumer coverage (")
+        );
+        pack.structural.consumer_coverage.insert(
+            "target.ts".into(),
+            ConsumerCoverage {
+                diagnostics: vec![ConsumerDiagnostic {
+                    reason: ConsumerDiagnosticReason::UnresolvedReexports,
+                    scope: ConsumerDiagnosticScope::SnapshotGlobal,
+                    count: 3,
+                    message: "Unresolved re-exports; not measured missing target consumers.".into(),
+                }],
+                ..Default::default()
+            },
+        );
+        let markdown = render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled));
+        assert!(markdown.contains("snapshot-global, target relevance unknown, 3 observations"));
+        assert!(
+            markdown.find("Consumer coverage (").expect("coverage")
+                < markdown.find("## Where You Are").expect("body")
+        );
+    }
+
+    #[test]
+    fn pill_renders_all_sections_without_truncation_markers() {
         let pack = fixture_pack();
         let scope = fixture_scope();
         let input = input_with(&pack, &scope, AicxRenderStatus::Disabled);
         let md = render_pill(input);
-        let lines = count_lines(&md);
-        assert!(
-            lines <= Budget::TOTAL_CEILING,
-            "pill exceeded {} lines (got {})",
-            Budget::TOTAL_CEILING,
-            lines
-        );
+        assert!(count_lines(&md) > 0);
+        assert!(!md.contains("section truncated"));
+        assert!(!md.contains("pill exceeded global ceiling"));
     }
 
     #[test]
@@ -1448,25 +1494,15 @@ mod tests {
     }
 
     #[test]
-    fn pill_section_truncation_kicks_in_when_body_overflows_cap() {
-        // Stress the per-section cap directly: enforce_section_cap is
-        // called by every render_*_section helper. A 600-line synthetic
-        // body trips the LIVE_CAP=200 ceiling and must surface a tail
-        // line pointing the operator to `loct context --full`.
+    fn pill_section_preserves_all_lines_without_truncation() {
         let body = (0..600)
             .map(|i| format!("- row {i}"))
             .collect::<Vec<_>>()
             .join("\n");
         let section = enforce_section_cap(format!("{body}\n"), Budget::LIVE_CAP);
-        assert!(
-            section.line_count <= Budget::LIVE_CAP,
-            "enforce_section_cap must cap line count at LIVE_CAP, got {}",
-            section.line_count
-        );
-        assert!(
-            section.body.contains("loct context --full"),
-            "truncated section must mention `loct context --full` for power users"
-        );
+        assert_eq!(section.line_count, 600);
+        assert!(section.body.contains("- row 599"));
+        assert!(!section.body.contains("section truncated"));
     }
 
     #[test]
@@ -1524,7 +1560,9 @@ mod tests {
         scope.top_hubs.clear();
         let input = input_with(&pack, &scope, AicxRenderStatus::Disabled);
         let md = render_pill(input);
-        assert!(md.contains("1. _no high-leverage hub detected"));
+        assert!(md.contains(
+            "1. _no high-leverage hub in the selected neighborhood; this is not a snapshot-wide census._"
+        ));
         assert!(md.contains("2. Risk is not fully measured"));
         // Zero-filler contract: the fixture scope carries commit hints, so
         // slot 3 must quote real git activity instead of pretending there
@@ -1809,7 +1847,7 @@ mod tests {
         assert!(md.contains("AicxOperator"));
     }
 
-    /// Regression for loctree-feedback hak 2026-05-23 #2: aicx-store absolute
+    /// Regression for private contributor feedback hak 2026-05-23 #2: aicx-store absolute
     /// paths must never leak into rendered context output, including the
     /// per-entry chunk hint and the Source-chunk-pointers footer.
     #[test]
@@ -1925,6 +1963,7 @@ mod tests {
             snapshot_edges: 0,
             elapsed: std::time::Duration::from_millis(12),
             aicx_status: AicxRenderStatus::Disabled,
+            bare_orientation: true,
         };
 
         let md = render_pill(input);
@@ -1988,6 +2027,10 @@ mod tests {
                 "**Intent layer.** 3 shaping decisions/intents from the aicx overlay — card `03-intent-map.md`."
             ),
             "fresh overlay must earn one intent line in the TL;DR: {tldr}"
+        );
+        assert!(
+            tldr.contains("3 memory entries"),
+            "TL;DR Snapshot facts must count overlay theses: {tldr}"
         );
     }
 
@@ -2116,5 +2159,99 @@ mod tests {
         });
         let md = render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled));
         assert!(!md.contains("global_unrelated.rs"));
+    }
+
+    fn with_global_hub(scope: &mut AutoScope) {
+        scope.top_hubs = vec![HubEntry {
+            file: "global_hub.py".into(),
+            importers: 12,
+        }];
+    }
+
+    #[test]
+    fn bare_pill_labels_snapshot_hubs_when_the_neighborhood_is_empty() {
+        let mut pack = fixture_pack();
+        pack.risk.hotspots.clear();
+        pack.risk.high_fan_in.clear();
+        let mut scope = fixture_scope();
+        with_global_hub(&mut scope);
+        let md = render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled));
+        assert!(md.contains("### Snapshot-wide hubs — not members of the selected neighborhood"));
+        assert!(md.contains("not selected-neighborhood membership"));
+        assert!(md.contains("`global_hub.py`"));
+        assert!(md.contains("1 snapshot-wide hubs"));
+        assert!(md.contains(
+            "high_fan_in: 0 over threshold 10 in the selected neighborhood (not a snapshot-wide census)"
+        ));
+        assert!(
+            !md.contains("### Neighborhood hubs — selected targets, dependencies and consumers")
+        );
+    }
+
+    #[test]
+    fn file_and_scope_pills_do_not_promote_snapshot_hubs_to_membership() {
+        let mut pack = fixture_pack();
+        pack.risk.hotspots.clear();
+        pack.risk.high_fan_in.clear();
+        let mut scope = fixture_scope();
+        with_global_hub(&mut scope);
+
+        let mut file_input = input_with(&pack, &scope, AicxRenderStatus::Disabled);
+        file_input.bare_orientation = false;
+        let file_md = render_pill(file_input);
+        assert!(!file_md.contains("global_hub.py"));
+        assert!(
+            file_md
+                .contains("### Neighborhood hubs — selected targets, dependencies and consumers")
+        );
+        assert!(file_md.contains(
+            "_no high-leverage hub in the selected neighborhood; not a snapshot-wide census_"
+        ));
+        assert!(file_md.contains("0 selected-neighborhood hubs"));
+
+        pack.scope = Some(crate::context_scope::ScopeReport {
+            selectors: vec!["path:leaf.py".into(), "path:entry_0.py".into()],
+            matched_files: 2,
+            empty: false,
+            fingerprint: "union".into(),
+            ..crate::context_scope::ScopeReport::default()
+        });
+        let union_md = render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled));
+        assert!(!union_md.contains("global_hub.py"));
+        assert!(union_md.contains("0 selected-neighborhood hubs"));
+
+        pack.scope = Some(crate::context_scope::ScopeReport {
+            selectors: vec!["path:does-not-exist-212".into()],
+            matched_files: 0,
+            empty: true,
+            ..crate::context_scope::ScopeReport::default()
+        });
+        let empty_md = render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled));
+        assert!(!empty_md.contains("global_hub.py"));
+        assert!(empty_md.contains(
+            "_no high-leverage hub in the selected neighborhood; not a snapshot-wide census_"
+        ));
+    }
+
+    #[test]
+    fn selected_hotspot_stays_neighborhood_membership_beside_a_global_hub() {
+        let mut pack = fixture_pack();
+        pack.risk.hotspots.clear();
+        pack.risk.high_fan_in.clear();
+        pack.risk.hotspots.push(HotspotFile {
+            file: "leaf_neighbor.py".into(),
+            importers: 2,
+            authority: AuthorityLabel::LoctreeDerived,
+        });
+        let mut scope = fixture_scope();
+        with_global_hub(&mut scope);
+        let md = render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled));
+        assert!(
+            md.contains("### Neighborhood hubs — selected targets, dependencies and consumers")
+        );
+        assert!(md.contains("`leaf_neighbor.py`"));
+        assert!(!md.contains("global_hub.py"));
+        assert!(md.contains("1 selected-neighborhood hubs"));
+        assert!(!md.contains("Snapshot-wide hubs"));
     }
 }

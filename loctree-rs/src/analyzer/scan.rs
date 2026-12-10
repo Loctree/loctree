@@ -1,16 +1,20 @@
+#[cfg(test)]
+use crate::test_env as env;
+#[cfg(not(test))]
+use std::env;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use sha2::{Digest, Sha256};
 
 use crate::fs_utils::{GitIgnoreChecker, gather_files};
 use crate::types::{FileAnalysis, Options};
 use loctree_ast::{LangExtractor as _, Parsers as TsParsers};
 
-use super::cargo_manifest::{
-    find_nearest_crate_manifest, parse_crate_manifest, parse_workspace_root,
-};
+use super::cargo_manifest::{parse_crate_manifest, parse_workspace_root};
 use super::classify::{detect_language, detect_language_from_filename, file_kind, resource_kind};
 use super::css::analyze_css_file;
 use super::dart::analyze_dart_file;
@@ -31,7 +35,7 @@ use crate::analyzer::ast_js::CommandDetectionConfig;
 // `svg` is deliberately NOT here: it is text/XML that rg matches literally, so
 // treating it as binary made `find --literal/--regex` under-report versus rg
 // (W2-02 adversarial probe). It rides the scan-only resource path instead.
-const BINARY_EXTENSIONS: &[&str] = &[
+pub(crate) const BINARY_EXTENSIONS: &[&str] = &[
     "dat", "bz2", "gz", "zip", "tar", "tgz", "pack", "png", "jpg", "jpeg", "gif", "bmp", "ico",
     "webp", "woff", "woff2", "ttf", "eot", "otf", "exe", "dll", "so", "dylib", "node", "wasm",
     "bin", "o", "a", "lib", "pyc", "pyo", "pdf", "doc", "docx", "xls", "xlsx", "mp3", "mp4", "avi",
@@ -246,7 +250,7 @@ pub(crate) struct AnalyzeContext<'a> {
 /// inside `scan` (rather than threading the value through `AnalyzeContext`) so
 /// every existing call site stays compatible while Stage 1 is opt-in.
 fn ts_parser_strategy_active() -> bool {
-    if let Ok(env) = std::env::var("LOCTREE_PARSER") {
+    if let Ok(env) = env::var("LOCTREE_PARSER") {
         return matches!(
             env.trim().to_ascii_lowercase().as_str(),
             "ts" | "tree-sitter" | "treesitter"
@@ -400,6 +404,26 @@ pub fn ts_dispatch_js(content: &str, path: &Path, relative: String) -> FileAnaly
 /// the same call site as the I/O sink.
 fn read_file_within_root(allowed_root: &Path, path: &Path) -> io::Result<String> {
     crate::fs_utils::read_to_string_within(allowed_root, path)
+}
+
+/// Verify the full file in bounded memory before trusting cached facts. Keep
+/// the existing root-validation witness adjacent to the file-open boundary.
+pub(super) fn file_content_hash_within_root(root: &Path, path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let path = crate::fs_utils::SanitizedPath::within(root, path)?;
+    // Hash the project file SanitizedPath::within just accepted under the scan root.
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    let mut file = std::fs::File::open(path.as_path())?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65_536];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(crate::snapshot::sha256_hex(hash.finalize()))
 }
 
 pub(crate) fn analyze_file(path: &Path, ctx: &AnalyzeContext) -> io::Result<FileAnalysis> {
@@ -571,6 +595,10 @@ pub(crate) fn analyze_source(
     }
 
     analysis.loc = loc;
+    // Stamp the actual parser input, never bytes reread after analysis. This
+    // also covers scan-only resources and live-buffer analyze_source callers.
+    analysis.content_hash = crate::snapshot::sha256_hex(Sha256::digest(content.as_bytes()));
+    analysis.size = content.len() as u64;
     analysis.language = if !dispatch_ext.is_empty() {
         detect_language(dispatch_ext)
     } else if is_makefile {
@@ -584,7 +612,10 @@ pub(crate) fn analyze_source(
     analysis.kind = kind;
     analysis.resource_kind = resource_kind(&analysis.path).map(str::to_string);
     analysis.is_test = is_test;
-    analysis.is_generated = is_generated;
+    // Path shape OR content marker: a language analyzer may already have
+    // recognized machine-written content (UniFFI Swift bridge); never let
+    // the path-only classifier erase that evidence.
+    analysis.is_generated = analysis.is_generated || is_generated;
 
     if filename == "Cargo.toml" {
         if let Ok(workspace) = parse_workspace_root(&canonical) {
@@ -596,8 +627,9 @@ pub(crate) fn analyze_source(
             analysis.cargo_targets = manifest.targets;
         }
     } else if ext == "rs"
-        && let Some(manifest_path) = find_nearest_crate_manifest(&canonical, ctx.root_canon)
-        && let Ok(manifest) = parse_crate_manifest(&manifest_path)
+        && let Some(manifest_path) =
+            super::resolvers::find_nearest_crate_manifest_cached(&canonical, ctx.root_canon)
+        && let Some(manifest) = super::resolvers::parse_crate_manifest_cached(&manifest_path)
     {
         analysis.crate_membership = Some(manifest.package_name);
     }
@@ -610,8 +642,15 @@ pub(crate) fn analyze_source(
         // Resolve imports
         for imp in analysis.imports.iter_mut() {
             if imp.resolved_path.is_none() {
+                let spec = if (imp.source == "super" || imp.source.ends_with("::super"))
+                    && imp.raw_path.contains('{')
+                {
+                    &imp.raw_path
+                } else {
+                    &imp.source
+                };
                 imp.resolved_path =
-                    resolve_rust_import(&imp.source, &canonical, crate_root_ref, ctx.root_canon);
+                    resolve_rust_import(spec, &canonical, crate_root_ref, ctx.root_canon);
             }
             if imp.resolved_path.is_some() {
                 imp.resolution = crate::types::ImportResolutionKind::Local;
@@ -723,6 +762,43 @@ pub fn python_stdlib() -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_hash_describes_parser_input_without_rereading_disk() {
+        let dir = tempfile::tempdir().expect("project");
+        let root = dir.path().canonicalize().expect("root");
+        let path = root.join("entry.ts");
+        std::fs::write(&path, "export const disk = 1;\n").expect("disk source");
+        let input = "export const buffer = 2;\n";
+        let stdlib = HashSet::new();
+        let command_cfg = CommandDetectionConfig::default();
+        let context = AnalyzeContext {
+            root_canon: &root,
+            extensions: None,
+            ts_resolver: None,
+            py_roots: &[],
+            py_stdlib: &stdlib,
+            symbol: None,
+            custom_command_macros: &[],
+            command_cfg: &command_cfg,
+        };
+        let analysis = analyze_source(path.clone(), input, &context).expect("buffer analysis");
+        assert_eq!(
+            analysis.content_hash,
+            crate::snapshot::sha256_hex(Sha256::digest(input.as_bytes()))
+        );
+        assert_eq!(analysis.size, input.len() as u64);
+        assert_ne!(
+            analysis.content_hash,
+            file_content_hash_within_root(&root, &path).expect("disk hash")
+        );
+        assert!(
+            analysis
+                .exports
+                .iter()
+                .any(|export| export.name == "buffer")
+        );
+    }
 
     #[test]
     fn test_build_globset_empty() {

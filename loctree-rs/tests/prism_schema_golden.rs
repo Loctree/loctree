@@ -35,6 +35,7 @@ fn synthetic_summary(
         stale_snapshot: false,
         dirty_worktree: false,
         file_set,
+        likely_tests_fallback: false,
     }
 }
 

@@ -20,7 +20,7 @@ use crate::aicx::redact::redact_secrets;
 use crate::context_render::current_iso_timestamp;
 use crate::pack::{
     ActionSlice, AuthorityLabel, AuthoritySlice, ContextPack, HighFanInFile, HotspotFile,
-    RiskCacheScope, RuntimeDispatchEdge, RuntimeFrameworkHint, RuntimeSlice,
+    MemorySkipReason, RiskCacheScope, RuntimeDispatchEdge, RuntimeFrameworkHint, RuntimeSlice,
 };
 
 pub const CONTEXT_ATLAS_PROTOCOL: &str = "loctree.context_atlas.v1";
@@ -307,7 +307,9 @@ fn materialize_context_atlas_at(
     // Cards 00 and 03 read the same intent layer — card 00 for the identity
     // revisions, card 03 for the theses — so it is resolved once here.
     let intent_source = resolve_intent_card_source(pack, project_root);
-    if let Some(stale) = &intent_source.stale {
+    if intent_source.policy == IntentLayerPolicy::DisabledByNoAicx {
+        message.push_str(&format!(" Intent layer: {INTENT_DISABLED_NOTE}."));
+    } else if let Some(stale) = &intent_source.stale {
         message.push_str(&format!(" Intent freshness: {stale}."));
     }
     message.push_str(
@@ -1303,51 +1305,64 @@ fn render_core_card(pack: &ContextPack, source: &IntentCardSource) -> CardBody {
     // --with-aicx) still have the cached producer document behind card 03,
     // which knows the store and overlay revisions. Only when both are absent
     // is the layer genuinely cold, and the card says so in those words.
-    let state = pack
-        .memory
-        .overlay
-        .as_ref()
-        .filter(|state| !state.store_revision.is_empty());
-    let cold = "unavailable — no overlay document (cold store); refresh with `aicx overlay`";
-    md.push_str(&format!(
-        "store_revision: {}\n",
-        state
-            .map(|state| short_revision(&state.store_revision))
-            .or_else(|| source
-                .doc
-                .as_ref()
-                .map(|doc| short_revision(&doc.store_revision)))
-            .unwrap_or_else(|| cold.to_string())
-    ));
-    md.push_str(&format!(
-        "overlay_revision: {}\n",
-        state
-            .map(|state| short_revision(&state.overlay_revision))
-            .or_else(|| source
-                .doc
-                .as_ref()
-                .map(|doc| short_revision(&doc.overlay_revision)))
-            .unwrap_or_else(|| cold.to_string())
-    ));
-    md.push_str(&format!(
-        "anchor_catalog_revision: {}\n",
-        state
-            .map(|state| short_revision(&state.anchor_catalog_revision))
-            .or_else(|| source
-                .doc
-                .as_ref()
-                .map(|doc| short_revision(&doc.anchor_catalog_revision)))
-            .unwrap_or_else(|| cold.to_string())
-    ));
+    // Explicit `--no-aicx` is neither cold nor stale: the cache is not read.
+    if source.policy == IntentLayerPolicy::DisabledByNoAicx {
+        md.push_str(&format!("store_revision: {INTENT_DISABLED_NOTE}\n"));
+        md.push_str(&format!("overlay_revision: {INTENT_DISABLED_NOTE}\n"));
+        md.push_str(&format!(
+            "anchor_catalog_revision: {INTENT_DISABLED_NOTE}\n"
+        ));
+    } else {
+        let state = pack
+            .memory
+            .overlay
+            .as_ref()
+            .filter(|state| !state.store_revision.is_empty());
+        let cold = "unavailable — no overlay document (cold store); refresh with `aicx overlay`";
+        md.push_str(&format!(
+            "store_revision: {}\n",
+            state
+                .map(|state| short_revision(&state.store_revision))
+                .or_else(|| source
+                    .doc
+                    .as_ref()
+                    .map(|doc| short_revision(&doc.store_revision)))
+                .unwrap_or_else(|| cold.to_string())
+        ));
+        md.push_str(&format!(
+            "overlay_revision: {}\n",
+            state
+                .map(|state| short_revision(&state.overlay_revision))
+                .or_else(|| source
+                    .doc
+                    .as_ref()
+                    .map(|doc| short_revision(&doc.overlay_revision)))
+                .unwrap_or_else(|| cold.to_string())
+        ));
+        md.push_str(&format!(
+            "anchor_catalog_revision: {}\n",
+            state
+                .map(|state| short_revision(&state.anchor_catalog_revision))
+                .or_else(|| source
+                    .doc
+                    .as_ref()
+                    .map(|doc| short_revision(&doc.anchor_catalog_revision)))
+                .unwrap_or_else(|| cold.to_string())
+        ));
+    }
 
     md.push_str("\n## Freshness\n\n");
     md.push_str(&format!("structural: {}\n", atlas_freshness_line(pack)));
     md.push_str(&format!(
         "intent: {}\n",
-        source
-            .stale
-            .as_deref()
-            .unwrap_or("no stale marker supplied; inspect cache evidence in 03-intent-map.md")
+        if source.policy == IntentLayerPolicy::DisabledByNoAicx {
+            INTENT_DISABLED_NOTE
+        } else {
+            source
+                .stale
+                .as_deref()
+                .unwrap_or("no stale marker supplied; inspect cache evidence in 03-intent-map.md")
+        }
     ));
     md.push_str("runtime execution: not measured · verification results: not measured\n");
     md.push_str(&format!(
@@ -1370,6 +1385,7 @@ fn render_core_card(pack: &ContextPack, source: &IntentCardSource) -> CardBody {
             "no above-threshold fan-in rows returned — hotspots: {} → 01-structural-map.md\n",
             pack.risk.hotspots.len()
         ));
+        md.push_str(SELECTED_NEIGHBORHOOD_HUB_NOTE);
     } else {
         for hub in ranked.iter().take(5) {
             md.push_str(&format!(
@@ -1457,6 +1473,8 @@ fn render_structural_card(pack: &ContextPack) -> CardBody {
     md.push_str(&format!(
         "\n## Hubs (fan-in ≥ {threshold}) — domain owner: this card\n\n"
     ));
+    md.push_str(SELECTED_NEIGHBORHOOD_HUB_NOTE);
+    md.push('\n');
     if hubs.is_empty() {
         md.push_str(&empty_section_line(
             "hubs above fan-in threshold",
@@ -1839,6 +1857,20 @@ fn is_runtime_owner_hint(kind: &str) -> bool {
     )
 }
 
+/// Explicit `--no-aicx` is a policy, not a missing or stale cache.
+const INTENT_DISABLED_NOTE: &str =
+    "DISABLED by explicit `--no-aicx`; cached overlay was not consulted";
+
+/// Selected-neighborhood fan-in is a different census from snapshot-wide hubs.
+const SELECTED_NEIGHBORHOOD_HUB_NOTE: &str = "Selected-neighborhood fan-in only. A zero here is not a snapshot-wide census, and these rows are not the repository ranking.\n";
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum IntentLayerPolicy {
+    #[default]
+    ConsultCache,
+    DisabledByNoAicx,
+}
+
 /// I1-01 seam resolution for the intent card: the typed overlay document read
 /// from the cache (never a producer spawn — the detached refresh owned by the
 /// CLI handler is the only road to the producer) plus an explicit staleness
@@ -1851,10 +1883,29 @@ struct IntentCardSource {
     /// without this consumer deserializing them.
     raw: Option<serde_json::Value>,
     /// `intent layer stale (<reason>) — refresh: <command>` when degraded.
+    /// `None` when the layer is fresh or explicitly disabled.
     stale: Option<String>,
+    policy: IntentLayerPolicy,
+}
+
+fn intent_layer_disabled(pack: &ContextPack) -> bool {
+    pack.memory
+        .diagnostic
+        .as_ref()
+        .is_some_and(|diag| diag.skip_reason == MemorySkipReason::DisabledByNoAicx)
 }
 
 fn resolve_intent_card_source(pack: &ContextPack, project_root: &Path) -> IntentCardSource {
+    // Empty overlay/entries is not this signal. `DisabledOptOut` and a cold
+    // store still consult the cache; only the explicit no-aicx diagnostic
+    // refuses it. The cache file is not opened on this path.
+    if intent_layer_disabled(pack) {
+        return IntentCardSource {
+            policy: IntentLayerPolicy::DisabledByNoAicx,
+            ..IntentCardSource::default()
+        };
+    }
+
     let refresh = refresh_command(project_root);
     let (doc, load_reason) = match load_cached_overlay(project_root) {
         Ok(Some(cached)) => (Some(cached.doc), None),
@@ -1901,7 +1952,12 @@ fn resolve_intent_card_source(pack: &ContextPack, project_root: &Path) -> Intent
         ));
     }
 
-    IntentCardSource { doc, raw, stale }
+    IntentCardSource {
+        doc,
+        raw,
+        stale,
+        policy: IntentLayerPolicy::ConsultCache,
+    }
 }
 
 /// The explicit degradation marker in the resilience-gate grammar.
@@ -2000,14 +2056,19 @@ fn render_intent_card(pack: &ContextPack, source: &IntentCardSource) -> CardBody
         "This card pins recorded decisions and intents (aicx overlay v1) to the structure they shaped.",
     );
 
-    match &source.doc {
-        Some(doc) => md.push_str(&format!(
+    match (&source.policy, &source.doc) {
+        (IntentLayerPolicy::DisabledByNoAicx, _) => {
+            md.push_str(&format!(
+                "Source: aicx overlay v1 · {INTENT_DISABLED_NOTE}\n"
+            ));
+        }
+        (_, Some(doc)) => md.push_str(&format!(
             "Source: aicx overlay v1 · store_revision {} · overlay_revision {} · producer {}\n",
             short_revision(&doc.store_revision),
             short_revision(&doc.overlay_revision),
             doc.producer_version,
         )),
-        None => md.push_str("Source: aicx overlay v1 · no overlay document (cold store)\n"),
+        (_, None) => md.push_str("Source: aicx overlay v1 · no overlay document (cold store)\n"),
     }
     md.push_str(
         "Evidence drill-down: `aicx read <ref>` · Markers: ✓ current · ⊘ superseded · ✗ anti-recommendation || evidence: [V] verified · [U] unverified · [R] refuted\n",
@@ -2168,6 +2229,12 @@ fn render_verification_card(pack: &ContextPack) -> CardBody {
     if action.likely_tests.is_empty() {
         md.push_str(&empty_section_line("likely tests in pack", 0));
     } else {
+        if action.likely_tests_source.is_fallback() {
+            md.push_str(&format!(
+                "source: {} (tests of the top hubs; the scope produced no importing test — not evidence about the scope)\n",
+                action.likely_tests_source.label()
+            ));
+        }
         let tests: BTreeSet<&str> = action.likely_tests.iter().map(String::as_str).collect();
         for test in tests {
             md.push_str(&format!("test:{test}\n"));
@@ -2189,6 +2256,7 @@ fn render_verification_card(pack: &ContextPack) -> CardBody {
             "next_safe_commands": &action.next_safe_commands,
             "verification_gates": &action.verification_gates,
             "likely_tests": &action.likely_tests,
+            "likely_tests_source": action.likely_tests_source.label(),
             "risk": &pack.risk,
         }),
         verification_coverage_receipt(action),
@@ -2232,11 +2300,15 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
     ));
 
     md.push_str("\n## Stale Assumptions\n\n");
-    match intent_stale {
-        Some(stale) => md.push_str(&format!("{stale}\n")),
-        None => md.push_str(
-            "intent freshness: no stale marker supplied; see 03-intent-map.md for cache evidence\n",
-        ),
+    if intent_layer_disabled(pack) {
+        md.push_str(&format!("{INTENT_DISABLED_NOTE}\n"));
+    } else {
+        match intent_stale {
+            Some(stale) => md.push_str(&format!("{stale}\n")),
+            None => md.push_str(
+                "intent freshness: no stale marker supplied; see 03-intent-map.md for cache evidence\n",
+            ),
+        }
     }
     md.push_str("runtime execution, delivery acceptance, and verification results: not measured; structural freshness does not establish product health\n");
 
@@ -2268,7 +2340,7 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
 /// 2026-05-21 operator decision that no single card should pass 1000 lines
 /// and surface the truncation honestly when it does.
 ///
-/// loctree-feedback hak 2026-05-23 #3: the Memory Trail card was emitting
+/// private contributor feedback hak 2026-05-23 #3: the Memory Trail card was emitting
 /// 740 lines / 35 KB out of a ~50 KB atlas (87 % of total bytes). Without
 /// a per-card cap, one fat slice silently pushed the other five cards
 /// off the operator's screen budget. The cap below truncates the JSON
@@ -2492,9 +2564,9 @@ mod tests {
     use super::*;
     use crate::context_scope::{ScopeReport, TaskReport};
     use crate::pack::{
-        AuthorityLabel, ProjectIdentity, RuntimeEnvContract, RuntimeEnvOccurrence,
-        RuntimeInventoryCoverage, RuntimeReachability, StructuralFile, StructuralImport,
-        StructuralRole,
+        AuthorityLabel, MemoryDiagnostic, MemorySkipReason, ProjectIdentity, RuntimeEnvContract,
+        RuntimeEnvOccurrence, RuntimeInventoryCoverage, RuntimeReachability, StructuralFile,
+        StructuralImport, StructuralRole,
     };
     use tempfile::TempDir;
 
@@ -3044,7 +3116,7 @@ mod tests {
         assert_eq!(catalog_tasks, task_dirs.len());
     }
 
-    /// loctree-feedback hak 2026-05-23 #3 regression: a fat JSON card body
+    /// private contributor feedback hak 2026-05-23 #3 regression: a fat JSON card body
     /// must be truncated to the per-card line cap and append a clearly
     /// labelled tail so the operator never reads a clipped card as
     /// canonical truth.
@@ -3095,7 +3167,7 @@ mod tests {
         );
     }
 
-    /// loctree-feedback tail 2026-06-22 regression: an over-cap card body must keep
+    /// private contributor feedback tail 2026-06-22 regression: an over-cap card body must keep
     /// the complete payload around (for the sibling artifact) and embed an
     /// on-card marker pointing at that concrete file.
     #[test]
@@ -3211,7 +3283,7 @@ mod tests {
         );
     }
 
-    /// loctree-feedback tail 2026-06-22 regression: the manifest must explicitly
+    /// private contributor feedback tail 2026-06-22 regression: the manifest must explicitly
     /// flag partial cards and name the concrete complete artifact, instead of
     /// silently quoting a line count for a clipped card.
     #[test]
@@ -4369,5 +4441,161 @@ mod tests {
             !(core.contains("FIRST_THREAD_MARKER") && core.contains("SECOND_THREAD_MARKER")),
             "flat core card must not mix both writers: {core}"
         );
+    }
+
+    const OPT212_MARKER: &str = "OPT212-MARKER-unit";
+
+    fn write_marker_overlay(root: &Path) -> std::path::PathBuf {
+        let path = root.join(".loctree").join("aicx-overlay.v1.json");
+        fs::create_dir_all(path.parent().expect("cache parent")).expect("cache dir");
+        fs::write(
+            &path,
+            r#"{
+  "schema": "loctree.overlay.intent.v1",
+  "repo_id": "red212-unit",
+  "snapshot_commit": "abc1234",
+  "anchor_catalog_revision": "acr1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "store_revision": "sr1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "overlay_revision": "ov1:cccccccccccccccccccccccccccccccc",
+  "producer_version": "seeded-unit-212",
+  "entries": [{
+    "intent_id": "int1:212optoutmarker01",
+    "target": { "kind": "repo" },
+    "thesis": "OPT212-MARKER-unit",
+    "status": "current",
+    "authority": "agent_derived",
+    "verification_status": "unverified",
+    "valid_from": "2026-10-18T00:00:00Z",
+    "refs": [{ "evidence_event_id": "ev1:seed", "ref": "chunk:opt212unit" }]
+  }]
+}
+"#,
+        )
+        .expect("write overlay");
+        path
+    }
+
+    fn set_memory_skip(pack: &mut ContextPack, reason: MemorySkipReason) {
+        pack.memory.overlay = None;
+        pack.memory.entries.clear();
+        pack.memory.diagnostic = Some(MemoryDiagnostic {
+            engaged: false,
+            namespace: "red212".into(),
+            seed_strategy: "default_scope".into(),
+            candidates_considered: 0,
+            candidates_returned: 0,
+            skip_reason: reason,
+            semantic_readiness: crate::aicx::SemanticReadiness::Unknown,
+        });
+    }
+
+    #[test]
+    fn no_aicx_does_not_republish_cached_intent_and_leaves_the_cache_bytes() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cache = write_marker_overlay(tmp.path());
+        let before = fs::read(&cache).expect("cache bytes");
+        let mut pack = rich_pack(tmp.path());
+        set_memory_skip(&mut pack, MemorySkipReason::DisabledByNoAicx);
+        let atlas_dir = tmp.path().join("context-atlas");
+        let manifest =
+            materialize_context_atlas(&pack, tmp.path(), Some(&atlas_dir)).expect("opt-out atlas");
+        assert_eq!(fs::read(&cache).expect("cache after"), before);
+
+        let intent = fs::read_to_string(atlas_dir.join("03-intent-map.md")).expect("intent");
+        let intent_json =
+            fs::read_to_string(atlas_dir.join("03-intent-map.full.json")).expect("intent json");
+        let core = fs::read_to_string(atlas_dir.join("00-core-map.md")).expect("core");
+        let risk = fs::read_to_string(atlas_dir.join("05-risk-register.md")).expect("risk");
+        let manifest_json =
+            fs::read_to_string(atlas_dir.join("manifest.json")).expect("manifest json");
+        let manifest_md = fs::read_to_string(atlas_dir.join("manifest.md")).expect("manifest");
+        for surface in [
+            &intent,
+            &intent_json,
+            &core,
+            &risk,
+            &manifest_json,
+            &manifest_md,
+        ] {
+            assert!(
+                !surface.contains(OPT212_MARKER),
+                "cached thesis leaked under --no-aicx: {surface}"
+            );
+        }
+        for surface in [&intent, &core, &risk, &manifest_json] {
+            assert!(
+                surface.contains("DISABLED by explicit `--no-aicx`"),
+                "DISABLED must be distinct from cold/stale: {surface}"
+            );
+            assert!(
+                !surface.contains("intent layer stale"),
+                "opt-out must not use the stale grammar: {surface}"
+            );
+            assert!(
+                !surface.contains("cold store"),
+                "opt-out must not be described as a cold store: {surface}"
+            );
+        }
+        assert!(intent_json.contains("\"overlay\": null"));
+        assert!(intent_json.contains("\"stale\": null"));
+        assert!(intent_json.contains("disabled_by_no_aicx"));
+        assert!(
+            manifest
+                .message
+                .contains("DISABLED by explicit `--no-aicx`")
+        );
+        let structural =
+            fs::read_to_string(atlas_dir.join("01-structural-map.md")).expect("structural");
+        assert!(structural.contains("not a snapshot-wide census"));
+    }
+
+    #[test]
+    fn empty_memory_without_no_aicx_still_reads_the_cached_overlay() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cache = write_marker_overlay(tmp.path());
+        let before = fs::read(&cache).expect("cache bytes");
+        let pack = rich_pack(tmp.path());
+        assert!(pack.memory.diagnostic.is_none());
+        assert!(pack.memory.overlay.is_none());
+        let atlas_dir = tmp.path().join("context-atlas");
+        materialize_context_atlas(&pack, tmp.path(), Some(&atlas_dir)).expect("enabled atlas");
+        assert_eq!(fs::read(&cache).expect("cache after"), before);
+        let intent = fs::read_to_string(atlas_dir.join("03-intent-map.md")).expect("intent");
+        assert!(
+            intent.contains(OPT212_MARKER),
+            "enabled cold-looking pack must still render cache: {intent}"
+        );
+        assert!(!intent.contains("DISABLED by explicit"));
+    }
+
+    #[test]
+    fn disabled_opt_out_is_not_the_explicit_no_aicx_policy() {
+        let tmp = TempDir::new().expect("temp dir");
+        write_marker_overlay(tmp.path());
+        let mut pack = rich_pack(tmp.path());
+        set_memory_skip(&mut pack, MemorySkipReason::DisabledOptOut);
+        let atlas_dir = tmp.path().join("context-atlas");
+        materialize_context_atlas(&pack, tmp.path(), Some(&atlas_dir)).expect("opt-out atlas");
+        let intent = fs::read_to_string(atlas_dir.join("03-intent-map.md")).expect("intent");
+        assert!(
+            intent.contains(OPT212_MARKER),
+            "DisabledOptOut must not be guessed as --no-aicx: {intent}"
+        );
+        assert!(!intent.contains("DISABLED by explicit"));
+    }
+
+    #[test]
+    fn cold_store_stays_stale_and_is_not_labelled_disabled() {
+        let tmp = TempDir::new().expect("temp dir");
+        let pack = rich_pack(tmp.path());
+        let atlas_dir = tmp.path().join("context-atlas");
+        materialize_context_atlas(&pack, tmp.path(), Some(&atlas_dir)).expect("cold atlas");
+        let intent = fs::read_to_string(atlas_dir.join("03-intent-map.md")).expect("intent");
+        let core = fs::read_to_string(atlas_dir.join("00-core-map.md")).expect("core");
+        assert!(intent.contains("intent layer stale (no overlay cache yet)"));
+        assert!(intent.contains("cold store"));
+        assert!(core.contains("cold store"));
+        assert!(!intent.contains("DISABLED by explicit"));
+        assert!(!core.contains("DISABLED by explicit"));
     }
 }
