@@ -1935,7 +1935,11 @@ mod tests {
         fs::write(namespace.join("config.toml"), config).expect("authored config");
         fs::write(namespace.join("suppressions.toml"), "# user suppressions\n")
             .expect("suppressions");
-        fs::write(namespace.join("private contributor feedback (not exported)"), "# retained feedback\n").expect("feedback");
+        fs::write(
+            namespace.join("private contributor feedback (not exported)"),
+            "# retained feedback\n",
+        )
+        .expect("feedback");
         fs::write(namespace.join("notes.json"), "{\"authored\":true}").expect("authored notes");
         let snapshot = Snapshot::new(vec![root.display().to_string()]);
         snapshot.save(&root).expect("publish relative snapshot");
@@ -1959,7 +1963,8 @@ mod tests {
             "# user suppressions\n"
         );
         assert_eq!(
-            fs::read_to_string(namespace.join("private contributor feedback (not exported)")).expect("retained feedback"),
+            fs::read_to_string(namespace.join("private contributor feedback (not exported)"))
+                .expect("retained feedback"),
             "# retained feedback\n"
         );
         assert!(namespace.join("notes.json").exists());

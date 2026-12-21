@@ -1,147 +1,167 @@
 name: Sync Homebrew Taps
 
+# Renders Prebuilt-First Homebrew formulas from the signed canonical release
+# bundles on Loctree/loctree-release and pushes them to the tap repos.
+# Dispatch this after a successful `Publish npm from signed release` /
+# `Publish crates.io from signed release` run for the same tag.
+#
+# Formula SHA256 values are taken from the GPG-signed SHA256SUMS manifest of
+# the release — never recomputed from an unauthenticated download.
+#
+# ONE-TIME SETUP (owner: Maciej):
+#   Repository secret `TAP_SYNC_TOKEN` on Loctree/loctree. Cross-repo pushes
+#   cannot use OIDC, so a credential is unavoidable here. Minimal scope:
+#   a fine-grained PAT (or GitHub App token) with ONLY `contents: write` on
+#   the tap repos listed below:
+#     - Loctree/homebrew-tap   (optional, skipped when not provisioned)
+#     - Loctree/homebrew-tools
+#     - Loctree/homebrew-cli
+#     - Loctree/homebrew-mcp
+
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to sync into the tap repos (e.g. 0.9.0)"
+      tag:
+        description: Signed public release tag (vX.Y.Z)
         required: true
         type: string
 
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap-sync
+  cancel-in-progress: false
+
 env:
-  CLI_RELEASE_REPO: Loctree/loct
-  MCP_RELEASE_REPO: Loctree/loctree-mcp
+  BUNDLE_RELEASE_REPO: Loctree/loctree-release
+  PRIMARY_TAP_REPO: Loctree/homebrew-tap
+  TOOLS_TAP_REPO: Loctree/homebrew-tools
   CLI_TAP_REPO: Loctree/homebrew-cli
   MCP_TAP_REPO: Loctree/homebrew-mcp
 
 jobs:
   sync-taps:
-    name: Sync Homebrew Formula Repos
+    name: Sync Homebrew Formula Repos (Prebuilt-First)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - name: Checkout
+      - name: Checkout signed release source
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
 
-      - name: Extract version
-        id: version
+      - name: Verify signed release tag
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            VERSION="$INPUT_VERSION"
-          else
-            VERSION="${RELEASE_TAG_NAME#v}"
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "expected a stable release tag" >&2
+            exit 2
           fi
+          echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+          export GNUPGHOME
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          curl -fsSL https://loctree.com/loctree-signing.asc -o "$GNUPGHOME/signing.asc"
+          gpg --batch --import "$GNUPGHOME/signing.asc"
+          fingerprint="$(gpg --batch --with-colons --fingerprint | awk -F: '$1=="pub" {primary=1; next} primary && $1=="fpr" {print $10; primary=0}')"
+          if [[ "$fingerprint" != 8868139E8A9A2291D067135FB979B60C7079E4D4 ]]; then
+            echo "release key bundle must contain exactly the pinned primary key" >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "$RELEASE_TAG^{commit}")" ]]; then
+            echo "release checkout differs from the signed tag" >&2
+            exit 1
+          fi
+          git verify-tag "$RELEASE_TAG" || exit 1
+          echo "KEEP_GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
 
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Detected version: $VERSION"
-
-      - name: Download release tarballs and calculate SHA256
+      - name: Read bundle SHA256 digests from the signed manifest
         id: shas
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-
-          sha256_file() {
-            local file="$1"
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$file" | awk '{print $1}'
-              return
-            fi
-            shasum -a 256 "$file" | awk '{print $1}'
-          }
-
-          fetch() {
-            local url="$1"
-            local output="$2"
-            curl -fsSL "$url" -o "$output"
-            sha256_file "$output"
-          }
-
+          export GNUPGHOME="$KEEP_GNUPGHOME"
           WORKDIR=$(mktemp -d)
-          trap 'rm -rf "$WORKDIR"' EXIT
+          gh release download "$RELEASE_TAG" --repo "$BUNDLE_RELEASE_REPO" --dir "$WORKDIR" \
+            --pattern SHA256SUMS --pattern SHA256SUMS.sig
+          gpg --batch --verify "$WORKDIR/SHA256SUMS.sig" "$WORKDIR/SHA256SUMS"
 
-          CLI_DARWIN_AARCH64_URL="https://github.com/${CLI_RELEASE_REPO}/releases/download/v${VERSION}/loct-darwin-aarch64.tar.gz"
-          CLI_DARWIN_X86_64_URL="https://github.com/${CLI_RELEASE_REPO}/releases/download/v${VERSION}/loct-darwin-x86_64.tar.gz"
-          CLI_LINUX_X86_64_URL="https://github.com/${CLI_RELEASE_REPO}/releases/download/v${VERSION}/loct-linux-x86_64.tar.gz"
-          MCP_DARWIN_AARCH64_URL="https://github.com/${MCP_RELEASE_REPO}/releases/download/v${VERSION}/loct-mcp-darwin-aarch64.tar.gz"
-          MCP_DARWIN_X86_64_URL="https://github.com/${MCP_RELEASE_REPO}/releases/download/v${VERSION}/loct-mcp-darwin-x86_64.tar.gz"
-          MCP_LINUX_X86_64_URL="https://github.com/${MCP_RELEASE_REPO}/releases/download/v${VERSION}/loct-mcp-linux-x86_64.tar.gz"
+          digest_for() {
+            local asset="$1"
+            local digest
+            digest="$(awk -v f="$asset" '$2 == f || $2 == "*"f {print $1}' "$WORKDIR/SHA256SUMS")"
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "no SHA256 for $asset in signed manifest" >&2
+              return 1
+            fi
+            echo "$digest"
+          }
 
           {
-            echo "cli_darwin_aarch64_sha=$(fetch "$CLI_DARWIN_AARCH64_URL" "$WORKDIR/loct-darwin-aarch64.tar.gz")"
-            echo "cli_darwin_x86_64_sha=$(fetch "$CLI_DARWIN_X86_64_URL" "$WORKDIR/loct-darwin-x86_64.tar.gz")"
-            echo "cli_linux_x86_64_sha=$(fetch "$CLI_LINUX_X86_64_URL" "$WORKDIR/loct-linux-x86_64.tar.gz")"
-            echo "mcp_darwin_aarch64_sha=$(fetch "$MCP_DARWIN_AARCH64_URL" "$WORKDIR/loct-mcp-darwin-aarch64.tar.gz")"
-            echo "mcp_darwin_x86_64_sha=$(fetch "$MCP_DARWIN_X86_64_URL" "$WORKDIR/loct-mcp-darwin-x86_64.tar.gz")"
-            echo "mcp_linux_x86_64_sha=$(fetch "$MCP_LINUX_X86_64_URL" "$WORKDIR/loct-mcp-linux-x86_64.tar.gz")"
+            echo "bundle_darwin_aarch64_sha=$(digest_for "loctree-${RELEASE_VERSION}-aarch64-apple-darwin.tar.gz")"
+            echo "bundle_darwin_x86_64_sha=$(digest_for "loctree-${RELEASE_VERSION}-x86_64-apple-darwin.tar.gz")"
+            echo "bundle_linux_x86_64_sha=$(digest_for "loctree-${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz")"
           } >> "$GITHUB_OUTPUT"
+          rm -rf "$WORKDIR" "$GNUPGHOME"
 
-      - name: Clone tap repos
+      - name: Render and push Homebrew taps
         env:
-          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
+          VERSION: ${{ env.RELEASE_VERSION }}
+          TAP_SYNC_TOKEN: ${{ secrets.TAP_SYNC_TOKEN }}
+          BUNDLE_DARWIN_AARCH64_SHA: ${{ steps.shas.outputs.bundle_darwin_aarch64_sha }}
+          BUNDLE_DARWIN_X86_64_SHA: ${{ steps.shas.outputs.bundle_darwin_x86_64_sha }}
+          BUNDLE_LINUX_X86_64_SHA: ${{ steps.shas.outputs.bundle_linux_x86_64_sha }}
         run: |
           set -euo pipefail
 
-          git clone "https://x-access-token:${HOMEBREW_GITHUB_API_TOKEN}@github.com/${CLI_TAP_REPO}.git" "$RUNNER_TEMP/homebrew-cli"
-          git clone "https://x-access-token:${HOMEBREW_GITHUB_API_TOKEN}@github.com/${MCP_TAP_REPO}.git" "$RUNNER_TEMP/homebrew-mcp"
-
-      - name: Render tap formulas
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          CLI_RELEASE_REPO: ${{ env.CLI_RELEASE_REPO }}
-          MCP_RELEASE_REPO: ${{ env.MCP_RELEASE_REPO }}
-          CLI_DARWIN_AARCH64_SHA: ${{ steps.shas.outputs.cli_darwin_aarch64_sha }}
-          CLI_DARWIN_X86_64_SHA: ${{ steps.shas.outputs.cli_darwin_x86_64_sha }}
-          CLI_LINUX_X86_64_SHA: ${{ steps.shas.outputs.cli_linux_x86_64_sha }}
-          MCP_DARWIN_AARCH64_SHA: ${{ steps.shas.outputs.mcp_darwin_aarch64_sha }}
-          MCP_DARWIN_X86_64_SHA: ${{ steps.shas.outputs.mcp_darwin_x86_64_sha }}
-          MCP_LINUX_X86_64_SHA: ${{ steps.shas.outputs.mcp_linux_x86_64_sha }}
-        run: |
-          set -euo pipefail
-
-          bash scripts/render-homebrew-formula.sh loct "$VERSION" "$RUNNER_TEMP/homebrew-cli/Formula/loct.rb"
-          bash scripts/render-homebrew-formula.sh loct-mcp "$VERSION" "$RUNNER_TEMP/homebrew-mcp/Formula/loct-mcp.rb"
-
-      - name: Commit and push CLI tap
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-
-          git -C "$RUNNER_TEMP/homebrew-cli" config user.name "loct release bot"
-          git -C "$RUNNER_TEMP/homebrew-cli" config user.email "support@loctree.com"
-          git -C "$RUNNER_TEMP/homebrew-cli" add -A
-
-          if git -C "$RUNNER_TEMP/homebrew-cli" diff --cached --quiet; then
-            echo "CLI tap already up to date"
-            exit 0
+          if [[ -z "$TAP_SYNC_TOKEN" ]]; then
+            echo "TAP_SYNC_TOKEN secret is not configured on this repository" >&2
+            exit 1
           fi
 
-          git -C "$RUNNER_TEMP/homebrew-cli" commit -m "loct ${VERSION}"
-          git -C "$RUNNER_TEMP/homebrew-cli" push origin HEAD
+          sync_tap() {
+            local tap_repo="$1"
+            local local_dir="$2"
+            local optional="$3"
+            shift 3
+            local url="https://x-access-token:${TAP_SYNC_TOKEN}@github.com/${tap_repo}.git"
 
-      - name: Commit and push MCP tap
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
+            if ! git clone "$url" "$local_dir" 2>/dev/null; then
+              if [[ "$optional" == "1" ]]; then
+                echo "Optional tap ${tap_repo} not provisioned yet; skipping."
+                return 0
+              fi
+              echo "Failed to clone required tap ${tap_repo}" >&2
+              return 1
+            fi
 
-          git -C "$RUNNER_TEMP/homebrew-mcp" config user.name "loct release bot"
-          git -C "$RUNNER_TEMP/homebrew-mcp" config user.email "support@loctree.com"
-          git -C "$RUNNER_TEMP/homebrew-mcp" add -A
+            while [[ $# -gt 0 ]]; do
+              local formula="$1"
+              shift
+              bash scripts/render-homebrew-formula.sh "$formula" "$VERSION" "$local_dir/Formula/${formula}.rb"
+            done
 
-          if git -C "$RUNNER_TEMP/homebrew-mcp" diff --cached --quiet; then
-            echo "MCP tap already up to date"
-            exit 0
-          fi
+            git -C "$local_dir" config user.name "loct release bot"
+            git -C "$local_dir" config user.email "support@loctree.com"
+            git -C "$local_dir" add -A
+            if git -C "$local_dir" diff --cached --quiet; then
+              echo "${tap_repo} already up to date at ${VERSION}"
+              return 0
+            fi
+            git -C "$local_dir" commit -m "loct ${VERSION}"
+            git -C "$local_dir" push origin HEAD
+          }
 
-          git -C "$RUNNER_TEMP/homebrew-mcp" commit -m "loct-mcp ${VERSION}"
-          git -C "$RUNNER_TEMP/homebrew-mcp" push origin HEAD
+          # 1. Human-friendly unified taps (`brew install loctree/tap/loct` and `brew install loctree/tools/loct`)
+          sync_tap "$PRIMARY_TAP_REPO" "$RUNNER_TEMP/homebrew-tap" 1 loct loctree loct-mcp loct-lsp
+          sync_tap "$TOOLS_TAP_REPO" "$RUNNER_TEMP/homebrew-tools" 0 loct loctree loct-mcp loct-lsp
+          # 2. Established split taps (`brew install loctree/cli/loct` and `brew install loctree/mcp/loct-mcp`)
+          sync_tap "$CLI_TAP_REPO" "$RUNNER_TEMP/homebrew-cli" 0 loct
+          sync_tap "$MCP_TAP_REPO" "$RUNNER_TEMP/homebrew-mcp" 0 loct-mcp
