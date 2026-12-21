@@ -588,7 +588,7 @@ mod tests {
         for path in [
             "logs/trace.json",
             "scratch/temp.rs",
-            "internal-artifacts/log.txt",
+            ".internal-artifacts/log.txt",
             ".loctree/snapshot.json",
             "local-cache/objects/123/snapshot.json",
         ] {
