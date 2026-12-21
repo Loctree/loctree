@@ -25,6 +25,15 @@ static RE_AT_IMPORT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^\s*@import\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;").expect("valid @import regex")
 });
 
+/// True when `path` is a Swift/ObjC bridging header (`*-Bridging-Header.h` or `BridgingHeader.h`).
+pub(crate) fn is_bridging_header_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name.ends_with("-bridging-header.h")
+        || name == "bridgingheader.h"
+        || name == "bridging-header.h"
+}
+
 /// Extract include/import directives as [`ImportEntry`]s without resolving
 /// them. Production goes through [`parse_includes_resolved`]; this
 /// stays as the path-less baseline the resolution tests contrast against.

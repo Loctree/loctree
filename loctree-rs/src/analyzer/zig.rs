@@ -1,52 +1,529 @@
-//! Lightweight Zig (.zig/.zon) analyzer.
+//! Structural Zig (.zig/.zon) analyzer.
 //!
-//! Regex-based parser that extracts public declarations and `@import("...")`
-//! references. Mirrors the minimal-viable shape of `analyzer/go.rs`.
+//! Comment- and string-aware lexer/parser extracting:
+//! - `@import("...")` references (both `std`/`builtin`/`root` stdlib and local `.zig`/`.zon` edges)
+//! - `pub fn`, `fn`, `export fn` / `extern fn` (C-ABI FFI), `pub inline fn`
+//! - `struct`, `enum`, `union`, `error` set types, `const`, `var`, and methods inside containers
+//! - `test "..." { ... }` blocks
+//! - Identifier usage occurrences (`symbol_usages`, `symbol_usage_names`, `local_uses`)
+//!   for `scan`, `body`, `slice`, `impact`, and `dead`.
+//!
+//! Upgrade path: if the Integrator enables a `tree-sitter-zig` crate in `Cargo.toml`
+//! (see `ast_query/languages.rs`), this module can delegate AST walking directly to
+//! tree-sitter while preserving the exact `FileAnalysis` outputs below.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{ExportSymbol, FileAnalysis, ImportEntry, ImportKind, ImportResolutionKind};
+use crate::types::{
+    ExportSymbol, FileAnalysis, ImportEntry, ImportKind, ImportResolutionKind, LocalSymbol,
+    SymbolUsage,
+};
 
-// Public declarations:   pub fn NAME / pub const NAME / pub var NAME
-// We also catch `pub inline fn`, `pub extern fn`, `pub export fn`.
-static RE_PUB_DECL: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"^\s*pub\s+(?:inline\s+|extern\s+|export\s+|threadlocal\s+)?(fn|const|var)\s+([A-Za-z_][A-Za-z0-9_]*)",
-    )
-    .expect("valid zig pub decl regex")
-});
-
-// `@import("some/path.zig")` — also matches `@import("std")`.
 static RE_IMPORT: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"@import\(\s*"([^"]+)"\s*\)"#).expect("valid zig import regex"));
 
-// `test "name" { ... }` or `test name { ... }` (for metrics; we count only).
-static RE_TEST: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"^\s*test\s+(?:"[^"]*"|[A-Za-z_][A-Za-z0-9_]*)\s*\{"#)
-        .expect("valid zig test regex")
+static RE_FN_DECL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"^(pub\s+)?(?:(inline|export|threadlocal)\s+)?(?:(extern)(?:\s+"[^"]+")?\s+)?(?:(inline|export)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"#,
+    )
+    .expect("valid zig fn decl regex")
 });
 
-/// Analyze a Zig source file (.zig or .zon manifest).
+static RE_VAR_DECL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"^(pub\s+)?(?:(extern)(?:\s+"[^"]+")?\s+)?(?:(export|threadlocal|comptime)\s+)?(const|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*:\s*[^=]+)?(?:\s*=\s*(.+))?"#,
+    )
+    .expect("valid zig var decl regex")
+});
+
+static RE_TEST_DECL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"^test(?:\s+(?:"([^"]*)"|([A-Za-z_][A-Za-z0-9_]*)))?\s*\{"#)
+        .expect("valid zig test decl regex")
+});
+
+/// Analyze a Zig source file (`.zig` or `.zon` manifest).
 pub fn analyze_zig_file(content: &str, relative: String) -> FileAnalysis {
+    let is_zon = relative.ends_with(".zon");
     let mut analysis = FileAnalysis::new(relative);
-    analysis.imports = parse_imports(content);
-    analysis.exports = parse_exports(content);
-    // Test-count tracking: we don't expose a dedicated field, but tests found
-    // live as additional exports of kind `test` so dead-code passes don't flag
-    // them as unused.
-    push_tests(&mut analysis, content);
+    analysis.language = "zig".to_string();
+
+    if is_zon {
+        analysis.imports = parse_imports(content);
+        return analysis;
+    }
+
+    let masked_comments_only = mask_zig_source(content, false);
+    let masked_all = mask_zig_source(content, true);
+
+    analysis.imports = parse_imports(&masked_comments_only);
+
+    let mut decl_name_positions: HashSet<(usize, String)> = HashSet::new();
+    let mut defined_names: HashSet<String> = HashSet::new();
+    let mut container_stack: Vec<(usize, String)> = Vec::new();
+    let mut brace_depth: usize = 0;
+    let mut test_idx: usize = 0;
+
+    let raw_lines: Vec<&str> = content.lines().collect();
+    for (idx, line) in masked_all.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+
+        while let Some((open_depth, _)) = container_stack.last() {
+            if brace_depth < *open_depth {
+                container_stack.pop();
+            } else {
+                break;
+            }
+        }
+
+        if !trimmed.is_empty() {
+            if let Some(caps) = RE_FN_DECL.captures(trimmed) {
+                let is_pub = caps.get(1).is_some();
+                let mod_a = caps.get(2).map(|m| m.as_str());
+                let is_extern = caps.get(3).is_some();
+                let mod_b = caps.get(4).map(|m| m.as_str());
+                let is_export = mod_a == Some("export") || mod_b == Some("export");
+                if let Some(name_m) = caps.get(5) {
+                    let name = name_m.as_str().to_string();
+                    decl_name_positions.insert((line_no, name.clone()));
+                    defined_names.insert(name.clone());
+
+                    let container = container_stack.last().map(|(_, n)| n.as_str());
+                    let is_top_level = brace_depth == 0 || container.is_some();
+                    if is_top_level && (is_pub || is_export) && container.is_none() {
+                        push_unique_export(
+                            &mut analysis.exports,
+                            name.clone(),
+                            "function",
+                            line_no,
+                        );
+                    }
+
+                    let local_kind = if is_export {
+                        "export_fn"
+                    } else if is_extern {
+                        "extern_fn"
+                    } else if container.is_some() {
+                        "method"
+                    } else {
+                        "function"
+                    };
+
+                    if is_export || name == "main" {
+                        push_unique_string(&mut analysis.entry_points, name.clone());
+                    }
+
+                    let raw_sig = raw_lines.get(idx).copied().unwrap_or(trimmed).trim();
+                    let context = match container {
+                        Some(owner) => format!("{owner}::{raw_sig}"),
+                        None => raw_sig.to_string(),
+                    };
+                    analysis.local_symbols.push(LocalSymbol {
+                        name,
+                        kind: local_kind.to_string(),
+                        line: Some(line_no),
+                        context,
+                        is_exported: is_pub || is_export,
+                    });
+                }
+            } else if brace_depth == 0
+                && let Some(caps) =
+                    RE_TEST_DECL.captures(raw_lines.get(idx).copied().unwrap_or(trimmed).trim())
+            {
+                let test_label = caps
+                    .get(1)
+                    .or_else(|| caps.get(2))
+                    .map(|m| m.as_str())
+                    .unwrap_or("anonymous");
+                let synthetic = format!("test#{test_idx}");
+                test_idx += 1;
+                analysis.exports.push(ExportSymbol::new(
+                    synthetic.clone(),
+                    "test",
+                    "named",
+                    Some(line_no),
+                ));
+                analysis.local_symbols.push(LocalSymbol {
+                    name: format!("test:{test_label}"),
+                    kind: "test".to_string(),
+                    line: Some(line_no),
+                    context: trimmed.to_string(),
+                    is_exported: true,
+                });
+            } else if let Some(caps) = RE_VAR_DECL.captures(trimmed) {
+                let is_pub = caps.get(1).is_some();
+                let is_extern = caps.get(2).is_some();
+                let is_export = caps.get(3).is_some_and(|m| m.as_str() == "export");
+                let decl_kw = caps.get(4).map(|m| m.as_str()).unwrap_or("const");
+                let rhs = caps.get(6).map(|m| m.as_str().trim()).unwrap_or("");
+                if let Some(name_m) = caps.get(5) {
+                    let name = name_m.as_str().to_string();
+                    decl_name_positions.insert((line_no, name.clone()));
+                    defined_names.insert(name.clone());
+
+                    let container_kind = detect_zig_container_kind(rhs);
+                    if brace_depth == 0 && (is_pub || is_export) {
+                        let export_kind = match decl_kw {
+                            "var" => "var",
+                            _ => "const",
+                        };
+                        push_unique_export(
+                            &mut analysis.exports,
+                            name.clone(),
+                            export_kind,
+                            line_no,
+                        );
+                    }
+
+                    let local_kind = if is_extern {
+                        "extern_var"
+                    } else if let Some(ck) = container_kind {
+                        ck
+                    } else {
+                        decl_kw
+                    };
+
+                    if brace_depth == 0 {
+                        let raw_ctx = raw_lines.get(idx).copied().unwrap_or(trimmed).trim();
+                        analysis.local_symbols.push(LocalSymbol {
+                            name: name.clone(),
+                            kind: local_kind.to_string(),
+                            line: Some(line_no),
+                            context: raw_ctx.to_string(),
+                            is_exported: is_pub || is_export,
+                        });
+                    }
+
+                    if matches!(container_kind, Some("struct" | "enum" | "union"))
+                        && trimmed.contains('{')
+                    {
+                        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+                        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+                        if opens > closes {
+                            container_stack.push((brace_depth + 1, name));
+                        }
+                    }
+                }
+            }
+        }
+
+        let opens = line.bytes().filter(|&b| b == b'{').count();
+        let closes = line.bytes().filter(|&b| b == b'}').count();
+        brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+    }
+
+    collect_zig_usages(
+        &masked_all,
+        &decl_name_positions,
+        &defined_names,
+        &mut analysis,
+    );
+
     analysis
 }
 
-fn parse_imports(content: &str) -> Vec<ImportEntry> {
+fn push_unique_export(exports: &mut Vec<ExportSymbol>, name: String, kind: &str, line: usize) {
+    if !exports.iter().any(|e| e.name == name && e.kind == kind) {
+        exports.push(ExportSymbol::new(name, kind, "named", Some(line)));
+    }
+}
+
+fn push_unique_string(target: &mut Vec<String>, value: String) {
+    if !target.iter().any(|item| item == &value) {
+        target.push(value);
+    }
+}
+
+fn detect_zig_container_kind(rhs: &str) -> Option<&'static str> {
+    let head = rhs.trim_start();
+    if head.starts_with("struct")
+        || head.starts_with("packed struct")
+        || head.starts_with("extern struct")
+    {
+        Some("struct")
+    } else if head.starts_with("enum")
+        || head.starts_with("packed enum")
+        || head.starts_with("extern enum")
+    {
+        Some("enum")
+    } else if head.starts_with("union")
+        || head.starts_with("packed union")
+        || head.starts_with("extern union")
+    {
+        Some("union")
+    } else if head.starts_with("error") {
+        Some("error_set")
+    } else {
+        None
+    }
+}
+
+/// Mask Zig comments (`//`, `///`, `//!`), multiline strings (`\\`), and optionally
+/// single-line string/char literals while preserving newlines and byte structure.
+fn mask_zig_source(content: &str, mask_strings: bool) -> String {
+    let mut out = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        let has_nl = line.ends_with('\n');
+        let body = if has_nl {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        let trimmed = body.trim_start();
+        if trimmed.starts_with(r"\\") {
+            if mask_strings {
+                out.extend(std::iter::repeat_n(' ', body.len()));
+            } else {
+                out.push_str(body);
+            }
+        } else {
+            let bytes = body.as_bytes();
+            let mut idx = 0usize;
+            let mut in_str = false;
+            let mut in_char = false;
+            while idx < bytes.len() {
+                if !in_str
+                    && !in_char
+                    && idx + 1 < bytes.len()
+                    && bytes[idx] == b'/'
+                    && bytes[idx + 1] == b'/'
+                {
+                    out.extend(std::iter::repeat_n(' ', bytes.len() - idx));
+                    break;
+                }
+                let ch = body[idx..].chars().next().unwrap_or(' ');
+                let clen = ch.len_utf8();
+                if in_str {
+                    if ch == '\\' && idx + 1 < bytes.len() {
+                        let next_ch = body[idx + 1..].chars().next().unwrap_or(' ');
+                        let next_len = next_ch.len_utf8();
+                        if mask_strings {
+                            out.push_str("  ");
+                        } else {
+                            out.push('\\');
+                            out.push(next_ch);
+                        }
+                        idx += 1 + next_len;
+                        continue;
+                    }
+                    if ch == '"' {
+                        in_str = false;
+                        out.push('"');
+                    } else if mask_strings {
+                        out.push(' ');
+                    } else {
+                        out.push(ch);
+                    }
+                } else if in_char {
+                    if ch == '\\' && idx + 1 < bytes.len() {
+                        let next_ch = body[idx + 1..].chars().next().unwrap_or(' ');
+                        let next_len = next_ch.len_utf8();
+                        if mask_strings {
+                            out.push_str("  ");
+                        } else {
+                            out.push('\\');
+                            out.push(next_ch);
+                        }
+                        idx += 1 + next_len;
+                        continue;
+                    }
+                    if ch == '\'' {
+                        in_char = false;
+                        out.push('\'');
+                    } else if mask_strings {
+                        out.push(' ');
+                    } else {
+                        out.push(ch);
+                    }
+                } else if ch == '"' {
+                    in_str = true;
+                    out.push('"');
+                } else if ch == '\'' {
+                    in_char = true;
+                    out.push('\'');
+                } else {
+                    out.push(ch);
+                }
+                idx += clen;
+            }
+        }
+        if has_nl {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn collect_zig_usages(
+    masked_all: &str,
+    decl_name_positions: &HashSet<(usize, String)>,
+    defined_names: &HashSet<String>,
+    analysis: &mut FileAnalysis,
+) {
+    let mut local_use_seen = HashSet::new();
+    for (idx, line) in masked_all.lines().enumerate() {
+        let line_no = idx + 1;
+        let bytes = line.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == b'@' {
+                // Skip Zig builtins like @import, @as, @intCast
+                pos += 1;
+                while pos < bytes.len()
+                    && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
+                {
+                    pos += 1;
+                }
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = pos;
+                pos += 1;
+                while pos < bytes.len()
+                    && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
+                {
+                    pos += 1;
+                }
+                let ident = &line[start..pos];
+                if ident.len() < 2 || is_zig_keyword_or_primitive(ident) {
+                    continue;
+                }
+                if decl_name_positions.contains(&(line_no, ident.to_string())) {
+                    // Only suppress the declaration site itself; allow subsequent uses on the same line
+                    let before = line[..start].trim_end();
+                    if before.ends_with("fn")
+                        || before.ends_with("const")
+                        || before.ends_with("var")
+                    {
+                        continue;
+                    }
+                }
+                let is_call = bytes.get(pos) == Some(&b'(');
+                if is_call
+                    || defined_names.contains(ident)
+                    || ident.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    analysis.symbol_usage_names.insert(ident.to_string());
+                    if local_use_seen.insert(ident.to_string()) {
+                        analysis.local_uses.push(ident.to_string());
+                    }
+                    if analysis.symbol_usages.len() < 1500 {
+                        let snippet = line.trim();
+                        let context = if snippet.len() > 120 {
+                            snippet[..120].to_string()
+                        } else {
+                            snippet.to_string()
+                        };
+                        analysis.symbol_usages.push(SymbolUsage {
+                            name: ident.to_string(),
+                            line: line_no,
+                            context,
+                        });
+                    }
+                }
+                continue;
+            }
+            pos += 1;
+        }
+    }
+}
+
+fn is_zig_keyword_or_primitive(ident: &str) -> bool {
+    if matches!(
+        ident,
+        "addrspace"
+            | "align"
+            | "allowzero"
+            | "and"
+            | "anyerror"
+            | "anyframe"
+            | "anyopaque"
+            | "anytype"
+            | "asm"
+            | "async"
+            | "await"
+            | "bool"
+            | "break"
+            | "c_char"
+            | "c_int"
+            | "c_long"
+            | "c_longdouble"
+            | "c_longlong"
+            | "c_short"
+            | "c_uint"
+            | "c_ulong"
+            | "c_ulonglong"
+            | "c_ushort"
+            | "callconv"
+            | "catch"
+            | "comptime"
+            | "comptime_float"
+            | "comptime_int"
+            | "const"
+            | "continue"
+            | "defer"
+            | "else"
+            | "enum"
+            | "errdefer"
+            | "error"
+            | "export"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "inline"
+            | "isize"
+            | "linksection"
+            | "noalias"
+            | "noinline"
+            | "noreturn"
+            | "nosuspend"
+            | "null"
+            | "opaque"
+            | "or"
+            | "orelse"
+            | "packed"
+            | "pub"
+            | "resume"
+            | "return"
+            | "self"
+            | "struct"
+            | "suspend"
+            | "switch"
+            | "test"
+            | "threadlocal"
+            | "true"
+            | "try"
+            | "type"
+            | "undefined"
+            | "union"
+            | "unreachable"
+            | "usingnamespace"
+            | "usize"
+            | "var"
+            | "void"
+            | "volatile"
+            | "while"
+    ) {
+        return true;
+    }
+    let bytes = ident.as_bytes();
+    matches!(bytes.first(), Some(b'u' | b'i' | b'f'))
+        && bytes.len() >= 2
+        && bytes.len() <= 4
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn parse_imports(masked_content: &str) -> Vec<ImportEntry> {
     let mut imports: Vec<ImportEntry> = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        // Strip `//` comments (respecting string escapes minimally)
-        let effective = strip_line_comment(line);
-        for caps in RE_IMPORT.captures_iter(effective) {
+    for (idx, line) in masked_content.lines().enumerate() {
+        for caps in RE_IMPORT.captures_iter(line) {
             if let Some(m) = caps.get(1) {
                 let path = m.as_str().trim();
                 if path.is_empty() {
@@ -68,67 +545,6 @@ fn parse_imports(content: &str) -> Vec<ImportEntry> {
         }
     }
     imports
-}
-
-fn parse_exports(content: &str) -> Vec<ExportSymbol> {
-    let mut out: Vec<ExportSymbol> = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        let effective = strip_line_comment(line);
-        if let Some(caps) = RE_PUB_DECL.captures(effective) {
-            let keyword = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let name = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let kind = match keyword {
-                "fn" => "function",
-                "const" => "const",
-                "var" => "var",
-                _ => "const",
-            };
-            if !out.iter().any(|e| e.name == name && e.kind == kind) {
-                out.push(ExportSymbol::new(name, kind, "named", Some(idx + 1)));
-            }
-        }
-    }
-    out
-}
-
-fn push_tests(analysis: &mut FileAnalysis, content: &str) {
-    let mut test_idx: usize = 0;
-    for (idx, line) in content.lines().enumerate() {
-        if RE_TEST.is_match(line) {
-            // Synthetic unique name so dedup within `exports` doesn't collapse them.
-            let name = format!("test#{}", test_idx);
-            test_idx += 1;
-            analysis
-                .exports
-                .push(ExportSymbol::new(name, "test", "named", Some(idx + 1)));
-        }
-    }
-}
-
-fn strip_line_comment(line: &str) -> &str {
-    // Zig comments are `//` at line level; strings use `"..."`. Minimal guard.
-    let mut in_str = false;
-    let bytes = line.as_bytes();
-    let mut idx = 0;
-    while idx + 1 < bytes.len() {
-        let ch = bytes[idx] as char;
-        match ch {
-            '\\' => {
-                idx += 2;
-                continue;
-            }
-            '"' => in_str = !in_str,
-            '/' if !in_str && bytes[idx + 1] == b'/' => {
-                return &line[..idx];
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    line
 }
 
 /// Resolve a Zig `@import("path.zig")` relative to the file's directory.

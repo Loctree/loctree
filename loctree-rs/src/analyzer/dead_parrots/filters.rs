@@ -132,6 +132,17 @@ pub(super) fn should_skip_dead_export_check(
     let path = &analysis.path;
     let lower_path = path.to_ascii_lowercase();
 
+    // SwiftPM manifests (`Package.swift`, `Package@swift-5.9.swift`) are
+    // evaluated by the package manager, never imported: not dead-export
+    // targets. A source file merely named `*Package.swift` is unaffected.
+    if std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_swiftpm_manifest_name)
+    {
+        return true;
+    }
+
     // Artifact fence (shared classification, see analyzer::classify):
     // vendored/minified/generated/template files are never dead-export
     // candidates; fixtures follow the include_tests convention.
@@ -325,6 +336,12 @@ pub(super) fn should_skip_dead_export_check(
     }
 
     false
+}
+
+/// `Package.swift` or a version-specific `Package@swift-X.Y.swift` manifest.
+pub(super) fn is_swiftpm_manifest_name(file_name: &str) -> bool {
+    file_name == "Package.swift"
+        || (file_name.starts_with("Package@swift-") && file_name.ends_with(".swift"))
 }
 
 fn is_shell_operator_glue_path(path: &str) -> bool {
@@ -703,9 +720,16 @@ pub fn probe_entrypoint_marker(full_path: &std::path::Path, rel_path: &str) -> b
         return true;
     }
     if rel_path.ends_with(".swift") {
-        return content
-            .lines()
-            .any(|line| line.trim_start().starts_with("@main"));
+        // `@main` and the legacy `@NSApplicationMain` / `@UIApplicationMain`
+        // attributes. OS-instantiated conformers (app/scene delegates, extension
+        // handlers, XPC listener delegates) are credited per type in
+        // `swift.rs`, not by fencing the whole file here.
+        return content.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("@main")
+                || trimmed.starts_with("@NSApplicationMain")
+                || trimmed.starts_with("@UIApplicationMain")
+        });
     }
     false
 }
@@ -735,6 +759,8 @@ const SWIFT_FRAMEWORK_WITNESSES: &[&str] = &[
     "updateUIView",
     "dismantleUIView",
     "sizeThatFits",
+    // OS-driven entrypoints: extension host, XPC runtime, scene lifecycle
+    "beginRequest",
     // Foundation / error reporting
     "errorDescription",
     "failureReason",
@@ -744,6 +770,15 @@ const SWIFT_FRAMEWORK_WITNESSES: &[&str] = &[
     "encode",
     "hash",
 ];
+
+/// Witness names that are only framework-dispatched when declared with `func`.
+///
+/// `UIWindowSceneDelegate.scene(_:willConnectTo:options:)` and
+/// `NSXPCListenerDelegate.listener(_:shouldAcceptNewConnection:)` are bare method
+/// names; as `var scene` / `let listener` they are ordinary properties that
+/// SpriteKit/SceneKit/networking code genuinely reads, so the `func` keyword is
+/// part of the match.
+const SWIFT_FUNC_ONLY_WITNESSES: &[&str] = &["scene", "listener"];
 
 /// Declaration-name prefixes owned by Cocoa delegate/observer protocols.
 ///
@@ -772,6 +807,8 @@ const SWIFT_DELEGATE_PREFIXES: &[&str] = &[
     "tabView",
     "comboBox",
     "popover",
+    // `UIWindowSceneDelegate` lifecycle (`sceneDidBecomeActive`, `sceneWillEnterForeground`, ...)
+    "scene",
     // Markdown / AST visitors (swift-markdown `MarkupVisitor`)
     "visit",
 ];
@@ -831,6 +868,9 @@ pub fn probe_framework_dispatched_declaration(
     if SWIFT_FRAMEWORK_WITNESSES.contains(&name) {
         return true;
     }
+    if modifiers.contains(&"func") && SWIFT_FUNC_ONLY_WITNESSES.contains(&name) {
+        return true;
+    }
     // Delegate callbacks read `<subject><Verb>…`: the prefix must be followed by
     // an uppercase letter so `window` matches `windowWillMove` but not a helper
     // called `windowsize`.
@@ -859,4 +899,24 @@ fn swift_declaration_name<'a>(tokens: &[&'a str]) -> Option<&'a str> {
         .unwrap_or(raw)
         .trim_end_matches('?');
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod swiftpm_manifest_tests {
+    use super::*;
+    use crate::types::FileAnalysis;
+
+    // Version-specific
+    // SwiftPM manifests are fenced; lookalike filenames are not.
+    #[test]
+    fn swiftpm_manifests_are_fenced_but_lookalikes_are_not() {
+        assert!(is_swiftpm_manifest_name("Package.swift"));
+        assert!(is_swiftpm_manifest_name("Package@swift-5.9.swift"));
+        assert!(!is_swiftpm_manifest_name("MyPackage.swift"));
+        let config = DeadFilterConfig::default();
+        let manifest = FileAnalysis::new("pkgs/Core/Package@swift-5.9.swift".into());
+        assert!(should_skip_dead_export_check(&manifest, &config, None));
+        let lookalike = FileAnalysis::new("Sources/App/MyPackage.swift".into());
+        assert!(!should_skip_dead_export_check(&lookalike, &config, None));
+    }
 }

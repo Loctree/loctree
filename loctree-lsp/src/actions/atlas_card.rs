@@ -21,10 +21,31 @@ use crate::diagnostic_codes::atlas_card_for_diagnostic_code;
 /// open the resolved card.
 pub const OPEN_ATLAS_CARD_COMMAND: &str = "loctree.openAtlasCard";
 
-/// Compute the on-disk atlas directory for a workspace root.
-/// Matches the per-repository layout.
-pub fn atlas_dir(workspace_root: &Path) -> PathBuf {
+/// Pre-0.16 in-tree atlas. Kept so a card that exists only there still opens.
+pub fn legacy_atlas_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".loctree").join("context-atlas")
+}
+
+/// Cache atlas first, then the legacy in-tree directory.
+pub fn atlas_dirs(workspace_root: &Path) -> Vec<PathBuf> {
+    let cache = loctree::atlas::atlas_dir_for_project(workspace_root);
+    let legacy = legacy_atlas_dir(workspace_root);
+    if cache == legacy {
+        vec![cache]
+    } else {
+        vec![cache, legacy]
+    }
+}
+
+/// Prefer a materialized cache atlas. Fall back to the legacy directory
+/// when the cache one does not exist yet, which is what the LSP fixtures use.
+pub fn atlas_dir(workspace_root: &Path) -> PathBuf {
+    let cache = loctree::atlas::atlas_dir_for_project(workspace_root);
+    if cache.is_dir() {
+        cache
+    } else {
+        legacy_atlas_dir(workspace_root)
+    }
 }
 
 /// Map a diagnostic's `code` field to the atlas card filename that
@@ -45,12 +66,10 @@ pub fn atlas_card_action(diag: &Diagnostic, workspace_root: &Path) -> Option<Cod
         NumberOrString::Number(_) => return None,
     };
     let card_filename = card_for_diagnostic_code(code_str)?;
-    let card_path = atlas_dir(workspace_root).join(card_filename);
-    if !card_path.exists() {
-        // Avoid offering a broken link.
-        // `status: "missing"` already tells callers the atlas isn't ready.
-        return None;
-    }
+    let card_path = atlas_dirs(workspace_root)
+        .into_iter()
+        .map(|dir| dir.join(card_filename))
+        .find(|path| path.exists())?;
 
     let card_uri = Url::from_file_path(&card_path).ok()?;
     let title = format!("Open Context Atlas card: {card_filename}");
@@ -99,14 +118,15 @@ pub fn validate_open_atlas_card_args(
     // existing file on disk through. Canonicalize both the requested card
     // and the atlas directory, then require the card to live under the
     // atlas boundary. Reject otherwise even if the file exists.
-    let atlas_root = atlas_dir(workspace_root);
-    let canonical_atlas = atlas_root
-        .canonicalize()
-        .map_err(|_| OpenAtlasCardError::OutsideAtlas(path.clone()))?;
     let canonical_card = path
         .canonicalize()
         .map_err(|_| OpenAtlasCardError::OutsideAtlas(path.clone()))?;
-    if !canonical_card.starts_with(&canonical_atlas) {
+    let inside = atlas_dirs(workspace_root).iter().any(|atlas_root| {
+        atlas_root
+            .canonicalize()
+            .is_ok_and(|canonical_atlas| canonical_card.starts_with(&canonical_atlas))
+    });
+    if !inside {
         return Err(OpenAtlasCardError::OutsideAtlas(canonical_card));
     }
 

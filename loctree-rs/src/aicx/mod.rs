@@ -56,7 +56,19 @@ pub use intents::{
     resolve_authority, score_intent,
 };
 pub use mcp::{AICX_MCP_BINARY_ENV, AICX_MODE_ENV};
-pub use shell::{AICX_BINARY_ENV, AICX_TIMEOUT_ENV, DEFAULT_TIMEOUT, invocation_timeout};
+pub use shell::{
+    AICX_BINARY_ENV, AICX_TIMEOUT_ENV, AICX_TIMEOUT_MS_ENV, DEFAULT_TIMEOUT, invocation_timeout,
+    timeout_from_overrides,
+};
+
+/// Hard wall-clock budget for inspecting the AICX overlay
+/// header & mtime/TTL before deciding whether to parse or skip.
+pub const DEFAULT_OVERLAY_FRESHNESS_BUDGET_MS: u64 = 150;
+
+/// Return the default Decision freshness-gate budget (`150 ms`).
+pub fn default_overlay_freshness_budget() -> Duration {
+    Duration::from_millis(DEFAULT_OVERLAY_FRESHNESS_BUDGET_MS)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySummary {

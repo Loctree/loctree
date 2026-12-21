@@ -1,5 +1,5 @@
 use crate::types::{CargoTarget, TargetKind};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,119 @@ pub struct CrateManifest {
     pub intra_workspace_deps: Vec<String>,
 }
 
+/// Import names are scoped to the manifest declaring the dependency.
+#[derive(Default)]
+pub(crate) struct CargoWorkspaceIndex {
+    libraries: BTreeMap<PathBuf, BTreeMap<String, BTreeSet<PathBuf>>>,
+}
+
+impl CargoWorkspaceIndex {
+    pub(crate) fn build(root: &Path, authorized_root: &Path) -> Result<Self, String> {
+        let authorized_root = authorized_root.canonicalize().map_err(|e| e.to_string())?;
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let manifest = read_manifest(&root.join("Cargo.toml"))?;
+        let workspace = manifest
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| format!("no workspace in {}", root.display()))?;
+        let shared = workspace.get("dependencies");
+        let mut pending = member_dirs(&root, &manifest, workspace);
+        let mut packages = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
+        while let Some(dir) = pending.pop() {
+            let Ok(dir) = dir.canonicalize() else {
+                continue;
+            };
+            if !dir.starts_with(&authorized_root) || dependencies.contains_key(&dir) {
+                continue;
+            }
+            let Ok(value) = read_manifest(&dir.join("Cargo.toml")) else {
+                continue;
+            };
+            let package = crate_from_value(&dir, &value);
+            if let Some(lib) = package
+                .targets
+                .into_iter()
+                .find(|t| t.kind == TargetKind::Lib)
+            {
+                packages.insert(dir.clone(), lib);
+            }
+            let mut edges = Vec::new();
+            for table in dependency_tables(&value) {
+                for (key, spec) in table {
+                    let inherited =
+                        spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+                    let (base, spec) = if inherited {
+                        let Some(spec) = shared.and_then(|table| table.get(key)) else {
+                            continue;
+                        };
+                        (&root, spec)
+                    } else {
+                        (&dir, spec)
+                    };
+                    let Some(path) = spec.get("path").and_then(toml::Value::as_str) else {
+                        continue;
+                    };
+                    let Ok(dep) = base.join(path).canonicalize() else {
+                        continue;
+                    };
+                    if !dep.starts_with(&authorized_root) {
+                        continue;
+                    }
+                    pending.push(dep.clone());
+                    let alias = spec.get("package").map(|_| key.replace('-', "_"));
+                    edges.push((alias, dep));
+                }
+            }
+            dependencies.insert(dir, edges);
+        }
+        let mut index = Self::default();
+        for (dir, edges) in dependencies {
+            let names = index.libraries.entry(dir).or_default();
+            for (alias, target) in edges {
+                if let Some(lib) = packages.get(&target) {
+                    names
+                        .entry(alias.unwrap_or_else(|| lib.name.clone()))
+                        .or_default()
+                        .insert(lib.path.clone());
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn dependency(&self, manifest: &Path, name: &str) -> Option<&BTreeSet<PathBuf>> {
+        self.libraries.get(manifest.parent()?)?.get(name)
+    }
+}
+
+pub(super) fn dependency_tables(value: &toml::Value) -> impl Iterator<Item = &toml::Table> {
+    let targets = value
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|table| table.values());
+    std::iter::once(value).chain(targets).flat_map(|scope| {
+        ["dependencies", "dev-dependencies", "build-dependencies"]
+            .into_iter()
+            .filter_map(move |key| scope.get(key).and_then(toml::Value::as_table))
+    })
+}
+
+fn member_dirs(root: &Path, value: &toml::Value, workspace: &toml::Table) -> Vec<PathBuf> {
+    let mut members = Vec::new();
+    if let Some(items) = workspace.get("members").and_then(toml::Value::as_array) {
+        for item in items.iter().filter_map(toml::Value::as_str) {
+            members.extend(resolve_member_pattern(root, item));
+        }
+    }
+    if value.get("package").is_some() && !members.iter().any(|m| m == root) {
+        members.push(root.to_path_buf());
+    }
+
+    members
+}
+
 pub fn parse_workspace_root(path: &Path) -> Result<WorkspaceManifest, String> {
     let manifest_path = manifest_path(path);
     let root = manifest_path
@@ -28,15 +141,7 @@ pub fn parse_workspace_root(path: &Path) -> Result<WorkspaceManifest, String> {
         .and_then(toml::Value::as_table)
         .ok_or_else(|| format!("not a workspace manifest: {}", manifest_path.display()))?;
 
-    let mut members = Vec::new();
-    if let Some(items) = workspace.get("members").and_then(toml::Value::as_array) {
-        for item in items.iter().filter_map(toml::Value::as_str) {
-            members.extend(resolve_member_pattern(root, item));
-        }
-    }
-    if value.get("package").is_some() && !members.iter().any(|m| m == root) {
-        members.push(root.to_path_buf());
-    }
+    let members = member_dirs(root, &value, workspace);
 
     let mut resolved_pairs = Vec::new();
     for member in &members {
@@ -54,7 +159,8 @@ pub fn parse_workspace_root(path: &Path) -> Result<WorkspaceManifest, String> {
         .collect();
     for (member_manifest, member) in &mut resolved_pairs {
         member.intra_workspace_deps =
-            workspace_deps_for(member_manifest, &names).unwrap_or_default();
+            workspace_deps_for(member_manifest, &names, workspace.get("dependencies"))
+                .unwrap_or_default();
     }
     let resolved_members = resolved_pairs
         .into_iter()
@@ -73,6 +179,10 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
         .parent()
         .ok_or_else(|| format!("manifest has no parent: {}", manifest_path.display()))?;
     let value = read_manifest(&manifest_path)?;
+    Ok(crate_from_value(root, &value))
+}
+
+fn crate_from_value(root: &Path, value: &toml::Value) -> CrateManifest {
     let package_name = value
         .get("package")
         .and_then(toml::Value::as_table)
@@ -132,7 +242,7 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
 
     push_targets(
         &mut targets,
-        &value,
+        value,
         root,
         "bin",
         TargetKind::Bin,
@@ -141,7 +251,7 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
     );
     push_targets(
         &mut targets,
-        &value,
+        value,
         root,
         "example",
         TargetKind::Example,
@@ -150,7 +260,7 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
     );
     push_targets(
         &mut targets,
-        &value,
+        value,
         root,
         "bench",
         TargetKind::Bench,
@@ -159,7 +269,7 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
     );
     push_targets(
         &mut targets,
-        &value,
+        value,
         root,
         "test",
         TargetKind::Test,
@@ -178,12 +288,12 @@ pub fn parse_crate_manifest(path: &Path) -> Result<CrateManifest, String> {
         });
     }
 
-    Ok(CrateManifest {
+    CrateManifest {
         package_name,
         lib_name,
         targets,
         intra_workspace_deps: Vec::new(),
-    })
+    }
 }
 
 fn manifest_path(path: &Path) -> PathBuf {
@@ -265,15 +375,23 @@ fn push_targets(
 fn workspace_deps_for(
     path: &Path,
     workspace_names: &BTreeSet<String>,
+    inherited: Option<&toml::Value>,
 ) -> Result<Vec<String>, String> {
     let value = read_manifest(path)?;
     let mut deps = BTreeSet::new();
-    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(table) = value.get(table_name).and_then(toml::Value::as_table) {
-            for name in table.keys() {
-                if workspace_names.contains(name) {
-                    deps.insert(name.clone());
-                }
+    for table in dependency_tables(&value) {
+        for (key, entry) in table {
+            let spec = if entry.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                inherited.and_then(|table| table.get(key)).unwrap_or(entry)
+            } else {
+                entry
+            };
+            let name = spec
+                .get("package")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(key);
+            if workspace_names.contains(name) {
+                deps.insert(name.to_owned());
             }
         }
     }
@@ -309,10 +427,7 @@ pub fn parse_path_dependencies(path: &Path) -> Vec<PathDependency> {
     };
 
     let mut deps = Vec::new();
-    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        let Some(table) = value.get(table_name).and_then(toml::Value::as_table) else {
-            continue;
-        };
+    for table in dependency_tables(&value) {
         for (key, entry) in table {
             let Some(entry_table) = entry.as_table() else {
                 continue;
@@ -330,12 +445,16 @@ pub fn parse_path_dependencies(path: &Path) -> Vec<PathDependency> {
 }
 
 pub fn find_nearest_crate_manifest(path: &Path, root: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
     let mut current = if path.is_file() {
-        path.parent()?.to_path_buf()
+        path.parent()?.to_owned()
     } else {
-        path.to_path_buf()
+        path
     };
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     loop {
         let candidate = current.join("Cargo.toml");
         if candidate.exists() {

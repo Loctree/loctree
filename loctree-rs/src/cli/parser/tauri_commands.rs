@@ -61,6 +61,11 @@ EXAMPLES:
                 opts.suppress_dynamic = true;
                 i += 1;
             }
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
+                i += 1;
+            }
             "--limit" => {
                 let value = args
                     .get(i + 1)
@@ -121,6 +126,11 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
+                i += 1;
+            }
             "--limit" => {
                 let value = args
                     .get(i + 1)
@@ -202,6 +212,32 @@ pub(super) fn parse_routes_command(args: &[String]) -> Result<Command, String> {
                     .ok_or_else(|| "--path requires a value".to_string())?;
                 opts.path_filter = Some(value.clone());
                 i += 2;
+            }
+            "--include-tests" => {
+                opts.include_tests = true;
+                i += 1;
+            }
+            "--roots" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "--roots requires a comma-separated list of directories".to_string()
+                })?;
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--roots=") => {
+                let value = arg.trim_start_matches("--roots=");
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 1;
             }
             _ if !arg.starts_with('-') => {
                 opts.roots.push(PathBuf::from(arg));

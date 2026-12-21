@@ -10,6 +10,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { LoctreeGateway, LoctreeNotRunningError, Occurrence, formatHealthScore, lspStateLabel } from './gateway';
+import { rowsFromPayload, showExplorer } from './explorer';
 
 interface LocationTarget {
     filePath: string;
@@ -516,6 +517,9 @@ export function registerCommands(
         context.subscriptions.push(vscode.commands.registerCommand(name, handler));
     };
 
+    const openExplorerRow = (filePath: string, line: number) =>
+        navigateToFile(workspaceRoot, outputChannel, { filePath, line });
+
     // Refresh analysis (reload the snapshot, then update status bar + tree)
     reg('loctree.refresh', () => {
         if (!gateway.isReady()) {
@@ -582,10 +586,10 @@ export function registerCommands(
         if (result === undefined) {
             return;
         }
-        await showMarkdown(
-            `Loctree Impact: ${rel}`,
-            `# Impact — \`${rel}\`\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\``
-        );
+        await showExplorer('Show Loctree Impact', {
+            rows: rowsFromPayload(result, filePath),
+            offset: 0,
+        }, openExplorerRow);
     });
 
     // Find consumers / importers — real loctree/impact (direct consumers)
@@ -624,10 +628,36 @@ export function registerCommands(
         if (result === undefined) {
             return;
         }
-        await showMarkdown(
-            `Loctree Slice: ${rel}`,
-            `# Slice — \`${rel}\`\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\``
-        );
+        await showExplorer('Show Loctree Slice', {
+            rows: rowsFromPayload(result, filePath),
+            offset: 0,
+        }, openExplorerRow);
+    });
+
+    reg('loctree.astQuery', async () => {
+        const query = await vscode.window.showInputBox({
+            prompt: 'Loctree S-expression query',
+            placeHolder: '(function_item) @fn',
+        });
+        if (!query) {
+            return;
+        }
+        const pageSize = 100;
+        const load = async (offset: number) => {
+            const result = await gateway.astQuery({ query, limit: pageSize, offset });
+            const record = result && typeof result === 'object' ? result as Record<string, unknown> : {};
+            return {
+                rows: rowsFromPayload(result),
+                total: typeof record.total === 'number' ? record.total : undefined,
+                offset,
+                truncated: record.truncated === true,
+            };
+        };
+        const first = await runGatewayCall(outputChannel, 'astQuery', () => load(0));
+        if (!first) {
+            return;
+        }
+        await showExplorer('Loctree AST Query', first, openExplorerRow, load);
     });
 
     // Show cycle details from a diagnostic argument (no LSP call needed)

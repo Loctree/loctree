@@ -558,6 +558,24 @@ export class LoctreeGateway {
         });
     }
 
+    public status(): Promise<unknown> {
+        return this.require().sendRequest('loctree/status', {});
+    }
+
+    public astQuery(params: {
+        query: string;
+        language?: string;
+        limit?: number;
+        offset?: number;
+    }): Promise<unknown> {
+        return this.require().sendRequest('loctree/astQuery', {
+            query: params.query,
+            language: params.language,
+            limit: params.limit,
+            offset: params.offset,
+        });
+    }
+
     public refresh(): void {
         if (!this.isReady()) {
             return;

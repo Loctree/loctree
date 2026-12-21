@@ -66,8 +66,13 @@ fn assemble_slice_target_path(input: &str) -> io::Result<PathBuf> {
 pub struct SliceConfig {
     /// Include consumer layer (files that import target)
     pub include_consumers: bool,
-    /// Maximum depth for dependency traversal (default: 2)
+    /// Maximum depth for dependency traversal (default: 2).
+    /// `0` keeps the target file only; consumers are still included when
+    /// [`Self::include_consumers`] is set.
     pub max_depth: usize,
+    /// When false (the default), core symbols are exported definitions only.
+    /// `--include-locals` / `true` restores local symbol rows.
+    pub include_locals: bool,
 }
 
 impl Default for SliceConfig {
@@ -75,6 +80,7 @@ impl Default for SliceConfig {
         Self {
             include_consumers: true,
             max_depth: 2,
+            include_locals: false,
         }
     }
 }
@@ -297,25 +303,32 @@ impl ConsumerCoverage {
 
     /// Useful for human projections; machine projections retain the typed data.
     pub fn notes(&self) -> Vec<String> {
+        self.diagnostics.iter().map(Self::format_note).collect()
+    }
+
+    /// Notes of one scope. A structured report prints snapshot-global notes
+    /// once and target-reachable notes on the file they belong to.
+    pub fn notes_for(&self, scope: ConsumerDiagnosticScope) -> Vec<String> {
         self.diagnostics
             .iter()
-            .map(|diagnostic| {
-                let scope = match diagnostic.scope {
-                    ConsumerDiagnosticScope::TargetReachable => "target-reachable",
-                    ConsumerDiagnosticScope::SnapshotGlobal => {
-                        "snapshot-global, target relevance unknown"
-                    }
-                };
-                format!(
-                    "Consumer coverage ({scope}, {} observations): {}",
-                    diagnostic.count, diagnostic.message
-                )
-            })
+            .filter(|diagnostic| diagnostic.scope == scope)
+            .map(Self::format_note)
             .collect()
+    }
+
+    fn format_note(diagnostic: &ConsumerDiagnostic) -> String {
+        let scope = match diagnostic.scope {
+            ConsumerDiagnosticScope::TargetReachable => "target-reachable",
+            ConsumerDiagnosticScope::SnapshotGlobal => "snapshot-global, target relevance unknown",
+        };
+        format!(
+            "Consumer coverage ({scope}, {} observations): {}",
+            diagnostic.count, diagnostic.message
+        )
     }
 }
 
-pub(crate) fn collect_core_symbols(file: &FileAnalysis) -> Vec<CoreSymbol> {
+pub(crate) fn collect_core_symbols(file: &FileAnalysis, include_locals: bool) -> Vec<CoreSymbol> {
     let mut symbols = Vec::new();
     for export in &file.exports {
         symbols.push(CoreSymbol {
@@ -327,15 +340,17 @@ pub(crate) fn collect_core_symbols(file: &FileAnalysis) -> Vec<CoreSymbol> {
             authority: "LoctreeDerived".to_string(),
         });
     }
-    for local in &file.local_symbols {
-        symbols.push(CoreSymbol {
-            name: local.name.clone(),
-            kind: local.kind.clone(),
-            file: file.path.clone(),
-            line: local.line,
-            exported: local.is_exported,
-            authority: "LoctreeDerived".to_string(),
-        });
+    if include_locals {
+        for local in &file.local_symbols {
+            symbols.push(CoreSymbol {
+                name: local.name.clone(),
+                kind: local.kind.clone(),
+                file: file.path.clone(),
+                line: local.line,
+                exported: local.is_exported,
+                authority: "LoctreeDerived".to_string(),
+            });
+        }
     }
     symbols.sort_by(|a, b| {
         a.file
@@ -359,7 +374,17 @@ pub(crate) fn suggested_next_for_symbols(
     symbols: &[CoreSymbol],
 ) -> Vec<SuggestedNext> {
     let mut steps = Vec::new();
-    if let Some(symbol) = symbols.first() {
+    // Suggest exported hubs only. A `mod` declaration is a route to another
+    // file, not a body to read, and a local is not the surface an agent
+    // should open first.
+    let mut seen_names = std::collections::HashSet::new();
+    for symbol in symbols {
+        if !symbol.exported || symbol.kind == "module" {
+            continue;
+        }
+        if !seen_names.insert(symbol.name.clone()) {
+            continue;
+        }
         let quoted = shell_quote(&symbol.name);
         steps.push(SuggestedNext {
             command: format!("loct occurrences {quoted} --json"),
@@ -374,7 +399,35 @@ pub(crate) fn suggested_next_for_symbols(
         command: target_command,
         reason: "inspect blast radius before modifying this surface".to_string(),
     });
+    let mut seen_commands = std::collections::HashSet::new();
+    steps.retain(|step| seen_commands.insert(step.command.clone()));
     steps
+}
+
+/// Human lines for a multi-file report.
+///
+/// Snapshot-global diagnostics are identical for every file in one snapshot,
+/// so they are emitted once. Target-reachable diagnostics stay attached to
+/// the file they describe.
+pub fn structured_coverage_lines<'a>(
+    items: impl IntoIterator<Item = (&'a str, &'a ConsumerCoverage)>,
+) -> Vec<String> {
+    let items: Vec<_> = items.into_iter().collect();
+    let mut lines = Vec::new();
+    let mut seen_global = std::collections::HashSet::new();
+    for (_, coverage) in &items {
+        for note in coverage.notes_for(ConsumerDiagnosticScope::SnapshotGlobal) {
+            if seen_global.insert(note.clone()) {
+                lines.push(note);
+            }
+        }
+    }
+    for (target, coverage) in &items {
+        for note in coverage.notes_for(ConsumerDiagnosticScope::TargetReachable) {
+            lines.push(format!("`{target}`: {note}"));
+        }
+    }
+    lines
 }
 
 fn shell_quote(value: &str) -> String {
@@ -419,10 +472,23 @@ fn strip_extension(path: &str) -> &str {
 /// Follow resolved re-export bindings, not arbitrary consumers of a facade.
 /// The queue carries the exported name at each hop so aliases and mixed barrels
 /// cannot turn consumers of unrelated bindings into consumers of the target.
+/// Re-export/barrel semantics are per language family: a `pub use` in Rust and
+/// an `export * from` in TypeScript are unrelated mechanisms. Slicing a Swift
+/// or Rust file must not be warned about snapshot-global unresolved JS/TS
+/// barrels it can never be consumed through (and vice versa).
+fn reexport_family(language: &str) -> &str {
+    match language {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "typescript" | "javascript" | "vue"
+        | "svelte" | "astro" | "flow" => "js",
+        other => other,
+    }
+}
+
 fn collect_reexport_consumers(
     snapshot: &Snapshot,
     target: &FileAnalysis,
 ) -> (HashMap<String, usize>, ConsumerCoverage) {
+    let target_family = reexport_family(target.language.as_str());
     let files: HashMap<_, _> = snapshot
         .files
         .iter()
@@ -433,7 +499,14 @@ fn collect_reexport_consumers(
     let mut graph_importers = HashMap::<_, Vec<_>>::new();
     let mut coverage = ConsumerCoverage {
         status: ConsumerCoverageStatus::Modeled,
-        snapshot_reexports: snapshot.files.iter().map(|file| file.reexports.len()).sum(),
+        // Same-family only: the denominator must describe the observations it
+        // is paired with (see `reexport_family`).
+        snapshot_reexports: snapshot
+            .files
+            .iter()
+            .filter(|file| reexport_family(file.language.as_str()) == target_family)
+            .map(|file| file.reexports.len())
+            .sum(),
         ..Default::default()
     };
     let mut unresolved = 0;
@@ -454,7 +527,7 @@ fn collect_reexport_consumers(
                     .entry(snapshot.normalize_path(path))
                     .or_default()
                     .push((file, reexport));
-            } else {
+            } else if reexport_family(file.language.as_str()) == target_family {
                 unresolved += 1;
             }
         }
@@ -613,6 +686,57 @@ fn collect_reexport_consumers(
 }
 
 impl HolographicSlice {
+    /// Text-only slice for a tracked non-AST config/infra file.
+    ///
+    /// The file has no symbols, imports or consumers in the structural graph, so
+    /// the slice carries exactly one core file (path, LOC, language) and says so
+    /// in `authority_labels` / `suggested_next` rather than implying an empty
+    /// dependency graph was measured. `None` when `normalized` is not a
+    /// text-universe path or cannot be read under the snapshot roots.
+    fn from_text_universe(snapshot: &Snapshot, normalized: &str) -> Option<Self> {
+        let text = crate::text_universe::resolve_text_file(&snapshot.metadata.roots, normalized)?;
+        let core = SliceFile {
+            path: text.path.clone(),
+            layer: "core".to_string(),
+            loc: text.loc,
+            language: text.language.clone(),
+            kind: "config".to_string(),
+            resource_kind: None,
+            depth: 0,
+            ignored: false,
+        };
+        let quoted = shell_quote(&text.path);
+        Some(Self {
+            target: text.path.clone(),
+            consumer_coverage: ConsumerCoverage {
+                status: ConsumerCoverageStatus::NotRequested,
+                ..Default::default()
+            },
+            core: vec![core],
+            deps: Vec::new(),
+            consumers: Vec::new(),
+            symbol_consumers: Vec::new(),
+            core_symbols: Vec::new(),
+            authority_labels: vec!["text-universe: tracked file, exact text only; no structural graph (symbols/imports/consumers are not modeled for this file type)".to_string()],
+            suggested_next: vec![SuggestedNext {
+                command: format!("loct find --literal <text> --root . # then inspect {quoted}"),
+                reason: "config/infra files are indexed as literal text; search them by exact string".to_string(),
+            }],
+            command_bridges: Vec::new(),
+            event_bridges: Vec::new(),
+            stats: SliceStats {
+                core_files: 1,
+                core_loc: text.loc,
+                deps_files: 0,
+                deps_loc: 0,
+                consumers_files: 0,
+                consumers_loc: 0,
+                total_files: 1,
+                total_loc: text.loc,
+            },
+        })
+    }
+
     /// Create a slice from a file path using snapshot data
     pub fn from_path(snapshot: &Snapshot, target_path: &str, config: &SliceConfig) -> Option<Self> {
         // Normalize target path (handles absolute paths, ./ prefix, backslashes)
@@ -678,7 +802,11 @@ impl HolographicSlice {
             .collect();
 
         if matches.is_empty() {
-            return None;
+            // Not an analyzer-indexed file. A tracked config/infra text file
+            // (`*.conf`, `Caddyfile*`, `*.plist`, ...) that `loct tree` lists is
+            // still a real target: answer with a text-only slice instead of
+            // the false "not indexed" refusal.
+            return Self::from_text_universe(snapshot, &normalized);
         }
 
         // Prefer exact repo-relative match. If the request only matched by
@@ -744,9 +872,10 @@ impl HolographicSlice {
         slice
             .core
             .push(SliceFile::from_analysis(target_file, "core", 0));
-        slice.core_symbols = collect_core_symbols(target_file);
+        slice.core_symbols = collect_core_symbols(target_file, config.include_locals);
 
-        // Layer 2: Deps - files imported by target (BFS)
+        // Layer 2: Deps - files imported by target (BFS).
+        // Depth 0 is the target file alone: do not enqueue dependencies.
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
 
@@ -754,13 +883,17 @@ impl HolographicSlice {
         visited.insert(target_stripped.clone());
 
         // Try lookup with both full path and stripped path
-        let direct_deps: Vec<String> = imports
-            .get(&target_path_norm)
-            .into_iter()
-            .chain(imports.get(&target_stripped))
-            .flatten()
-            .cloned()
-            .collect();
+        let direct_deps: Vec<String> = if config.max_depth == 0 {
+            Vec::new()
+        } else {
+            imports
+                .get(&target_path_norm)
+                .into_iter()
+                .chain(imports.get(&target_stripped))
+                .flatten()
+                .cloned()
+                .collect()
+        };
 
         for dep in direct_deps {
             let dep_stripped = strip_extension(&dep).to_string();
@@ -942,7 +1075,16 @@ impl HolographicSlice {
     pub fn print(&self) {
         println!("Slice for: {}", self.target);
         println!();
-        for note in self.consumer_coverage.notes() {
+        for note in self
+            .consumer_coverage
+            .notes_for(ConsumerDiagnosticScope::SnapshotGlobal)
+        {
+            println!("{note}");
+        }
+        for note in self
+            .consumer_coverage
+            .notes_for(ConsumerDiagnosticScope::TargetReachable)
+        {
             println!("{note}");
         }
 
@@ -1185,7 +1327,8 @@ pub fn run_slice(
 
     let config = SliceConfig {
         include_consumers,
-        max_depth: 2,
+        max_depth: parsed.max_depth.unwrap_or(2),
+        include_locals: parsed.slice_include_locals,
     };
 
     if parsed.include_untracked && HolographicSlice::from_path(&snapshot, target, &config).is_none()
@@ -1398,6 +1541,7 @@ mod tests {
         let config = SliceConfig {
             include_consumers: false,
             max_depth: 2,
+            ..Default::default()
         };
 
         let slice = HolographicSlice::from_path(&snapshot, "src/main.rs", &config)
@@ -1408,6 +1552,41 @@ mod tests {
         let dep_paths: Vec<_> = slice.deps.iter().map(|f| f.path.as_str()).collect();
         assert!(dep_paths.contains(&"src/lib.rs"));
         assert!(dep_paths.contains(&"src/utils.rs"));
+    }
+
+    #[test]
+    fn slice_depth_zero_keeps_only_the_target_file() {
+        let snapshot = create_test_snapshot();
+        let config = SliceConfig {
+            max_depth: 0,
+            include_consumers: false,
+            include_locals: false,
+        };
+        let slice =
+            HolographicSlice::from_path(&snapshot, "src/lib.rs", &config).expect("depth 0 slice");
+        assert_eq!(slice.core.len(), 1);
+        assert!(
+            slice.deps.is_empty(),
+            "depth 0 must not expand dependencies: {:?}",
+            slice.deps.iter().map(|file| &file.path).collect::<Vec<_>>()
+        );
+        assert!(slice.consumers.is_empty());
+
+        let with_consumers = SliceConfig {
+            max_depth: 0,
+            include_consumers: true,
+            include_locals: false,
+        };
+        let slice = HolographicSlice::from_path(&snapshot, "src/lib.rs", &with_consumers)
+            .expect("depth 0 slice with consumers");
+        assert!(
+            slice.deps.is_empty(),
+            "consumers do not reopen dependency expansion"
+        );
+        assert!(
+            !slice.consumers.is_empty(),
+            "include_consumers still reports importers of the target"
+        );
     }
 
     #[test]
@@ -1463,12 +1642,26 @@ mod tests {
             "slice should expose exported core symbols with file:line authority: {json}"
         );
         assert!(
-            symbols.iter().any(|symbol| {
-                symbol["name"] == "PatientCache"
-                    && symbol["file"] == "src/lib.rs"
-                    && symbol["line"] == 24
-            }),
-            "slice should expose local core symbols too: {json}"
+            symbols
+                .iter()
+                .all(|symbol| symbol["name"] != "PatientCache"),
+            "default slice omits local symbols until include_locals: {json}"
+        );
+        let with_locals = HolographicSlice::from_path(
+            &snapshot,
+            "src/lib.rs",
+            &SliceConfig {
+                include_locals: true,
+                ..Default::default()
+            },
+        )
+        .expect("slice with locals");
+        assert!(
+            with_locals
+                .core_symbols
+                .iter()
+                .any(|symbol| symbol.name == "PatientCache" && symbol.line == Some(24)),
+            "include_locals restores local core symbols"
         );
         assert_eq!(
             json["authorityLabels"]
@@ -1587,6 +1780,7 @@ mod tests {
         let config = SliceConfig {
             include_consumers: true,
             max_depth: 1,
+            ..Default::default()
         };
 
         let slice = HolographicSlice::from_path(&snapshot, "src/lib.rs", &config)
@@ -1650,6 +1844,7 @@ mod tests {
         let config = SliceConfig {
             include_consumers: false,
             max_depth: 1, // Only direct deps
+            ..Default::default()
         };
 
         let slice = HolographicSlice::from_path(&snapshot, "src/main.rs", &config)
@@ -2107,6 +2302,7 @@ mod tests {
         let config = SliceConfig {
             include_consumers: true,
             max_depth: 2,
+            ..Default::default()
         };
 
         let slice = HolographicSlice::from_path(&snapshot, "src/Component.tsx", &config)

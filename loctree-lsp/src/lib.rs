@@ -16,6 +16,7 @@ pub mod actions;
 pub mod aicx;
 pub mod ast_query;
 mod backend;
+pub mod blast;
 pub mod body;
 pub mod code_lens;
 pub mod context_atlas;
@@ -33,6 +34,7 @@ pub mod live_ast;
 mod memory;
 mod navigation;
 pub mod protocol;
+pub mod refresh;
 pub mod semantic;
 pub mod slice;
 mod snapshot;
@@ -102,6 +104,7 @@ pub async fn run_server(root: Option<std::path::PathBuf>) -> anyhow::Result<()> 
         None => Backend::new(client),
     })
     .custom_method("loctree/refresh", Backend::refresh)
+    .custom_method("loctree/status", Backend::status)
     .custom_method("loctree/contextAtlas", Backend::context_atlas)
     .custom_method("loctree/body", Backend::body)
     .custom_method("loctree/symbolContext", Backend::symbol_context)

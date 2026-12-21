@@ -16,11 +16,9 @@ use super::dead_parrots::{DeadExport, DeadFilterConfig, find_dead_exports};
 use super::dist::DistResult;
 use super::health_inputs::{canonical_exact_twins_with_sources, structural_defects};
 use super::health_score::{HealthIssue, HealthMetrics, HealthScore, calculate_health_score};
-use super::memory_lint::lint_memory_file;
 use super::occurrences::SuggestedNext;
 use super::report::{Confidence, DupSeverity, RankedDup, ReportSection};
 use super::root_scan::normalize_module_id;
-use super::ts_lint::lint_ts_file;
 use super::twins::{
     TwinCategory, TwinClass, TwinClassification, TwinSources, categorize_twin, find_dead_parrots,
     omit_from_duplicate_groups,
@@ -269,12 +267,6 @@ pub struct AgentBundle {
     pub cycles: Vec<AgentCycle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dist: Option<DistResult>,
-    /// All detected TypeScript lint issues (any types, ts-ignore, etc.).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ts_lint: Vec<AgentTsLintIssue>,
-    /// All detected memory leak issues (subscriptions, intervals, caches).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub memory_lint: Vec<AgentMemoryLintIssue>,
 }
 
 #[derive(Serialize, Default)]
@@ -352,25 +344,6 @@ pub struct AgentCycle {
     pub fixture: bool,
 }
 
-#[derive(Serialize)]
-pub struct AgentTsLintIssue {
-    pub file: String,
-    pub line: usize,
-    pub rule: String,
-    pub severity: String,
-    pub message: String,
-}
-
-/// Memory leak issue for agent bundle
-#[derive(Serialize)]
-pub struct AgentMemoryLintIssue {
-    pub file: String,
-    pub line: usize,
-    pub rule: String,
-    pub severity: String,
-    pub message: String,
-}
-
 /// Generate AI report from analysis results
 ///
 /// If `snapshot` is provided, it's used for accurate barrel_chaos calculation.
@@ -391,7 +364,7 @@ pub fn generate_for_ai_report(
     let quick_wins = extract_quick_wins(sections, analyses, snapshot);
     let priority_tasks = build_priority_tasks(&quick_wins);
     let hub_files = find_hub_files(analyses);
-    let bundle = build_agent_bundle(project_root, sections, analyses);
+    let bundle = build_agent_bundle(sections, analyses);
 
     ForAiReport {
         project: project_root.to_string(),
@@ -803,11 +776,7 @@ fn build_section_refs(sections: &[ReportSection]) -> Vec<ForAiSectionRef> {
         .collect()
 }
 
-fn build_agent_bundle(
-    project_root: &str,
-    sections: &[ReportSection],
-    analyses: &[FileAnalysis],
-) -> AgentBundle {
+fn build_agent_bundle(sections: &[ReportSection], analyses: &[FileAnalysis]) -> AgentBundle {
     let handlers = build_handler_groups(sections);
     let dist = sections.iter().find_map(|section| section.dist.clone());
 
@@ -877,67 +846,6 @@ fn build_agent_bundle(
 
     let cycles = build_agent_cycles(sections);
 
-    // TypeScript lint - scan TS/TSX files for type safety issues
-    let root = std::path::Path::new(project_root);
-    let ts_lint: Vec<AgentTsLintIssue> = analyses
-        .iter()
-        .filter(|a| {
-            matches!(
-                std::path::Path::new(&a.path)
-                    .extension()
-                    .and_then(std::ffi::OsStr::to_str),
-                Some("ts") | Some("tsx")
-            )
-        })
-        .flat_map(|a| {
-            let full_path = root.join(&a.path);
-            if let Ok(content) = std::fs::read_to_string(&full_path) {
-                lint_ts_file(&full_path, &content)
-                    .into_iter()
-                    .map(|issue| AgentTsLintIssue {
-                        file: a.path.clone(),
-                        line: issue.line,
-                        rule: issue.rule,
-                        severity: issue.severity,
-                        message: issue.message,
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-
-    // Memory lint - scan JS/TS files for memory leak patterns
-    let memory_lint: Vec<AgentMemoryLintIssue> = analyses
-        .iter()
-        .filter(|a| {
-            matches!(
-                std::path::Path::new(&a.path)
-                    .extension()
-                    .and_then(std::ffi::OsStr::to_str),
-                Some("ts") | Some("tsx") | Some("js") | Some("jsx")
-            )
-        })
-        .flat_map(|a| {
-            let full_path = root.join(&a.path);
-            if let Ok(content) = std::fs::read_to_string(&full_path) {
-                lint_memory_file(&full_path, &content)
-                    .into_iter()
-                    .map(|issue| AgentMemoryLintIssue {
-                        file: a.path.clone(),
-                        line: issue.line,
-                        rule: issue.rule,
-                        severity: issue.severity,
-                        message: issue.message,
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-
     AgentBundle {
         handlers,
         duplicates,
@@ -946,8 +854,6 @@ fn build_agent_bundle(
         largest_files,
         cycles,
         dist,
-        ts_lint,
-        memory_lint,
     }
 }
 
@@ -1230,8 +1136,10 @@ pub(crate) fn extract_quick_wins(
     let semantic_root = sections
         .first()
         .map_or(".", |section| section.root.as_str());
+    let mut enriched = analyses.to_vec();
     let facts =
-        crate::semantic::compute_semantic_facts(analyses, std::path::Path::new(semantic_root));
+        crate::semantic::compute_semantic_facts(&mut enriched, std::path::Path::new(semantic_root));
+    let analyses = enriched.as_slice();
     // Report sections are the explicit owners before a snapshot exists. Multiple
     // roots retain unknown relative ownership instead of borrowing caller cwd.
     let section_snapshot = Snapshot::new(sections.iter().map(|s| s.root.clone()).collect());
@@ -1712,6 +1620,7 @@ mod tests {
             loctree_version: None,
             missing_handlers: vec![],
             unregistered_handlers: vec![],
+            registered_without_handler: vec![],
             unused_handlers: vec![],
             command_counts: (0, 0),
             command_bridges: vec![],
@@ -1725,7 +1634,6 @@ mod tests {
             priority_tasks: vec![],
             hub_files: vec![],
             hotspots: vec![],
-            crowds: vec![],
             dead_exports: vec![],
             dist: None,
             twins_data: None,

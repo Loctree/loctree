@@ -200,6 +200,38 @@ pub fn compute_command_gaps_with_confidence(
     exclude_set: &Option<GlobSet>,
     analyses: &[FileAnalysis],
 ) -> (Vec<CommandGap>, Vec<CommandGap>) {
+    let mut plugin_calls = HashSet::new();
+    let mut application_calls = HashSet::new();
+    for file in analyses {
+        for call in &file.command_calls {
+            let site = (&file.path, call.line, &call.name);
+            if call.plugin_name.is_some() {
+                plugin_calls.insert(site);
+            } else {
+                application_calls.insert(site);
+            }
+        }
+    }
+    let filtered;
+    let fe_commands = if plugin_calls.is_empty() {
+        fe_commands
+    } else {
+        filtered = fe_commands
+            .iter()
+            .filter_map(|(name, locations)| {
+                let locations: Vec<_> = locations
+                    .iter()
+                    .filter(|(path, line, original)| {
+                        let site = (path, *line, original);
+                        !plugin_calls.contains(&site) || application_calls.contains(&site)
+                    })
+                    .cloned()
+                    .collect();
+                (!locations.is_empty()).then(|| (name.clone(), locations))
+            })
+            .collect::<CommandUsage>();
+        &filtered
+    };
     let fe_norms: HashMap<String, String> = fe_commands
         .keys()
         .map(|k| (k.clone(), normalize_cmd_name(k)))
@@ -218,10 +250,10 @@ pub fn compute_command_gaps_with_confidence(
     let confirmed_calls: HashSet<String> = analyses
         .iter()
         .flat_map(|analysis| analysis.command_calls.iter())
-        .filter(|call| !call.unconfirmed_import)
+        .filter(|call| !call.unconfirmed_import && call.plugin_name.is_none())
         .map(|call| normalize_cmd_name(&call.name))
         .collect();
-    let missing_handlers: Vec<CommandGap> = fe_commands
+    let mut missing_handlers: Vec<CommandGap> = fe_commands
         .iter()
         .filter_map(|(name, locs)| {
             let norm = fe_norms
@@ -295,7 +327,65 @@ pub fn compute_command_gaps_with_confidence(
         })
         .collect();
 
+    // Registrations that point at no implementation are a separate signal
+    // (`compute_registered_without_handler`), never poured into
+    // missing_handlers: a line-0 confirmed gap for a `generate_handler!`
+    // entry whose function lives in an uncovered crate is a false alarm.
+    missing_handlers.sort_by(|a, b| a.name.cmp(&b.name));
     (missing_handlers, unused_handlers)
+}
+
+/// `generate_handler!` entries that name no command function anywhere in
+/// the scan: the registration points at nothing the analyzers saw.
+///
+/// Handler functions come from `#[tauri::command]`, custom command macros,
+/// `macro_rules!` command wrappers and (when the opt-in expansion lane ran)
+/// compiler-expanded wrappers; all of them land in `command_handlers`. An
+/// entry whose function lives in another crate the scan did not cover looks
+/// the same, so these gaps carry `Confidence::Smell`, never a confirmed
+/// missing handler.
+pub fn compute_registered_without_handler(
+    analyses: &[FileAnalysis],
+    focus_set: &Option<GlobSet>,
+    exclude_set: &Option<GlobSet>,
+) -> Vec<CommandGap> {
+    let handler_fns: HashSet<&str> = analyses
+        .iter()
+        .flat_map(|analysis| analysis.command_handlers.iter())
+        .map(|handler| handler.name.as_str())
+        .collect();
+    let mut gaps: Vec<CommandGap> = Vec::new();
+    for analysis in analyses
+        .iter()
+        .filter(|f| !super::classify::should_exclude_from_reports(&f.path))
+    {
+        for registered in &analysis.tauri_registered_handlers {
+            if handler_fns.contains(registered.as_str()) {
+                continue;
+            }
+            // Registrations carry no line of their own; the file anchors it.
+            let locs = [(analysis.path.clone(), 0usize, registered.clone())];
+            let kept = strip_excluded_paths(&locs, focus_set, exclude_set);
+            if kept.is_empty() {
+                continue;
+            }
+            if let Some(existing) = gaps.iter_mut().find(|gap| &gap.name == registered) {
+                existing.locations.extend(kept);
+                existing.locations.sort();
+                existing.locations.dedup();
+                continue;
+            }
+            gaps.push(CommandGap {
+                name: registered.clone(),
+                implementation_name: None,
+                locations: kept,
+                confidence: Some(Confidence::Smell),
+                string_literal_matches: Vec::new(),
+            });
+        }
+    }
+    gaps.sort_by(|a, b| a.name.cmp(&b.name));
+    gaps
 }
 
 /// Compute gaps for backend handlers that are defined but never registered with Tauri.
@@ -304,9 +394,8 @@ pub fn compute_command_gaps_with_confidence(
 /// unregistered handlers). `registered_impls` is the set of Rust function names that
 /// are actually registered via `tauri::generate_handler![...]` across the project.
 ///
-/// We treat a command name as "unregistered" if **none** of its implementation symbols
-/// appear in `registered_impls`. Paths are filtered through `focus_set` / `exclude_set`
-/// in the same way as in `compute_command_gaps`.
+/// Keep each unregistered implementation, even when another function with the
+/// same exposed name occurs in a registration list.
 pub fn compute_unregistered_handlers(
     be_commands: &CommandUsage,
     registered_impls: &std::collections::HashSet<String>,
@@ -316,15 +405,14 @@ pub fn compute_unregistered_handlers(
     be_commands
         .iter()
         .filter_map(|(name, locs)| {
-            // If any impl symbol for this command is registered, skip it.
-            let has_registered_impl = locs
+            let unregistered: Vec<_> = locs
                 .iter()
-                .any(|(_, _, impl_name)| registered_impls.contains(impl_name));
-            if has_registered_impl {
-                return None;
-            }
-
-            let kept = strip_excluded_paths(locs, focus_set, exclude_set);
+                .filter(|(_, _, implementation)| !registered_impls.contains(implementation))
+                .cloned()
+                .collect();
+            let mut kept = strip_excluded_paths(&unregistered, focus_set, exclude_set);
+            kept.sort();
+            kept.dedup();
             if kept.is_empty() {
                 return None;
             }
@@ -619,6 +707,41 @@ mod tests {
         let matches2 = find_string_literal_matches("save_config", &[analysis]);
         // The export "save_config_command" contains "save_config"
         assert!(!matches2.is_empty());
+    }
+
+    #[test]
+    fn plugin_traffic_and_handler_registrations_have_distinct_gaps() {
+        let mut front = FileAnalysis::new("src/app.ts".into());
+        front.command_calls.push(crate::types::CommandRef {
+            name: "open".into(),
+            plugin_name: Some("window".into()),
+            line: 5,
+            generic_type: None,
+            payload: None,
+            exposed_name: None,
+            unconfirmed_import: false,
+        });
+        let mut backend = FileAnalysis::new("src/main.rs".into());
+        backend.tauri_registered_handlers.push("absent".into());
+        let fe =
+            CommandUsage::from([("open".into(), vec![(front.path.clone(), 5, "open".into())])]);
+        let analyses = [front, backend];
+        let (missing, _) = compute_command_gaps_with_confidence(
+            &fe,
+            &CommandUsage::new(),
+            &None,
+            &None,
+            &analyses,
+        );
+        assert!(
+            missing.is_empty(),
+            "a registration without a handler is a separate smell, not a missing handler"
+        );
+        let registered = compute_registered_without_handler(&analyses, &None, &None);
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].name, "absent");
+        assert_eq!(registered[0].confidence, Some(Confidence::Smell));
+        assert_eq!(registered[0].locations, [("src/main.rs".to_string(), 0)]);
     }
 
     #[test]

@@ -155,6 +155,9 @@ pub struct SliceOptions {
     /// Include consumer files (files that import the target)
     pub consumers: bool,
 
+    /// Include local symbols alongside exports.
+    pub include_locals: bool,
+
     /// Maximum depth for dependency traversal
     pub depth: Option<usize>,
 
@@ -171,6 +174,7 @@ impl Default for SliceOptions {
             target: String::new(),
             root: None,
             consumers: true,
+            include_locals: false,
             depth: None,
             rescan: false,
             include_untracked: false,
@@ -465,6 +469,10 @@ pub struct CommandsOptions {
 
     /// Maximum number of results to show (for limiting large outputs)
     pub limit: Option<usize>,
+
+    /// Show every bridge including healthy ones. Default text view lists
+    /// anomalies only (missing / unused / mismatch) plus a `Matched OK: N` line.
+    pub all: bool,
 }
 
 /// Options for the `coverage` command (test coverage analysis).
@@ -549,6 +557,9 @@ pub struct RoutesOptions {
 
     /// Filter by route path substring
     pub path_filter: Option<String>,
+
+    /// Include test/fixture routes hidden by default
+    pub include_tests: bool,
 }
 
 /// Options for the `events` command.
@@ -635,23 +646,14 @@ pub struct LintOptions {
     /// Enable Tauri-specific checks
     pub tauri: bool,
 
-    /// Enable deep lint checks (ts/react/memory)
-    pub deep: bool,
-
-    /// Include TypeScript lint checks
-    pub ts: bool,
-
-    /// Include React lint checks
-    pub react: bool,
-
-    /// Include memory leak lint checks
-    pub memory: bool,
-
     /// Suppress duplicate sections (noise reduction)
     pub suppress_duplicates: bool,
 
     /// Suppress dynamic import sections (noise reduction)
     pub suppress_dynamic: bool,
+
+    /// Explicit path to declarative graph policy file (default: `.loctree/policy.toml`)
+    pub policy: Option<PathBuf>,
 }
 
 /// Options for the `report` command.
@@ -743,32 +745,8 @@ pub struct DiffOptions {
     pub include_artifacts: bool,
 }
 
-/// Options for the `crowd` command.
-/// Detects functional crowds - multiple files clustering around same functionality.
-#[derive(Debug, Clone, Default)]
-pub struct CrowdOptions {
-    /// Pattern to detect crowd around (e.g., "message", "patient", "auth")
-    pub pattern: Option<String>,
-
-    /// Root directories to analyze
-    pub roots: Vec<PathBuf>,
-
-    /// Detect all crowds automatically (if no pattern specified)
-    pub auto_detect: bool,
-
-    /// Minimum crowd size to report (default: 2)
-    pub min_size: Option<usize>,
-
-    /// Maximum crowds to show in auto-detect mode (default: 10)
-    pub limit: Option<usize>,
-
-    /// Include test files in crowd detection (default: false)
-    /// Tests are entry points by design - they have 0 importers and create noise
-    pub include_tests: bool,
-}
-
 /// Options for the `tagmap` command.
-/// Unified search aggregating files, crowds, and dead code around a keyword.
+/// Unified search aggregating files, facts, and dead code around a keyword.
 #[derive(Debug, Clone, Default)]
 pub struct TagmapOptions {
     /// Keyword to search for (in paths and names)
@@ -815,9 +793,16 @@ pub struct TwinsOptions {
     /// Include test files in analysis (default: false)
     pub include_tests: bool,
 
+    /// Lift the default 20-group cap and print every finding family
+    /// (`--limit` still wins when both are given).
+    pub all: bool,
+
     /// Ignore framework conventions when detecting twins.
     /// By default, framework-specific patterns (e.g., Django mixins) are filtered.
     pub ignore_conventions: bool,
+
+    /// Detect O(N) semantic subsystem split-brains across domain buckets.
+    pub subsystems: bool,
 }
 
 /// Options for the `suppressions` command — source-side silencer inventory.
@@ -850,6 +835,16 @@ pub struct SuppressionsOptions {
     /// Include paths normally excluded by `.semgrepignore`
     /// (e.g. fixtures, vendored tests). Default OFF.
     pub include_fixtures: bool,
+    /// Diff suppressions added or expanded since this git ref (`--since <ref>`).
+    pub since: Option<String>,
+    /// CI gate rules (`--fail-on <rule>`, repeatable/comma-separated).
+    pub fail_on: Vec<String>,
+    /// Filter output to production suppressions only (`--prod`).
+    pub prod_only: bool,
+    /// Filter output to test suppressions only (`--test`).
+    pub test_only: bool,
+    /// Filter output to suppressions missing a reason (`--missing-reason`).
+    pub missing_reason_only: bool,
 }
 
 /// Options for the `suppress` command.
@@ -896,26 +891,20 @@ pub struct DistOptions {
 }
 
 /// Options for the `sniff` command.
-/// Aggregates code smell findings (twins, dead parrots, crowds).
+/// Aggregates code smell findings (twins, dead parrots).
 #[derive(Debug, Clone, Default)]
 pub struct SniffOptions {
     /// Root directory to analyze (defaults to current directory)
     pub path: Option<PathBuf>,
 
-    /// Show only dead parrots (skip twins and crowds)
+    /// Show only dead parrots (skip twins)
     pub dead_only: bool,
 
-    /// Show only twins (skip dead parrots and crowds)
+    /// Show only twins (skip dead parrots)
     pub twins_only: bool,
-
-    /// Show only crowds (skip twins and dead parrots)
-    pub crowds_only: bool,
 
     /// Include test files in analysis (default: false)
     pub include_tests: bool,
-
-    /// Minimum crowd size to report (default: 2)
-    pub min_crowd_size: Option<usize>,
 }
 
 /// Options for jq-style query mode (loct '.filter')
@@ -947,11 +936,26 @@ pub struct ImpactCommandOptions {
     /// Target file path to analyze
     pub target: String,
 
+    /// Symbol to walk back from (`name` or `Type::name`) for deep symbol impact
+    pub symbol: Option<String>,
+
     /// Maximum traversal depth (None = unlimited)
     pub depth: Option<usize>,
 
     /// Root directory (defaults to current directory)
     pub root: Option<PathBuf>,
+
+    /// Partition reverse reachers into production and test lists (`--reverse`)
+    pub reverse: bool,
+
+    /// Print test-file reachers instead of only counting them (`--include-tests`)
+    pub include_tests: bool,
+
+    /// Maximum witness paths per partition (`--limit <N>`)
+    pub limit: Option<usize>,
+
+    /// Print every witness path ignoring `--limit` (`--all`)
+    pub all: bool,
 }
 
 /// Options for the `focus` command.
@@ -966,6 +970,9 @@ pub struct FocusOptions {
 
     /// Include consumer files (files outside the directory that import it)
     pub consumers: bool,
+
+    /// Include local symbols alongside exports.
+    pub include_locals: bool,
 
     /// Maximum depth for external dependency traversal
     pub depth: Option<usize>,
@@ -983,6 +990,7 @@ impl Default for FocusOptions {
             target: String::new(),
             root: None,
             consumers: true,
+            include_locals: false,
             depth: None,
             json: false,
             markdown: false,
@@ -1240,6 +1248,9 @@ pub struct EnvTruthOptions {
 
     /// Show `sha256:` value hashes in Markdown output (hidden by default).
     pub show_hashes: bool,
+
+    /// Maximum entries shown per section (`--limit <N>`).
+    pub limit: Option<usize>,
 }
 
 /// Query kind for the `query` command.
@@ -1349,6 +1360,36 @@ pub struct SnapshotPathOptions {
     pub verbose_siblings: bool,
 }
 
+/// Action for `loct snapshot <export|import>`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapshotTransferAction {
+    /// Write the current snapshot to one portable JSON envelope.
+    #[default]
+    Export,
+    /// Import an exported envelope into this checkout's cache.
+    Import,
+}
+
+/// Options for `loct snapshot export|import` — portable snapshot transfer
+/// with a versioned envelope (`loctree.snapshot.export.v1`).
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotTransferOptions {
+    /// Export or import.
+    pub action: SnapshotTransferAction,
+
+    /// Project root (defaults to current directory).
+    pub project: Option<PathBuf>,
+
+    /// Export: output file. Import: input file.
+    pub path: Option<PathBuf>,
+
+    /// Import only: rebind a foreign checkout's roots onto this checkout.
+    pub rebind: bool,
+
+    /// Emit a structured JSON summary.
+    pub json: bool,
+}
+
 /// Options for `loct inventory` — stream compact file inventory as JSONL.
 #[derive(Debug, Clone, Default)]
 pub struct InventoryOptions {
@@ -1402,4 +1443,47 @@ impl Default for HistoryOptions {
             limit: 20,
         }
     }
+}
+
+/// Interactive surface for `loct onboard`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnboardMode {
+    /// Terminal UI wizard (default).
+    #[default]
+    Tui,
+    /// Local offline HTTP configurator bound to `127.0.0.1`.
+    Http,
+}
+
+/// Target scope for `loct onboard` config writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnboardScope {
+    /// User-level global config (`~/.loctree/config.toml`).
+    #[default]
+    User,
+    /// Project-level config (`.loctree/config.toml`).
+    Project,
+}
+
+/// Options for `loct onboard` — 5-section setup wizard, `config.toml` writer, and Skill + MCP installer.
+#[derive(Debug, Clone, Default)]
+pub struct OnboardOptions {
+    /// UI mode (`tui` or `http`).
+    pub mode: OnboardMode,
+    /// Config scope (`user` or `project`).
+    pub scope: OnboardScope,
+    /// TCP port for HTTP mode (`0` = ephemeral loopback port).
+    pub port: u16,
+    /// Suppress system browser auto-open in HTTP mode.
+    pub no_open: bool,
+    /// Write default preferences + `onboarding_completed = true` without prompting.
+    pub non_interactive: bool,
+    /// Reset `onboarding_completed = false`.
+    pub reset: bool,
+    /// Optional project root for resolving `.loctree/config.toml`.
+    pub project: Option<PathBuf>,
+    /// Install/update canonical `loctree` skill in detected agent directories (Section 5).
+    pub install_skill: bool,
+    /// Check/register `loctree-mcp` in detected MCP client configurations (Section 5).
+    pub install_mcp: bool,
 }

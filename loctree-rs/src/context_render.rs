@@ -28,6 +28,17 @@ pub(crate) fn chunk_ref(source_chunk: &str) -> String {
     format!("chunk:{hex}")
 }
 
+/// Snapshot-global consumer-coverage notes, once per document.
+///
+/// [`crate::slicer::structured_coverage_lines`] already drops
+/// repeated global notes. Renderers call this helper so a second projection
+/// cannot reintroduce a per-target copy of the same line.
+pub(crate) fn consumer_coverage_document_lines<'a>(
+    items: impl IntoIterator<Item = (&'a str, &'a crate::slicer::ConsumerCoverage)>,
+) -> Vec<String> {
+    crate::slicer::structured_coverage_lines(items)
+}
+
 pub(crate) fn current_iso_timestamp() -> String {
     use time::OffsetDateTime;
     use time::format_description::well_known::Rfc3339;

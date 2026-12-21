@@ -171,6 +171,13 @@ pub fn detect_stack(root: &Path) -> DetectedStack {
         if !result.ignores.contains(&"dist".to_string()) {
             result.ignores.push("dist".to_string());
         }
+        if ["js", "mjs", "cjs", "ts"]
+            .iter()
+            .any(|ext| root.join(format!("next.config.{ext}")).exists())
+            && !result.ignores.contains(&".next".to_string())
+        {
+            result.ignores.push(".next".to_string());
+        }
 
         if has_tsconfig && !detected_parts.contains(&"Tauri") {
             detected_parts.push("TypeScript");
@@ -342,6 +349,30 @@ pub fn detect_stack(root: &Path) -> DetectedStack {
 
         // Auto-detect additional Python package roots
         result.py_roots = detect_python_roots(root);
+    }
+
+    // Check for Package.swift or Xcode projects -> Swift / SwiftPM
+    let has_swift_manifest = root.join("Package.swift").exists()
+        || root
+            .read_dir()
+            .ok()
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.path().extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("xcodeproj")
+                            || ext.eq_ignore_ascii_case("xcworkspace")
+                    })
+                })
+            })
+            .unwrap_or(false);
+    if has_swift_manifest {
+        result.extensions.insert("swift".to_string());
+        for ignore_dir in [".build", ".swiftpm", "DerivedData"] {
+            if !result.ignores.iter().any(|item| item == ignore_dir) {
+                result.ignores.push(ignore_dir.to_string());
+            }
+        }
+        detected_parts.push("Swift");
     }
 
     // Check for style assets in common locations. Rust-first UI stacks such

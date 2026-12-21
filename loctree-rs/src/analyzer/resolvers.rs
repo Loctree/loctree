@@ -1,8 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json;
 use serde_json::Value;
@@ -1271,11 +1271,12 @@ pub(crate) struct FileModDeclarations {
 
 #[derive(Default)]
 struct RustResolverCache {
-    active_scans: usize,
     dir_entries: HashMap<PathBuf, Arc<DirEntries>>,
     pub_use_reexports: HashMap<PathBuf, Arc<Vec<(String, String)>>>,
     reexported_modules: HashMap<(PathBuf, String), Option<PathBuf>>,
     reexported_items: HashMap<(PathBuf, String), Option<PathBuf>>,
+    glob_bindings: HashMap<(PathBuf, PathBuf), Arc<ExportBindingMap>>,
+    public_items: HashMap<PathBuf, Arc<HashSet<String>>>,
     local_mod_decls: HashMap<PathBuf, Arc<HashSet<String>>>,
     file_mod_decls: HashMap<PathBuf, Arc<FileModDeclarations>>,
     declaring_parents: HashMap<PathBuf, Option<(PathBuf, String)>>,
@@ -1285,69 +1286,84 @@ struct RustResolverCache {
     path_dependencies: HashMap<PathBuf, Arc<Vec<crate::analyzer::cargo_manifest::PathDependency>>>,
     declared_dependencies: HashMap<PathBuf, Arc<HashSet<String>>>,
     workspace_roots: HashMap<(PathBuf, PathBuf), Option<PathBuf>>,
-    workspace_members:
-        HashMap<PathBuf, Option<Arc<Vec<crate::analyzer::cargo_manifest::CrateManifest>>>>,
+    workspace_members: HashMap<
+        (PathBuf, PathBuf),
+        Option<Arc<crate::analyzer::cargo_manifest::CargoWorkspaceIndex>>,
+    >,
     canonical_paths: HashMap<PathBuf, Option<PathBuf>>,
 }
 
-impl RustResolverCache {
-    fn clear(&mut self) {
-        self.dir_entries.clear();
-        self.pub_use_reexports.clear();
-        self.reexported_modules.clear();
-        self.reexported_items.clear();
-        self.local_mod_decls.clear();
-        self.file_mod_decls.clear();
-        self.declaring_parents.clear();
-        self.crate_roots.clear();
-        self.nearest_manifests.clear();
-        self.crate_manifests.clear();
-        self.path_dependencies.clear();
-        self.declared_dependencies.clear();
-        self.workspace_roots.clear();
-        self.workspace_members.clear();
-        self.canonical_paths.clear();
-    }
+/// One scan's resolver facts. Overlapping scans must not share it: directory
+/// listings and parsed manifests are not revalidated, so a neighbor scan that
+/// keeps a process-global cache alive would serve stale edges after an edit.
+#[derive(Clone)]
+pub(crate) struct RustResolverCacheHandle {
+    cache: Arc<Mutex<RustResolverCache>>,
 }
 
-static RUST_RESOLVER_CACHE: Lazy<Mutex<RustResolverCache>> =
-    Lazy::new(|| Mutex::new(RustResolverCache::default()));
+thread_local! {
+    static RUST_RESOLVER_CACHE: RefCell<Option<RustResolverCacheHandle>> = const { RefCell::new(None) };
+}
 
-pub(crate) struct RustResolverScanScope;
+pub(crate) struct RustResolverScanScope {
+    previous: Option<RustResolverCacheHandle>,
+}
 
 pub(crate) fn enter_rust_resolver_scan_scope() -> RustResolverScanScope {
-    if let Ok(mut cache) = RUST_RESOLVER_CACHE.lock() {
-        if cache.active_scans == 0 {
-            cache.clear();
-        }
-        cache.active_scans += 1;
+    let previous = RUST_RESOLVER_CACHE.with(|slot| slot.borrow().clone());
+    if previous.is_none() {
+        RUST_RESOLVER_CACHE.with(|slot| {
+            *slot.borrow_mut() = Some(RustResolverCacheHandle {
+                cache: Arc::new(Mutex::new(RustResolverCache::default())),
+            });
+        });
     }
-    RustResolverScanScope
+    RustResolverScanScope { previous }
 }
 
 impl Drop for RustResolverScanScope {
     fn drop(&mut self) {
-        if let Ok(mut cache) = RUST_RESOLVER_CACHE.lock() {
-            cache.active_scans = cache.active_scans.saturating_sub(1);
-            if cache.active_scans == 0 {
-                cache.clear();
-            }
-        }
+        let previous = self.previous.take();
+        RUST_RESOLVER_CACHE.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+pub(crate) fn current_rust_resolver_cache() -> Option<RustResolverCacheHandle> {
+    RUST_RESOLVER_CACHE.with(|slot| slot.borrow().clone())
+}
+
+/// Install this scan's cache on a worker thread. `thread::scope` does not
+/// inherit thread-locals, and a worker that missed the binding would recompute
+/// rather than observe another scan's facts.
+pub(crate) struct RustResolverCacheBinding {
+    previous: Option<RustResolverCacheHandle>,
+}
+
+pub(crate) fn bind_rust_resolver_cache(
+    cache: Option<RustResolverCacheHandle>,
+) -> RustResolverCacheBinding {
+    let previous = RUST_RESOLVER_CACHE.with(|slot| slot.replace(cache));
+    RustResolverCacheBinding { previous }
+}
+
+impl Drop for RustResolverCacheBinding {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        RUST_RESOLVER_CACHE.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
 fn read_scan_cache<T>(f: impl FnOnce(&RustResolverCache) -> Option<T>) -> Option<T> {
-    let cache = RUST_RESOLVER_CACHE.lock().ok()?;
-    if cache.active_scans == 0 {
-        return None;
-    }
+    let handle = RUST_RESOLVER_CACHE.with(|slot| slot.borrow().clone())?;
+    let cache = handle.cache.lock().ok()?;
     f(&cache)
 }
 
 fn write_scan_cache(f: impl FnOnce(&mut RustResolverCache)) {
-    if let Ok(mut cache) = RUST_RESOLVER_CACHE.lock()
-        && cache.active_scans > 0
-    {
+    let Some(handle) = RUST_RESOLVER_CACHE.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    if let Ok(mut cache) = handle.cache.lock() {
         f(&mut cache);
     }
 }
@@ -1523,7 +1539,7 @@ pub(crate) fn resolve_rust_import(
             }
         };
 
-        return module_path.and_then(|p| canonical_rel(&p, root).or_else(|| canonical_abs(&p)));
+        return module_path.and_then(|p| canonical_rel(&p, root));
     }
 
     // Handle filesystem paths (include_str!, include_bytes!, build.rs reads, rerun-if-changed)
@@ -1669,30 +1685,27 @@ pub(crate) fn resolve_rust_import(
         resolve_rust_module_path(source, crate_root)
     };
 
-    module_path.and_then(|p| canonical_rel(&p, root).or_else(|| canonical_abs(&p)))
+    module_path.and_then(|p| canonical_rel(&p, root))
 }
 
-fn get_workspace_members(
+fn cargo_workspace_index(
     crate_root: &Path,
     root: &Path,
-) -> Option<Arc<Vec<crate::analyzer::cargo_manifest::CrateManifest>>> {
+) -> Option<Arc<crate::analyzer::cargo_manifest::CargoWorkspaceIndex>> {
     let ws_root = find_workspace_root_dir(crate_root, root)?;
     let ws_root_canon = canonicalize_cached(&ws_root).unwrap_or_else(|| ws_root.clone());
 
-    if let Some(cached) =
-        read_scan_cache(|cache| cache.workspace_members.get(&ws_root_canon).cloned())
-    {
+    let key = (ws_root_canon, canonicalize_cached(root)?);
+    if let Some(cached) = read_scan_cache(|cache| cache.workspace_members.get(&key).cloned()) {
         return cached;
     }
 
-    let parsed = crate::analyzer::cargo_manifest::parse_workspace_root(&ws_root)
+    let parsed = crate::analyzer::cargo_manifest::CargoWorkspaceIndex::build(&ws_root, root)
         .ok()
-        .map(|ws| Arc::new(ws.resolved_members));
+        .map(Arc::new);
 
     write_scan_cache(|cache| {
-        cache
-            .workspace_members
-            .insert(ws_root_canon, parsed.clone());
+        cache.workspace_members.insert(key, parsed.clone());
     });
 
     parsed
@@ -1712,28 +1725,15 @@ fn find_workspace_root_dir(crate_root: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 fn find_workspace_root_dir_uncached(crate_root: &Path, root: &Path) -> Option<PathBuf> {
-    // 1. Check root directory
-    if has_case_exact_file(root, "Cargo.toml") {
-        let root_manifest = root.join("Cargo.toml");
-        if let Ok(content) = std::fs::read_to_string(&root_manifest)
+    let root = canonicalize_cached(root)?;
+    let start = canonicalize_cached(crate_root)?;
+    for directory in start.ancestors().take_while(|dir| dir.starts_with(&root)) {
+        if has_case_exact_file(directory, "Cargo.toml")
+            && let Ok(content) = std::fs::read_to_string(directory.join("Cargo.toml"))
             && content.contains("[workspace]")
         {
-            return Some(root.to_path_buf());
+            return Some(directory.to_owned());
         }
-    }
-
-    // 2. Walk up from crate_root
-    let mut current = Some(crate_root);
-    while let Some(dir) = current {
-        if has_case_exact_file(dir, "Cargo.toml") {
-            let manifest = dir.join("Cargo.toml");
-            if let Ok(content) = std::fs::read_to_string(&manifest)
-                && content.contains("[workspace]")
-            {
-                return Some(dir.to_path_buf());
-            }
-        }
-        current = dir.parent();
     }
 
     None
@@ -1769,10 +1769,10 @@ fn resolve_crate_manifest_import(
     if !remainder.is_empty()
         && let Some(mod_file) = resolve_rust_module_path(remainder, search_dir)
     {
-        return canonical_rel(&mod_file, root).or_else(|| canonical_abs(&mod_file));
+        return canonical_rel(&mod_file, root);
     }
 
-    canonical_rel(lib_path, root).or_else(|| canonical_abs(lib_path))
+    canonical_rel(lib_path, root)
 }
 
 pub(crate) fn resolve_cross_crate_import(
@@ -1786,14 +1786,18 @@ pub(crate) fn resolve_cross_crate_import(
         None => (source, ""),
     };
 
-    if let Some(members) = get_workspace_members(crate_root, root) {
-        for member in members.iter() {
-            if let Some(resolved) =
-                resolve_crate_manifest_import(member, crate_ident, remainder, root)
-            {
-                return Some(resolved);
-            }
+    if let Some(index) = cargo_workspace_index(crate_root, root)
+        && let Some(manifest) = find_nearest_crate_manifest_cached(crate_root, root)
+        && let Some(manifest) = canonicalize_cached(&manifest)
+        && let Some(libraries) = index.dependency(&manifest, crate_ident)
+    {
+        if libraries.len() != 1 {
+            return None;
         }
+        let lib = libraries.first()?;
+        let file =
+            resolve_rust_module_path(remainder, lib.parent()?).unwrap_or_else(|| lib.clone());
+        return canonical_rel(&file, root);
     }
 
     // crate pulled in via a `path = "../foo"` dependency declared on the
@@ -1851,10 +1855,10 @@ fn resolve_path_dependency_import(
         && let Some(search_dir) = lib_path.parent()
         && let Some(mod_file) = resolve_rust_module_path(remainder, search_dir)
     {
-        return canonical_rel(&mod_file, root).or_else(|| canonical_abs(&mod_file));
+        return canonical_rel(&mod_file, root);
     }
 
-    canonical_rel(&lib_path, root).or_else(|| canonical_abs(&lib_path))
+    canonical_rel(&lib_path, root)
 }
 
 fn get_declared_dependencies(manifest_path: &Path) -> Arc<HashSet<String>> {
@@ -2336,7 +2340,7 @@ pub(crate) fn get_file_mod_declarations(mod_file: &Path) -> Arc<FileModDeclarati
 
         for caps in crate::analyzer::regexes::regex_rust_use().captures_iter(&stripped) {
             let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-            if raw.is_empty() || raw.ends_with("::*") {
+            if raw.is_empty() {
                 continue;
             }
             if raw.contains('{') && raw.contains('}') {
@@ -2604,7 +2608,7 @@ fn get_pub_use_reexports(mod_file: &Path) -> Arc<Vec<(String, String)>> {
 
         for caps in crate::analyzer::regexes::regex_rust_pub_use().captures_iter(&stripped) {
             let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-            if raw.is_empty() || raw.ends_with("::*") {
+            if raw.is_empty() {
                 continue;
             }
 
@@ -2881,6 +2885,16 @@ pub(crate) fn rust_reexport_module_hops(
     if let Some((name, _)) = item.split_once(" as ") {
         item = name.trim().to_string();
     }
+    if item == "*"
+        && let Some(target) = resolve_cross_crate_import(&module_spec, file_path, crate_root, root)
+            .map(|rel| root.join(rel))
+            .or_else(|| resolve_named_module_file(&module_spec, file_path, crate_root, root))
+    {
+        return glob_targets(&target, "*", root)
+            .iter()
+            .filter_map(|path| canonical_rel(path, root))
+            .collect();
+    }
     if module_spec.is_empty() || item.is_empty() || item == "*" || item == "self" {
         return Vec::new();
     }
@@ -2888,7 +2902,7 @@ pub(crate) fn rust_reexport_module_hops(
     let mut out = Vec::new();
     let mut cursor = file_path.to_path_buf();
     let mut seen = HashSet::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let Some(module_file) = resolve_named_module_file(&module_spec, &cursor, crate_root, root)
         else {
             break;
@@ -2897,7 +2911,7 @@ pub(crate) fn rust_reexport_module_hops(
         if !seen.insert(canon.clone()) {
             break;
         }
-        if let Some(rel) = canonical_rel(&canon, root).or_else(|| canonical_abs(&canon))
+        if let Some(rel) = canonical_rel(&canon, root)
             && !out.contains(&rel)
         {
             out.push(rel);
@@ -2927,6 +2941,298 @@ pub(crate) fn rust_reexport_module_hops(
     out
 }
 
+type ExportBindings =
+    std::collections::BTreeMap<String, std::collections::BTreeSet<(PathBuf, String)>>;
+
+/// Budget for both the module-surface walk depth and the fixed-point rounds
+/// over the glob re-export graph. Exceeding it marks the affected symbols
+/// `CapReached`; it never discards bindings that already converged.
+pub(crate) const GLOB_REEXPORT_MAX_ROUNDS: usize = 16;
+
+/// Per-symbol verdict for an item that a facade exports through glob
+/// re-exports. `Ambiguous` and `CapReached` never pick a side: the import
+/// stays on the module the `use` path named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GlobReexportOutcome {
+    Resolved(PathBuf),
+    Ambiguous(Vec<PathBuf>),
+    CapReached,
+    NotFound,
+}
+
+/// Converged export surface of one facade file. `capped` lists symbols whose
+/// chains were still moving when the round budget ran out; `cap_tainted` says
+/// the module walk itself hit the depth budget, so absent names are unknown
+/// rather than absent.
+#[derive(Default)]
+struct ExportBindingMap {
+    bindings: ExportBindings,
+    capped: std::collections::BTreeSet<String>,
+    cap_tainted: bool,
+}
+
+struct ExportSurface {
+    local: Arc<HashSet<String>>,
+    explicit: HashSet<String>,
+    edges: Vec<(PathBuf, String, String)>,
+}
+
+/// Compute a facade's exported bindings, retaining origin names to distinguish
+/// two definitions in the same file. Explicit exports shadow glob exports.
+fn glob_targets(file: &Path, name: &str, root: &Path) -> Vec<PathBuf> {
+    let Some(file) = canonicalize_cached(file) else {
+        return Vec::new();
+    };
+    let map = cached_export_bindings(&file, root);
+    let mut targets = Vec::new();
+    for (export, origins) in map.bindings.iter() {
+        if (name == "*" || name == export)
+            && origins.len() == 1
+            && let Some((path, _)) = origins.first()
+        {
+            targets.push(path.clone());
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// Fetch (or compute and cache) the converged export surface of `file`.
+fn cached_export_bindings(file: &Path, root: &Path) -> Arc<ExportBindingMap> {
+    let key = (root.to_owned(), file.to_owned());
+    read_scan_cache(|cache| cache.glob_bindings.get(&key).cloned()).unwrap_or_else(|| {
+        let map = Arc::new(compute_export_bindings(file, root));
+        write_scan_cache(|cache| {
+            cache.glob_bindings.insert(key, map.clone());
+        });
+        map
+    })
+}
+
+/// Resolve one item that `file` may export through glob re-exports, with a
+/// per-symbol verdict. Running over budget on one chain caps that symbol; it
+/// never discards exports that already converged elsewhere in the map.
+pub(crate) fn resolve_glob_reexported_item(
+    file: &Path,
+    name: &str,
+    root: Option<&Path>,
+) -> GlobReexportOutcome {
+    let Some(root) = root else {
+        return GlobReexportOutcome::NotFound;
+    };
+    let Some(file) = canonicalize_cached(file) else {
+        return GlobReexportOutcome::NotFound;
+    };
+    let map = cached_export_bindings(&file, root);
+    match map.bindings.get(name) {
+        Some(origins) => {
+            let mut paths: Vec<PathBuf> = origins.iter().map(|(path, _)| path.clone()).collect();
+            paths.sort();
+            paths.dedup();
+            match paths.len() {
+                0 => GlobReexportOutcome::NotFound,
+                1 => {
+                    let path = paths.remove(0);
+                    if path == file {
+                        // The item is the facade's own: nothing glob-imported.
+                        GlobReexportOutcome::NotFound
+                    } else {
+                        GlobReexportOutcome::Resolved(path)
+                    }
+                }
+                _ => GlobReexportOutcome::Ambiguous(paths),
+            }
+        }
+        None if map.capped.contains(name) || map.cap_tainted => GlobReexportOutcome::CapReached,
+        None => GlobReexportOutcome::NotFound,
+    }
+}
+
+fn compute_export_bindings(file: &Path, root: &Path) -> ExportBindingMap {
+    let mut graph = HashMap::new();
+    let mut bindings = HashMap::<PathBuf, ExportBindings>::new();
+    let mut queue = std::collections::VecDeque::from([(file.to_owned(), 0)]);
+    let mut capped = HashSet::new();
+    while let Some((file, depth)) = queue.pop_front() {
+        if graph.contains_key(&file) || canonical_rel(&file, root).is_none() {
+            continue;
+        }
+        if depth > GLOB_REEXPORT_MAX_ROUNDS {
+            capped.insert(file);
+            continue;
+        }
+        let Some(crate_root) = find_rust_crate_root(&file) else {
+            continue;
+        };
+        let local = public_item_names(&file, root);
+        let mut initial = ExportBindings::new();
+        for name in local.iter() {
+            initial
+                .entry(name.clone())
+                .or_default()
+                .insert((file.clone(), name.clone()));
+        }
+        let mut explicit = HashSet::new();
+        let mut edges = Vec::new();
+        for (path, alias) in get_pub_use_reexports(&file).iter() {
+            if alias != "*" {
+                explicit.insert(alias.clone());
+            }
+            let Some((module, original)) = path.rsplit_once("::") else {
+                if local.contains(path) {
+                    initial
+                        .entry(alias.clone())
+                        .or_default()
+                        .insert((file.clone(), path.clone()));
+                }
+                continue;
+            };
+            let target = match module {
+                "crate" => find_module_entry_file(&crate_root),
+                "self" => Some(file.clone()),
+                "super" => climb_super_file(&file, &crate_root, 1),
+                _ => resolve_cross_crate_import(module, &file, &crate_root, root)
+                    .map(|rel| root.join(rel))
+                    .or_else(|| resolve_named_module_file(module, &file, &crate_root, root)),
+            };
+            if let Some(target) = target.and_then(|p| canonicalize_cached(&p))
+                && canonical_rel(&target, root).is_some()
+            {
+                queue.push_back((target.clone(), depth + 1));
+                edges.push((target, original.to_owned(), alias.clone()));
+            }
+        }
+        bindings.insert(file.clone(), initial);
+        graph.insert(
+            file,
+            ExportSurface {
+                local,
+                explicit,
+                edges,
+            },
+        );
+    }
+    // Surfaces past the depth budget stay unknown; bindings that converged
+    // through other chains remain valid, so the map is only tainted, not
+    // discarded (an over-budget branch must not zero resolved exports).
+    let cap_tainted = !capped.is_empty();
+    if cap_tainted {
+        eprintln!(
+            "loct: re-export depth limit at {} ({} unresolved module surfaces)",
+            file.display(),
+            capped.len()
+        );
+    }
+    let mut capped_symbols = std::collections::BTreeSet::new();
+    for round in 0..=GLOB_REEXPORT_MAX_ROUNDS {
+        let mut additions = Vec::new();
+        for (owner, surface) in &graph {
+            for (target, original, alias) in &surface.edges {
+                let Some(source) = bindings.get(target) else {
+                    continue;
+                };
+                for (symbol, origins) in source {
+                    let export = if original == "*" {
+                        if surface.local.contains(symbol) || surface.explicit.contains(symbol) {
+                            continue;
+                        }
+                        symbol
+                    } else if original == symbol {
+                        alias
+                    } else {
+                        continue;
+                    };
+                    let known = bindings.get(owner).and_then(|b| b.get(export));
+                    for origin in origins {
+                        if !known.is_some_and(|s| s.contains(origin)) {
+                            additions.push((owner.clone(), export.clone(), origin.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if additions.is_empty() {
+            break;
+        }
+        if round == GLOB_REEXPORT_MAX_ROUNDS {
+            // One branch out of budget caps only the symbols still moving;
+            // everything that converged in earlier rounds stays resolved.
+            eprintln!(
+                "loct: re-export round limit at {} ({} pending bindings)",
+                file.display(),
+                additions.len()
+            );
+            for (_, export, _) in additions {
+                capped_symbols.insert(export);
+            }
+            break;
+        }
+        for (owner, export, origin) in additions {
+            bindings
+                .entry(owner)
+                .or_default()
+                .entry(export)
+                .or_default()
+                .insert(origin);
+        }
+    }
+    let result = bindings.remove(file).unwrap_or_default();
+    for (symbol, origins) in &result {
+        if origins.len() > 1 {
+            eprintln!(
+                "loct: ambiguous glob {}::{symbol} ({} definitions)",
+                file.display(),
+                origins.len()
+            );
+        }
+    }
+    // A symbol that both converged for this facade and was pending elsewhere
+    // when the budget ran out is resolved here: drop it from the capped set.
+    capped_symbols.retain(|symbol| !result.contains_key(symbol));
+    ExportBindingMap {
+        bindings: result,
+        capped: capped_symbols,
+        cap_tainted,
+    }
+}
+
+fn public_item_names(file: &Path, root: &Path) -> Arc<HashSet<String>> {
+    if let Some(names) = read_scan_cache(|cache| cache.public_items.get(file).cloned()) {
+        return names;
+    }
+    let mut names = HashSet::new();
+    if let Ok(source) = crate::fs_utils::read_to_string_within(root, file) {
+        let mut parser = tree_sitter::Parser::new();
+        if parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .is_ok()
+            && let Some(tree) = parser.parse(&source, None)
+        {
+            let node = tree.root_node();
+            let mut cursor = node.walk();
+            for item in node.named_children(&mut cursor) {
+                if item.kind() == "use_declaration" {
+                    continue;
+                }
+                let mut children = item.walk();
+                if item.named_children(&mut children).any(|n| {
+                    n.kind() == "visibility_modifier" && n.utf8_text(source.as_bytes()) == Ok("pub")
+                }) && let Some(name) = item.child_by_field_name("name")
+                    && let Ok(name) = name.utf8_text(source.as_bytes())
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    let names = Arc::new(names);
+    write_scan_cache(|cache| {
+        cache.public_items.insert(file.to_owned(), names.clone());
+    });
+    names
+}
+
 pub(crate) fn resolve_rust_reexport_targets(
     target_rel: &str,
     symbol_names: &[String],
@@ -2938,12 +3244,36 @@ pub(crate) fn resolve_rust_reexport_targets(
     let mod_file = root.join(target_rel);
     let mut out = Vec::new();
     for sym in symbol_names {
+        let reexports = get_pub_use_reexports(&mod_file);
+        if sym == "*" {
+            for target in glob_targets(&mod_file, sym, root) {
+                if let Some(rel) = canonical_rel(&target, root)
+                    && rel != target_rel
+                    && !out.contains(&rel)
+                {
+                    out.push(rel);
+                }
+            }
+            continue;
+        }
+        if reexports.iter().any(|(_, name)| name == "*" || name == sym) {
+            // Per-symbol verdict: Ambiguous and CapReached never pick a side,
+            // so only a Resolved outcome contributes a target.
+            if let GlobReexportOutcome::Resolved(target) =
+                resolve_glob_reexported_item(&mod_file, sym, Some(root))
+                && let Some(rel) = canonical_rel(&target, root)
+                && rel != target_rel
+                && !out.contains(&rel)
+            {
+                out.push(rel);
+            }
+            continue;
+        }
         if sym.is_empty() || sym == "*" || sym == "self" {
             continue;
         }
         if let Some(defining_file) = resolve_reexported_item_in_file(&mod_file, sym, Some(root), 0)
-            && let Some(rel) =
-                canonical_rel(&defining_file, root).or_else(|| canonical_abs(&defining_file))
+            && let Some(rel) = canonical_rel(&defining_file, root)
             && rel != target_rel
             && !out.contains(&rel)
         {
@@ -2958,8 +3288,7 @@ pub(crate) fn resolve_exact_rust_module_path(
     base: &Path,
     root: &Path,
 ) -> Option<String> {
-    resolve_rust_module_path_inner(module, base, true, 0)
-        .and_then(|p| canonical_rel(&p, root).or_else(|| canonical_abs(&p)))
+    resolve_rust_module_path_inner(module, base, true, 0).and_then(|p| canonical_rel(&p, root))
 }
 
 fn resolve_rust_module_path(module: &str, base: &Path) -> Option<PathBuf> {
@@ -3192,7 +3521,54 @@ fn find_rust_crate_root_uncached(file_path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use tempfile::TempDir;
+
+    #[test]
+    fn overlapping_scans_do_not_share_resolver_directory_cache() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().to_path_buf();
+        fs::write(path.join("a.rs"), "").expect("seed file");
+        let barrier = Arc::new(Barrier::new(2));
+        let hold = barrier.clone();
+        let held = path.clone();
+        let holder = thread::spawn(move || {
+            let _scope = enter_rust_resolver_scan_scope();
+            assert!(get_dir_entries(&held).files.contains("a.rs"));
+            hold.wait();
+            hold.wait();
+        });
+        barrier.wait();
+        fs::write(path.join("b.rs"), "").expect("file added during foreign scan");
+        let _scope = enter_rust_resolver_scan_scope();
+        let entries = get_dir_entries(&path);
+        assert!(
+            entries.files.contains("b.rs"),
+            "a live scan on another thread must not freeze this scan's directory listing"
+        );
+        drop(_scope);
+        barrier.wait();
+        holder.join().expect("holder thread");
+    }
+
+    #[test]
+    fn bound_worker_reuses_its_scan_cache_without_seeing_later_disk_edits() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().to_path_buf();
+        fs::write(path.join("a.rs"), "").expect("seed file");
+        let _scope = enter_rust_resolver_scan_scope();
+        assert!(get_dir_entries(&path).files.contains("a.rs"));
+        fs::write(path.join("b.rs"), "").expect("mutation after the scan cached the directory");
+        let handle = current_rust_resolver_cache();
+        let seen = thread::spawn(move || {
+            let _bound = bind_rust_resolver_cache(handle);
+            get_dir_entries(&path).files.contains("b.rs")
+        })
+        .join()
+        .expect("worker");
+        assert!(!seen, "workers of one scan share that scan's cache");
+    }
 
     fn create_test_project() -> TempDir {
         let dir = TempDir::new().unwrap();
@@ -3867,6 +4243,260 @@ mod tests {
         let run1 = resolve_with_extensions(src.join("helper"), dir.path(), Some(&exts));
         let run2 = resolve_with_extensions(src.join("helper"), dir.path(), Some(&exts));
         assert_eq!(run1, run2);
+    }
+
+    #[test]
+    fn globs_converge_through_a_cycle_and_preserve_explicit_precedence() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("src")).unwrap();
+        for (file, contents) in [
+            ("Cargo.toml", "[package]\nname='facade'"),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub use a::*;\npub use b::*;\npub use a::Choice;",
+            ),
+            (
+                "src/a.rs",
+                "pub struct Choice;\npub struct Ambiguous;\npub use crate::b::*;",
+            ),
+            (
+                "src/b.rs",
+                "pub struct Choice;\npub struct Ambiguous;\npub struct Unique;\npub use crate::a::*;",
+            ),
+        ] {
+            fs::write(root.join(file), contents).unwrap();
+        }
+        let query = |name: &str| resolve_rust_reexport_targets("src/lib.rs", &[name.into()], root);
+        assert_eq!(query("Choice"), ["src/a.rs"]);
+        assert!(query("Ambiguous").is_empty());
+        assert_eq!(query("Unique"), ["src/b.rs"]);
+    }
+
+    fn glob_crate(root: &Path, files: &[(&str, &str)]) {
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"globs\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for (rel, content) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    #[test]
+    fn glob_prelude_chain_resolves_item_to_defining_file() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        glob_crate(
+            root,
+            &[
+                (
+                    "src/lib.rs",
+                    "pub mod prelude;\npub mod api;\npub mod models;\n",
+                ),
+                ("src/prelude.rs", "pub use crate::api::*;\n"),
+                ("src/api.rs", "pub use crate::models::*;\n"),
+                ("src/models.rs", "pub struct User;\npub fn load() {}\n"),
+            ],
+        );
+        let prelude = root.join("src/prelude.rs");
+        match resolve_glob_reexported_item(&prelude, "load", Some(root)) {
+            GlobReexportOutcome::Resolved(path) => {
+                assert!(path.ends_with("src/models.rs"), "got {}", path.display())
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+        assert_eq!(
+            resolve_glob_reexported_item(&prelude, "Nowhere", Some(root)),
+            GlobReexportOutcome::NotFound
+        );
+    }
+
+    #[test]
+    fn explicit_item_shadows_glob_and_conflicting_globs_are_ambiguous() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        glob_crate(
+            root,
+            &[
+                (
+                    "src/lib.rs",
+                    "pub mod prelude;\npub mod a;\npub mod b;\npub mod own;\n",
+                ),
+                (
+                    "src/prelude.rs",
+                    "pub use crate::a::*;\npub use crate::b::*;\n",
+                ),
+                ("src/a.rs", "pub struct Dup;\npub struct OnlyA;\n"),
+                ("src/b.rs", "pub struct Dup;\n"),
+                ("src/own.rs", "pub use crate::a::*;\npub struct OnlyA;\n"),
+            ],
+        );
+        let prelude = root.join("src/prelude.rs");
+        match resolve_glob_reexported_item(&prelude, "Dup", Some(root)) {
+            GlobReexportOutcome::Ambiguous(candidates) => assert_eq!(candidates.len(), 2),
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        // Ambiguity never picks a side: the facade yields no target for `Dup`.
+        assert!(resolve_rust_reexport_targets("src/prelude.rs", &["Dup".into()], root).is_empty());
+        // `own.rs` defines `OnlyA` itself: the glob from `a` is shadowed.
+        assert_eq!(
+            resolve_glob_reexported_item(&root.join("src/own.rs"), "OnlyA", Some(root)),
+            GlobReexportOutcome::NotFound
+        );
+    }
+
+    #[test]
+    fn glob_cycles_terminate_and_long_chains_hit_the_cap() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let mut files: Vec<(String, String)> = vec![
+            (
+                "src/cyc_a.rs".to_string(),
+                "pub use crate::cyc_b::*;\n".to_string(),
+            ),
+            (
+                "src/cyc_b.rs".to_string(),
+                "pub use crate::cyc_a::*;\n".to_string(),
+            ),
+        ];
+        let mut lib = String::from("pub mod cyc_a;\npub mod cyc_b;\n");
+        let chain = GLOB_REEXPORT_MAX_ROUNDS + 4;
+        for i in 0..chain {
+            lib.push_str(&format!("pub mod m{i};\n"));
+            let body = if i + 1 == chain {
+                "pub struct Deep;\n".to_string()
+            } else {
+                format!("pub use crate::m{}::*;\n", i + 1)
+            };
+            files.push((format!("src/m{i}.rs"), body));
+        }
+        files.push(("src/lib.rs".to_string(), lib));
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(rel, body)| (rel.as_str(), body.as_str()))
+            .collect();
+        glob_crate(root, &borrowed);
+
+        assert_eq!(
+            resolve_glob_reexported_item(&root.join("src/cyc_a.rs"), "Anything", Some(root)),
+            GlobReexportOutcome::NotFound
+        );
+        assert_eq!(
+            resolve_glob_reexported_item(&root.join("src/m0.rs"), "Deep", Some(root)),
+            GlobReexportOutcome::CapReached,
+            "a chain longer than the round cap stays unresolved, not zeroed"
+        );
+        // One branch out of budget must not discard what already converged:
+        // a facade close to the item still resolves it.
+        let near = format!("src/m{}.rs", chain - 4);
+        match resolve_glob_reexported_item(&root.join(near), "Deep", Some(root)) {
+            GlobReexportOutcome::Resolved(path) => {
+                let last = format!("src/m{}.rs", chain - 1);
+                assert!(path.ends_with(&last), "got {}", path.display())
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn path_dependency_outside_scan_root_stays_unresolved() {
+        // Named semantic delta of the resolver: the `canonical_abs`
+        // fallback was removed from the Rust resolver, so files that live
+        // outside the scan root are no longer resolution targets. This test
+        // is the falsifier: if someone reintroduces out-of-root resolution,
+        // it fails and the delta has to be renegotiated, not reintroduced
+        // silently.
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let external = dir.path().join("external");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(external.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhelper = { path = \"../external\" }\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "use helper::util;\n").unwrap();
+        fs::write(
+            external.join("Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(external.join("src/lib.rs"), "pub mod util;\n").unwrap();
+        fs::write(external.join("src/util.rs"), "pub fn run() {}\n").unwrap();
+
+        let file = ws.join("src/lib.rs");
+        let crate_root = ws.join("src");
+        // Scan root is `ws`: the dependency's files sit outside it and must
+        // not resolve, neither through the cross-crate path dependency walk...
+        assert_eq!(
+            resolve_cross_crate_import("helper::util", &file, &crate_root, &ws),
+            None,
+            "a path dependency outside the scan root must stay unresolved"
+        );
+        // ...nor through the full import resolver.
+        assert_eq!(
+            resolve_rust_import("helper::util", &file, &crate_root, &ws),
+            None,
+            "the import resolver must not escape the scan root"
+        );
+        // Control: widen the scan root to the common parent and the very same
+        // layout resolves, proving the refusal above is the root boundary.
+        let resolved = resolve_cross_crate_import("helper::util", &file, &crate_root, dir.path())
+            .expect("the same dependency resolves once the scan root contains it");
+        assert!(resolved.ends_with("external/src/util.rs"), "got {resolved}");
+    }
+
+    #[test]
+    fn inherited_target_dependency_alias_follows_glob_chain() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for folder in ["app/src", "other/src"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for (path, content) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app']\n[workspace.dependencies]\nwire={path='other',package='real-name'}",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\n[target.'cfg(unix)'.dependencies]\nwire.workspace=true",
+            ),
+            ("app/src/lib.rs", "pub use wire::Thing;"),
+            ("other/Cargo.toml", "[package]\nname='real-name'"),
+            ("other/src/lib.rs", "pub mod api;\npub use api::*;"),
+            ("other/src/api.rs", "pub struct Thing;"),
+        ] {
+            fs::write(root.join(path), content).unwrap();
+        }
+        let lib = resolve_cross_crate_import(
+            "wire::Thing",
+            &root.join("app/src/lib.rs"),
+            &root.join("app/src"),
+            root,
+        )
+        .unwrap();
+        assert_eq!(lib, "other/src/lib.rs");
+        assert_eq!(
+            resolve_rust_reexport_targets(&lib, &["Thing".into()], root),
+            vec!["other/src/api.rs"]
+        );
+        assert!(
+            resolve_rust_import(
+                "mod::path:../../Cargo.toml",
+                &root.join("app/src/lib.rs"),
+                &root.join("app/src"),
+                &root.join("app")
+            )
+            .is_none()
+        );
     }
 
     #[test]

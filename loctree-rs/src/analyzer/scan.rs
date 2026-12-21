@@ -15,7 +15,10 @@ use crate::types::{FileAnalysis, Options};
 use loctree_ast::{LangExtractor as _, Parsers as TsParsers};
 
 use super::cargo_manifest::{parse_crate_manifest, parse_workspace_root};
-use super::classify::{detect_language, detect_language_from_filename, file_kind, resource_kind};
+use super::classify::{
+    ArtifactClass, artifact_class, detect_language, detect_language_from_filename, file_kind,
+    resource_kind,
+};
 use super::css::analyze_css_file;
 use super::dart::analyze_dart_file;
 use super::html_analyzer::analyze_html_file;
@@ -381,11 +384,26 @@ pub fn ts_dispatch_js(content: &str, path: &Path, relative: String) -> FileAnaly
         })
         .collect();
 
+    let lines: Vec<_> = content.lines().collect();
+    let local_symbols = loctree_ast::extractors::ts::class_method_definitions(&tree)
+        .into_iter()
+        .map(|method| crate::types::LocalSymbol {
+            name: method.name,
+            kind: "method".to_owned(),
+            line: Some(method.line),
+            context: lines
+                .get(method.line.saturating_sub(1))
+                .map_or_else(String::new, |line| line.trim().to_owned()),
+            is_exported: false,
+        })
+        .collect();
+
     FileAnalysis {
         path: relative,
         imports,
         exports,
         symbol_usages,
+        local_symbols,
         ..FileAnalysis::default()
     }
 }
@@ -612,8 +630,11 @@ pub(crate) fn analyze_source(
     analysis.is_test = is_test;
     // Path shape OR content marker: a language analyzer may already have
     // recognized machine-written content (UniFFI Swift bridge); never let
-    // the path-only classifier erase that evidence.
-    analysis.is_generated = analysis.is_generated || is_generated;
+    // the path-only classifier erase that evidence. `ArtifactClass::Generated`
+    // also covers dist/, lockfiles, and source maps that `file_kind` does
+    // not. Vendored, fixture, and template classes stay off this flag.
+    let class_generated = artifact_class(&analysis.path, None) == ArtifactClass::Generated;
+    analysis.is_generated = analysis.is_generated || is_generated || class_generated;
 
     if filename == "Cargo.toml" {
         if let Ok(workspace) = parse_workspace_root(&canonical) {
@@ -795,6 +816,46 @@ mod tests {
                 .exports
                 .iter()
                 .any(|export| export.name == "buffer")
+        );
+    }
+
+    #[test]
+    fn generated_artifact_class_sets_is_generated_without_marking_vendored() {
+        let dir = tempfile::tempdir().expect("project");
+        let root = dir.path().canonicalize().expect("root");
+        let stdlib = HashSet::new();
+        let command_cfg = CommandDetectionConfig::default();
+        let context = AnalyzeContext {
+            root_canon: &root,
+            extensions: None,
+            ts_resolver: None,
+            py_roots: &[],
+            py_stdlib: &stdlib,
+            symbol: None,
+            custom_command_macros: &[],
+            command_cfg: &command_cfg,
+        };
+        let dist = analyze_source(
+            root.join("dist/app.js"),
+            "export const built = 1;\n",
+            &context,
+        )
+        .expect("dist");
+        assert!(dist.is_generated, "dist/ is a generated artifact");
+        let lock = analyze_source(root.join("Cargo.lock"), "# lock\n", &context).expect("lock");
+        assert!(lock.is_generated, "lockfiles are generated artifacts");
+        let product = analyze_source(root.join("src/app.js"), "export const app = 1;\n", &context)
+            .expect("product");
+        assert!(!product.is_generated);
+        let vendored = analyze_source(
+            root.join("vendor/lib.js"),
+            "export const v = 1;\n",
+            &context,
+        )
+        .expect("vendor");
+        assert!(
+            !vendored.is_generated,
+            "vendored files are not the generated flag"
         );
     }
 

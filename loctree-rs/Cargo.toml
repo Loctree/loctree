@@ -45,6 +45,7 @@ report-leptos = { workspace = true }
 # Local repository analysis does not need git network transports. Keep libgit2
 # vendored so release binaries stay portable instead of inheriting Homebrew dylibs.
 git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
+rusqlite = { workspace = true }
 toml = "1.0"
 urlencoding = "2.1"
 once_cell = "1.19"
@@ -113,6 +114,9 @@ assert_cmd = "2.0"
 predicates = "3.1"
 regex = "1.12"
 serial_test = "3.2"
+# e2e fixtures mutate the per-checkout snapshot store directly (staleness and
+# incompatibility probes against snapshot.db) — same bundled build as the lib.
+rusqlite = { workspace = true }
 
 [features]
 default = ["aicx-inprocess"]

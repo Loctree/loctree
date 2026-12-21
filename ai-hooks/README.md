@@ -5,13 +5,24 @@ continuity hooks installed by `scripts/install-ai-hooks.sh`.
 
 The policy is deliberately asymmetric:
 
-- Loctree is the first-choice structural instrument.
-- Raw `grep` and `rg` are legitimate local lenses, not forbidden tools.
-- A deliberate fallback must be visible as `command grep ...` or
-  `command rg ...` when it starts a repository-mapping command.
-- Pipe filters such as `git status | grep ...` are never policed.
+- Loctree is the first-choice instrument for symbols, dependencies, impact,
+  architecture, and other structural questions.
+- The guard has two modes (`LOCTREE_FIRST_GUARD`): **advisory** (default in
+  every shipped copy — never blocks, never alters tool output) and **strict**
+  (`=strict`, what our own product machines run — this installer wires it into
+  Claude settings by default; `AI_HOOKS_GUARD_MODE=advisory` overrides).
+- Advisory: only a broad repo-root search draws a note — it runs unchanged and
+  the hook attaches a short Loctree recipe as additional context.
+  `command grep ...` / `command rg ...` marks a deliberate broad search and
+  draws no note. Raw `grep` and `rg` stay legitimate literal/detail lenses.
+- Strict: zero fallback. Any in-repo content search is denied — including the
+  `command` spelling — with the full loct recipe map and the
+  regression reporting instructions.
+- In both modes pipe filters such as `git status | grep ...`, file listing
+  (`rg --files`), stdin filters, and out-of-repo searches are never policed,
+  and no tool output is ever mutated.
 - A fallback that exposes a Loctree miss should be appended to
-  `~/.loctree/loctree/loctree-fail.md`.
+  a regression report.
 
 This is supervision for expert operators, not a security boundary.
 
@@ -31,17 +42,24 @@ loct occurrences SessionModel
 loct body SessionModel
 loct slice src/session.rs
 
-# Exceptional local lens after the map, or when Loctree cannot answer cleanly
-command rg -n 'exact literal' src/session.rs
-command grep -n 'exact literal' src/session.rs
+# Ordinary literal/detail work remains direct
+rg --files -g '*.pdf'
+rg -n 'exact literal' src/session.rs
+grep -n 'exact literal' src/session.rs
+
+# Deliberate broad repo-root text search
+command rg -n 'prose phrase' .
 
 # A downstream filter is ordinary shell composition and remains untouched
 git status --short | grep '^ M'
 ```
 
-The guard fails open on malformed payloads or uncertain repository scope. Its
-job is to form a better reflex and collect product feedback, not to hold an
-agent's hands behind its back.
+In its shipped (advisory) default the guard always exits 0, stays silent on
+malformed payloads or uncertain repository scope, and never rewrites a command
+or its result — knowledge, not enforcement. On our own machines strict mode is
+the supervising surgeon with teeth: the block message is itself the recipe
+map. Report missing Loctree coverage instead of using a silent
+grep fallback. `LOCTREE_FIRST_GUARD=0` silences the hook entirely.
 
 ## Packages
 
@@ -62,7 +80,47 @@ ai-hooks/codex/loctree-marketplace/
 The marketplace lives inside this repository, so moving the workspace does not
 leave `~/.codex/config.toml` pointing at a dead legacy checkout.
 
-Gemini receives the proven Loctree augmentation payload. A blocking lifecycle
+#### Previously adopted Codex context adapter
+
+`loctree-first/hooks/loct-codex-adapter.py` now owns the previously untracked
+adopted adapter, recovered from the installed payload with SHA-256
+`04327c68892542c9319393c259078ecbd6ba9f245fad4a1f18874553f8677bb9`.
+It is **not** byte-identical to `loctree-first-guard.py`: the latter is the
+separate shipped marketplace guard and is unchanged. The installed adoption
+README's byte-parity claim is false for that recovered payload.
+
+The adapter retains its session-scoped reminder, parsing and structural receipts.
+Automatic context requires an existing tracked target and a source manifest at
+its Git root; canonical home/configured data roots, untracked artifacts and
+generated directories are skipped. A source package with the same basename
+elsewhere remains eligible. Tracked Markdown remains eligible. Reads use
+directory `focus`, edits use file `impact`, both with
+`--no-scan --fail-stale --quiet`. Directory context is deliberate: legacy slice
+does not carry those flags in stable 0.15.1, and `context FILE` materializes a
+repository atlas. Directory focus is a temporary compatibility boundary until
+the repaired engine is adopted; this is not file-specific slice augmentation.
+No download, watch or cold-scan fallback is allowed. A shared four-second budget
+terminates and reaps the owned POSIX process group, including wrapper children;
+unsupported platforms skip augmentation. Missing/stale snapshots are not setup
+requests: an explicit foreground `loct scan` is a separate user action.
+
+No global installation or registry rewrite accompanies this source repair.
+`scripts/install-ai-hooks.sh` installs the marketplace plugin, not this adopted
+payload. For an **existing** adopted adapter, `scripts/adopt-codex-context.py`
+defaults to dry-run and requires both exact current and source SHA-256 values:
+
+```bash
+python3 scripts/adopt-codex-context.py \
+  --destination ~/.codex/hooks/loctree-adopted/loct-codex-adapter.py \
+  --expect-current-sha256 CURRENT_SHA256 --expect-source-sha256 SOURCE_SHA256
+# Add --apply only after verifying the receipt. A content-addressed backup is kept.
+```
+
+This changes one payload only and preserves all hook registries, AICX hooks and
+other files. It refuses mismatched hashes and symlinks; it does not claim hostile
+concurrent-filesystem protection. Adoption is a separate runtime acceptance step.
+
+Gemini receives the proven Loctree augmentation payload. The advisory lifecycle
 guard is not installed there until its hook semantics are verified.
 
 ### AICX compact recall
@@ -156,9 +214,12 @@ python3 -m unittest -v tests.test_ai_hooks
 
 The suite proves:
 
-- ordinary first-choice repo grep is paused;
-- explicit `command grep` and `command rg` pass;
-- pipe grep passes;
+- advisory: a repo-wide first-choice grep runs and carries the Loctree recipe
+  context; explicit `command grep`/`command rg` and pipe grep pass silently;
+- strict: in-repo searches (bare, file-target, and `command`-prefixed) are
+  denied with the recipe map, while pipes, file listing, and out-of-repo
+  searches stay allowed;
+- the installer registers the Claude guard with `LOCTREE_FIRST_GUARD=strict`;
 - a clean-HOME install preserves unrelated hooks;
 - selective package installation preserves the other package;
 - legacy Memex payload and registrations disappear;
@@ -180,7 +241,7 @@ temporary HOME has no real session corpus or Codex registry.
 Append Loctree misses and awkward fallback cases to:
 
 ```text
-~/.loctree/loctree/loctree-fail.md
+loctree-fail.md
 ```
 
 Crash and code-signing truth belongs in the evidence cone too. On macOS, inspect

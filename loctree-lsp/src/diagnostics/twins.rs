@@ -10,22 +10,32 @@ use tower_lsp::lsp_types::{
     Position, Range, Url,
 };
 
+use super::policy::SeverityPolicy;
 use crate::diagnostic_codes::DiagnosticCode;
 use crate::snapshot::SnapshotState;
 
-/// Generate diagnostics for duplicate exports in a file
-pub async fn twin_diagnostics(snapshot: &SnapshotState, file_path: &str) -> Vec<Diagnostic> {
+/// Generate diagnostics for duplicate exports in a file.
+///
+/// Namesakes are hint-tier and stay quiet while high-confidence-only is on.
+/// Same-language and cross-language twins publish as Information.
+pub async fn twin_diagnostics(
+    snapshot: &SnapshotState,
+    file_path: &str,
+    policy: &SeverityPolicy,
+) -> Vec<Diagnostic> {
     let twins = snapshot.twins_for_file(file_path).await;
     let workspace_root = snapshot.workspace_root().await;
 
     twins
         .into_iter()
-        .map(|twin| {
-            let severity = match categorize_twin(&twin) {
-                TwinCategory::CrossLanguage => DiagnosticSeverity::INFORMATION,
-                TwinCategory::SameLanguage(_) => DiagnosticSeverity::WARNING,
-                TwinCategory::Namesake => DiagnosticSeverity::HINT,
+        .filter_map(|twin| {
+            let (default_severity, high) = match categorize_twin(&twin) {
+                TwinCategory::CrossLanguage => (DiagnosticSeverity::INFORMATION, true),
+                TwinCategory::SameLanguage(_) => (DiagnosticSeverity::INFORMATION, true),
+                TwinCategory::Namesake => (DiagnosticSeverity::HINT, false),
             };
+            let severity =
+                policy.resolve(DiagnosticCode::TwinExport.as_str(), default_severity, high)?;
 
             let current_location = twin
                 .locations
@@ -78,7 +88,7 @@ pub async fn twin_diagnostics(snapshot: &SnapshotState, file_path: &str) -> Vec<
                 })
                 .collect::<Vec<_>>();
 
-            Diagnostic {
+            Some(Diagnostic {
                 range: Range {
                     start: Position {
                         line: current_line.saturating_sub(1) as u32,
@@ -103,7 +113,7 @@ pub async fn twin_diagnostics(snapshot: &SnapshotState, file_path: &str) -> Vec<
                 },
                 tags: None,
                 data: None,
-            }
+            })
         })
         .collect()
 }
@@ -172,10 +182,12 @@ mod tests {
         let state = SnapshotState::new();
         state.load(root).await.expect("load snapshot");
 
-        let diagnostics = twin_diagnostics(&state, "src/a.rs").await;
+        let diagnostics =
+            twin_diagnostics(&state, "src/a.rs", &super::SeverityPolicy::default()).await;
         assert_eq!(diagnostics.len(), 1);
         let diag = &diagnostics[0];
-        assert_eq!(diag.severity, Some(DiagnosticSeverity::WARNING));
+        // same-language twins are information unless the client overrides the code.
+        assert_eq!(diag.severity, Some(DiagnosticSeverity::INFORMATION));
         assert_eq!(
             diag.code,
             Some(NumberOrString::String("twin-export".to_string()))
@@ -214,7 +226,8 @@ mod tests {
         let state = SnapshotState::new();
         state.load(root).await.expect("load snapshot");
 
-        let diagnostics = twin_diagnostics(&state, "src/a.rs").await;
+        let diagnostics =
+            twin_diagnostics(&state, "src/a.rs", &super::SeverityPolicy::default()).await;
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
             diagnostics[0].severity,

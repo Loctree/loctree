@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::dead_parrots::DeadExport;
+use super::policy::{PolicyRuleKind, PolicyViolation};
 use super::report::{CommandGap, RankedDup};
 use crate::snapshot::Snapshot;
 
@@ -12,6 +13,8 @@ pub struct SarifInputs<'a> {
     /// Circular imports: each cycle is a Vec of file paths
     pub circular_imports: &'a [Vec<String>],
     pub pipeline_summary: &'a serde_json::Value,
+    /// Policy violations from `.loctree/policy.toml`
+    pub policy_violations: &'a [PolicyViolation],
     /// Snapshot for enrichment metadata (blast radius, consumer count, etc.)
     pub snapshot: Option<&'a Snapshot>,
 }
@@ -244,20 +247,83 @@ fn build_sarif(inputs: SarifInputs) -> serde_json::Value {
         }
     }
 
+    let mut rules = vec![
+        json!({ "id": "duplicate-export", "shortDescription": { "text": "Duplicate export detected" } }),
+        json!({ "id": "missing-handler", "shortDescription": { "text": "Missing backend handler for frontend command" } }),
+        json!({ "id": "unused-handler", "shortDescription": { "text": "Unused backend handler" } }),
+        json!({ "id": "dead-export", "shortDescription": { "text": "Export defined but never imported" } }),
+        json!({ "id": "circular-import", "shortDescription": { "text": "Circular import dependency detected" } }),
+        json!({ "id": "ghost-event", "shortDescription": { "text": "Event has no indexed listener; runtime review required" } }),
+        json!({ "id": "orphan-listener", "shortDescription": { "text": "Listener has no indexed emitter; runtime review required" } }),
+    ];
+    let mut seen_rule_ids = std::collections::HashSet::new();
+
+    // Policy violations (.loctree/policy.toml)
+    for violation in inputs.policy_violations {
+        if seen_rule_ids.insert(violation.rule_id.clone()) {
+            let short = match violation.kind {
+                PolicyRuleKind::ForbidImport => "Forbidden import boundary (.loctree/policy.toml)",
+                PolicyRuleKind::ForbidReach => {
+                    "Forbidden symbol reachability (.loctree/policy.toml)"
+                }
+                PolicyRuleKind::MaxFanIn => "Maximum file fan-in exceeded (.loctree/policy.toml)",
+            };
+            rules.push(json!({
+                "id": violation.rule_id,
+                "shortDescription": { "text": short }
+            }));
+        }
+
+        let mut physical_location = json!({
+            "artifactLocation": { "uri": violation.file }
+        });
+        if let Some(line) = violation.line {
+            physical_location["region"] = json!({ "startLine": line });
+        }
+
+        let mut related_locations = Vec::new();
+        if let Some(target_file) = violation.target_file.as_deref() {
+            let msg = match violation.target_symbol.as_deref() {
+                Some(sym) => format!("Target symbol '{sym}'"),
+                None => "Forbidden import target".to_string(),
+            };
+            related_locations.push(json!({
+                "id": 1,
+                "physicalLocation": {
+                    "artifactLocation": { "uri": target_file }
+                },
+                "message": { "text": msg }
+            }));
+        }
+
+        let mut result = json!({
+            "ruleId": violation.rule_id,
+            "level": violation.severity.sarif_level(),
+            "message": { "text": violation.message },
+            "locations": [{ "physicalLocation": physical_location }],
+            "properties": {
+                "policyKind": violation.kind.as_str(),
+                "symbol": violation.symbol,
+                "targetFile": violation.target_file,
+                "targetSymbol": violation.target_symbol,
+                "depth": violation.depth,
+                "path": violation.path,
+                "fanIn": violation.fan_in,
+                "limit": violation.limit,
+            }
+        });
+        if !related_locations.is_empty() {
+            result["relatedLocations"] = json!(related_locations);
+        }
+        results.push(result);
+    }
+
     let tool = json!({
         "driver": {
             "name": "loctree",
             "informationUri": "https://github.com/Loctree/Loctree",
             "version": crate::BUILD_VERSION,
-            "rules": [
-                { "id": "duplicate-export", "shortDescription": { "text": "Duplicate export detected" } },
-                { "id": "missing-handler", "shortDescription": { "text": "Missing backend handler for frontend command" } },
-                { "id": "unused-handler", "shortDescription": { "text": "Unused backend handler" } },
-                { "id": "dead-export", "shortDescription": { "text": "Export defined but never imported" } },
-                { "id": "circular-import", "shortDescription": { "text": "Circular import dependency detected" } },
-                { "id": "ghost-event", "shortDescription": { "text": "Event has no indexed listener; runtime review required" } },
-                { "id": "orphan-listener", "shortDescription": { "text": "Listener has no indexed emitter; runtime review required" } }
-            ]
+            "rules": rules
         }
     });
 
@@ -354,6 +420,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -369,6 +436,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -384,6 +452,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -399,6 +468,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -417,6 +487,7 @@ mod tests {
             dead_exports: &dead,
             circular_imports: &[],
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -436,6 +507,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &cycles,
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -457,6 +529,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &summary,
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -478,6 +551,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &summary,
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -504,6 +578,7 @@ mod tests {
             dead_exports: &dead,
             circular_imports: &cycles,
             pipeline_summary: &summary,
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -526,6 +601,7 @@ mod tests {
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: None,
         };
         assert!(print_sarif(inputs).is_ok());
@@ -569,6 +645,7 @@ mod tests {
             dead_exports: &dead,
             circular_imports: &[],
             pipeline_summary: &json!({}),
+            policy_violations: &[],
             snapshot: Some(&snapshot),
         };
 

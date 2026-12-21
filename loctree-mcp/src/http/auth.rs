@@ -286,9 +286,68 @@ fn denial_response(denial: &AuthDenial) -> Response {
     }
 }
 
+/// `Origin` policy for browser clients of HTTP and `/mcp/ws`.
+///
+/// A missing header is allowed: MCP clients and the contract tests are not
+/// browsers. A header that is present but blank is refused, as is one that
+/// is not valid text (the middleware passes `Some("")` for that case).
+/// Loopback hosts are allowed. Anything else must match an entry in
+/// `allowlist` exactly (the full origin string, not a prefix).
+pub(crate) fn origin_is_allowed(origin: Option<&str>, allowlist: &[String]) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return false;
+    }
+    if allowlist.iter().any(|item| item == origin) {
+        return true;
+    }
+    origin_host_is_loopback(origin)
+}
+
+fn origin_host_is_loopback(origin: &str) -> bool {
+    let rest = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split(']').next().unwrap_or(inner)
+    } else if let Some((host, port)) = hostport.rsplit_once(':') {
+        if port.chars().all(|ch| ch.is_ascii_digit()) {
+            host
+        } else {
+            hostport
+        }
+    } else {
+        hostport
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_allows_missing_loopback_and_exact_allowlist_only() {
+        let allow = vec!["https://agents.example".to_string()];
+        assert!(origin_is_allowed(None, &allow));
+        assert!(!origin_is_allowed(Some("  "), &allow));
+        assert!(!origin_is_allowed(Some(""), &allow));
+        assert!(origin_is_allowed(Some("http://127.0.0.1:5174"), &allow));
+        assert!(origin_is_allowed(Some("http://localhost:5174"), &allow));
+        assert!(origin_is_allowed(Some("http://[::1]:5174"), &allow));
+        assert!(origin_is_allowed(Some("https://agents.example"), &allow));
+        assert!(!origin_is_allowed(Some("https://evil.example"), &allow));
+        assert!(!origin_is_allowed(
+            Some("https://agents.example.evil"),
+            &allow
+        ));
+        assert!(!origin_is_allowed(Some("http://127.0.0.1.evil"), &allow));
+    }
 
     fn settings(store: &std::path::Path, allow: bool) -> AuthSettings {
         AuthSettings {

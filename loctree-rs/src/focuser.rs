@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::output_budget::{INLINE_LIST_MAX, NEXT_COMMANDS_MAX, more_tail};
 use crate::slicer::{
     CoreSymbol, SliceFile, SuggestedNext, authority_labels, collect_core_symbols,
     suggested_next_for_symbols,
@@ -23,8 +24,12 @@ use crate::snapshot::Snapshot;
 pub struct FocusConfig {
     /// Include consumer layer (files that import core)
     pub include_consumers: bool,
-    /// Maximum depth for external dependency traversal (default: 2)
+    /// Maximum depth for external dependency traversal (default: 2).
+    /// `0` keeps files inside the directory only.
     pub max_depth: usize,
+    /// When false (the default), core symbols are exported definitions only.
+    /// `--include-locals` / `true` restores local symbol rows.
+    pub include_locals: bool,
 }
 
 impl Default for FocusConfig {
@@ -32,6 +37,7 @@ impl Default for FocusConfig {
         Self {
             include_consumers: true,
             max_depth: 2,
+            include_locals: false,
         }
     }
 }
@@ -180,6 +186,33 @@ impl HolographicFocus {
                 core.push(SliceFile::from_analysis(file, "core", 0));
                 core_paths.insert(file.path.clone());
                 core_paths.insert(strip_extension(&file.path).to_string());
+            }
+        }
+
+        // Tracked non-AST config/infra files (`*.conf`, `Caddyfile*`, `*.plist`,
+        // ...) that `loct tree` lists belong to the directory too. They carry no
+        // structural edges, only LOC and a language label, so a directory made
+        // of them is a real focus target instead of a false "not indexed".
+        for root in &snapshot.metadata.roots {
+            for rel in crate::text_universe::tracked_text_paths(std::path::Path::new(root)) {
+                if core_paths.contains(&rel) || !is_in_directory(&rel, &normalized_target) {
+                    continue;
+                }
+                if let Some(text) =
+                    crate::text_universe::resolve_text_file(std::slice::from_ref(root), &rel)
+                {
+                    core.push(SliceFile {
+                        path: text.path.clone(),
+                        layer: "core".to_string(),
+                        loc: text.loc,
+                        language: text.language,
+                        kind: "config".to_string(),
+                        resource_kind: None,
+                        depth: 0,
+                        ignored: false,
+                    });
+                    core_paths.insert(text.path);
+                }
             }
         }
 
@@ -373,7 +406,7 @@ impl HolographicFocus {
             .files
             .iter()
             .filter(|file| is_in_directory(&file.path, &normalized_target))
-            .flat_map(collect_core_symbols)
+            .flat_map(|file| collect_core_symbols(file, config.include_locals))
             .collect();
         core_symbols.sort_by(|a, b| {
             a.file
@@ -451,7 +484,7 @@ impl HolographicFocus {
                 self.stats.deps_files, self.stats.deps_loc
             );
 
-            for f in &self.deps {
+            for f in self.deps.iter().take(INLINE_LIST_MAX) {
                 let indent = "  ".repeat(f.depth.min(3));
                 println!(
                     "{}[d{}] {} ({} LOC, {})",
@@ -462,6 +495,13 @@ impl HolographicFocus {
                     f.descriptor()
                 );
             }
+            if let Some(tail) = more_tail(
+                self.deps.len().saturating_sub(INLINE_LIST_MAX),
+                "deps",
+                "pass --json for the full list",
+            ) {
+                println!("  {tail}");
+            }
         }
 
         if !self.consumers.is_empty() {
@@ -470,8 +510,15 @@ impl HolographicFocus {
                 self.stats.consumers_files, self.stats.consumers_loc
             );
 
-            for f in &self.consumers {
+            for f in self.consumers.iter().take(INLINE_LIST_MAX) {
                 println!("  {} ({} LOC, {})", f.path, f.loc, f.descriptor());
+            }
+            if let Some(tail) = more_tail(
+                self.consumers.len().saturating_sub(INLINE_LIST_MAX),
+                "consumers",
+                "pass --json for the full list",
+            ) {
+                println!("  {tail}");
             }
         }
 
@@ -485,7 +532,7 @@ impl HolographicFocus {
 
         if !self.suggested_next.is_empty() {
             println!("\nsuggested next:");
-            for step in &self.suggested_next {
+            for step in self.suggested_next.iter().take(NEXT_COMMANDS_MAX) {
                 println!("  {}  # {}", step.command, step.reason);
             }
         }

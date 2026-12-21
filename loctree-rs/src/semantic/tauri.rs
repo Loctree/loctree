@@ -30,6 +30,13 @@ impl RuntimeSemanticAnalyzer for TauriSemantics {
         registry: &IdiomRegistry,
         out: &mut SemanticFacts,
     ) -> anyhow::Result<()> {
+        // Level 1 anti-FP gate: in scanned repos with no Tauri stack (`ClipDo`),
+        // emit zero Tauri semantic facts, orphans, or dispatch edges.
+        if !crate::analyzer::for_ai::has_tauri_stack(files)
+            && files.iter().any(|f| !f.language.is_empty())
+        {
+            return Ok(());
+        }
         let command_index = CommandIndex::from_files(files);
         self.classify_commands(files, registry, out, &command_index);
         self.classify_events(files, registry, out);
@@ -54,7 +61,11 @@ impl TauriSemantics {
         let mut reached_handlers: HashSet<SymbolId> = HashSet::new();
 
         for file in files {
-            for call in &file.command_calls {
+            for call in file
+                .command_calls
+                .iter()
+                .filter(|call| !call.unconfirmed_import)
+            {
                 let call_key = command_key(call);
                 let call_symbol = invoke_symbol_id(file, call);
                 if let Some(entry) = invoke_idiom {
@@ -66,6 +77,9 @@ impl TauriSemantics {
                 }
 
                 let Some(handlers) = index.handlers_by_key.get(&call_key) else {
+                    if call.plugin_name.is_some() {
+                        continue;
+                    }
                     push_tag(
                         out,
                         call_symbol,
@@ -90,6 +104,24 @@ impl TauriSemantics {
                         handler_symbol: handler.command.name.clone(),
                         handler_file: Some(handler.file.clone()),
                     });
+
+                    if let Err(Some(arg_err)) = crate::analyzer::pipelines::validate_invoke_args(
+                        &file.path,
+                        call,
+                        &handler.file,
+                        &handler.command,
+                    ) {
+                        push_tag(
+                            out,
+                            call_symbol.clone(),
+                            inferred_tag(
+                                "arg-key-mismatch",
+                                Classifier::Custom("arg-key-mismatch".into()),
+                                RuntimeRole::Internal,
+                                arg_err.detail,
+                            ),
+                        );
+                    }
 
                     let symbol_id = handler_symbol_id(handler);
                     reached_handlers.insert(symbol_id.clone());
@@ -317,7 +349,7 @@ impl CommandIndex {
                     .or_default()
                     .push(site.clone());
                 if let Some(exposed) = handler.exposed_name.as_ref()
-                    && exposed != &handler.name
+                    && normalize_cmd_name(exposed) != normalize_cmd_name(&handler.name)
                 {
                     let mut exposed_ref = handler.clone();
                     exposed_ref.name = exposed.clone();
@@ -471,6 +503,10 @@ mod tests {
     #[test]
     fn orphan_frontend_invoke_is_classified() {
         let mut ts = file("src/App.tsx", "typescript");
+        ts.imports.push(crate::types::ImportEntry::new(
+            "@tauri-apps/api/core".into(),
+            crate::types::ImportKind::Static,
+        ));
         ts.command_calls.push(command("missing_handler", 12));
 
         let registry = IdiomRegistry::load_defaults().expect("defaults");
@@ -512,6 +548,10 @@ mod tests {
     #[test]
     fn event_emit_listen_pair_becomes_dispatch_edge() {
         let mut emitter = file("src/events.ts", "typescript");
+        emitter.imports.push(crate::types::ImportEntry::new(
+            "@tauri-apps/api/event".into(),
+            crate::types::ImportKind::Static,
+        ));
         emitter.event_emits.push(EventRef {
             raw_name: Some("patient-updated".into()),
             name: "patient-updated".into(),

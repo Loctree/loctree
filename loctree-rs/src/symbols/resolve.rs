@@ -14,9 +14,9 @@
 //! C-family translation-unit pool), rewrites the occurrence to the real
 //! symbol id, synthesizes `References`/`Calls` edges from the enclosing
 //! declaration, and derives `Conforms`/`Inherits`/`Overrides` edges from
-//! declaration signatures. Candidates that stay unresolved are dropped from
-//! the merged graph — the raw sentinel occurrences live on in the per-file
-//! fragments, so a re-scan re-resolves from scratch.
+//! declaration signatures. Candidates that stay unresolved are moved out of
+//! the query view into the snapshot graph's compact syntax replay journal,
+//! so an incremental scan can bind them against a changed definition table.
 //!
 //! Authority discipline: every synthesized edge is `Confidence::Heuristic`
 //! and inherits its provenance from the source occurrence engine. Name+scope
@@ -94,11 +94,10 @@ fn resolvable_target(kind: &SymbolKind) -> bool {
 /// (`import Notebook`, `@testable import Notebook`) so Swift candidates can
 /// also bind across an explicit module import, not only intra-module.
 pub fn resolve_cross_file(graph: &mut SymbolGraph, file_imports: &HashMap<String, Vec<String>>) {
+    let replay_candidates = super::replay::candidates(graph);
     if graph.symbols.is_empty() {
         // No definitions to bind to — drop any stray candidates and bail.
-        graph
-            .occurrences
-            .retain(|o| unresolved_name(&o.symbol_id).is_none());
+        super::replay::finish_resolution(graph, replay_candidates);
         return;
     }
 
@@ -350,11 +349,9 @@ pub fn resolve_cross_file(graph: &mut SymbolGraph, file_imports: &HashMap<String
         );
     }
 
-    // Candidates that stayed unresolved are heuristic noise in a merged
-    // graph; the raw sentinels persist in the per-file fragments.
-    graph
-        .occurrences
-        .retain(|o| unresolved_name(&o.symbol_id).is_none());
+    // Unbound candidates do not belong in the query view, but remain owned
+    // by the graph's replay journal for the next definition-table rebuild.
+    super::replay::finish_resolution(graph, replay_candidates);
 
     new_edges.sort_by(|a, b| {
         a.from

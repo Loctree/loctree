@@ -1,7 +1,22 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dest = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dest)?;
+        } else {
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
 
 fn assert_all_loct_commands_are_cache_isolated() {
     let source = include_str!("swift_extraction.rs");
@@ -25,12 +40,19 @@ fn swift_cli_commands_are_cache_isolated() {
 fn swift_graph_correctness() {
     assert_all_loct_commands_are_cache_isolated();
     let cache = tempdir().unwrap();
-    let mut cmd = Command::cargo_bin("loct").unwrap();
-    let root = PathBuf::from("tests/fixtures/cfamily/Notebook");
+    let root_dir = tempdir().unwrap();
+    copy_dir_all(
+        &PathBuf::from("tests/fixtures/cfamily/Notebook"),
+        root_dir.path(),
+    )
+    .unwrap();
+    let root = root_dir.path();
 
     // acceptance: query where-symbol WorkspaceCacheStore
-    cmd.current_dir(&root)
+    let mut cmd = Command::cargo_bin("loct").unwrap();
+    cmd.current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("query")
         .arg("where-symbol")
         .arg("WorkspaceCacheStore")
@@ -40,8 +62,9 @@ fn swift_graph_correctness() {
 
     let mut final_class_cmd = Command::cargo_bin("loct").unwrap();
     final_class_cmd
-        .current_dir(&root)
+        .current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("query")
         .arg("where-symbol")
         .arg("WorkspaceMetadataStore")
@@ -51,8 +74,9 @@ fn swift_graph_correctness() {
 
     let mut folder_manager_cmd = Command::cargo_bin("loct").unwrap();
     folder_manager_cmd
-        .current_dir(&root)
+        .current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("query")
         .arg("where-symbol")
         .arg("FolderManager")
@@ -62,8 +86,9 @@ fn swift_graph_correctness() {
 
     let mut method_cmd = Command::cargo_bin("loct").unwrap();
     method_cmd
-        .current_dir(&root)
+        .current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("query")
         .arg("where-symbol")
         .arg("closeActiveDocument")
@@ -73,8 +98,9 @@ fn swift_graph_correctness() {
 
     let mut close_command_cmd = Command::cargo_bin("loct").unwrap();
     close_command_cmd
-        .current_dir(&root)
+        .current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("query")
         .arg("where-symbol")
         .arg("Close")
@@ -85,8 +111,9 @@ fn swift_graph_correctness() {
     let mut analyze_cmd = Command::cargo_bin("loct").unwrap();
     // -A --json
     analyze_cmd
-        .current_dir(&root)
+        .current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("-A")
         .arg("--json")
         .assert()
@@ -95,8 +122,9 @@ fn swift_graph_correctness() {
         .stdout(predicate::str::contains(r#"AppState.DocumentStore"#));
     let mut impact_cmd = Command::cargo_bin("loct").unwrap();
     impact_cmd
-        .current_dir(&root)
+        .current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("--impact")
         .arg("Sources/Notebook/Workspace/IndexDatabase.swift")
         .assert()
@@ -104,8 +132,9 @@ fn swift_graph_correctness() {
 
     let mut edges_cmd = Command::cargo_bin("loct").unwrap();
     edges_cmd
-        .current_dir(&root)
+        .current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg(r#"[.edges[] | select(.label == "implicit_symbol")] | length"#)
         .assert()
         .success()

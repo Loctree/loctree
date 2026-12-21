@@ -273,6 +273,16 @@ mod tests {
             // Bytes of a regular file recorded from the test-owned cache map.
             // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             let bytes = std::fs::read(path)?;
+            // SQLite WAL scratch sidecars are not publication state: a
+            // read-only WAL open legitimately touches `-shm` metadata
+            // without changing any published byte. Record content only.
+            if key.ends_with(".db-shm") || key.ends_with(".db-wal") {
+                out.insert(
+                    key,
+                    format!("wal-scratch:len:{}:sha:{}", bytes.len(), sha256_hex(&bytes)),
+                );
+                return Ok(());
+            }
             out.insert(
                 key,
                 format!("file:{}:sha:{}", file_stamp(&meta)?, sha256_hex(&bytes)),
@@ -490,15 +500,23 @@ mod tests {
         );
         assert_eq!(owned_namespace_map(cache.path()), good);
 
-        let path = Snapshot::snapshot_path(root);
-        let corrupt = b"{not-json";
+        // DB-first cutover: the authoritative publication is snapshot.db, so
+        // the corruption probe targets the store, not the legacy JSON alias.
+        let path =
+            crate::snapshot_db::checkout_dir(root).join(crate::snapshot_db::SNAPSHOT_DB_FILE);
+        let corrupt = b"{not-a-sqlite-database";
         std::fs::write(&path, corrupt).expect("corrupt");
+        // Drop stale WAL sidecars so the corruption is what readers see.
+        for sidecar in ["snapshot.db-wal", "snapshot.db-shm"] {
+            let _ = std::fs::remove_file(path.with_file_name(sidecar));
+        }
         let corrupted = owned_namespace_map(cache.path());
         assert_ne!(corrupted, good);
         let error = run(root, info_global(true, false, true, false)).expect_err("corrupt");
         assert!(
             error.to_string().contains("incompatible or invalid")
-                || error.to_string().contains("invalid"),
+                || error.to_string().contains("invalid")
+                || error.to_string().contains("unreadable"),
             "unexpected error: {error}"
         );
         assert_eq!(std::fs::read(&path).expect("corrupt bytes"), corrupt);
@@ -508,6 +526,10 @@ mod tests {
         let mut snapshot = Snapshot::load(root).expect("repaired");
         snapshot.metadata.analysis_generation = "obsolete".into();
         snapshot.save(root).expect("save old generation");
+        // Warm-up read: the first WAL reader after a save materializes the
+        // `-shm`/`-wal` scratch sidecars. Capture the digest once they exist
+        // so the repeat-read comparison measures published bytes only.
+        let _ = run(root, info_global(true, true, true, false));
         let old = owned_namespace_map(cache.path());
         let error = run(root, info_global(true, true, true, false)).expect_err("old generation");
         assert!(
@@ -517,6 +539,7 @@ mod tests {
         assert_eq!(owned_namespace_map(cache.path()), old);
 
         run(root, info_global(true, false, false, true)).expect("refresh");
+        let _ = run(root, info_global(true, true, true, false));
         let fresh = owned_namespace_map(cache.path());
         std::fs::write(root.join("alpha.py"), "def hello():\n    return 2\n").expect("edit");
         git(root, &["add", "alpha.py"]);

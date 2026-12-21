@@ -1,13 +1,28 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use globset::GlobSet;
 use serde_json::json;
 
 use crate::analyzer::classify::{ArtifactFenceStats, event_is_indexed, event_source_class};
 use crate::analyzer::coverage::CommandUsage;
+use crate::analyzer::for_ai::has_tauri_stack;
 use crate::types::{FileAnalysis, PayloadMap};
 use once_cell::sync::Lazy;
 use std::env;
+
+#[path = "proxy_bridges.rs"]
+pub mod proxy_bridges;
+
+pub use proxy_bridges::{
+    BridgeEdge, BridgeEndpoint, BridgeKind, BrokenHop, BrokenReason, BrokenSide, ConvergenceGroup,
+    DeclaredService, InvokeArgValidation, PipelineHop, PipelineVerdict, ProxyRule, ResolutionState,
+    SealedPipeline, SealedPipelineReport, UnifiedRoute, bridge_edges_to_cross_boundary,
+    build_sealed_pipelines, build_sealed_pipelines_with_reader, collect_unified_routes,
+    cross_boundary_edges_for_snapshot, extract_bridge_edges, extract_bridge_edges_with_reader,
+    is_test_route_file, load_configured_peer_roots, parse_declared_services, parse_proxy_rules,
+    validate_invoke_args,
+};
 
 fn normalize_event(name: &str) -> String {
     resolve_event_alias(name)
@@ -95,6 +110,13 @@ fn is_in_scope(path: &str, focus: &Option<GlobSet>, exclude: &Option<GlobSet>) -
     true
 }
 
+pub struct CommandMaps<'a> {
+    pub fe_commands: &'a CommandUsage,
+    pub be_commands: &'a CommandUsage,
+    pub fe_payloads: &'a PayloadMap,
+    pub be_payloads: &'a PayloadMap,
+}
+
 pub fn build_pipeline_summary(
     analyses: &[FileAnalysis],
     focus: &Option<GlobSet>,
@@ -104,6 +126,69 @@ pub fn build_pipeline_summary(
     fe_payloads: &PayloadMap,
     be_payloads: &PayloadMap,
 ) -> serde_json::Value {
+    build_pipeline_summary_with_roots(
+        analyses,
+        &[],
+        focus,
+        exclude,
+        CommandMaps {
+            fe_commands,
+            be_commands,
+            fe_payloads,
+            be_payloads,
+        },
+    )
+}
+
+pub fn build_pipeline_summary_with_roots(
+    analyses: &[FileAnalysis],
+    roots: &[PathBuf],
+    focus: &Option<GlobSet>,
+    exclude: &Option<GlobSet>,
+    commands: CommandMaps<'_>,
+) -> serde_json::Value {
+    let fe_commands = commands.fe_commands;
+    let be_commands = commands.be_commands;
+    let fe_payloads = commands.fe_payloads;
+    let be_payloads = commands.be_payloads;
+    let tauri_present = has_tauri_stack(analyses);
+    let suppress_non_tauri_noise = !tauri_present
+        && analyses.iter().any(|f| {
+            matches!(
+                f.language.as_str(),
+                "ts" | "tsx"
+                    | "js"
+                    | "jsx"
+                    | "mjs"
+                    | "cjs"
+                    | "swift"
+                    | "rs"
+                    | "rust"
+                    | "py"
+                    | "python"
+            )
+        });
+
+    // Cross-crate Rust event constants (`pub const EVT_X: &str = "evt-x"`).
+    let mut global_rust_consts: HashMap<String, String> = HashMap::new();
+    for fa in analyses.iter().filter(|f| f.path.ends_with(".rs")) {
+        for (k, v) in &fa.event_consts {
+            global_rust_consts
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+    }
+
+    // Confirmed Tauri FE command sites (Level 2 anti-FP guard).
+    let mut unconfirmed_sites: HashSet<(&str, usize, &str)> = HashSet::new();
+    for fa in analyses {
+        for call in &fa.command_calls {
+            if call.unconfirmed_import {
+                unconfirmed_sites.insert((fa.path.as_str(), call.line, call.name.as_str()));
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct Site {
         norm: String,
@@ -120,6 +205,9 @@ pub fn build_pipeline_summary(
     #[derive(Default, Clone)]
     struct EventRecord {
         raw_names: HashSet<String>,
+        /// Resolved event names, as opposed to how the source spelled them
+        /// (`"evt"` in Rust, `evt` in TS, `EVENT_CONST`).
+        spellings: HashSet<String>,
         emitters: Vec<Site>,
         listeners: Vec<Site>,
     }
@@ -129,78 +217,145 @@ pub fn build_pipeline_summary(
     let mut spelling_groups: HashMap<String, HashSet<String>> = HashMap::new();
 
     let mut excluded = ArtifactFenceStats::default();
-    for analysis in analyses {
-        let path = analysis.path.clone();
-        if !is_in_scope(&path, focus, exclude) {
-            continue;
-        }
-        for ev in &analysis.event_emits {
-            if !event_is_indexed(ev) {
+    if !suppress_non_tauri_noise {
+        for analysis in analyses {
+            let path = analysis.path.clone();
+            if !is_in_scope(&path, focus, exclude) {
                 continue;
             }
-            let class = event_source_class(analysis, ev);
-            if class.is_artifact() {
-                excluded.record(class);
-                continue;
+            for ev in &analysis.event_emits {
+                if !event_is_indexed(ev) {
+                    continue;
+                }
+                if let Some(recv) = ev.receiver.as_deref()
+                    && !crate::semantic::tauri::event_is_tauri(analysis, ev)
+                    && crate::analyzer::ast_js::config::LOGGER_EVENT_RECEIVERS
+                        .iter()
+                        .any(|l| recv.eq_ignore_ascii_case(l))
+                {
+                    continue;
+                }
+                let class = event_source_class(analysis, ev);
+                if class.is_artifact() {
+                    excluded.record(class);
+                    continue;
+                }
+                let resolved_ev_name = if ev.kind == "emit_const_ref" || ev.kind == "emit_ident" {
+                    let tail = ev.name.rsplit("::").next().unwrap_or(ev.name.as_str());
+                    match global_rust_consts
+                        .get(&ev.name)
+                        .or_else(|| global_rust_consts.get(tail))
+                    {
+                        Some(val) => val.clone(),
+                        None if ev.kind == "emit_const_ref" && !ev.name.contains("::") => {
+                            // Unresolved bare ALL_CAPS identifier (`PORT`, etc.) is not a literal event
+                            continue;
+                        }
+                        None => ev.name.clone(),
+                    }
+                } else {
+                    ev.name.clone()
+                };
+                let raw_display = if ev.kind.ends_with("_literal") {
+                    resolved_ev_name.clone()
+                } else {
+                    ev.raw_name
+                        .as_deref()
+                        .map(|r| {
+                            let t = r.trim();
+                            t.strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                                .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                                .unwrap_or(t)
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| resolved_ev_name.clone())
+                };
+                spelling_groups
+                    .entry(normalize_event(&resolved_ev_name))
+                    .or_default()
+                    .insert(resolved_ev_name.clone());
+                // Event identities are exact (apart from explicit user aliases).
+                // A punctuation/case near miss may warrant review, never a match.
+                let norm = resolve_event_alias(&resolved_ev_name);
+                let site = Site {
+                    norm: norm.clone(),
+                    raw: raw_display.clone(),
+                    path: path.clone(),
+                    line: ev.line,
+                    awaited: ev.awaited,
+                    payload: ev.payload.clone(),
+                    dynamic: ev.is_dynamic,
+                    value_kind: ev.kind.clone(),
+                    tauri: crate::semantic::tauri::event_is_tauri(analysis, ev),
+                };
+                path_emit_map
+                    .entry(path.clone())
+                    .or_default()
+                    .push(site.clone());
+                let rec = events.entry(norm).or_default();
+                rec.raw_names.insert(raw_display);
+                rec.spellings.insert(resolved_ev_name.clone());
+                rec.emitters.push(site);
             }
-            let raw_display = ev.raw_name.clone().unwrap_or_else(|| ev.name.clone());
-            spelling_groups
-                .entry(normalize_event(&ev.name))
-                .or_default()
-                .insert(ev.name.clone());
-            // Event identities are exact (apart from explicit user aliases).
-            // A punctuation/case near miss may warrant review, never a match.
-            let norm = resolve_event_alias(&ev.name);
-            let site = Site {
-                norm: norm.clone(),
-                raw: raw_display.clone(),
-                path: path.clone(),
-                line: ev.line,
-                awaited: ev.awaited,
-                payload: ev.payload.clone(),
-                dynamic: ev.is_dynamic,
-                value_kind: ev.kind.clone(),
-                tauri: crate::semantic::tauri::event_is_tauri(analysis, ev),
-            };
-            path_emit_map
-                .entry(path.clone())
-                .or_default()
-                .push(site.clone());
-            let rec = events.entry(norm).or_default();
-            rec.raw_names.insert(raw_display);
-            rec.emitters.push(site);
-        }
-        for ev in &analysis.event_listens {
-            if !event_is_indexed(ev) {
-                continue;
+            for ev in &analysis.event_listens {
+                if !event_is_indexed(ev) {
+                    continue;
+                }
+                let class = event_source_class(analysis, ev);
+                if class.is_artifact() {
+                    excluded.record(class);
+                    continue;
+                }
+                let resolved_ev_name = if ev.kind == "listen_const_ref" || ev.kind == "listen_ident"
+                {
+                    let tail = ev.name.rsplit("::").next().unwrap_or(ev.name.as_str());
+                    global_rust_consts
+                        .get(&ev.name)
+                        .or_else(|| global_rust_consts.get(tail))
+                        .cloned()
+                        .unwrap_or_else(|| ev.name.clone())
+                } else {
+                    ev.name.clone()
+                };
+                let raw_display = if ev.kind.ends_with("_literal") {
+                    resolved_ev_name.clone()
+                } else {
+                    ev.raw_name
+                        .as_deref()
+                        .map(|r| {
+                            let t = r.trim();
+                            t.strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                                .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                                .unwrap_or(t)
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| resolved_ev_name.clone())
+                };
+                spelling_groups
+                    .entry(normalize_event(&resolved_ev_name))
+                    .or_default()
+                    .insert(resolved_ev_name.clone());
+                // Event identities are exact (apart from explicit user aliases).
+                // A punctuation/case near miss may warrant review, never a match.
+                let norm = resolve_event_alias(&resolved_ev_name);
+                let site = Site {
+                    norm: norm.clone(),
+                    raw: raw_display.clone(),
+                    path: path.clone(),
+                    line: ev.line,
+                    awaited: ev.awaited,
+                    payload: ev.payload.clone(),
+                    dynamic: ev.is_dynamic,
+                    value_kind: ev.kind.clone(),
+                    tauri: crate::semantic::tauri::event_is_tauri(analysis, ev),
+                };
+                let rec = events.entry(norm).or_default();
+                rec.raw_names.insert(raw_display);
+                rec.spellings.insert(resolved_ev_name.clone());
+                rec.listeners.push(site);
             }
-            let class = event_source_class(analysis, ev);
-            if class.is_artifact() {
-                excluded.record(class);
-                continue;
-            }
-            let raw_display = ev.raw_name.clone().unwrap_or_else(|| ev.name.clone());
-            spelling_groups
-                .entry(normalize_event(&ev.name))
-                .or_default()
-                .insert(ev.name.clone());
-            // Event identities are exact (apart from explicit user aliases).
-            // A punctuation/case near miss may warrant review, never a match.
-            let norm = resolve_event_alias(&ev.name);
-            let site = Site {
-                norm: norm.clone(),
-                raw: raw_display.clone(),
-                path: path.clone(),
-                line: ev.line,
-                awaited: ev.awaited,
-                payload: ev.payload.clone(),
-                dynamic: ev.is_dynamic,
-                value_kind: ev.kind.clone(),
-                tauri: crate::semantic::tauri::event_is_tauri(analysis, ev),
-            };
-            let rec = events.entry(norm).or_default();
-            rec.raw_names.insert(raw_display);
-            rec.listeners.push(site);
         }
     }
 
@@ -237,6 +392,7 @@ pub fn build_pipeline_summary(
         let canonical = matched_patterns.get(&key).unwrap_or(&key).clone();
         let entry = merged_events.entry(canonical).or_default();
         entry.raw_names.extend(rec.raw_names);
+        entry.spellings.extend(rec.spellings);
         entry.emitters.append(&mut rec.emitters);
         entry.listeners.append(&mut rec.listeners);
     }
@@ -284,7 +440,12 @@ pub fn build_pipeline_summary(
             _ => "unknown",
         };
 
-        let mut aliases: Vec<String> = rec.raw_names.iter().cloned().collect();
+        // A mismatch is two different resolved names meeting under one
+        // identity (an explicit user alias). How the source wrote the same
+        // name — a quoted Rust literal, a bare TS string, a constant — is not
+        // a mismatch: comparing raw spellings flagged every correctly paired
+        // Rust↔TS event as a risk.
+        let mut aliases: Vec<String> = rec.spellings.iter().cloned().collect();
         aliases.sort();
         if aliases.len() > 1 {
             risks.push(json!({
@@ -470,11 +631,15 @@ pub fn build_pipeline_summary(
     }
 
     // Command chains: where calls/handlers live and what they emit
-    let command_names: HashSet<String> = fe_commands
-        .keys()
-        .chain(be_commands.keys())
-        .cloned()
-        .collect();
+    let command_names: HashSet<String> = if suppress_non_tauri_noise {
+        HashSet::new()
+    } else {
+        fe_commands
+            .keys()
+            .chain(be_commands.keys())
+            .cloned()
+            .collect()
+    };
     let mut chains = Vec::new();
     let total_commands = command_names.len();
     for name in &command_names {
@@ -483,7 +648,10 @@ pub fn build_pipeline_summary(
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|(p, _, _)| is_in_scope(p, focus, exclude))
+            .filter(|(p, l, alias)| {
+                is_in_scope(p, focus, exclude)
+                    && !unconfirmed_sites.contains(&(p.as_str(), *l, alias.as_str()))
+            })
             .collect();
         let handlers: Vec<_> = be_commands
             .get(name)
@@ -492,6 +660,9 @@ pub fn build_pipeline_summary(
             .into_iter()
             .filter(|(p, _, _)| is_in_scope(p, focus, exclude))
             .collect();
+        if calls.is_empty() && handlers.is_empty() {
+            continue;
+        }
 
         let mut handler_emits = Vec::new();
         for (path, _line, handler_name) in &handlers {
@@ -646,6 +817,28 @@ pub fn build_pipeline_summary(
         "orphanCount": orphan_listeners.len(),
     });
 
+    let sealed_report = if roots.is_empty() {
+        build_sealed_pipelines_with_reader(analyses, roots, &|_| None)
+    } else {
+        build_sealed_pipelines(analyses, roots)
+    };
+    for p in &sealed_report.pipelines {
+        if let Some(bh) = &p.broken_hop
+            && matches!(
+                bh.reason,
+                BrokenReason::ArgKeyMismatch | BrokenReason::MissingRequiredArg
+            )
+        {
+            risks.push(json!({
+                "type": bh.reason,
+                "path": bh.file,
+                "line": bh.line,
+                "pipeline": p.name,
+                "details": bh.detail,
+            }));
+        }
+    }
+
     json!({
         "events": {
             "items": event_items,
@@ -658,8 +851,8 @@ pub fn build_pipeline_summary(
             "chains": chains,
             "stats": {
                 "total": total_commands,
-                "withCalls": fe_commands.len(),
-                "withHandlers": be_commands.len(),
+                "withCalls": if suppress_non_tauri_noise { 0 } else { fe_commands.len() },
+                "withHandlers": if suppress_non_tauri_noise { 0 } else { be_commands.len() },
             }
         },
         "channels": {
@@ -668,6 +861,17 @@ pub fn build_pipeline_summary(
             "stats": channel_stats,
         },
         "risks": risks,
+        "tauriStack": tauri_present,
+        "sealedPipelines": sealed_report.pipelines,
+        "bridgeEdges": sealed_report.bridge_edges,
+        "convergences": sealed_report.convergences,
+        "paramSyntaxDrifts": sealed_report.param_syntax_drifts,
+        "verdictSummary": {
+            "closed": sealed_report.closed_count,
+            "open": sealed_report.open_count,
+            "externalBoundary": sealed_report.external_boundary_count,
+            "dynamic": sealed_report.dynamic_count,
+        },
     })
 }
 
@@ -1188,6 +1392,38 @@ mod tests {
                 .expect("load test fixture")
                 .iter()
                 .any(|e| e["name"] == "paired" && e["status"] == "ok")
+        );
+    }
+
+    #[test]
+    fn same_event_written_as_rust_literal_ts_string_and_const_is_not_a_mismatch() {
+        let mut be = FileAnalysis::new("src-tauri/src/lib.rs".into());
+        let mut emit = mk_event("phone-call-saved", 556, "emit_literal", false);
+        emit.raw_name = Some("\"phone-call-saved\"".to_string());
+        be.event_emits.push(emit);
+        let mut const_emit = mk_event("phone-call-saved", 600, "emit_const", false);
+        const_emit.raw_name = Some("PHONE_CALL_SAVED".to_string());
+        be.event_emits.push(const_emit);
+        let mut fe = FileAnalysis::new("src/engine.ts".into());
+        fe.event_listens
+            .push(mk_event("phone-call-saved", 2654, "listen_literal", false));
+
+        let empty_cmds: HashMap<String, Vec<(String, usize, String)>> = HashMap::new();
+        let empty_payloads: HashMap<String, Vec<(String, usize, Option<String>)>> = HashMap::new();
+        let summary = build_pipeline_summary(
+            &[be, fe],
+            &None,
+            &None,
+            &empty_cmds,
+            &empty_cmds,
+            &empty_payloads,
+            &empty_payloads,
+        );
+
+        let risks = summary["risks"].as_array().expect("risks array");
+        assert!(
+            !risks.iter().any(|r| r["type"] == "name_mismatch"),
+            "one event spelled three ways is not a name mismatch: {risks:?}"
         );
     }
 }

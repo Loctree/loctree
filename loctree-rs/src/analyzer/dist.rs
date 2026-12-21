@@ -73,6 +73,37 @@ pub struct DistResult {
     pub candidate_counts: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<DistCandidate>,
+    /// TypeScript type-only exports (`export type { .. }`, interfaces, type
+    /// aliases) left out of the runtime candidate list. Informational: they
+    /// erase at compile time, so absence from a bundle proves nothing.
+    #[serde(default)]
+    #[serde(rename = "typeOnlySkipped")]
+    pub type_only_skipped: usize,
+    /// Entry-point accounting, so a healthy entry point never reads as a
+    /// missing one (`495/496` is "495 healthy of 496 analyzed", not a lost file).
+    #[serde(default)]
+    pub entrypoints: DistEntrypointCounts,
+}
+
+/// How many entry points the bundle analysis covered and how they fared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistEntrypointCounts {
+    /// Entry-point source files that appear in at least one analyzed chunk.
+    pub analyzed: usize,
+    /// Analyzed entry points with no runtime candidate (nothing missing).
+    pub healthy: usize,
+    /// Analyzed entry points that carry at least one runtime candidate.
+    pub with_issues: usize,
+}
+
+impl DistEntrypointCounts {
+    /// `analyzed / healthy / with_issues` in one reader-proof line.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} analyzed · {} healthy · {} with issues",
+            self.analyzed, self.healthy, self.with_issues
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +608,13 @@ fn snapshot_scope_matches_requested_root(
 }
 
 pub fn load_or_scan_src(src_dir: &Path) -> Result<Snapshot, String> {
+    load_src_with_options(src_dir, Default::default())
+}
+
+fn load_src_with_options(
+    src_dir: &Path,
+    options: crate::snapshot::AcquireOptions,
+) -> Result<Snapshot, String> {
     if !src_dir.exists() {
         return Err(format!(
             "Source directory does not exist: {}",
@@ -601,10 +639,11 @@ pub fn load_or_scan_src(src_dir: &Path) -> Result<Snapshot, String> {
         std::slice::from_ref(&snapshot_root),
         crate::snapshot::SnapshotReusePolicy::Strict,
         &crate::snapshot::AcquireOptions {
-            quiet: true,
+            quiet: !options.no_scan_uses_stale,
+            print_scan_summary: false,
             full_scan: true,
             strategy: crate::snapshot::SnapshotRootStrategy::Exact,
-            ..Default::default()
+            ..options
         },
     )
     .map_err(|e| format!("Failed to scan source directory: {}", e))?;
@@ -1215,15 +1254,225 @@ fn summarize_impacted_files(
     impacted
 }
 
+/// What the source text says about an exported declaration, beyond what the
+/// AST export record carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportSourceKind {
+    /// Erased at compile time (`export type { .. }`, interface, type alias).
+    TypeOnly,
+    /// `enum` / `const enum` / primitive-literal `const`: Rollup and esbuild
+    /// inline these at use sites, so they routinely vanish from the bundle.
+    PossiblyInlined(&'static str),
+    Runtime,
+}
+
+fn is_ts_family(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "tsx" | "mts" | "cts")
+    )
+}
+
+fn is_js_family(path: &str) -> bool {
+    is_ts_family(path)
+        || matches!(
+            Path::new(path).extension().and_then(|ext| ext.to_str()),
+            Some("js" | "jsx" | "mjs" | "cjs")
+        )
+}
+
+/// Parse a single-token primitive literal initializer: a quote-delimited
+/// string without interpolation, a number, `true`/`false`/`null`, optionally
+/// followed by `as const` and a semicolon.
+fn is_primitive_literal_initializer(raw: &str) -> bool {
+    let mut value = raw.trim().trim_end_matches(';').trim_end();
+    if let Some(stripped) = value.strip_suffix("as const") {
+        value = stripped.trim_end();
+    }
+    if matches!(value, "true" | "false" | "null") {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if matches!(first, b'\'' | b'"' | b'`') && first == last {
+            let inner = &value[1..value.len() - 1];
+            return !inner.contains(first as char) && !inner.contains("${");
+        }
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty()
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '_' | 'x' | 'X' | 'n'))
+        && digits.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Classify the *statement* that declares `name`, given the text of the
+/// statement (start line through the export line, joined).
+fn classify_export_statement(path: &str, name: &str, statement: &str) -> ExportSourceKind {
+    let text = statement.trim_start();
+    let ts = is_ts_family(path);
+
+    if ts {
+        // `export type { A } from`, `export type * from`, `export type A =`,
+        // `export interface A`, `export declare type|interface`.
+        let after_export = text.strip_prefix("export").map(str::trim_start);
+        if let Some(rest) = after_export {
+            let rest = rest.strip_prefix("declare").map_or(rest, str::trim_start);
+            if rest.starts_with("type ")
+                || rest.starts_with("type{")
+                || rest.starts_with("interface ")
+            {
+                return ExportSourceKind::TypeOnly;
+            }
+            // Inline specifier: `export { type Name, other } from`.
+            if rest.starts_with('{') {
+                let spec = rest.split('}').next().unwrap_or(rest);
+                let marked = spec.split(',').any(|part| {
+                    let part = part.trim().trim_start_matches('{').trim();
+                    part.strip_prefix("type ").is_some_and(|tail| {
+                        let tail = tail.trim();
+                        let exported = tail.rsplit(" as ").next().unwrap_or(tail).trim();
+                        exported == name
+                    })
+                });
+                if marked {
+                    return ExportSourceKind::TypeOnly;
+                }
+            }
+        }
+        // enum / const enum, declared or not.
+        let mut rest = text.strip_prefix("export").map_or("", str::trim_start);
+        rest = rest.strip_prefix("declare").map_or(rest, str::trim_start);
+        rest = rest.strip_prefix("const").map_or(rest, str::trim_start);
+        if rest
+            .strip_prefix("enum")
+            .is_some_and(|tail| tail.trim_start().starts_with(name))
+        {
+            return ExportSourceKind::PossiblyInlined(
+                "TypeScript enum: Rollup/esbuild inline enum members at use sites",
+            );
+        }
+    }
+
+    // `export const NAME[: T] = <primitive literal>` (TS or JS).
+    if is_js_family(path)
+        && let Some(rest) = text
+            .strip_prefix("export")
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix("const"))
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix(name))
+    {
+        let rest = rest.trim_start();
+        let initializer = match rest.strip_prefix(':') {
+            Some(annotated) => annotated.split_once('=').map(|(_, init)| init),
+            None => rest.strip_prefix('='),
+        };
+        if let Some(initializer) = initializer {
+            let single_line = initializer.lines().next().unwrap_or("");
+            if initializer.trim_end().lines().count() <= 1
+                && is_primitive_literal_initializer(single_line)
+            {
+                return ExportSourceKind::PossiblyInlined(
+                    "primitive literal const: bundlers constant-fold these into their call sites",
+                );
+            }
+        }
+    }
+    ExportSourceKind::Runtime
+}
+
+/// Reads declaration text for the few exports that survive classification as
+/// candidates; files are read at most once.
+struct ExportSourceProbe {
+    roots: Vec<PathBuf>,
+    cache: HashMap<String, Option<Vec<String>>>,
+}
+
+impl ExportSourceProbe {
+    fn new(snapshot: &Snapshot, src_dir: &Path) -> Self {
+        let mut roots: Vec<PathBuf> = snapshot.metadata.roots.iter().map(PathBuf::from).collect();
+        roots.push(src_dir.to_path_buf());
+        Self {
+            roots,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn lines(&mut self, path: &str) -> Option<&Vec<String>> {
+        if !self.cache.contains_key(path) {
+            let direct = PathBuf::from(path);
+            let text = if direct.is_absolute() {
+                fs::read_to_string(&direct).ok()
+            } else {
+                self.roots
+                    .iter()
+                    .find_map(|root| fs::read_to_string(root.join(path)).ok())
+                    .or_else(|| fs::read_to_string(&direct).ok())
+            };
+            let loaded = text.map(|text| text.lines().map(str::to_string).collect::<Vec<_>>());
+            self.cache.insert(path.to_string(), loaded);
+        }
+        self.cache.get(path).and_then(Option::as_ref)
+    }
+
+    fn classify(&mut self, path: &str, export: &ExportSymbol) -> ExportSourceKind {
+        if !is_js_family(path) || export.name.is_empty() {
+            return ExportSourceKind::Runtime;
+        }
+        let Some(line) = export.line.filter(|line| *line > 0) else {
+            return ExportSourceKind::Runtime;
+        };
+        let Some(lines) = self.lines(path) else {
+            return ExportSourceKind::Runtime;
+        };
+        if line > lines.len() {
+            return ExportSourceKind::Runtime;
+        }
+        // Multi-line statements report the specifier's line; walk up to the
+        // `export` keyword that opens the statement (bounded).
+        let mut start = line - 1;
+        let floor = start.saturating_sub(40);
+        while start > floor && !lines[start].trim_start().starts_with("export") {
+            start -= 1;
+        }
+        let statement = lines[start..line].join("\n");
+        classify_export_statement(path, &export.name, &statement)
+    }
+}
+
+/// Demote a "dead in all chunks" verdict that bundler inlining explains.
+fn downgrade_possible_inlined(candidate: &mut DistCandidate, reason: &str) {
+    candidate.class_name = DistCandidateClass::VerifyFirst;
+    candidate.confidence = DistConfidence::Low;
+    candidate.rank = candidate.class_name.priority() * 10 + candidate.confidence.weight();
+    candidate.notes.insert(
+        0,
+        format!(
+            "possible_inlined: {reason}; absence from the bundle is expected, verify before treating as dead"
+        ),
+    );
+}
+
 pub fn analyze_distribution_with_snapshot(
     source_map_paths: &[PathBuf],
     src_dir: &Path,
+) -> Result<(DistResult, Snapshot), String> {
+    analyze_distribution_with_options(source_map_paths, src_dir, Default::default())
+}
+
+pub(crate) fn analyze_distribution_with_options(
+    source_map_paths: &[PathBuf],
+    src_dir: &Path,
+    options: crate::snapshot::AcquireOptions,
 ) -> Result<(DistResult, Snapshot), String> {
     if source_map_paths.is_empty() {
         return Err("At least one source map is required".to_string());
     }
 
-    let snapshot = load_or_scan_src(src_dir)?;
+    let snapshot = load_src_with_options(src_dir, options)?;
     let discovered_maps = discover_source_maps(source_map_paths)?;
     let index = FileIndex::build(&snapshot.files);
     let entrypoints = collect_entrypoint_paths(&snapshot);
@@ -1249,14 +1498,29 @@ pub fn analyze_distribution_with_snapshot(
     let import_evidence = build_import_evidence(&snapshot.files, &index);
     let analysis_level = determine_analysis_level(&chunks);
     let mut candidates = Vec::new();
+    let mut type_only_skipped = 0usize;
+    let mut probe = ExportSourceProbe::new(&snapshot, src_dir);
 
     for analysis in &snapshot.files {
         for export in &analysis.exports {
-            if let Some(candidate) =
+            let Some(mut candidate) =
                 classify_export_candidate(analysis, export, &chunks, &import_evidence)
-            {
-                candidates.push(candidate);
+            else {
+                continue;
+            };
+            match probe.classify(&analysis.path, export) {
+                ExportSourceKind::TypeOnly => {
+                    type_only_skipped += 1;
+                    continue;
+                }
+                ExportSourceKind::PossiblyInlined(reason)
+                    if candidate.class_name == DistCandidateClass::DeadInAllChunks =>
+                {
+                    downgrade_possible_inlined(&mut candidate, reason);
+                }
+                _ => {}
             }
+            candidates.push(candidate);
         }
     }
 
@@ -1281,6 +1545,29 @@ pub fn analyze_distribution_with_snapshot(
     let tree_shaken_pct = calculate_percent(source_exports, tree_shaken_exports);
     let coverage_pct = calculate_percent(source_exports, bundled_exports);
     let impacted_files = summarize_impacted_files(&snapshot.files, &dead_exports);
+    let candidate_files: HashSet<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.file.as_str())
+        .collect();
+    let analyzed_entrypoints: HashSet<&String> = entrypoints
+        .iter()
+        .filter(|path| {
+            chunks
+                .iter()
+                .any(|chunk| chunk.matched_files.contains(*path))
+        })
+        .collect();
+    let entrypoint_counts = DistEntrypointCounts {
+        analyzed: analyzed_entrypoints.len(),
+        with_issues: analyzed_entrypoints
+            .iter()
+            .filter(|path| candidate_files.contains(path.as_str()))
+            .count(),
+        healthy: analyzed_entrypoints
+            .iter()
+            .filter(|path| !candidate_files.contains(path.as_str()))
+            .count(),
+    };
     let mut candidate_counts = BTreeMap::new();
     for candidate in &candidates {
         *candidate_counts
@@ -1309,6 +1596,8 @@ pub fn analyze_distribution_with_snapshot(
             chunks: summarize_chunks(&chunks),
             candidate_counts,
             candidates,
+            type_only_skipped,
+            entrypoints: entrypoint_counts,
         },
         snapshot,
     ))

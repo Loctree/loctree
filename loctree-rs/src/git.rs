@@ -479,12 +479,26 @@ impl GitRepo {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        fs4::fs_std::FileExt::lock_exclusive(&lock_file).map_err(|err| {
+        // Bounded: a stuck exporter yields a typed timeout naming the lock
+        // and its owner PID instead of an indefinite wait.
+        crate::snapshot::lock_file_bounded(
+            &lock_file,
+            &lock_path,
+            false,
+            crate::snapshot::LockRole::Writer,
+        )
+        .map_err(|err| {
             GitError::OperationFailed(format!("failed to lock export-tree cache: {err}"))
         })?;
+        crate::snapshot::record_lock_owner(&lock_file);
 
-        let dest = cache_dir.join(&oid_str);
-        let marker = cache_dir.join(format!("{oid_str}.complete"));
+        // `confined-v1-` namespaces exports produced by this validation
+        // generation. Pre-migration trees (bare `<oid>` directories and their
+        // `<oid>.complete` markers) were never revalidated after symlink
+        // validation was introduced.
+        // codex `aa85a6db`).
+        let dest = cache_dir.join(format!("confined-v1-{oid_str}"));
+        let marker = cache_dir.join(format!("confined-v1-{oid_str}.complete"));
         if dest.is_dir() && marker.is_file() {
             return Ok(dest);
         }
@@ -507,6 +521,19 @@ impl GitRepo {
     }
 
     /// Write every blob from the commit tree to `dest` (git-archive plumbing).
+    ///
+    /// Tree entries are untrusted input (any fetched commit can carry them):
+    /// - every path component must be a plain name (no `..`, `.`, roots or
+    ///   prefixes; `.git` is refused), otherwise the export fails closed;
+    /// - no entry is written below an existing symlink, so a symlinked
+    ///   directory can never redirect a later blob outside `dest`;
+    /// - an existing file or symlink at the target is replaced, never
+    ///   followed (`create_new` after removal);
+    /// - symlinks with absolute targets or relative targets escaping `dest`
+    ///   are skipped and reported once on stderr;
+    /// - after installation every surviving link is revalidated against the
+    ///   final tree; a link whose target resolves through another symlink
+    ///   (chain escape) is removed and reported, the export itself survives.
     fn write_tree_blobs(&self, oid_str: &str, dest: &Path) -> Result<(), GitError> {
         let oid = Oid::from_str(oid_str)?;
         let commit = self.repo.find_commit(oid)?;
@@ -531,33 +558,69 @@ impl GitRepo {
         const GIT_FILEMODE_LINK: i32 = 0o120000;
         const GIT_FILEMODE_BLOB_EXECUTABLE: i32 = 0o100755;
 
+        let mut skipped_links: Vec<String> = Vec::new();
+        #[cfg(unix)]
+        let mut installed_links: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         for (rel, blob_oid, mode) in blobs {
-            let blob = self.repo.find_blob(blob_oid)?;
+            validate_tree_entry_path(&rel)?;
             let path = dest.join(&rel);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+            if let Some(parent) = rel.parent() {
+                ensure_dirs_without_symlinks(dest, parent)?;
             }
+            remove_existing_entry(&path)?;
+            let blob = self.repo.find_blob(blob_oid)?;
             if mode == GIT_FILEMODE_LINK {
+                let target = String::from_utf8_lossy(blob.content()).into_owned();
+                if !symlink_target_stays_inside(&rel, &target) {
+                    skipped_links.push(rel.display().to_string());
+                    continue;
+                }
                 #[cfg(unix)]
                 {
-                    let target = String::from_utf8_lossy(blob.content());
-                    if path.exists() {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    std::os::unix::fs::symlink(target.as_ref(), &path)?;
+                    std::os::unix::fs::symlink(&target, &path)?;
+                    installed_links.push((path, rel, target));
                 }
                 #[cfg(not(unix))]
                 {
-                    std::fs::write(&path, blob.content())?;
+                    write_new_file(&path, blob.content())?;
                 }
             } else {
-                std::fs::write(&path, blob.content())?;
+                write_new_file(&path, blob.content())?;
                 #[cfg(unix)]
                 if mode == GIT_FILEMODE_BLOB_EXECUTABLE {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
                 }
             }
+        }
+
+        // Revalidate every installed link against the final tree: a second
+        // link can change the meaning of a target that looked confined while
+        // the stage was still empty (e.g. `p/q/x -> ../..` then
+        // `p/q/y -> x/..` — both pass the lexical check, yet `y` resolves
+        // through `x` to outside the export).
+        // the escaping link is removed and reported, the export survives.
+        #[cfg(unix)]
+        for (path, rel, target) in installed_links {
+            let parent = path.parent().unwrap_or(dest);
+            if !export_link_resolves_inside(dest, parent, Path::new(&target)) {
+                std::fs::remove_file(&path)?;
+                skipped_links.push(rel.display().to_string());
+            }
+        }
+
+        if !skipped_links.is_empty() {
+            let shown: Vec<&str> = skipped_links.iter().take(5).map(String::as_str).collect();
+            eprintln!(
+                "[loct][warn] export-tree {oid_str}: skipped {} symlink(s) pointing outside the export ({}{})",
+                skipped_links.len(),
+                shown.join(", "),
+                if skipped_links.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            );
         }
 
         Ok(())
@@ -903,6 +966,153 @@ impl GitRepo {
             symbols,
         })
     }
+}
+
+/// Fail closed on tree entry paths that are not a sequence of plain names.
+fn validate_tree_entry_path(rel: &Path) -> Result<(), GitError> {
+    use std::path::Component;
+    let mut saw_component = false;
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) if name != ".git" => saw_component = true,
+            _ => {
+                return Err(GitError::OperationFailed(format!(
+                    "refusing to export unsafe tree entry path: {}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if !saw_component {
+        return Err(GitError::OperationFailed(
+            "refusing to export an empty tree entry path".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Create `dest/rel_dir` one component at a time, refusing any existing
+/// component that is a symlink or not a directory.
+fn ensure_dirs_without_symlinks(dest: &Path, rel_dir: &Path) -> Result<(), GitError> {
+    let mut current = dest.to_path_buf();
+    for component in rel_dir.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(GitError::OperationFailed(format!(
+                    "refusing to export below symlinked directory: {}",
+                    current.display()
+                )));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(GitError::OperationFailed(format!(
+                    "tree entry collides with a file at {}",
+                    current.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Replace, never follow, whatever already sits at `path` (a duplicate or
+/// case-folded entry on a case-insensitive filesystem).
+fn remove_existing_entry(path: &Path) -> Result<(), GitError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Err(GitError::OperationFailed(format!(
+            "tree entry collides with a directory at {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(std::fs::remove_file(path)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), GitError> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+/// Lexically resolve a symlink target from its entry location and require
+/// it to stay inside the export root. Absolute targets never qualify.
+fn symlink_target_stays_inside(rel: &Path, target: &str) -> bool {
+    use std::path::Component;
+    if target.is_empty() || target.contains('\0') {
+        return false;
+    }
+    let target_path = Path::new(target);
+    if target_path.is_absolute() || target.starts_with('/') || target.starts_with('\\') {
+        return false;
+    }
+    let mut depth: Vec<std::ffi::OsString> = rel
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .map(|c| c.as_os_str().to_os_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    for component in target_path.components() {
+        match component {
+            Component::Normal(name) => depth.push(name.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth.pop().is_none() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+/// Post-installation check of one installed symlink against the final export
+/// tree. The lexical check above runs against an empty stage, so it cannot
+/// see that a target path travels *through another symlink* whose own target
+/// shifts the resolution outside the export (`p/q/x -> ../..` then
+/// `p/q/y -> x/..`). Walking the real tree closes that chain escape. An absolute
+/// path or a symlink along the
+/// target path, and any `..` that would climb past `root`, disqualifies the
+/// link.
+#[cfg(unix)]
+fn export_link_resolves_inside(root: &Path, parent: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    let mut cursor = parent.to_path_buf();
+    for component in target.components() {
+        match component {
+            Component::Normal(name) => {
+                cursor.push(name);
+                match std::fs::symlink_metadata(&cursor) {
+                    // Chained link: resolution leaves the lexical plane.
+                    Ok(meta) if meta.is_symlink() => return false,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return false,
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cursor == root || !cursor.pop() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1621,6 +1831,137 @@ mod tests {
             reused, exported,
             "complete export of the same oid is reused"
         );
+    }
+
+    #[test]
+    fn tree_entry_paths_must_be_plain_names() {
+        assert!(validate_tree_entry_path(Path::new("src/main.rs")).is_ok());
+        assert!(validate_tree_entry_path(Path::new("../escape")).is_err());
+        assert!(validate_tree_entry_path(Path::new("a/../../b")).is_err());
+        assert!(validate_tree_entry_path(Path::new("/etc/passwd")).is_err());
+        assert!(validate_tree_entry_path(Path::new(".git/config")).is_err());
+        assert!(validate_tree_entry_path(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn symlink_targets_must_stay_inside_the_export() {
+        assert!(symlink_target_stays_inside(
+            Path::new("a/link"),
+            "../main.ts"
+        ));
+        assert!(symlink_target_stays_inside(
+            Path::new("link"),
+            "./src/lib.rs"
+        ));
+        assert!(!symlink_target_stays_inside(
+            Path::new("link"),
+            "../outside"
+        ));
+        assert!(!symlink_target_stays_inside(
+            Path::new("a/b/link"),
+            "../../../x"
+        ));
+        assert!(!symlink_target_stays_inside(
+            Path::new("link"),
+            "/etc/passwd"
+        ));
+        assert!(!symlink_target_stays_inside(Path::new("link"), ""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_never_writes_below_a_symlinked_directory() {
+        let dest = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dest.path().join("linked")).unwrap();
+        let err = ensure_dirs_without_symlinks(dest.path(), Path::new("linked/sub"))
+            .expect_err("symlinked ancestor must be refused");
+        assert!(err.to_string().contains("symlinked directory"), "{err}");
+        assert!(!outside.path().join("sub").exists());
+
+        // A pre-existing symlink at the target is replaced, never followed.
+        let target = outside.path().join("victim");
+        std::fs::write(&target, "original").unwrap();
+        let entry = dest.path().join("entry");
+        std::os::unix::fs::symlink(&target, &entry).unwrap();
+        remove_existing_entry(&entry).unwrap();
+        write_new_file(&entry, b"exported").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), "exported");
+    }
+
+    /// The chain escape the purely lexical check cannot see: `p/q/x -> ../..`
+    /// stays inside lexically (resolves to the export root), and `p/q/y ->
+    /// x/..` stays inside lexically (`p/q`), yet resolving `y` through the
+    /// real link `x` lands on the *parent of the export root*. Post-install
+    /// revalidation must disqualify `y` (and any link that merely passes
+    /// through another link) while keeping confined links alive.
+    #[cfg(unix)]
+    #[test]
+    fn export_link_revalidation_closes_symlink_chain_escape() {
+        let dest = TempDir::new().unwrap();
+        let root = dest.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("p/q")).unwrap();
+        std::fs::write(root.join("p/file.txt"), "inside").unwrap();
+        std::os::unix::fs::symlink("../..", root.join("p/q/x")).unwrap();
+        std::os::unix::fs::symlink("x/..", root.join("p/q/y")).unwrap();
+        std::os::unix::fs::symlink("../file.txt", root.join("p/q/ok")).unwrap();
+
+        // Both escaping targets pass the lexical pre-check...
+        assert!(symlink_target_stays_inside(Path::new("p/q/x"), "../.."));
+        assert!(symlink_target_stays_inside(Path::new("p/q/y"), "x/.."));
+
+        // ...but only the confined link survives revalidation.
+        let parent = root.join("p/q");
+        assert!(!export_link_resolves_inside(
+            &root,
+            &parent,
+            Path::new("x/..")
+        ));
+        assert!(export_link_resolves_inside(
+            &root,
+            &parent,
+            Path::new("../file.txt")
+        ));
+        // A `..` that would climb past the export root is refused even
+        // without a chain.
+        assert!(!export_link_resolves_inside(
+            &root,
+            &root,
+            Path::new("../outside")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_tree_skips_escaping_symlinks_and_keeps_contained_ones() {
+        let (temp_dir, repo) = create_test_repo();
+        let path = temp_dir.path();
+        std::os::unix::fs::symlink("main.ts", path.join("inside")).unwrap();
+        std::os::unix::fs::symlink("../../outside", path.join("escape")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", path.join("absolute")).unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "links"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let head = repo.resolve_ref("HEAD").unwrap();
+        let cache = TempDir::new().unwrap();
+        let exported = repo.export_tree(&head, cache.path()).expect("export");
+        assert!(
+            std::fs::symlink_metadata(exported.join("inside"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(std::fs::symlink_metadata(exported.join("escape")).is_err());
+        assert!(std::fs::symlink_metadata(exported.join("absolute")).is_err());
+        assert!(exported.join("main.ts").is_file());
     }
 
     #[test]

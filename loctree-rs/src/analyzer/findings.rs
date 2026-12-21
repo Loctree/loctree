@@ -21,11 +21,8 @@ use crate::analyzer::dead_parrots::{
 use crate::analyzer::dist::DistResult;
 use crate::analyzer::health_inputs::structural_defects;
 use crate::analyzer::health_score::calculate_health_score;
-use crate::analyzer::memory_lint::{MemoryLintIssue, MemoryLintSummary, lint_memory_file};
-use crate::analyzer::react_lint::{ReactLintIssue, ReactLintSummary, analyze_react_file};
 use crate::analyzer::report::RankedDup;
 use crate::analyzer::root_scan::ScanResults;
-use crate::analyzer::ts_lint::{TsLintIssue, TsLintSummary, lint_ts_file};
 use crate::analyzer::twins::omit_from_duplicate_groups;
 use crate::semantic::{Classifier as SemClassifier, SemanticFacts};
 use crate::snapshot::{EntrypointDriftSummary, Snapshot};
@@ -63,18 +60,6 @@ pub struct Findings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub barrel_chaos: Vec<BarrelChaosEntry>,
 
-    /// React-specific lint issues (race conditions, memory leaks)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub react_lint: Vec<ReactLintIssue>,
-
-    /// TypeScript lint issues (any types, ts-ignore)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ts_lint: Vec<TsLintIssue>,
-
-    /// Memory leak issues (outside React hooks)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub memory_lint: Vec<MemoryLintIssue>,
-
     /// Prioritized quick-win shortlist; full truth stays in the issue arrays above.
     pub quick_wins: Vec<QuickWin>,
 
@@ -101,6 +86,31 @@ pub struct Findings {
     /// marked them as reached via shell `case ... esac` dispatch handlers.
     #[serde(default)]
     pub shell_reachable_by_dispatch: u32,
+
+    /// Explicit delegation note for generic JS/TS/Rust syntax & style linting.
+    #[serde(default)]
+    pub delegated_linting: DelegatedLinting,
+}
+
+/// Recommendation delegating generic syntax and style linting to specialized tools.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegatedLinting {
+    /// Recommended generic linter for JS/TS/React syntax and style
+    pub js_ts: String,
+    /// Recommended generic linter for Rust syntax and style
+    pub rust: String,
+    /// Concise guidance explaining Loctree's structural-truth focus
+    pub note: String,
+}
+
+impl Default for DelegatedLinting {
+    fn default() -> Self {
+        Self {
+            js_ts: "oxlint".to_string(),
+            rust: "clippy".to_string(),
+            note: "Generic JS/TS/Rust syntax & style linting is delegated to oxlint (JS/TS) and clippy (Rust); Loctree focuses on agent-era structural truth (dead exports, circular imports, semantic twins, cross-boundary pipelines, suppressions, env-truth, deep impact).".to_string(),
+        }
+    }
 }
 
 /// Summary of all findings for quick health check
@@ -125,15 +135,6 @@ pub struct FindingsSummary {
     pub cycles: CycleCounts,
     /// Number of barrel chaos issues
     pub barrel_chaos: usize,
-    /// React lint issues summary
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub react_lint: Option<ReactLintSummary>,
-    /// TypeScript lint issues summary
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ts_lint: Option<TsLintSummary>,
-    /// Memory lint issues summary
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_lint: Option<MemoryLintSummary>,
     /// Bundle distribution summary
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dist: Option<FindingsDistSummary>,
@@ -275,7 +276,7 @@ pub struct FindingsConfig {
 }
 
 impl Findings {
-    /// Produce findings from scan results
+    /// Produce findings from scan results.
     pub fn produce(
         scan_results: &ScanResults,
         snapshot: &Snapshot,
@@ -350,91 +351,6 @@ impl Findings {
         // Shadow exports (TODO: implement proper shadow detection)
         let shadow_exports: Vec<ShadowExport> = Vec::new();
 
-        // React lint - analyze React/JSX files for race conditions
-        // We need to read file content from disk since FileAnalysis doesn't store content
-        let root_path = snapshot
-            .metadata
-            .roots
-            .first()
-            .map(std::path::PathBuf::from);
-
-        let react_lint: Vec<ReactLintIssue> = if let Some(root) = &root_path {
-            snapshot
-                .files
-                .iter()
-                .filter(|f| {
-                    matches!(
-                        std::path::Path::new(&f.path)
-                            .extension()
-                            .and_then(std::ffi::OsStr::to_str),
-                        Some("tsx") | Some("jsx") | Some("ts") | Some("js")
-                    )
-                })
-                .flat_map(|f| {
-                    let full_path = root.join(&f.path);
-                    if let Ok(content) = std::fs::read_to_string(&full_path) {
-                        analyze_react_file(&content, &full_path, f.path.clone())
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // TypeScript lint - analyze TS/TSX files for type safety issues
-        let ts_lint: Vec<TsLintIssue> = if let Some(root) = &root_path {
-            snapshot
-                .files
-                .iter()
-                .filter(|f| {
-                    matches!(
-                        std::path::Path::new(&f.path)
-                            .extension()
-                            .and_then(std::ffi::OsStr::to_str),
-                        Some("ts") | Some("tsx")
-                    )
-                })
-                .flat_map(|f| {
-                    let full_path = root.join(&f.path);
-                    if let Ok(content) = std::fs::read_to_string(&full_path) {
-                        lint_ts_file(&full_path, &content)
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Memory lint - analyze JS/TS files for memory leak patterns (outside React hooks)
-        let memory_lint: Vec<MemoryLintIssue> = if let Some(root) = &root_path {
-            snapshot
-                .files
-                .iter()
-                .filter(|f| {
-                    matches!(
-                        std::path::Path::new(&f.path)
-                            .extension()
-                            .and_then(std::ffi::OsStr::to_str),
-                        Some("ts") | Some("tsx") | Some("js") | Some("jsx")
-                    )
-                })
-                .flat_map(|f| {
-                    let full_path = root.join(&f.path);
-                    if let Ok(content) = std::fs::read_to_string(&full_path) {
-                        lint_memory_file(&full_path, &content)
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         // Quick wins
         // Detect exact twins for health score consistency with for_ai.rs
         // (and as the shape-evidence source for duplicate classification —
@@ -455,16 +371,22 @@ impl Findings {
         );
 
         // Annotate duplicate groups with the twin shape-evidence class
-        // (EXACT / SHAPE_SIMILAR / NAME_COLLISION / IDIOM). Symbols without a
-        // twin group keep `class: None` — no shape evidence, never EXACT.
-        let twin_class_by_name: HashMap<&str, &'static str> = exact_twins
-            .iter()
-            .map(|t| (t.name.as_str(), t.class.as_str()))
-            .collect();
+        // (EXACT / SHAPE_SIMILAR / NAME_COLLISION / IDIOM) and keep each
+        // group's canonical pick aligned with `twins`/`audit`
+        // (`choose_canonical_twin_index`: defining file before barrel, then
+        // most imports, shortest path, alphabetical). Symbols without a twin
+        // group keep `class: None` — no shape evidence, never EXACT.
+        let twin_by_name: HashMap<&str, &crate::analyzer::twins::ExactTwin> =
+            exact_twins.iter().map(|t| (t.name.as_str(), t)).collect();
         for dup in &mut duplicates {
-            dup.class = twin_class_by_name
-                .get(dup.symbol.as_str())
-                .map(|c| c.to_string());
+            if let Some(twin) = twin_by_name.get(dup.symbol.as_str()) {
+                dup.class = Some(twin.class.as_str().to_string());
+                if let Some(canonical_loc) = twin.locations.iter().find(|loc| loc.is_canonical)
+                    && dup.files.iter().any(|f| f.file == canonical_loc.file_path)
+                {
+                    dup.canonical = canonical_loc.file_path.clone();
+                }
+            }
         }
 
         // the sensor still lists every namesake group; the count that
@@ -476,15 +398,7 @@ impl Findings {
             .collect();
         duplicates.retain(|dup| !skip_score.contains(dup.symbol.as_str()));
 
-        let quick_wins = generate_quick_wins(
-            &dead_parrots,
-            &cycles,
-            &duplicates,
-            &barrel_chaos,
-            &react_lint,
-            &ts_lint,
-            &memory_lint,
-        );
+        let quick_wins = generate_quick_wins(&dead_parrots, &cycles, &duplicates, &barrel_chaos);
 
         // Count cascade imports for health score consistency with for_ai.rs
         let cascade_imports: usize = scan_results
@@ -502,9 +416,6 @@ impl Findings {
             duplicates: &duplicates,
             cycles: &cycles,
             barrel_chaos: &barrel_chaos,
-            react_lint: &react_lint,
-            ts_lint: &ts_lint,
-            memory_lint: &memory_lint,
             cascade_imports,
             dist: dist.as_ref(),
         });
@@ -519,15 +430,13 @@ impl Findings {
             cycles,
             duplicates,
             barrel_chaos,
-            react_lint,
-            ts_lint,
-            memory_lint,
             quick_wins,
             entrypoint_drift: snapshot.metadata.entrypoint_drift.clone(),
             dist,
             idiom_suppressed: suppression.idiom_suppressed,
             make_metadata_suppressed: suppression.make_metadata_suppressed,
             shell_reachable_by_dispatch: suppression.shell_reachable_by_dispatch,
+            delegated_linting: DelegatedLinting::default(),
         }
     }
 
@@ -781,9 +690,6 @@ fn generate_quick_wins(
     cycles: &[CycleEntry],
     duplicates: &[DuplicateGroup],
     barrel_chaos: &[BarrelChaosEntry],
-    react_lint: &[ReactLintIssue],
-    ts_lint: &[TsLintIssue],
-    memory_lint: &[MemoryLintIssue],
 ) -> Vec<QuickWin> {
     let mut wins = Vec::new();
 
@@ -868,56 +774,6 @@ fn generate_quick_wins(
         }
     }
 
-    // React lint issues (high severity = race conditions)
-    let mut react_seen: HashSet<String> = HashSet::new();
-    for issue in react_lint {
-        if issue.severity == "high" && !react_seen.contains(&issue.file) {
-            react_seen.insert(issue.file.clone());
-            wins.push(QuickWin {
-                action: "fix_race_condition".to_string(),
-                file: issue.file.clone(),
-                // The line was already being stringified into `reason`; carrying
-                // it as data too lets a reader jump straight to it.
-                symbol: None,
-                line: Some(issue.line),
-                reason: format!("{} (line {})", issue.message, issue.line),
-                saves_loc: None,
-            });
-        }
-    }
-
-    // TypeScript lint issues (high severity in prod = any types, ts-ignore)
-    let mut ts_seen: HashSet<String> = HashSet::new();
-    for issue in ts_lint {
-        if issue.severity == "high" && !ts_seen.contains(&issue.file) {
-            ts_seen.insert(issue.file.clone());
-            wins.push(QuickWin {
-                action: "fix_type_safety".to_string(),
-                file: issue.file.clone(),
-                symbol: None,
-                line: Some(issue.line),
-                reason: format!("{} (line {})", issue.message, issue.line),
-                saves_loc: None,
-            });
-        }
-    }
-
-    // Memory lint issues (high severity = subscription leaks, global intervals)
-    let mut mem_seen: HashSet<String> = HashSet::new();
-    for issue in memory_lint {
-        if issue.severity == "high" && !mem_seen.contains(&issue.file) {
-            mem_seen.insert(issue.file.clone());
-            wins.push(QuickWin {
-                action: "fix_memory_leak".to_string(),
-                file: issue.file.clone(),
-                symbol: None,
-                line: Some(issue.line),
-                reason: format!("{} (line {})", issue.message, issue.line),
-                saves_loc: None,
-            });
-        }
-    }
-
     wins
 }
 
@@ -932,9 +788,6 @@ struct SummaryInput<'a> {
     duplicates: &'a [DuplicateGroup],
     cycles: &'a [CycleEntry],
     barrel_chaos: &'a [BarrelChaosEntry],
-    react_lint: &'a [ReactLintIssue],
-    ts_lint: &'a [TsLintIssue],
-    memory_lint: &'a [MemoryLintIssue],
     cascade_imports: usize,
     dist: Option<&'a DistResult>,
 }
@@ -977,29 +830,6 @@ fn calculate_summary(input: &SummaryInput) -> FindingsSummary {
     let health_score = health.health;
     let health_reason = health.reason.clone();
 
-    // React lint summary
-    let react_lint_summary = if input.react_lint.is_empty() {
-        None
-    } else {
-        Some(ReactLintSummary::from_issues(input.react_lint))
-    };
-
-    // TypeScript lint summary
-    let ts_lint_summary = if input.ts_lint.is_empty() {
-        None
-    } else {
-        Some(TsLintSummary::from_issues(input.ts_lint))
-    };
-
-    // Memory lint summary
-    let memory_lint_summary = if input.memory_lint.is_empty() {
-        None
-    } else {
-        Some(crate::analyzer::memory_lint::calculate_summary(
-            input.memory_lint,
-        ))
-    };
-
     let dist_summary = input.dist.map(|dist| FindingsDistSummary {
         source_maps: dist.source_maps,
         tree_shaken_exports: dist.tree_shaken_exports,
@@ -1029,9 +859,6 @@ fn calculate_summary(input: &SummaryInput) -> FindingsSummary {
         duplicate_groups: input.duplicates.len(),
         cycles: cycle_counts,
         barrel_chaos: input.barrel_chaos.len(),
-        react_lint: react_lint_summary,
-        ts_lint: ts_lint_summary,
-        memory_lint: memory_lint_summary,
         dist: dist_summary,
         excluded,
     }
@@ -1516,7 +1343,7 @@ mod tests {
             },
         ];
 
-        let wins = generate_quick_wins(&dead, &[], &[], &[], &[], &[], &[]);
+        let wins = generate_quick_wins(&dead, &[], &[], &[]);
 
         assert!(
             wins.iter().all(|w| w.action != "delete"),
@@ -1562,9 +1389,6 @@ mod tests {
                 lazy: 3,
             },
             barrel_chaos: 3,
-            react_lint: None,
-            ts_lint: None,
-            memory_lint: None,
             dist: None,
             excluded: crate::analyzer::classify::ArtifactFenceStats::default(),
         };
@@ -1575,6 +1399,22 @@ mod tests {
             json.contains("\"excluded\""),
             "summary must always carry the artifact-fence excluded counts"
         );
+    }
+
+    #[test]
+    fn test_findings_delegates_generic_linting_to_oxlint_and_clippy() {
+        let snapshot = Snapshot::new(vec![".".to_string()]);
+        let scan_results = empty_scan_results(Vec::new(), Vec::new(), Vec::new());
+        let findings = Findings::produce(&scan_results, &snapshot, FindingsConfig::default(), None);
+        assert_eq!(findings.delegated_linting.js_ts, "oxlint");
+        assert_eq!(findings.delegated_linting.rust, "clippy");
+        assert!(findings.delegated_linting.note.contains("oxlint"));
+        assert!(findings.delegated_linting.note.contains("clippy"));
+        let json = findings.to_json().expect("serialize findings");
+        assert!(json.contains("\"delegated_linting\""));
+        assert!(!json.contains("react_lint"));
+        assert!(!json.contains("ts_lint"));
+        assert!(!json.contains("memory_lint"));
     }
 
     #[test]

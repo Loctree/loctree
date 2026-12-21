@@ -662,6 +662,14 @@ export function createLanguageClient(
     outputChannel.appendLine(`Using loctree-lsp binary: ${serverCommand}`);
     outputChannel.appendLine(`Starting loctree-lsp with root: ${workspaceRoot}`);
     const config = vscode.workspace.getConfiguration('loctree');
+    // Only explicit legacy values migrate. Its contributed default would
+    // otherwise override the server's dead-export policy on every startup.
+    const legacy = config.inspect<string>('diagnosticSeverity');
+    const deadExport = legacy?.workspaceFolderValue ?? legacy?.workspaceValue ?? legacy?.globalValue;
+    const severity = {
+        ...(deadExport ? { 'dead-export': deadExport } : {}),
+        ...config.get<Record<string, string>>('diagnostics.severity', {}),
+    };
     const rootArgs = ['--root', workspaceRoot];
 
     const serverOptions: ServerOptions = {
@@ -685,10 +693,13 @@ export function createLanguageClient(
 
     const clientOptions: LanguageClientOptions = {
         initializationOptions: {
-            diagnosticSeverity: config.get<string>('diagnosticSeverity', 'warning'),
-            // Loctree code lenses are off by default to avoid clutter with the
-            // language server's own lenses; opt in via `loctree.codeLens`.
             codeLens: config.get<boolean>('codeLens', false),
+            loctree: {
+                diagnostics: {
+                    severity,
+                    highConfidenceOnly: config.get<boolean>('diagnostics.highConfidenceOnly', true),
+                },
+            },
         },
         // Register for supported file types
         documentSelector: [
@@ -700,10 +711,6 @@ export function createLanguageClient(
             { scheme: 'file', language: 'python' },
             { scheme: 'file', language: 'go' },
         ],
-        synchronize: {
-            // Watch for .loctree folder changes
-            fileEvents: vscode.workspace.createFileSystemWatcher('**/.loctree/**'),
-        },
         outputChannel,
         traceOutputChannel: outputChannel,
     };

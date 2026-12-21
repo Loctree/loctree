@@ -160,14 +160,23 @@ click to focus the Context Pill.
 | Setting | Description | Default |
 |---------|-------------|---------|
 | `loctree.serverPath` | Path to loctree-lsp binary | (auto-detect) |
-| `loctree.autoRefresh` | Refresh on file save | `false` |
 | `loctree.autoScanOnStartup` | Scan workspaces without a Loctree signal on startup | `false` |
 | `loctree.showStatusBar` | Show status in status bar | `true` |
 | `loctree.autoDownload` | Auto-download loctree-lsp | `true` |
 | `loctree.downloadBaseUrl` | Override repo URL for downloads | (empty) |
 | `loctree.downloadTag` | Release tag to download | (this extension's exact version tag) |
-| `loctree.diagnosticSeverity` | Severity for dead exports | `warning` |
+| `loctree.diagnostics.severity` | Override severity by rule code, e.g. `{"dead-export": "hint"}` | `{}` |
+| `loctree.diagnostics.highConfidenceOnly` | Show only high-confidence diagnostics | `true` |
 | `loctree.codeLens` | Show Loctree inline code lenses | `false` |
+
+Reload the window to apply diagnostic changes. An explicit legacy
+`loctree.diagnosticSeverity` still applies to `dead-export` until you set that
+code in `loctree.diagnostics.severity`. Other codes retain their own defaults.
+
+As of 0.16, the running language server queues analysis for saved documents
+and combines pending refreshes. You can remove `loctree.autoRefresh` from
+your settings. It no longer controls saves. Use `loctree.autoScanOnStartup`
+to opt into scanning an uninitialized workspace when you open it.
 
 ## Supported Languages
 

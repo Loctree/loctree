@@ -9,21 +9,34 @@ use tower_lsp::lsp_types::{
     Position, Range, Url,
 };
 
+use super::policy::SeverityPolicy;
 use crate::diagnostic_codes::DiagnosticCode;
 use crate::snapshot::SnapshotState;
 
-/// Generate diagnostics for circular imports in a file
-pub async fn cycle_diagnostics(snapshot: &SnapshotState, file_path: &str) -> Vec<Diagnostic> {
+/// Generate diagnostics for circular imports in a file.
+///
+/// Breaking and bidirectional cycles stay warnings. Structural cycles are
+/// information. Anything else is not high-confidence and is dropped by default.
+pub async fn cycle_diagnostics(
+    snapshot: &SnapshotState,
+    file_path: &str,
+    policy: &SeverityPolicy,
+) -> Vec<Diagnostic> {
     let cycles = snapshot.cycles_for_file(file_path).await;
 
     cycles
         .into_iter()
-        .map(|cycle| {
-            let severity = match cycle.cycle_type.as_str() {
-                "breaking" | "bidirectional" => DiagnosticSeverity::WARNING,
-                "structural" => DiagnosticSeverity::WARNING,
-                _ => DiagnosticSeverity::INFORMATION,
+        .filter_map(|cycle| {
+            let (default_severity, high) = match cycle.cycle_type.as_str() {
+                "breaking" | "bidirectional" => (DiagnosticSeverity::WARNING, true),
+                "structural" => (DiagnosticSeverity::INFORMATION, true),
+                _ => (DiagnosticSeverity::INFORMATION, false),
             };
+            let severity = policy.resolve(
+                DiagnosticCode::CircularImport.as_str(),
+                default_severity,
+                high,
+            )?;
             let line = cycle.import_line.unwrap_or(1).saturating_sub(1) as u32;
 
             let cycle_str = cycle.files.join(" -> ");
@@ -55,7 +68,7 @@ pub async fn cycle_diagnostics(snapshot: &SnapshotState, file_path: &str) -> Vec
                 })
                 .collect::<Vec<_>>();
 
-            Diagnostic {
+            Some(Diagnostic {
                 range: Range {
                     start: Position { line, character: 0 },
                     end: Position {
@@ -77,7 +90,7 @@ pub async fn cycle_diagnostics(snapshot: &SnapshotState, file_path: &str) -> Vec
                 },
                 tags: None,
                 data: None,
-            }
+            })
         })
         .collect()
 }
@@ -132,7 +145,8 @@ mod tests {
         let state = SnapshotState::new();
         state.load(root).await.expect("load snapshot");
 
-        let diagnostics = cycle_diagnostics(&state, "src/a.rs").await;
+        let diagnostics =
+            cycle_diagnostics(&state, "src/a.rs", &super::SeverityPolicy::default()).await;
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].range.start.line, 8);
 

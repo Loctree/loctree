@@ -31,9 +31,19 @@
 //! when a refresh actually changed the key.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Hard wall-clock budget for checking overlay freshness.
+pub const OVERLAY_FRESHNESS_BUDGET: Duration = Duration::from_millis(150);
+const HEADER_PROBE_BYTES: usize = 16 * 1024;
+const UNVERIFIED_HEADER_SKIP_BYTES: u64 = 64 * 1024;
 
 /// The only overlay contract version this consumer renders.
 pub const OVERLAY_SCHEMA_VERSION: &str = "loctree.overlay.intent.v1";
@@ -268,28 +278,46 @@ impl std::error::Error for OverlayError {}
 
 /// Parse + validate a raw producer emission against the pinned contract.
 ///
-/// Validation is deliberately structural (typed serde + revision-prefix and
-/// commit-shape checks), not a full JSON-Schema engine: the contract JSONs in
-/// `docs/contracts/` stay the normative source, and `verify_contracts.py`
-/// guards fixture/schema parity producer-side.
+/// Single-pass happy path: probes `"schema"` in the header prefix first, then
+/// deserializes `OverlayDoc` once (falling back to generic `Value` only on parse
+/// error so schema mismatches still surface as [`OverlayError::SchemaVersion`]).
 pub fn parse_overlay(raw: &str) -> Result<OverlayDoc, OverlayError> {
     if raw.trim().is_empty() {
         return Err(OverlayError::EmptyDocument);
     }
 
-    // Surface a wrong schema tag as a version error even when the rest of
-    // the document no longer parses under this consumer's typed shape.
-    if let Ok(probe) = serde_json::from_str::<serde_json::Value>(raw)
-        && let Some(found) = probe.get("schema").and_then(|s| s.as_str())
+    let mut prefix_end = raw.len().min(HEADER_PROBE_BYTES);
+    while prefix_end > 0 && !raw.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    if let Some(found) = extract_json_header_string(&raw[..prefix_end], "schema")
+        && found != OVERLAY_SCHEMA_VERSION
+    {
+        return Err(OverlayError::SchemaVersion { found });
+    }
+
+    let doc: OverlayDoc = match serde_json::from_str(raw) {
+        Ok(doc) => doc,
+        Err(err) => {
+            if let Ok(probe) = serde_json::from_str::<serde_json::Value>(raw)
+                && let Some(found) = probe.get("schema").and_then(|s| s.as_str())
+                && found != OVERLAY_SCHEMA_VERSION
+            {
+                return Err(OverlayError::SchemaVersion {
+                    found: found.to_string(),
+                });
+            }
+            return Err(OverlayError::Parse(err.to_string()));
+        }
+    };
+
+    if let Some(ref found) = doc.schema
         && found != OVERLAY_SCHEMA_VERSION
     {
         return Err(OverlayError::SchemaVersion {
-            found: found.to_string(),
+            found: found.clone(),
         });
     }
-
-    let doc: OverlayDoc =
-        serde_json::from_str(raw).map_err(|err| OverlayError::Parse(err.to_string()))?;
 
     if !doc.store_revision.starts_with("sr1:") {
         return Err(OverlayError::Contract(format!(
@@ -340,27 +368,86 @@ fn refresh_lock_path(root: &Path) -> PathBuf {
 }
 
 fn refresh_error_path(root: &Path) -> PathBuf {
-    root.join(".loctree")
-        .join("aicx-overlay.refresh-error.v1.txt")
+    crate::snapshot_db::checkout_dir(root).join("aicx-overlay.refresh-error.v1.txt")
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CachedOverlay {
     pub doc: OverlayDoc,
     /// Age of the cache file; `None` when the filesystem hides mtimes.
     pub age: Option<Duration>,
 }
 
-/// Load and validate the cached overlay. `Ok(None)` = no cache yet.
-/// `Err` = a cache file exists but violates the contract — callers must
-/// surface the error (the detached refresh will overwrite it).
+#[derive(Clone)]
+struct MemoizedOverlay {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    header_sha256: [u8; 32],
+    cached: CachedOverlay,
+}
+
+static OVERLAY_PARSE_MEMO: OnceLock<Mutex<Vec<MemoizedOverlay>>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static PARSE_COUNT_FOR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Load and validate the cached overlay, memoized per
+/// `(path, mtime, len, dev_ino, header_sha256)` so a fresh overlay is parsed
+/// at most once per invocation while same-tick equal-length rewrites still
+/// invalidate the memo.
 pub fn load_cached_overlay(root: &Path) -> Result<Option<CachedOverlay>, OverlayError> {
     let path = overlay_cache_path(root);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
+    let mut file = match File::open(&path) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(OverlayError::Io(err)),
     };
+    let meta = file.metadata().map_err(OverlayError::Io)?;
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    #[cfg(unix)]
+    let dev_ino = (meta.dev(), meta.ino());
+    let canonical_key = path.canonicalize().unwrap_or_else(|_| path.clone());
+
+    let mut prefix = Vec::with_capacity(HEADER_PROBE_BYTES.min(len as usize));
+    (&mut file)
+        .take(HEADER_PROBE_BYTES as u64)
+        .read_to_end(&mut prefix)
+        .map_err(OverlayError::Io)?;
+    let header_sha256: [u8; 32] = Sha256::digest(&prefix).into();
+
+    let memo_cell = OVERLAY_PARSE_MEMO.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = memo_cell.lock()
+        && let Some(entry) = guard.iter().find(|entry| {
+            let same_inode = {
+                #[cfg(unix)]
+                {
+                    entry.dev_ino == dev_ino
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            };
+            entry.path == canonical_key
+                && entry.modified == modified
+                && entry.len == len
+                && same_inode
+                && entry.header_sha256 == header_sha256
+        })
+    {
+        return Ok(Some(entry.cached.clone()));
+    }
+
+    file.read_to_end(&mut prefix).map_err(OverlayError::Io)?;
+    let raw = String::from_utf8(prefix).map_err(|err| {
+        OverlayError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })?;
     if raw.trim().is_empty() {
         let producer_diagnostic = fs::read_to_string(refresh_error_path(root))
             .ok()
@@ -371,17 +458,170 @@ pub fn load_cached_overlay(root: &Path) -> Result<Option<CachedOverlay>, Overlay
             producer_diagnostic,
         });
     }
+    #[cfg(test)]
+    PARSE_COUNT_FOR_TESTS.with(|c| c.set(c.get() + 1));
     let doc = match parse_overlay(&raw) {
         Err(OverlayError::Parse(message)) => {
             return Err(OverlayError::MalformedCache { path, message });
         }
         other => other?,
     };
-    let age = fs::metadata(&path)
-        .and_then(|meta| meta.modified())
+    let age = modified.and_then(|mtime| SystemTime::now().duration_since(mtime).ok());
+    let cached = CachedOverlay { doc, age };
+    if let Ok(mut guard) = memo_cell.lock() {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push(MemoizedOverlay {
+            path: canonical_key,
+            modified,
+            len,
+            #[cfg(unix)]
+            dev_ino,
+            header_sha256,
+            cached: cached.clone(),
+        });
+    }
+    Ok(Some(cached))
+}
+
+struct HeaderProbe {
+    key: Option<OverlayKey>,
+    producer_version: String,
+    ttl_expired: bool,
+    file_len: u64,
+    elapsed: Duration,
+}
+
+fn probe_overlay_header(
+    root: &Path,
+    ttl: Duration,
+    budget: Duration,
+) -> Result<Option<HeaderProbe>, OverlayError> {
+    let started = Instant::now();
+    let path = overlay_cache_path(root);
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(OverlayError::Io(err)),
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        let producer_diagnostic = fs::read_to_string(refresh_error_path(root))
+            .ok()
+            .map(|diagnostic| diagnostic.trim().chars().take(4096).collect())
+            .filter(|diagnostic: &String| !diagnostic.is_empty());
+        return Err(OverlayError::EmptyCache {
+            path,
+            producer_diagnostic,
+        });
+    }
+    let age = meta
+        .modified()
         .ok()
         .and_then(|mtime| SystemTime::now().duration_since(mtime).ok());
-    Ok(Some(CachedOverlay { doc, age }))
+    let ttl_expired = !ttl.is_zero() && age.map(|a| a > ttl).unwrap_or(true);
+
+    if started.elapsed() >= budget {
+        return Ok(Some(HeaderProbe {
+            key: None,
+            producer_version: String::new(),
+            ttl_expired,
+            file_len,
+            elapsed: started.elapsed(),
+        }));
+    }
+
+    let file = File::open(&path).map_err(OverlayError::Io)?;
+    let mut buf = Vec::with_capacity(HEADER_PROBE_BYTES.min(file_len as usize));
+    file.take(HEADER_PROBE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(OverlayError::Io)?;
+    let prefix = String::from_utf8_lossy(&buf);
+
+    if prefix.trim().is_empty() {
+        let producer_diagnostic = fs::read_to_string(refresh_error_path(root))
+            .ok()
+            .map(|diagnostic| diagnostic.trim().chars().take(4096).collect())
+            .filter(|diagnostic: &String| !diagnostic.is_empty());
+        return Err(OverlayError::EmptyCache {
+            path,
+            producer_diagnostic,
+        });
+    }
+
+    if let Some(found) = extract_json_header_string(&prefix, "schema")
+        && found != OVERLAY_SCHEMA_VERSION
+    {
+        return Err(OverlayError::SchemaVersion { found });
+    }
+
+    let key = match (
+        extract_json_header_string(&prefix, "repo_id"),
+        extract_json_header_string(&prefix, "store_revision"),
+        extract_json_header_string(&prefix, "overlay_revision"),
+        extract_json_header_string(&prefix, "snapshot_commit"),
+        extract_json_header_string(&prefix, "anchor_catalog_revision"),
+    ) {
+        (
+            Some(repo_id),
+            Some(store_revision),
+            Some(overlay_revision),
+            Some(snapshot_commit),
+            Some(anchor_catalog_revision),
+        ) => Some(OverlayKey {
+            repo_id,
+            store_revision,
+            overlay_revision,
+            snapshot_commit,
+            anchor_catalog_revision,
+            schema_version: extract_json_header_string(&prefix, "schema")
+                .unwrap_or_else(|| OVERLAY_SCHEMA_VERSION.to_string()),
+        }),
+        _ => None,
+    };
+    let producer_version =
+        extract_json_header_string(&prefix, "producer_version").unwrap_or_default();
+
+    Ok(Some(HeaderProbe {
+        key,
+        producer_version,
+        ttl_expired,
+        file_len,
+        elapsed: started.elapsed(),
+    }))
+}
+
+/// Extract a top-level JSON string field from a header prefix without parsing
+/// the full document. Stops scanning once `"entries"` begins.
+fn extract_json_header_string(prefix: &str, key: &str) -> Option<String> {
+    let scope = match prefix.find("\"entries\"") {
+        Some(idx) => &prefix[..idx],
+        None => prefix,
+    };
+    let needle = format!("\"{key}\"");
+    let key_pos = scope.find(&needle)?;
+    let after_key = &scope[key_pos + needle.len()..];
+    let colon_pos = after_key.find(':')?;
+    let after_colon = after_key[colon_pos + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in after_colon[1..].chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return Some(out),
+            _ => out.push(ch),
+        }
+    }
+    None
 }
 
 fn overlay_ttl() -> Duration {
@@ -524,11 +764,15 @@ impl OverlayRenderState {
     }
 
     /// The explicit degradation marker (resilience gate grammar):
-    /// `intent layer stale (<reason>) — refresh: <command>`.
+    /// `intent layer stale (<reason>) — refresh: <command>`, or the
+    /// bounded skip line `aicx overlay: stale (skipped in <N>ms; run aicx refresh or --with-aicx)`.
     pub fn stale_marker(&self) -> Option<String> {
         let reason = match &self.freshness {
             OverlayFreshness::Fresh => return None,
             OverlayFreshness::Stale { reason } => {
+                if reason.starts_with("aicx overlay: stale (skipped in ") {
+                    return Some(reason.clone());
+                }
                 format!("cache {}, {reason}", short_revision(&self.store_revision))
             }
             OverlayFreshness::Missing { reason } => reason.clone(),
@@ -549,14 +793,82 @@ pub fn refresh_command(root: &Path) -> String {
     )
 }
 
-/// Compose the overlay render state for one bare `loct context` run.
+/// Compose the overlay render state for one bare `loct context` run under the
+/// Decision `< 150 ms` freshness gate.
 ///
-/// Pure read: loads + validates the cache, checks locally-provable
-/// freshness, notes full-key transitions against the previous accepted
-/// cache, and decides whether a refresh is recommended. Never spawns and
-/// never waits — the CLI handler owns the detached spawn.
+/// Inspects mtime/TTL and header prefix before full JSON deserialization; if
+/// stale or over budget, skips full parse and emits
+/// `aicx overlay: stale (skipped in <N>ms; run aicx refresh or --with-aicx)`.
 pub fn compose_overlay_state(root: &Path, local: &LocalTruth) -> OverlayRenderState {
+    compose_overlay_state_with_options(root, local, false, OVERLAY_FRESHNESS_BUDGET)
+}
+
+/// Explicit-override variant of [`compose_overlay_state`] allowing callers with
+/// `--with-aicx` (or tests verifying fallback theses) to parse even when stale.
+pub fn compose_overlay_state_with_options(
+    root: &Path,
+    local: &LocalTruth,
+    allow_stale_full_parse: bool,
+    budget: Duration,
+) -> OverlayRenderState {
+    let started = Instant::now();
     let refresh_cmd = refresh_command(root);
+    let ttl = overlay_ttl();
+
+    if !allow_stale_full_parse {
+        match probe_overlay_header(root, ttl, budget) {
+            Ok(None) => {
+                let reason = if super::is_aicx_available() {
+                    "no overlay cache yet, first refresh in progress".to_string()
+                } else {
+                    "no overlay cache and no aicx transport reachable".to_string()
+                };
+                return OverlayRenderState::missing(reason, refresh_cmd);
+            }
+            Err(err) => {
+                eprintln!("[loct][context] {err}");
+                return OverlayRenderState::missing(format!("cache rejected: {err}"), refresh_cmd);
+            }
+            Ok(Some(probe)) => {
+                let drift_reason = probe.key.as_ref().and_then(|k| staleness_reason(k, local));
+                let unverified_large =
+                    probe.key.is_none() && probe.file_len > UNVERIFIED_HEADER_SKIP_BYTES;
+                let over_budget = probe.elapsed >= budget || started.elapsed() >= budget;
+                let is_stale = drift_reason.is_some() || probe.ttl_expired;
+
+                if is_stale || over_budget || unverified_large {
+                    let elapsed_ms = started.elapsed().as_millis();
+                    let notice = format!(
+                        "aicx overlay: stale (skipped in {elapsed_ms}ms; run aicx refresh or --with-aicx)"
+                    );
+                    let key = probe.key.unwrap_or(OverlayKey {
+                        repo_id: String::new(),
+                        store_revision: String::new(),
+                        overlay_revision: String::new(),
+                        snapshot_commit: String::new(),
+                        anchor_catalog_revision: String::new(),
+                        schema_version: OVERLAY_SCHEMA_VERSION.to_string(),
+                    });
+                    return OverlayRenderState {
+                        schema_version: key.schema_version,
+                        repo_id: key.repo_id,
+                        store_revision: key.store_revision,
+                        overlay_revision: key.overlay_revision,
+                        snapshot_commit: key.snapshot_commit,
+                        anchor_catalog_revision: key.anchor_catalog_revision,
+                        producer_version: probe.producer_version,
+                        freshness: OverlayFreshness::Stale { reason: notice },
+                        key_transition: None,
+                        theses: Vec::new(),
+                        scope_paths: Vec::new(),
+                        refresh_command: refresh_cmd,
+                        refresh_recommended: true,
+                    };
+                }
+            }
+        }
+    }
+
     let cached = match load_cached_overlay(root) {
         Ok(Some(cached)) => cached,
         Ok(None) => {
@@ -582,7 +894,6 @@ pub fn compose_overlay_state(root: &Path, local: &LocalTruth) -> OverlayRenderSt
 
     let key_transition = note_key_transition(root, &key);
 
-    let ttl = overlay_ttl();
     let ttl_expired = !ttl.is_zero() && cached.age.map(|age| age > ttl).unwrap_or(true);
     let refresh_recommended = !freshness.is_fresh() || ttl_expired;
 
@@ -760,6 +1071,14 @@ fn spawn_detached_refresh_unix(root: &Path) -> bool {
         return false;
     }
 
+    let error_path = refresh_error_path(root);
+    if let Some(parent) = error_path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        let _ = fs::remove_file(&lock);
+        return false;
+    }
+
     // Paths travel via env vars, not string interpolation, so a repo path
     // containing shell metacharacters cannot break out of the script.
     let script = refresh_script();
@@ -770,7 +1089,7 @@ fn spawn_detached_refresh_unix(root: &Path) -> bool {
         .env("LOCT_OVERLAY_BIN", super::shell::aicx_binary())
         .env("LOCT_OVERLAY_REPO", root)
         .env("LOCT_OVERLAY_CACHE", overlay_cache_path(root))
-        .env("LOCT_OVERLAY_ERROR", refresh_error_path(root))
+        .env("LOCT_OVERLAY_ERROR", &error_path)
         .env("LOCT_OVERLAY_LOCK", &lock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -942,8 +1261,10 @@ mod tests {
             .expect("create cache directory");
 
         fs::write(&cache, "").expect("write empty cache");
+        let error_path = refresh_error_path(dir.path());
+        fs::create_dir_all(error_path.parent().expect("error parent")).expect("error dir");
         fs::write(
-            refresh_error_path(dir.path()),
+            &error_path,
             "AICX overlay producer exited 0 but emitted an empty response.",
         )
         .expect("write producer diagnostic");
@@ -996,6 +1317,7 @@ mod tests {
         let lock = refresh_lock_path(dir.path());
         fs::create_dir_all(cache.parent().expect("cache has parent"))
             .expect("create cache directory");
+        fs::create_dir_all(error.parent().expect("error parent")).expect("error dir");
         let last_good = valid_overlay_json();
         fs::write(&cache, &last_good).expect("write last good cache");
         fs::write(&lock, "refreshing").expect("write refresh lock");
@@ -1157,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_state_stale_cache_keeps_last_correct_data_with_marker() {
+    fn compose_state_stale_cache_skips_full_parse_under_d5_a() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = overlay_cache_path(dir.path());
         fs::create_dir_all(cache.parent().unwrap()).unwrap();
@@ -1171,17 +1493,69 @@ mod tests {
         let state = compose_overlay_state(dir.path(), &local);
         assert!(matches!(state.freshness, OverlayFreshness::Stale { .. }));
         assert!(state.refresh_recommended);
-        assert_eq!(
-            state.theses.len(),
-            2,
-            "stale render keeps last correct data"
-        );
-        let marker = state.stale_marker().expect("stale must mark");
-        assert!(marker.contains("snapshot moved"), "{marker}");
         assert!(
-            marker.contains("sr1:666666666666…"),
-            "marker carries cache revision: {marker}"
+            state.theses.is_empty(),
+            "Skip full parse on stale overlay without --with-aicx"
         );
+        let marker = state.stale_marker().expect("stale must emit skip line");
+        assert!(
+            marker.starts_with("aicx overlay: stale (skipped in ")
+                && marker.contains("run aicx refresh or --with-aicx"),
+            "{marker}"
+        );
+
+        // Explicit --with-aicx override still renders cached theses when requested.
+        let forced =
+            compose_overlay_state_with_options(dir.path(), &local, true, OVERLAY_FRESHNESS_BUDGET);
+        assert_eq!(forced.theses.len(), 2);
+    }
+
+    #[test]
+    fn stale_large_4_3mb_overlay_skips_within_150ms_and_fresh_parses_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = overlay_cache_path(dir.path());
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+
+        // Build ~4.3 MB synthetic overlay payload
+        let base = valid_overlay_json();
+        let entry_chunk = r#",{"intent_id":"int1:pad","target":{"kind":"repo"},"thesis":"padding entry for synthetic 4.3MB overlay test","status":"current","authority":"agent_derived","verification_status":"unverified","valid_from":"2026-07-13T16:13:24.877Z","refs":[]}"#;
+        let mut big = base
+            .trim_end()
+            .trim_end_matches('}')
+            .trim_end()
+            .trim_end_matches(']')
+            .to_string();
+        while big.len() < 4_300_000 {
+            big.push_str(entry_chunk);
+        }
+        big.push_str("]}");
+        fs::write(&cache, &big).unwrap();
+
+        let stale_local = LocalTruth {
+            repo_id: Some("Loctree/loctree".into()),
+            snapshot_commit: Some("deadbeef".into()),
+            anchor_catalog_revision: None,
+        };
+        let started = Instant::now();
+        let state = compose_overlay_state(dir.path(), &stale_local);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "4.3 MB stale overlay gate exceeded 150ms: {elapsed:?}"
+        );
+        assert!(state.theses.is_empty());
+        let marker = state.stale_marker().expect("stale marker");
+        assert!(
+            marker.contains("aicx overlay: stale (skipped in "),
+            "{marker}"
+        );
+
+        // Fresh overlay is parsed at most once across repeated loads in one invocation.
+        let before = PARSE_COUNT_FOR_TESTS.with(std::cell::Cell::get);
+        let _ = load_cached_overlay(dir.path()).expect("first fresh load");
+        let _ = load_cached_overlay(dir.path()).expect("second memoized load");
+        let after = PARSE_COUNT_FOR_TESTS.with(std::cell::Cell::get);
+        assert_eq!(after - before, 1, "fresh overlay must parse at most once");
     }
 
     #[test]

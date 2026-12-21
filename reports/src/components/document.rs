@@ -5,7 +5,7 @@
 use super::{
     ICON_ARROWS_CLOCKWISE, ICON_BOOK_OPEN, ICON_CLIPBOARD_LIST, ICON_COPY, ICON_FLASK, ICON_GHOST,
     ICON_GRAPH, ICON_LIGHTNING, ICON_MAGNIFYING_GLASS, ICON_PACKAGE, ICON_PLUG, ICON_SQUARES_FOUR,
-    ICON_TOOLBOX, ICON_TREE_STRUCTURE, ICON_TWINS, ICON_USERS, Icon, ReportSectionView,
+    ICON_TOOLBOX, ICON_TREE_STRUCTURE, ICON_TWINS, Icon, ReportSectionView,
 };
 use crate::JsAssets;
 use crate::styles::{CSP, REPORT_CSS};
@@ -112,10 +112,6 @@ pub fn ReportDocument(
                             } else {
                                 view! { "" }.into_any()
                             }}
-                            <button class="nav-item" data-tab="crowds">
-                                <Icon path=ICON_USERS class="icon-sm" />
-                                "Crowds"
-                            </button>
                             <button class="nav-item" data-tab="hotspots">
                                 <Icon path=ICON_GRAPH class="icon-sm" />
                                 "Hotspots"
@@ -298,7 +294,6 @@ fn GraphScripts(js_assets: JsAssets) -> impl IntoView {
             <script src=js_assets.cytoscape_cose_bilkent_path.clone()></script>
             <script>{include_str!("../graph_bootstrap.js")}</script>
             <script>{include_str!("../twins_graph.js")}</script>
-            <script>{include_str!("../crowds_graph.js")}</script>
         })}
     }
 }
@@ -498,31 +493,6 @@ const APP_SCRIPT: &str = r#"
                   const container = document.getElementById('twins-graph-container');
                   if (container && typeof buildTwinsGraph === 'function') {
                       buildTwinsGraph(window.__TWINS_DATA__, 'twins-graph-container');
-                  }
-              }
-          }
-      });
-  });
-
-  // 3b. Crowds Graph Toggle - handles graph view in Crowds tab
-  document.querySelectorAll('.crowds-section-header[data-toggle]').forEach(btn => {
-      btn.addEventListener('click', () => {
-          const targetId = btn.dataset.toggle;
-          const content = document.getElementById(targetId);
-          const toggle = btn.querySelector('.crowds-graph-toggle');
-
-          if (content) {
-              const isHidden = content.style.display === 'none';
-              content.style.display = isHidden ? 'block' : 'none';
-              if (toggle) {
-                  toggle.textContent = isHidden ? '▼' : '▶';
-              }
-
-              // Initialize Cytoscape graph when crowds-graph-content is opened
-              if (isHidden && targetId === 'crowds-graph-content' && window.__CROWDS_DATA__) {
-                  const container = document.getElementById('crowds-graph-container');
-                  if (container && typeof buildCrowdsGraph === 'function') {
-                      buildCrowdsGraph(window.__CROWDS_DATA__, 'crowds-graph-container');
                   }
               }
           }

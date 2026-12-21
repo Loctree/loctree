@@ -130,11 +130,7 @@ emit('a-b'); listen('a_b', () => {});
         raw.to_string().contains("embedded-vendor"),
         "raw indexed facts survive"
     );
-    let sarif = run(
-        root.path(),
-        cache.path(),
-        &["lint", "--deep", "--sarif", "--no-scan"],
-    );
+    let sarif = run(root.path(), cache.path(), &["lint", "--sarif", "--no-scan"]);
     let results = sarif["runs"][0]["results"].as_array().unwrap();
     let event_results: Vec<_> = results
         .iter()
@@ -229,11 +225,7 @@ fn d33_html_physical_lines_and_same_line_provenance_agree() {
             }
         }
     }
-    let sarif = run(
-        root.path(),
-        cache.path(),
-        &["lint", "--deep", "--sarif", "--no-scan"],
-    );
+    let sarif = run(root.path(), cache.path(), &["lint", "--sarif", "--no-scan"]);
     let results = sarif["runs"][0]["results"]
         .as_array()
         .expect("SARIF results");

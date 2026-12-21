@@ -1031,10 +1031,15 @@ pub struct FileAnalysis {
     pub crate_membership: Option<String>,
 
     /// Per-file symbol-graph fragment from the C-family tree-sitter extractor
-    /// Merged into `Snapshot::symbol_graph` at snapshot build; kept
-    /// on the file so incremental scans preserve symbols for unchanged files.
+    ///. Transient parser output: moved into `Snapshot::symbol_graph`
+    /// at snapshot build. Accepted on deserialization for legacy caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_fragment: Option<crate::symbols::SymbolGraph>,
+
+    /// Swift declaration owners needed by snapshot-wide protocol witness credits.
+    /// Keeps only names/ranges after the transient symbol fragment is consumed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swift_type_owners: Vec<(String, crate::symbols::TextRange)>,
 
     /// True when this file is normally excluded by `.loctignore` and only
     /// surfaced because the caller passed `--include-ignored`. Default snapshots
@@ -1129,6 +1134,38 @@ impl ExportSymbol {
 }
 
 impl FileAnalysis {
+    /// Consume parser topology without losing the small Swift witness projection.
+    pub(crate) fn take_symbol_fragment(&mut self) -> Option<crate::symbols::SymbolGraph> {
+        let graph = self.symbol_fragment.take()?;
+        if self.path.ends_with(".swift") {
+            self.swift_type_owners = Self::swift_owners(&graph)
+                .map(|(name, range)| (name.to_owned(), range))
+                .collect();
+        }
+        Some(graph)
+    }
+
+    pub(crate) fn swift_owners(
+        graph: &crate::symbols::SymbolGraph,
+    ) -> impl Iterator<Item = (&str, crate::symbols::TextRange)> {
+        use crate::symbols::SymbolKind;
+        graph
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.kind.is_extension()
+                    || matches!(
+                        s.kind,
+                        SymbolKind::Class
+                            | SymbolKind::Enum
+                            | SymbolKind::Struct
+                            | SymbolKind::Protocol
+                            | SymbolKind::Type
+                    )
+            })
+            .filter_map(|s| Some((s.name.as_str(), s.range?)))
+    }
+
     pub fn new(path: String) -> Self {
         Self {
             path,
@@ -1176,6 +1213,7 @@ impl FileAnalysis {
             log_messages: Vec::new(),
             crate_membership: None,
             symbol_fragment: None,
+            swift_type_owners: Vec::new(),
             ignored: false,
         }
     }

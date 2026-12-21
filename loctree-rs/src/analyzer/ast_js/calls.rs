@@ -117,13 +117,18 @@ impl<'a> JsVisitor<'a> {
         };
 
         if let Some(name) = callee_name {
-            self.handle_command_detection(&name, call);
+            self.handle_command_detection(&name, receiver.as_deref(), call);
             self.handle_event_detection(&name, receiver.as_deref(), call);
         }
     }
 
     /// Detect Tauri invoke patterns and record command calls.
-    fn handle_command_detection(&mut self, name: &str, call: &CallExpression<'a>) {
+    fn handle_command_detection(
+        &mut self,
+        name: &str,
+        receiver: Option<&str>,
+        call: &CallExpression<'a>,
+    ) {
         let name_lower = name.to_lowercase();
         if matches!(
             name_lower.as_str(),
@@ -133,6 +138,28 @@ impl<'a> JsVisitor<'a> {
             return;
         }
         let is_potential_command = name_lower.contains("invoke") || name.contains("Command");
+
+        let has_tauri_import = self.analysis.imports.iter().any(|imp| {
+            imp.source_raw.contains("@tauri-apps/")
+                || imp.source_raw == "tauri"
+                || imp.source_raw.starts_with("tauri/")
+        });
+        let is_tauri_global_receiver = matches!(
+            receiver,
+            Some("__TAURI__" | "__TAURI_INTERNALS__" | "window" | "tauri")
+        );
+        // Level 2 guard: a local `function invoke(...)` / `const invoke = ...`
+        // in a non-Tauri script (e.g. `scripts/signpath-stages.mjs`) is a local
+        // helper, never a Tauri IPC invocation.
+        if !has_tauri_import
+            && receiver.is_none()
+            && is_locally_declared_callee(self.source_text, name)
+        {
+            return;
+        }
+        if !has_tauri_import && receiver.is_some() && !is_tauri_global_receiver {
+            return;
+        }
 
         if is_potential_command
             && !self.command_cfg.dom_exclusions.contains(name)
@@ -190,27 +217,53 @@ impl<'a> JsVisitor<'a> {
                     return;
                 }
 
-                // Payload casing drift: if command name looks snake_case and payload keys are camelCase
+                // Payload casing drift + invoke arg-key extraction (`camelCase <-> snake_case`)
                 let mut casing_issues: Vec<CommandPayloadCasing> = Vec::new();
-                if actual_cmd.contains('_')
-                    && let Some(Argument::ObjectExpression(obj)) = call.arguments.first()
-                {
-                    for prop in &obj.properties {
-                        if let ObjectPropertyKind::ObjectProperty(p) = prop
-                            && let PropertyKey::Identifier(id) = &p.key
-                        {
-                            let key = id.name.to_string();
-                            if key.chars().any(|c| c.is_uppercase()) {
-                                casing_issues.push(CommandPayloadCasing {
-                                    command: actual_cmd.clone(),
-                                    key,
-                                    path: self.path.to_string_lossy().to_string(),
-                                    line: self.get_line(p.span),
-                                });
+                let payload_arg = call.arguments.get(1);
+                let payload_shape: Option<String> = match payload_arg {
+                    None => Some("keys:".to_string()),
+                    Some(Argument::NullLiteral(_)) => Some("keys:".to_string()),
+                    Some(Argument::Identifier(id)) if id.name == "undefined" => {
+                        Some("keys:".to_string())
+                    }
+                    Some(Argument::ObjectExpression(obj)) => {
+                        let mut keys = Vec::new();
+                        let mut is_dynamic = false;
+                        for prop in &obj.properties {
+                            match prop {
+                                ObjectPropertyKind::SpreadProperty(_) => {
+                                    is_dynamic = true;
+                                }
+                                ObjectPropertyKind::ObjectProperty(p) => {
+                                    if p.computed {
+                                        is_dynamic = true;
+                                    } else if let Some(key) = p.key.static_name() {
+                                        let key_str = key.into_owned();
+                                        if actual_cmd.contains('_')
+                                            && key_str.chars().any(|c| c.is_uppercase())
+                                        {
+                                            casing_issues.push(CommandPayloadCasing {
+                                                command: actual_cmd.clone(),
+                                                key: key_str.clone(),
+                                                path: self.path.to_string_lossy().to_string(),
+                                                line: self.get_line(p.span),
+                                            });
+                                        }
+                                        keys.push(key_str);
+                                    } else {
+                                        is_dynamic = true;
+                                    }
+                                }
                             }
                         }
+                        Some(if is_dynamic {
+                            "dynamic".to_string()
+                        } else {
+                            format!("keys:{}", keys.join(","))
+                        })
                     }
-                }
+                    Some(_) => Some("dynamic".to_string()),
+                };
                 self.analysis.command_payload_casing.extend(casing_issues);
 
                 let generic = call
@@ -225,12 +278,13 @@ impl<'a> JsVisitor<'a> {
                     exposed_name: None,
                     line,
                     generic_type: generic,
-                    payload: None,
+                    payload: payload_shape,
                     plugin_name,
-                    // A wrapper-shaped name (`*Command*`) with no "invoke" in
-                    // the callee is spelling, not proof. The file-level
-                    // post-pass clears this when a Tauri import is present
-                    unconfirmed_import: !name_lower.contains("invoke"),
+                    // A call in a file without a Tauri import starts as
+                    // unconfirmed; `ast_js/mod.rs` and `dataflow::propagate_ipc_calls`
+                    // clear this once direct or wrapper-resolved Tauri import
+                    // provenance is proven.
+                    unconfirmed_import: !has_tauri_import && !is_tauri_global_receiver,
                 });
             }
         }
@@ -247,6 +301,17 @@ impl<'a> JsVisitor<'a> {
         // Heuristic: function name contains "emit" or "listen"
         let is_emit = name == "emit" || name.ends_with("emit"); // e.g. window.emit, appWindow.emit
         let is_listen = name == "listen" || name.contains("listen"); // e.g. appWindow.listen, listenTo
+
+        let is_tauri_owned =
+            crate::semantic::tauri::tauri_event_call_is_owned(&self.analysis, name, receiver);
+        if !is_tauri_owned
+            && let Some(recv) = receiver
+            && super::config::LOGGER_EVENT_RECEIVERS
+                .iter()
+                .any(|l| recv.eq_ignore_ascii_case(l))
+        {
+            return;
+        }
 
         if (is_emit || is_listen)
             && let Some(arg) = call.arguments.first()
@@ -305,20 +370,39 @@ impl<'a> JsVisitor<'a> {
                         return;
                     }
                 }
+                Argument::StaticMemberExpression(member) => {
+                    if let Expression::Identifier(obj) = member.object.get_inner_expression() {
+                        let key = format!("{}.{}", obj.name, member.property.name);
+                        if let Some(val) = self.analysis.event_consts.get(&key) {
+                            (val.clone(), Some(key), "const", false)
+                        } else {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                Argument::ComputedMemberExpression(member) => {
+                    if let Expression::Identifier(obj) = member.object.get_inner_expression()
+                        && let Expression::StringLiteral(prop) =
+                            member.expression.get_inner_expression()
+                    {
+                        let key = format!("{}.{}", obj.name, prop.value);
+                        if let Some(val) = self.analysis.event_consts.get(&key) {
+                            (val.clone(), Some(key), "const", false)
+                        } else {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
                 // Calls, member reads and arbitrary expressions have no exact
                 // indexed identity. Keep resolved literals/consts/templates only.
                 _ => return,
             };
 
-            let owner = if crate::semantic::tauri::tauri_event_call_is_owned(
-                &self.analysis,
-                name,
-                receiver,
-            ) {
-                "tauri_"
-            } else {
-                ""
-            };
+            let owner = if is_tauri_owned { "tauri_" } else { "" };
             let line = self.get_line(call.span);
 
             if is_emit {
@@ -352,18 +436,49 @@ impl<'a> JsVisitor<'a> {
 
     /// Handle variable declarator for const event name resolution.
     ///
-    /// Captures constants like `const MY_EVENT = "event-name";` for event resolution.
+    /// Captures constants like `const MY_EVENT = "event-name";` and readonly
+    /// tables like `const EVENTS = { READY: "ready" } as const;` for event resolution.
     pub(super) fn handle_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(id) = &decl.id
             && let Some(init) = &decl.init
-            && let Expression::StringLiteral(s) = init
         {
-            // Store const name -> value mapping
-            self.analysis
-                .event_consts
-                .insert(id.name.to_string(), s.value.to_string());
+            match init.get_inner_expression() {
+                Expression::StringLiteral(s) => {
+                    self.analysis
+                        .event_consts
+                        .insert(id.name.to_string(), s.value.to_string());
+                }
+                Expression::ObjectExpression(obj) => {
+                    let base = id.name.as_str();
+                    for prop in &obj.properties {
+                        if let ObjectPropertyKind::ObjectProperty(p) = prop
+                            && !p.computed
+                            && let Some(key) = p.key.static_name()
+                            && let Expression::StringLiteral(s) = p.value.get_inner_expression()
+                        {
+                            self.analysis
+                                .event_consts
+                                .insert(format!("{base}.{key}"), s.value.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
+}
+
+fn is_locally_declared_callee(source: &str, name: &str) -> bool {
+    let fn_pat = format!("function {name}(");
+    let fn_sp_pat = format!("function {name} (");
+    let async_pat = format!("async function {name}(");
+    let const_pat = format!("const {name} =");
+    let let_pat = format!("let {name} =");
+    source.contains(&fn_pat)
+        || source.contains(&fn_sp_pat)
+        || source.contains(&async_pat)
+        || source.contains(&const_pat)
+        || source.contains(&let_pat)
 }
 
 #[cfg(test)]

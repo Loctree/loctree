@@ -156,8 +156,7 @@ pub fn classify_workspace(root: &Path, discovered: &[PathBuf]) -> WorkspaceMode 
     // Require repository identity or a loadable local snapshot; otherwise an
     // old `<mega-root>/.loctree/context-atlas` would permanently disable the
     // guard that exists to stop the root from being scanned again.
-    let root_is_project =
-        root.join(".git").exists() || root.join(".loctree").join("snapshot.json").is_file();
+    let root_is_project = root.join(".git").exists() || has_project_snapshot_signal(root);
     if !root_is_project && discovered.len() >= MEGAROOT_MIN_SUBPROJECTS {
         return WorkspaceMode::MegaRoot {
             subproject_count: discovered.len(),
@@ -171,7 +170,7 @@ pub fn classify_workspace(root: &Path, discovered: &[PathBuf]) -> WorkspaceMode 
 /// authoritative JSON file size. Missing files account as zero until a load is
 /// attempted; a successful load calls this again before residency insertion.
 pub fn estimated_snapshot_bytes(workspace_root: &Path) -> u64 {
-    snapshot_json_path(workspace_root)
+    snapshot_artifact_path(workspace_root)
         .and_then(|path| std::fs::metadata(path).ok())
         .map(|metadata| {
             metadata
@@ -181,13 +180,36 @@ pub fn estimated_snapshot_bytes(workspace_root: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn snapshot_json_path(workspace_root: &Path) -> Option<PathBuf> {
+/// The workspace's snapshot publication, DB-first: the per-checkout
+/// SQLite store is the 0.16 authority; the in-tree and cached snapshot.json
+/// files remain as legacy fallbacks for projects scanned by older builds.
+fn checkout_store_exists(workspace_root: &Path) -> bool {
+    loctree::snapshot_db::CheckoutStore::status(workspace_root)
+        .map(|status| status.exists)
+        .unwrap_or(false)
+}
+
+fn snapshot_artifact_path(workspace_root: &Path) -> Option<PathBuf> {
+    if checkout_store_exists(workspace_root) {
+        return Some(
+            loctree::snapshot_db::checkout_dir(workspace_root)
+                .join(loctree::snapshot_db::SNAPSHOT_DB_FILE),
+        );
+    }
     let local = workspace_root.join(".loctree").join("snapshot.json");
     if local.is_file() {
         return Some(local);
     }
     let cached = loctree::snapshot::project_cache_dir(workspace_root).join("snapshot.json");
     cached.is_file().then_some(cached)
+}
+
+/// `true` when `root` has a checkout store (`CheckoutStore::status`) or a
+/// legacy in-tree `.loctree/snapshot.json`. The JSON marker stays so
+/// pre-0.16 publications and the discovery fixtures still count as projects.
+/// Opening a real store here would write into the operator cache.
+fn has_project_snapshot_signal(root: &Path) -> bool {
+    root.join(".loctree").join("snapshot.json").is_file() || checkout_store_exists(root)
 }
 
 #[derive(Clone)]
@@ -469,9 +491,7 @@ pub fn discover_loctree_dirs(root: &Path, max_depth: usize) -> Vec<PathBuf> {
         // even when their Loctree snapshot lives exclusively in the global
         // cache, and stopping at the project boundary avoids collecting nested
         // fixture repositories as sibling workspaces.
-        if current_depth > 0
-            && (dir.join(".git").exists() || dir.join(".loctree").join("snapshot.json").is_file())
-        {
+        if current_depth > 0 && (dir.join(".git").exists() || has_project_snapshot_signal(&dir)) {
             found.insert(canonicalize(&dir));
             continue;
         }
@@ -525,30 +545,13 @@ pub fn canonicalize(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Compute snapshot age in seconds from the `.loctree/snapshot.json`
-/// modification time. Returns `None` when the file is missing or its
-/// mtime cannot be read — the caller surfaces the absence directly.
+/// Compute snapshot age in seconds from the snapshot publication's
+/// modification time (the per-checkout `snapshot.db` since the DB-first
+/// cutover; a legacy snapshot.json otherwise). Returns `None` when no
+/// publication exists or its mtime cannot be read — the caller surfaces
+/// the absence directly.
 pub fn snapshot_age(workspace_root: &Path) -> Option<u64> {
-    // Loctree stores snapshots in a global cache (see `Snapshot::save`),
-    // but a per-project mirror lives at `<root>/.loctree/snapshot.json`
-    // when the operator opts into local persistence. Either path works
-    // as an age signal — the cache mtime is the authoritative one.
-    let local = workspace_root.join(".loctree").join("snapshot.json");
-    let candidate = if local.exists() {
-        local
-    } else {
-        // Fall back to the global cache mtime. The cache layout is
-        // owned by `loctree::snapshot::project_cache_dir`, so we ask
-        // it directly rather than hard-coding the layout here.
-        let cache = loctree::snapshot::project_cache_dir(workspace_root);
-        let snapshot_json = cache.join("snapshot.json");
-        if snapshot_json.exists() {
-            snapshot_json
-        } else {
-            return None;
-        }
-    };
-
+    let candidate = snapshot_artifact_path(workspace_root)?;
     let mtime = std::fs::metadata(&candidate).ok()?.modified().ok()?;
     let now = SystemTime::now();
     let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
@@ -680,10 +683,10 @@ mod tests {
 
     #[test]
     fn lru_evicts_oldest_touches_recency_and_never_evicts_pinned_root() {
-        let root = PathBuf::from("/root");
-        let a = PathBuf::from("/root/a");
-        let b = PathBuf::from("/root/b");
-        let c = PathBuf::from("/root/c");
+        let root = PathBuf::from("/fixture-workspace");
+        let a = root.join("a");
+        let b = root.join("b");
+        let c = root.join("c");
         let mut registry = WorkspaceRegistry::new(WorkspaceResidencyConfig {
             max_resident_workspaces: 3,
             memory_budget_bytes: 1_000,

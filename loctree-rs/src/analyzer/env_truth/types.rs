@@ -59,8 +59,22 @@ pub struct EnvTruthReport {
     /// list on a declaration proves nothing. Additive in schema `"1.2"`.
     #[serde(default)]
     pub source_reads: Option<SourceReadCoverage>,
+    /// Cross-process parent->child env flow diagnostics (`written-by-parent,
+    /// never-read-by-child` and `read-by-child, never-passed-by-parent`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_process_flows: Vec<CrossProcessEnvFlow>,
     /// Roll-up counts and the precedence-rank table that was applied.
     pub summary: EnvTruthSummary,
+}
+
+/// Cross-process / orchestration env flow mismatch with near-name pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossProcessEnvFlow {
+    pub name: String,
+    pub direction: String,
+    pub sites: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_matches: Vec<String>,
 }
 
 /// Coverage statement for the source-side read scan.
@@ -183,6 +197,14 @@ pub enum EnvSourceKind {
     NpmScript,
     /// `tauri.conf.json` env-related field (best-effort, presence only).
     TauriConf,
+    /// `Makefile` build-time env assignment / export (`KEY := ...`, `KEY ?= ...`).
+    Makefile,
+    /// `Info.plist` key / build substitution (`<key>...</key>`, `$(VAR)`).
+    InfoPlist,
+    /// Parent->child process env write (`Command::env`, `Process.environment`, `spawn`).
+    CrossProcessWrite,
+    /// Service orchestration manifest (`services.yaml` / `services.yml`).
+    ServicesYaml,
 }
 
 /// Whether the source carries a literal value, an opaque/encrypted blob, or a
@@ -267,6 +289,21 @@ pub enum EnvWarning {
     /// Informational — operator may want to know that a SealedSecret /
     /// SOPS file was discovered and intentionally left undecoded.
     EncryptedDecodeBlocked { source: String },
+    /// Written by a parent process / orchestration manifest (`Command::env`,
+    /// `Process.environment`, `spawn`, `subprocess`, `services.yaml`) but never
+    /// read by any child/source in scope.
+    WrittenByParentNeverRead {
+        write_sites: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        near_matches: Vec<String>,
+    },
+    /// Read by a child process / service while never passed by a parent or
+    /// declared, with near-name pairing against unused parent writes.
+    ReadByChildNeverPassed {
+        read_sites: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        near_matches: Vec<String>,
+    },
 }
 
 /// Roll-up counts plus the precedence table that was applied during scan.
@@ -289,6 +326,9 @@ pub enum FailOnKind {
     MultiSourceMismatch,
     OrphanCodeReference,
     OrphanDeclaration,
+    WrittenByParentNeverRead,
+    ReadByChildNeverPassed,
+    CrossProcess,
     AnyWarning,
 }
 
@@ -303,6 +343,13 @@ impl FailOnKind {
             "multi-source-mismatch" => Some(FailOnKind::MultiSourceMismatch),
             "orphan-code-reference" => Some(FailOnKind::OrphanCodeReference),
             "orphan-declaration" => Some(FailOnKind::OrphanDeclaration),
+            "written-by-parent-never-read" | "written_by_parent_never_read" => {
+                Some(FailOnKind::WrittenByParentNeverRead)
+            }
+            "read-by-child-never-passed" | "read_by_child_never_passed" => {
+                Some(FailOnKind::ReadByChildNeverPassed)
+            }
+            "cross-process" | "cross_process" => Some(FailOnKind::CrossProcess),
             "any" | "any-warning" => Some(FailOnKind::AnyWarning),
             _ => None,
         }
@@ -333,6 +380,19 @@ impl FailOnKind {
                 | (
                     FailOnKind::OrphanDeclaration,
                     EnvWarning::OrphanDeclaration { .. },
+                )
+                | (
+                    FailOnKind::WrittenByParentNeverRead,
+                    EnvWarning::WrittenByParentNeverRead { .. },
+                )
+                | (
+                    FailOnKind::ReadByChildNeverPassed,
+                    EnvWarning::ReadByChildNeverPassed { .. },
+                )
+                | (
+                    FailOnKind::CrossProcess,
+                    EnvWarning::WrittenByParentNeverRead { .. }
+                        | EnvWarning::ReadByChildNeverPassed { .. },
                 )
         )
     }
@@ -419,6 +479,7 @@ mod tests {
                 read_sites: 3,
                 names: 2,
             }),
+            cross_process_flows: Vec::new(),
             summary: EnvTruthSummary::default(),
         };
         let json = serde_json::to_string(&report).expect("serialize");

@@ -94,6 +94,7 @@ fn config_disabled_via_init_options() {
 #[test]
 fn rescan_filter_skips_target_and_git_dirs() {
     let cfg = WatcherConfig {
+        calm: false,
         exclude_patterns: vec!["target/".into(), ".git/".into(), "node_modules/".into()],
         ..Default::default()
     };

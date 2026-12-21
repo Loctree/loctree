@@ -190,7 +190,9 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             parsed.mode = Mode::Slice;
             parsed.slice_target = Some(opts.target.clone());
             parsed.slice_consumers = opts.consumers;
+            parsed.slice_include_locals = opts.include_locals;
             parsed.slice_rescan = opts.rescan;
+            parsed.max_depth = opts.depth;
             parsed.slice_acquire_options = acquire_options_from_global(global);
             parsed.include_untracked = opts.include_untracked;
             parsed.root_list = if let Some(ref root) = opts.root {
@@ -204,18 +206,9 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             // Context is handled specially in dispatch_command.
         }
 
-        Command::RepoView(opts) => {
-            parsed.mode = Mode::ForAi;
-            parsed.output = OutputMode::Json;
-            parsed.for_agent_feed = true;
-            parsed.agent_json = true;
-            parsed.force_full_scan = true;
-            parsed.root_list = opts
-                .project
-                .as_ref()
-                .map(|project| vec![project.clone()])
-                .unwrap_or_else(|| vec![PathBuf::from(".")]);
-            parsed.use_gitignore = true;
+        Command::RepoView(_) => {
+            // RepoView is handled specially in dispatch_command via the shared
+            // DB-first compact builder (never Mode::ForAi).
         }
 
         Command::Find(opts) => {
@@ -281,6 +274,7 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             parsed.search_dead_only = opts.dead_only;
             parsed.search_exported_only = opts.exported_only;
             parsed.search_lang = opts.lang.clone();
+            parsed.search_file = opts.file.clone();
             parsed.search_exclude_tests = opts.exclude_tests;
             parsed.search_limit = opts.limit;
             parsed.include_untracked = opts.include_untracked;
@@ -502,9 +496,8 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             // as it doesn't go through ParsedArgs
         }
 
-        Command::Crowd(_) => {
-            // Crowd is handled specially in dispatch_command
-            // as it doesn't go through ParsedArgs
+        Command::Crowd => {
+            // Crowd was removed in 0.17; handled directly in dispatch_command.
         }
 
         Command::Tagmap(_) => {
@@ -608,11 +601,17 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
         Command::SnapshotPath(_) => {
             // SnapshotPath is handled specially in dispatch_command
         }
+        Command::SnapshotTransfer(_) => {
+            // SnapshotTransfer is handled specially in dispatch_command
+        }
         Command::Inventory(_) => {
             // Inventory is handled specially in dispatch_command
         }
         Command::Atlas(_) => {
             // Atlas is handled specially in dispatch_command
+        }
+        Command::Onboard(_) => {
+            // Onboard is handled specially in dispatch_command
         }
     }
 
@@ -734,8 +733,8 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
             // Execute diff and return result
             return handlers::diff::handle_diff_command(opts, &parsed_cmd.global);
         }
-        Command::Crowd(opts) => {
-            return handlers::ai::handle_crowd_command(opts, &parsed_cmd.global);
+        Command::Crowd => {
+            return handlers::ai::handle_crowd_command();
         }
         Command::Tagmap(opts) => {
             return handlers::ai::handle_tagmap_command(opts, &parsed_cmd.global);
@@ -821,6 +820,9 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
         Command::Context(opts) => {
             return handlers::context::run(opts, &parsed_cmd.global);
         }
+        Command::RepoView(opts) => {
+            return handlers::repo_view::handle_repo_view_command(opts, &parsed_cmd.global);
+        }
         Command::Prism(opts) => {
             return handlers::prism::handle_prism_command(opts, &parsed_cmd.global);
         }
@@ -836,11 +838,17 @@ pub fn dispatch_command(parsed_cmd: &ParsedCommand) -> DispatchResult {
         Command::SnapshotPath(opts) => {
             return handlers::inventory::handle_snapshot_path(opts, &parsed_cmd.global);
         }
+        Command::SnapshotTransfer(opts) => {
+            return handlers::inventory::handle_snapshot_transfer(opts, &parsed_cmd.global);
+        }
         Command::Inventory(opts) => {
             return handlers::inventory::handle_inventory(opts, &parsed_cmd.global);
         }
         Command::Atlas(opts) => {
             return handlers::inventory::handle_atlas(opts, &parsed_cmd.global);
+        }
+        Command::Onboard(opts) => {
+            return handlers::onboard::run(opts, &parsed_cmd.global);
         }
         Command::Scan(opts) if opts.watch => {
             return handlers::watch::handle_scan_watch_command(opts, &parsed_cmd.global);
@@ -904,13 +912,19 @@ pub(crate) fn load_or_create_query_snapshot_for_roots(
     )
 }
 
-fn acquire_options_from_global(global: &GlobalOptions) -> crate::snapshot::AcquireOptions {
+pub(super) fn acquire_options_from_global(
+    global: &GlobalOptions,
+) -> crate::snapshot::AcquireOptions {
     crate::snapshot::AcquireOptions {
         fresh: global.fresh,
-        no_scan: global.no_scan,
+        no_scan: global.no_scan || global.no_rescan,
+        // `--no-rescan` serves the existing snapshot even when stale.
+        no_scan_uses_stale: global.no_rescan,
         fail_stale: global.fail_stale,
-        quiet: global.quiet,
-        verbose: global.verbose,
+        // Query handlers default to quiet. In no-rescan mode there is no
+        // scan progress to suppress, and stale reuse must remain visible.
+        quiet: global.quiet && !global.no_rescan,
+        verbose: global.verbose && !global.quiet,
         json: global.json,
         // Suppress the scan summary in json/quiet mode to keep stdout clean.
         print_scan_summary: !(global.json || global.quiet),
@@ -1033,19 +1047,25 @@ mod tests {
     }
 
     #[test]
-    fn test_repo_view_command_to_parsed_args_matches_for_ai_shape() {
+    fn test_repo_view_command_dispatches_via_db_first_handler_without_for_ai() {
         let cmd = Command::RepoView(RepoViewOptions {
             project: Some(PathBuf::from("src")),
         });
         let global = GlobalOptions::default();
         let parsed = command_to_parsed_args(&cmd, &global);
 
-        assert!(matches!(parsed.mode, Mode::ForAi));
-        assert!(matches!(parsed.output, OutputMode::Json));
-        assert!(parsed.for_agent_feed);
-        assert!(parsed.agent_json);
-        assert!(parsed.force_full_scan);
-        assert_eq!(parsed.root_list, vec![PathBuf::from("src")]);
+        assert!(!matches!(parsed.mode, Mode::ForAi));
+        assert!(!parsed.force_full_scan);
+
+        // Missing directory exits cleanly without falling back to Mode::ForAi.
+        let missing = ParsedCommand::new(
+            Command::RepoView(RepoViewOptions {
+                project: Some(PathBuf::from("/nonexistent-loct-repo-view-dir")),
+            }),
+            global,
+        );
+        let result = dispatch_command(&missing);
+        assert!(matches!(result, DispatchResult::Exit(1)));
     }
 
     #[test]
@@ -1057,6 +1077,7 @@ mod tests {
             depth: None,
             rescan: false,
             include_untracked: false,
+            include_locals: false,
         });
         let global = GlobalOptions {
             json: true,
@@ -1241,22 +1262,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_crowd_command_to_dispatch() {
-        // Crowd dispatch saves a snapshot through the env-resolved cache;
-        // isolate it so the fixture scan never lands in the operator cache.
-        let (_cache_dir, _cache_env) = crate::snapshot::test_env::isolated_cache();
-        let tmp = TempDir::new().expect("temp dir");
-        let parsed_cmd = ParsedCommand::new(
-            Command::Crowd(CrowdOptions {
-                pattern: Some("message".into()),
-                roots: vec![tmp.path().to_path_buf()],
-                ..Default::default()
-            }),
-            GlobalOptions::default(),
-        );
-        // Verify dispatch completes without scanning the live repo under the current working directory.
+        let parsed_cmd = ParsedCommand::new(Command::Crowd, GlobalOptions::default());
         let result = dispatch_command(&parsed_cmd);
-        assert!(matches!(result, DispatchResult::Exit(_)));
+        assert!(matches!(result, DispatchResult::Exit(2)));
     }
 }

@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use crate::args::set_path_once;
+
 use super::super::command::{
     AnchorsOptions, Command, DiffOptions, FindingsOptions, GlobalOptions, HelpOptions, InfoOptions,
     InsightsOptions, JqQueryOptions, LintOptions, ManifestsOptions, ParsedCommand,
@@ -93,21 +95,19 @@ USAGE:
     loct lint [OPTIONS] [PATHS...]
 
 OPTIONS:
+    --policy <PATH>  Declarative graph policy file (default: .loctree/policy.toml)
     --entrypoints    Validate entrypoint files exist and are properly configured
     --fail           Exit with code 1 if any violations found (CI mode)
     --sarif          Output in SARIF format (GitHub Code Scanning compatible)
     --tauri          Enable Tauri-specific contract checks (commands, events)
-    --deep           Include ts/react/memory lint checks
-    --ts             Include TypeScript lint checks
-    --react          Include React lint checks
-    --memory         Include memory leak lint checks
     --no-duplicates  Hide duplicate export sections in CLI output
     --no-dynamic-imports Hide dynamic import sections in CLI output
     --help, -h       Show this help message
 
 EXAMPLES:
     loct lint
-    loct lint --fail"
+    loct lint --fail
+    loct lint --policy .loctree/policy.toml --fail --sarif"
             .to_string());
     }
 
@@ -117,6 +117,21 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--policy" => {
+                set_path_once(&mut opts.policy, arg, args.get(i + 1))?;
+                i += 2;
+            }
+            value if value.starts_with("--policy=") => {
+                let raw = value.trim_start_matches("--policy=");
+                if raw.is_empty() {
+                    return Err("--policy requires a file path".to_string());
+                }
+                if opts.policy.is_some() {
+                    return Err("--policy cannot be specified more than once".to_string());
+                }
+                opts.policy = Some(PathBuf::from(raw));
+                i += 1;
+            }
             "--entrypoints" => {
                 opts.entrypoints = true;
                 i += 1;
@@ -133,21 +148,11 @@ EXAMPLES:
                 opts.tauri = true;
                 i += 1;
             }
-            "--deep" => {
-                opts.deep = true;
-                i += 1;
-            }
-            "--ts" => {
-                opts.ts = true;
-                i += 1;
-            }
-            "--react" => {
-                opts.react = true;
-                i += 1;
-            }
-            "--memory" => {
-                opts.memory = true;
-                i += 1;
+            "--deep" | "--ts" | "--react" | "--memory" => {
+                return Err(format!(
+                    "Option '{}' was removed in 0.17; generic JS/TS linting is delegated to oxlint (and clippy for Rust).",
+                    arg
+                ));
             }
             "--no-duplicates" => {
                 opts.suppress_duplicates = true;
@@ -196,6 +201,28 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--roots" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "--roots requires a comma-separated list of directories".to_string()
+                })?;
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--roots=") => {
+                let value = arg.trim_start_matches("--roots=");
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 1;
+            }
             _ if !arg.starts_with('-') => {
                 opts.roots.push(PathBuf::from(arg));
                 i += 1;
@@ -235,6 +262,28 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--roots" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "--roots requires a comma-separated list of directories".to_string()
+                })?;
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--roots=") => {
+                let value = arg.trim_start_matches("--roots=");
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 1;
+            }
             _ if !arg.starts_with('-') => {
                 opts.roots.push(PathBuf::from(arg));
                 i += 1;
@@ -274,6 +323,28 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--roots" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "--roots requires a comma-separated list of directories".to_string()
+                })?;
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--roots=") => {
+                let value = arg.trim_start_matches("--roots=");
+                for piece in value.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        opts.roots.push(PathBuf::from(trimmed));
+                    }
+                }
+                i += 1;
+            }
             _ if !arg.starts_with('-') => {
                 opts.roots.push(PathBuf::from(arg));
                 i += 1;
@@ -291,22 +362,23 @@ EXAMPLES:
     Ok(Command::Manifests(opts))
 }
 
-/// Parse `loct findings [options]` command - emit canonical findings JSON.
+/// Parse `loct findings [options]` command - emit bounded findings text or JSON.
 pub(super) fn parse_findings_command(args: &[String]) -> Result<Command, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err("loct findings - Emit the canonical findings artifact
+        return Err("loct findings - Emit bounded findings text or JSON
 
 USAGE:
     loct findings [OPTIONS] [PATHS...]
 
 DESCRIPTION:
-    Writes the canonical findings artifact to stdout as JSON.
-    This is the machine-truth surface for dead code, cycles, duplicates,
-    entrypoint drift, quick wins, and related health signals.
+    Prints a bounded (<4 KB) human-readable findings view by default.
+    Pass --json for the full canonical findings.json payload, or --summary
+    for compact health score + counts JSON.
 
 OPTIONS:
-    --summary                Emit health score + counts only
+    --summary                Emit health score + counts JSON only
     --root, --project <PATH> Project root (alias pair; default: current directory)
+    --json                   Emit the full canonical findings artifact as JSON
     --help, -h               Show this help message
 
 ARGUMENTS:
@@ -316,7 +388,7 @@ EXAMPLES:
     loct findings
     loct findings --summary
     loct findings --project /path/to/repo --summary
-    loct findings . | jq '.dead_parrots | length'"
+    loct findings --json . | jq '.dead_parrots | length'"
             .to_string());
     }
 
@@ -394,10 +466,7 @@ EXAMPLES:
                 );
             }
             "--output" | "-o" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--output requires a file path".to_string())?;
-                opts.output = Some(PathBuf::from(value));
+                set_path_once(&mut opts.output, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             "--serve" => {
@@ -604,6 +673,41 @@ pub(super) fn parse_suppressions_command(args: &[String]) -> Result<Command, Str
                 opts.include_fixtures = false;
                 i += 1;
             }
+            "--since" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--since requires a git ref".to_string())?;
+                opts.since = Some(value.clone());
+                i += 2;
+            }
+            _ if arg.starts_with("--since=") => {
+                opts.since = Some(arg.trim_start_matches("--since=").to_string());
+                i += 1;
+            }
+            "--fail-on" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--fail-on requires a rule".to_string())?;
+                opts.fail_on.push(value.clone());
+                i += 2;
+            }
+            _ if arg.starts_with("--fail-on=") => {
+                opts.fail_on
+                    .push(arg.trim_start_matches("--fail-on=").to_string());
+                i += 1;
+            }
+            "--prod" => {
+                opts.prod_only = true;
+                i += 1;
+            }
+            "--test" => {
+                opts.test_only = true;
+                i += 1;
+            }
+            "--missing-reason" => {
+                opts.missing_reason_only = true;
+                i += 1;
+            }
             _ if !arg.starts_with('-') => {
                 if opts.root.is_none() {
                     opts.root = Some(std::path::PathBuf::from(arg));
@@ -683,10 +787,7 @@ pub(super) fn parse_jq_query_command(
                 i += 3;
             }
             "--snapshot" => {
-                let path = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--snapshot requires a path".to_string())?;
-                opts.snapshot_path = Some(PathBuf::from(path));
+                set_path_once(&mut opts.snapshot_path, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             "--artifact" => {

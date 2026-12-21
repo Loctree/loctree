@@ -46,13 +46,12 @@ fn capabilities_prints_initialize_result_json_and_exits() {
         value["serverInfo"]["version"],
         serde_json::Value::String(env!("LOCTREE_LSP_BUILD_VERSION").to_string())
     );
-    // Phase 1 surface cut: hover / references / definition are intentionally
-    // NOT advertised — rust-analyzer / tsserver own those in the IDE; Loctree's
-    // structural context lives in the Context Pill. The capability keys are
-    // absent (None → omitted from JSON → indexes to Null).
+    // Blast-radius hover is advertised. Definition and references stay absent:
+    // rust-analyzer / tsserver own those. None is omitted from JSON and
+    // indexes to Null.
     assert_eq!(
         value["capabilities"]["hoverProvider"],
-        serde_json::Value::Null
+        serde_json::Value::Bool(true)
     );
     assert_eq!(
         value["capabilities"]["referencesProvider"],

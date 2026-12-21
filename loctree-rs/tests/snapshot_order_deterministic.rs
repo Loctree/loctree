@@ -1,5 +1,6 @@
-//! Two `loct scan` runs of one tree, each with a fresh cache, must write
-//! byte-identical `snapshot.json` once wall-clock fields are removed.
+//! Two `loct scan` runs of one tree, each with a fresh cache, must publish
+//! byte-identical snapshot documents (served via `loct snapshot export`,
+//! DB-first) once wall-clock fields are removed.
 //!
 //! Wall-clock fields named from `SnapshotMetadata` in `loctree-rs/src/snapshot.rs`:
 //! `generated_at` (ISO 8601, set in `Snapshot::new`) and `scan_duration_ms`
@@ -131,10 +132,30 @@ fn scan_snapshot(project: &Path, cache: &Path) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let path = find_snapshot(cache);
-    fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!("read {}: {err}", path.display());
-    })
+    // DB-first: the publication is the SQLite checkout store; the canonical
+    // JSON document comes out of `loct snapshot export`. Re-serialize the
+    // envelope's `snapshot` payload so the byte comparison is layout-stable.
+    let export_dir = TempDir::new().expect("export dir");
+    let export_path = export_dir.path().join("export.json");
+    let mut cmd = Command::cargo_bin("loct").expect("loct binary");
+    let exported = cmd
+        .current_dir(project)
+        .env("LOCT_CACHE_DIR", cache)
+        .env("LOCT_OPEN_BROWSER", "0")
+        .env("LOCT_ALLOW_NON_GIT_ROOT", "1")
+        .arg("snapshot")
+        .arg("export")
+        .arg(&export_path)
+        .output()
+        .expect("spawn loct snapshot export");
+    assert!(
+        exported.status.success(),
+        "loct snapshot export failed\nstderr:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let raw = fs::read_to_string(&export_path).expect("read export");
+    let envelope: Value = serde_json::from_str(&raw).expect("export envelope");
+    serde_json::to_string_pretty(&envelope["snapshot"]).expect("snapshot json")
 }
 
 fn loct(project: &Path, cache: &Path) -> Command {
@@ -146,51 +167,6 @@ fn loct(project: &Path, cache: &Path) -> Command {
         .env_remove("RUST_HASH_SEED")
         .args(["scan", "--full-scan"]);
     cmd
-}
-
-fn find_snapshot(cache: &Path) -> PathBuf {
-    let mut found = Vec::new();
-    walk_snapshot(cache, &mut found);
-    let objects: Vec<_> = found
-        .iter()
-        .filter(|path| path.starts_with(cache.join("objects")))
-        .collect();
-    assert_eq!(
-        objects.len(),
-        1,
-        "expected one immutable snapshot payload under {}, found {found:?}",
-        cache.display()
-    );
-    let payload = objects[0];
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let identity = fs::metadata(payload).expect("payload");
-        for path in &found {
-            let alias = fs::metadata(path).expect("snapshot alias");
-            assert_eq!(
-                (alias.dev(), alias.ino()),
-                (identity.dev(), identity.ino()),
-                "alias must not copy the payload"
-            );
-        }
-    }
-    payload.clone()
-}
-
-fn walk_snapshot(dir: &Path, found: &mut Vec<PathBuf>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_snapshot(&path, found);
-        } else if path.file_name().is_some_and(|name| name == "snapshot.json") {
-            found.push(path);
-        }
-    }
 }
 
 fn assert_fixture_shape(raw: &str) {

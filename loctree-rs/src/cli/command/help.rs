@@ -159,11 +159,6 @@ const COMMAND_TOPICS: &[CommandTopic] = &[
         text: HISTORY_HELP,
     },
     CommandTopic {
-        name: "crowd",
-        aliases: &[],
-        text: CROWD_HELP,
-    },
-    CommandTopic {
         name: "tagmap",
         aliases: &[],
         text: TAGMAP_HELP,
@@ -264,6 +259,11 @@ const COMMAND_TOPICS: &[CommandTopic] = &[
         text: SNAPSHOT_PATH_HELP,
     },
     CommandTopic {
+        name: "snapshot",
+        aliases: &[],
+        text: SNAPSHOT_TRANSFER_HELP,
+    },
+    CommandTopic {
         name: "inventory",
         aliases: &[],
         text: INVENTORY_HELP,
@@ -272,6 +272,11 @@ const COMMAND_TOPICS: &[CommandTopic] = &[
         name: "atlas",
         aliases: &[],
         text: ATLAS_HELP,
+    },
+    CommandTopic {
+        name: "onboard",
+        aliases: &[],
+        text: ONBOARD_HELP,
     },
 ];
 
@@ -298,8 +303,7 @@ Analysis:\n  \
   dead              Find unused exports (dead code)\n  \
   cycles            Find circular imports\n  \
   twins             Find duplicate symbol names\n  \
-  health            Quick structural health check\n  \
-  crowds            Find hub files (high import/export counts)\n\n\
+  health            Quick structural health check\n\n\
 Output:\n  \
   findings          Full findings JSON / summary JSON\n  \
   report            Generate HTML/JSON/SARIF reports\n  \
@@ -343,6 +347,9 @@ impl Command {
             "zombie" => Some(
                 "loct zombie has been retired.\nUse `loct findings` for the canonical findings pipeline.\n",
             ),
+            "crowd" => Some(
+                "[loct][deprecated] 'loct crowd' has been removed in 0.17 (replaced by Semantic Subsystem Twins). Run 'loct twins --subsystems' instead.\n",
+            ),
             _ => None,
         }
     }
@@ -380,7 +387,7 @@ impl Command {
             Command::Body(_) => "body",
             Command::Diff(_) => "diff",
             Command::History(_) => "history",
-            Command::Crowd(_) => "crowd",
+            Command::Crowd => "crowd",
             Command::Tagmap(_) => "tagmap",
             Command::Twins(_) => "twins",
             Command::Suppress(_) => "suppress",
@@ -403,8 +410,10 @@ impl Command {
             Command::EnvTruth(_) => "env-truth",
             Command::PruneOldArtifacts(_) => "prune-old-artifacts",
             Command::SnapshotPath(_) => "snapshot-path",
+            Command::SnapshotTransfer(_) => "snapshot",
             Command::Inventory(_) => "inventory",
             Command::Atlas(_) => "atlas",
+            Command::Onboard(_) => "onboard",
         }
     }
 
@@ -444,8 +453,10 @@ impl Command {
             Command::Body(_) => "Show bounded source body/range of a symbol (no grep)",
             Command::Diff(_) => "Compare snapshots and show semantic delta",
             Command::History(_) => "Browse Git history and structural comparison entry points",
-            Command::Crowd(_) => "Detect functional crowds (similar files clustering)",
-            Command::Tagmap(_) => "Unified search: files + crowd + dead around a keyword",
+            Command::Crowd => {
+                "Removed in 0.17 (replaced by Semantic Subsystem Twins; use `loct twins --subsystems`)"
+            }
+            Command::Tagmap(_) => "Unified search: files + facts + dead around a keyword",
             Command::Twins(_) => "Show symbol registry and dead parrots (0 imports)",
             Command::Suppress(_) => "Manage false positive suppressions",
             Command::Suppressions(_) => {
@@ -454,7 +465,7 @@ impl Command {
             Command::Routes(_) => "List Python FastAPI/Flask and narrow Rust Axum routes",
             Command::Dist(_) => "Verify tree-shaking from production source maps",
             Command::Coverage(_) => "Analyze test coverage gaps (structural coverage)",
-            Command::Sniff(_) => "Sniff for code smells (twins + dead parrots + crowds)",
+            Command::Sniff(_) => "Sniff for code smells (twins + dead parrots)",
             Command::JqQuery(_) => "Query snapshot with jq-style filters (loct '.filter')",
             Command::Impact(_) => "Analyze impact of modifying/removing a file",
             Command::Focus(_) => "Extract holographic context for a directory",
@@ -482,9 +493,15 @@ impl Command {
             Command::SnapshotPath(_) => {
                 "Resolve snapshot.json path + sibling organ artifacts (no body dump)"
             }
+            Command::SnapshotTransfer(_) => {
+                "Export/import the snapshot as one portable JSON envelope"
+            }
             Command::Inventory(_) => "Stream compact file inventory as JSONL with coverage receipt",
             Command::Atlas(_) => {
                 "Materialize loctree.repo-atlas.v1 pointer pack (sense/inventory/signals)"
+            }
+            Command::Onboard(_) => {
+                "Interactive 5-section setup wizard, config.toml writer, and Skill + MCP installer"
             }
         }
     }
@@ -529,7 +546,7 @@ impl Command {
         help.push_str("  loct impact <file>    Show what changes if this file moves\n");
         help.push_str("  loct find <identifier> Exact literal truth (default)\n");
         help.push_str("  loct find --discover X Broad AST/parameter/fuzzy discovery\n");
-        help.push_str("  loct tagmap <keyword> Unified keyword map: files + crowd + dead\n");
+        help.push_str("  loct tagmap <keyword> Unified keyword map: files + facts + dead\n");
         help.push_str("  loct occurrences ID   Literal exact-identifier truth scan\n");
         help.push_str("  loct body <symbol>    Show bounded source body/range\n");
         help.push_str("  loct follow all       Pursue dead/cycles/twins/hotspots\n");
@@ -673,9 +690,7 @@ impl Command {
         help.push_str("  occurrences: Literal inclusion does not depend on symbol extraction.\n");
         help.push_str("               Role metadata may use source AST and snapshot anchors.\n");
         help.push_str("               No fuzzy suggestions are promoted as primary results.\n");
-        help.push_str(
-            "  lossless: body, env-truth, context, query where-symbol, and crowd emit full\n",
-        );
+        help.push_str("  lossless: body, env-truth, context, and query where-symbol emit full\n");
         help.push_str(
             "            results by default unless an explicit cap (--limit, --max-lines, --max-chars) is passed.\n",
         );
@@ -691,6 +706,9 @@ impl Command {
         );
         help.push_str(
             "        Generated destinations can collide. Do not execute generated scripts as-is.\n",
+        );
+        help.push_str(
+            "  crowd: removed in 0.17; use `loct twins --subsystems`. Help exits nonzero.\n",
         );
         help.push_str("  sniff, zombie: retired; use `loct findings`. Not live analyzers; help exits nonzero.\n");
         help.push_str(

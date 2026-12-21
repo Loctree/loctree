@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tempfile::TempDir;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct FindingsCounts {
@@ -18,11 +19,31 @@ struct FindingsCounts {
     shell_reachable_by_dispatch: u32,
 }
 
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dest = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dest)?;
+        } else {
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
 fn run_findings(fixture_dir: &Path) -> FindingsCounts {
-    // Run `loct --fresh findings --json` against the fixture and parse counts.
+    let isolated = TempDir::new().expect("temp fixture");
+    let cache = TempDir::new().expect("temp cache");
+    copy_dir_all(fixture_dir, isolated.path()).expect("copy fixture");
+    // Run `loct --fresh findings --json` against the isolated fixture and parse counts.
     let output = Command::new(env!("CARGO_BIN_EXE_loct"))
         .args(["--fresh", "findings", "--json"])
-        .current_dir(fixture_dir)
+        .current_dir(isolated.path())
+        .env("LOCT_CACHE_DIR", cache.path())
+        .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .output()
         .expect("loct execution failed");
 

@@ -902,6 +902,13 @@ fn find_cycles_normalized(edges: &[(String, String)]) -> Vec<Vec<String>> {
         all_nodes.insert(to.clone());
     }
 
+    // Neighbor insertion order otherwise drives Tarjan's stack-pop SCC order
+    // and the capped DFS that picks which rings survive MAX_CYCLES_PER_SCC.
+    for neighbors in adj.values_mut() {
+        neighbors.sort();
+        neighbors.dedup();
+    }
+
     let mut data = TarjanData {
         index: 0,
         indices: HashMap::new(),
@@ -1722,5 +1729,128 @@ mod tests {
             CycleClassification::ModuleSelfReference.severity_label(),
             "info"
         );
+    }
+
+    fn import_edge(from: &str, to: &str) -> (String, String, String) {
+        (from.to_string(), to.to_string(), "import".to_string())
+    }
+
+    fn k6_bidirected() -> Vec<(String, String, String)> {
+        let nodes = ["n0.rs", "n1.rs", "n2.rs", "n3.rs", "n4.rs", "n5.rs"];
+        let mut edges = Vec::new();
+        for (i, from) in nodes.iter().enumerate() {
+            for (j, to) in nodes.iter().enumerate() {
+                if i != j {
+                    edges.push(import_edge(from, to));
+                }
+            }
+        }
+        edges
+    }
+
+    /// Bidirected K6 has 15 directed 2-cycles plus many longer rings, so the
+    /// per-SCC cap (10) omits some valid rings. Reversing insertion order must
+    /// not change which directed rings survive.
+    #[test]
+    fn capped_k6_rings_match_when_edges_are_reversed() {
+        let forward = k6_bidirected();
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        let fwd = find_cycles(&forward);
+        let rev = find_cycles(&reversed);
+        assert_eq!(fwd.len(), 10, "K6 must hit the existing per-SCC cap");
+        assert!(fwd.iter().all(|ring| !ring.is_empty()));
+        assert_eq!(
+            fwd, rev,
+            "directed rings must match after reversing edges\nfwd={fwd:?}\nrev={rev:?}"
+        );
+    }
+
+    /// Two opposite 3-cycles share one unordered file set and must remain two
+    /// directed rings. Unique-set count is not a ring count.
+    #[test]
+    fn opposite_three_cycles_remain_distinct_directed_rings() {
+        let clockwise = vec![
+            import_edge("a.rs", "b.rs"),
+            import_edge("b.rs", "c.rs"),
+            import_edge("c.rs", "a.rs"),
+        ];
+        let counterclockwise = vec![
+            import_edge("a.rs", "c.rs"),
+            import_edge("c.rs", "b.rs"),
+            import_edge("b.rs", "a.rs"),
+        ];
+        assert_eq!(
+            find_cycles(&clockwise),
+            vec![vec![
+                "a.rs".to_string(),
+                "b.rs".to_string(),
+                "c.rs".to_string()
+            ]]
+        );
+        assert_eq!(
+            find_cycles(&counterclockwise),
+            vec![vec![
+                "a.rs".to_string(),
+                "c.rs".to_string(),
+                "b.rs".to_string()
+            ]]
+        );
+
+        let mut both = clockwise;
+        both.extend(counterclockwise);
+        let mut reversed = both.clone();
+        reversed.reverse();
+        let cycles = find_cycles(&both);
+        // Bidirected K3 also contains the three 2-cycles; those are real
+        // directed rings, not a collapse of the two 3-cycles.
+        assert_eq!(
+            cycles.len(),
+            5,
+            "K3 bidirected has 3 two-cycles plus 2 directed 3-cycles: {cycles:?}"
+        );
+        let mut sets = std::collections::BTreeSet::new();
+        for ring in &cycles {
+            let mut members = ring.clone();
+            members.sort();
+            sets.insert(members);
+        }
+        assert_eq!(
+            sets.len(),
+            4,
+            "two 3-cycle orientations share one file set; unique sets must not equal ring count"
+        );
+        assert!(cycles.contains(&vec![
+            "a.rs".to_string(),
+            "b.rs".to_string(),
+            "c.rs".to_string()
+        ]));
+        assert!(cycles.contains(&vec![
+            "a.rs".to_string(),
+            "c.rs".to_string(),
+            "b.rs".to_string()
+        ]));
+        assert_eq!(cycles, find_cycles(&reversed));
+    }
+
+    #[test]
+    fn dag_and_two_node_controls() {
+        let dag = vec![
+            import_edge("root.rs", "mid.rs"),
+            import_edge("mid.rs", "leaf.rs"),
+            import_edge("root.rs", "leaf.rs"),
+        ];
+        let mut dag_rev = dag.clone();
+        dag_rev.reverse();
+        assert!(find_cycles(&dag).is_empty());
+        assert!(find_cycles(&dag_rev).is_empty());
+
+        let pair = vec![import_edge("a.rs", "b.rs"), import_edge("b.rs", "a.rs")];
+        let mut pair_rev = pair.clone();
+        pair_rev.reverse();
+        let cycles = find_cycles(&pair);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 2);
+        assert_eq!(cycles, find_cycles(&pair_rev));
     }
 }

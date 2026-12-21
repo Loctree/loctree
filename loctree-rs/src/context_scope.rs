@@ -13,17 +13,17 @@ const SELECTOR_KINDS: [&str; 4] = ["path", "tag", "import", "reach"];
 
 /// How `--scope` clauses combine after each value is expanded.
 ///
-/// Repeated `--scope` flags default to intersection (`All` / AND). Pass
-/// [`ScopeMode::Any`] (`--scope-mode any`) for a union. A comma-joined
+/// Repeated `--scope` flags default to a union (`Any` / OR). Pass
+/// [`ScopeMode::All`] (`--scope-mode all`) for an intersection. A comma-joined
 /// value such as `path:a,path:b` is always a union of those selectors,
 /// even under `All`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScopeMode {
-    /// Intersection: a file must match every `--scope` clause (default).
-    #[default]
+    /// Intersection: a file must match every `--scope` clause.
     All,
-    /// Union: a file matching any `--scope` clause is in scope.
+    /// Union: a file matching any `--scope` clause is in scope (default).
+    #[default]
     Any,
 }
 
@@ -106,6 +106,9 @@ pub enum ScopeError {
         selectors: Vec<String>,
         hint: String,
         selector_match_counts: Vec<SelectorMatchCount>,
+        /// True only when the clauses were intersected. A union that matches
+        /// nothing must not claim the selectors were AND-ed.
+        combined_by_intersection: bool,
     },
     ScopesConfigInvalid(toml::de::Error),
     ScopesConfigRead(std::io::Error),
@@ -145,12 +148,14 @@ impl std::fmt::Display for ScopeError {
                 selectors,
                 hint,
                 selector_match_counts,
+                combined_by_intersection,
             } => {
                 writeln!(f, "--scope matched zero files: {}", selectors.join(", "))?;
                 if !hint.is_empty() {
                     writeln!(f, "hint: {hint}")?;
                 }
-                if selector_match_counts.len() > 1
+                if *combined_by_intersection
+                    && selector_match_counts.len() > 1
                     && selector_match_counts
                         .iter()
                         .any(|count| count.matched_files > 0)
@@ -258,7 +263,7 @@ pub fn resolve_scope(
     project_root: &Path,
     snapshot: &Snapshot,
 ) -> Result<ResolvedScope, ScopeError> {
-    resolve_scope_with_mode(raw, project_root, snapshot, ScopeMode::All)
+    resolve_scope_with_mode(raw, project_root, snapshot, ScopeMode::Any)
 }
 
 /// Resolve `--scope` selectors with an explicit combination mode.
@@ -277,7 +282,7 @@ pub fn resolve_scope_with_config(
     config: &ScopesConfig,
     snapshot: &Snapshot,
 ) -> Result<ResolvedScope, ScopeError> {
-    resolve_scope_with_config_and_mode(raw, config, snapshot, ScopeMode::All)
+    resolve_scope_with_config_and_mode(raw, config, snapshot, ScopeMode::Any)
 }
 
 /// Resolve selectors against `config` using `mode` to combine `--scope` clauses.
@@ -350,6 +355,7 @@ pub fn resolve_scope_with_config_and_mode(
             selectors: report.selectors.clone(),
             hint: empty_scope_hint(&report, snapshot),
             selector_match_counts: report.selector_match_counts.clone(),
+            combined_by_intersection: mode == ScopeMode::All,
         });
     }
 
@@ -762,13 +768,14 @@ mod tests {
     #[test]
     fn scope_reports_individual_counts_for_empty_intersection() {
         let snapshot = snapshot(&["editors/jetbrains/build.gradle.kts", "Makefile"]);
-        let err = resolve_scope_with_config(
+        let err = resolve_scope_with_config_and_mode(
             &[
                 "path:editors/jetbrains".to_string(),
                 "path:Makefile".to_string(),
             ],
             &ScopesConfig::default(),
             &snapshot,
+            ScopeMode::All,
         )
         .unwrap_err()
         .to_string();
@@ -777,6 +784,36 @@ mod tests {
         assert!(err.contains("repeated --scope selectors are intersected (AND)"));
         assert!(err.contains("path:editors/jetbrains=1"));
         assert!(err.contains("path:Makefile=1"));
+    }
+
+    #[test]
+    fn default_repeated_scope_is_a_union() {
+        let snapshot = snapshot(&["editors/jetbrains/build.gradle.kts", "Makefile"]);
+        let scope = resolve_scope_with_config(
+            &[
+                "path:editors/jetbrains".to_string(),
+                "path:Makefile".to_string(),
+            ],
+            &ScopesConfig::default(),
+            &snapshot,
+        )
+        .unwrap();
+        assert_eq!(
+            scope.matched_files(),
+            vec!["Makefile", "editors/jetbrains/build.gradle.kts"]
+        );
+        let empty = resolve_scope_with_config(
+            &["path:missing-a".to_string(), "path:missing-b".to_string()],
+            &ScopesConfig::default(),
+            &snapshot,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(empty.contains("--scope matched zero files"));
+        assert!(
+            !empty.contains("intersected (AND)"),
+            "a default union must not claim an intersection: {empty}"
+        );
     }
 
     #[test]

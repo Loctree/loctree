@@ -79,8 +79,8 @@ pub(crate) fn regex_event_listen_rust() -> &'static Regex {
 pub(crate) fn regex_event_const_rust() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // const EVENT: &str = "name";
-        regex(r#"(?m)^\s*(?:pub\s+)?(?:const|static)\s+([A-Za-z0-9_]+)\s*:\s*&str\s*=\s*["']([^"']+)["']"#)
+        // [pub[(vis)]] const|static EVENT: &str = "name";
+        regex(r#"(?m)^\s*(?:pub\s*(?:\([^)]*\)\s*)?)?(?:const|static)\s+([A-Za-z0-9_]+)\s*:\s*&str\s*=\s*["']([^"']+)["']"#)
     })
 }
 

@@ -34,8 +34,7 @@ pub const SNAPSHOT_SCHEMA_VERSION: &str = "0.11.0";
 /// JSON schema, release version, Git revision, and CLI/MCP/LSP build identity.
 /// Bump deliberately when an analyzer change makes persisted facts obsolete.
 /// Missing, empty, older and future generations are readable but not reusable.
-pub const ANALYSIS_GENERATION: &str =
-    "loctree-structural-v10-swift-masked-exports-access-usage-names";
+pub const ANALYSIS_GENERATION: &str = "loctree-structural-v12-wave-b-routes-uniffi-cfam-zig";
 
 /// Extract major.minor from a semver string (e.g. "0.8.10" -> "0.8")
 /// Patch bumps don't change the snapshot schema, so we only compare major.minor.
@@ -88,8 +87,40 @@ fn platform_cache_base_dir() -> PathBuf {
     if let Some(cache_dir) = dirs::cache_dir() {
         return cache_dir.join("loctree");
     }
-    // Last resort: CWD-local .loctree/ (backward compat for envs without $HOME)
-    PathBuf::from(SNAPSHOT_DIR)
+    // No per-user cache directory (no `$HOME` / `$XDG_CACHE_HOME`). Never
+    // fall back into the working tree: use a per-user directory under the OS
+    // temp dir and say so once on stderr.
+    let fallback = fallback_cache_base_dir();
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    NOTICE.call_once(|| {
+        eprintln!(
+            "[loctree][notice] no user cache directory; using {} (set LOCT_CACHE_DIR to choose)",
+            fallback.display()
+        );
+    });
+    fallback
+}
+
+/// Per-user cache base under the OS temp dir for hosts without a user
+/// cache directory. Never relative, never inside a checkout.
+fn fallback_cache_base_dir() -> PathBuf {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let tag: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let tag = if tag.is_empty() {
+        "user".to_string()
+    } else {
+        tag
+    };
+    // Test-only cache base inside the system temp dir; production uses the platform cache dir.
+    // nosemgrep: rust.lang.security.temp-dir.temp-dir
+    std::env::temp_dir().join(format!("loctree-cache-{tag}"))
 }
 
 #[cfg(not(test))]
@@ -140,7 +171,7 @@ pub fn project_cache_dir(root: &Path) -> PathBuf {
     cache_base_dir().join("projects").join(project_id)
 }
 
-fn cache_key_root(root: &Path) -> PathBuf {
+pub(crate) fn cache_key_root(root: &Path) -> PathBuf {
     let absolute = if root.is_absolute() {
         root.to_path_buf()
     } else {
@@ -182,7 +213,9 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     }
 }
 
-fn project_cache_id(root: &Path) -> String {
+/// Checkout identity: first 16 hex digits of SHA-256(canonical worktree root).
+/// Shared by the 0.15 `projects/` buckets and the 0.16 `checkouts/` store.
+pub(crate) fn project_cache_id(root: &Path) -> String {
     project_cache_dir(root)
         .file_name()
         .and_then(|name| name.to_str())
@@ -196,6 +229,326 @@ fn project_cache_id(root: &Path) -> String {
                 .take(16)
                 .collect::<String>()
         })
+}
+
+/// Cache base configured through `LOCT_CACHE_DIR`, resolved the way the
+/// 0.15 JSON cache resolves it (relative values are anchored at the project
+/// root). `None` when the variable is unset or empty.
+fn configured_cache_base(root: &Path) -> Option<PathBuf> {
+    let custom = env::var(LOCT_CACHE_DIR_ENV).ok()?;
+    let custom = custom.trim();
+    if custom.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(custom);
+    Some(if path.is_relative() {
+        cache_key_root(root).join(path)
+    } else {
+        canonicalize_existing_ancestor(&path)
+    })
+}
+
+/// Absolute cache base for the 0.16 stores (`checkouts/`, `blobs/`) serving
+/// `root`. A configured base that resolves inside the checkout is never used
+/// for them (see [`validate_cache_base_for_root`]); readers then look at the
+/// default base, where writers could have put a store.
+pub(crate) fn store_cache_base(root: &Path) -> PathBuf {
+    match configured_cache_base(root) {
+        Some(base) if !base.starts_with(cache_key_root(root)) => base,
+        _ => default_cache_base_dir(),
+    }
+}
+
+/// Refuse to place the 0.16 snapshot store inside the scanned checkout.
+///
+/// `LOCT_CACHE_DIR=.loctree` (relative) or an absolute path under the
+/// worktree would turn every scan into worktree dirt. The 0.15 JSON cache
+/// still honours such a setting for compatibility; the SQLite store does not.
+pub(crate) fn validate_cache_base_for_root(root: &Path) -> io::Result<()> {
+    let checkout = cache_key_root(root);
+    // A `..` component in the configured value survives
+    // `canonicalize_existing_ancestor` when its ancestor does not exist yet,
+    // so the lexical `starts_with` below could be sidestepped. Refuse
+    // an override that would bypass the check.
+    if let Ok(value) = env::var(LOCT_CACHE_DIR_ENV)
+        && Path::new(value.trim())
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "LOCT_CACHE_DIR {} contains a parent-directory component;                  point it at an absolute path outside the checkout",
+                value.trim()
+            ),
+        ));
+    }
+    if let Some(base) = configured_cache_base(root)
+        && base.starts_with(&checkout)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "LOCT_CACHE_DIR resolves inside the scanned checkout ({} is under {}); \
+                 the snapshot store never writes into a working tree. \
+                 Point LOCT_CACHE_DIR outside the checkout or unset it.",
+                base.display(),
+                checkout.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Overrides both lock budgets, in milliseconds.
+pub const LOCT_LOCK_TIMEOUT_MS_ENV: &str = "LOCT_LOCK_TIMEOUT_MS";
+const READER_LOCK_BUDGET: Duration = Duration::from_secs(5);
+const WRITER_LOCK_BUDGET: Duration = Duration::from_secs(30);
+
+/// Which timeout budget a lock acquisition spends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockRole {
+    /// Read paths: 5 s by default.
+    Reader,
+    /// Write / maintenance paths: 30 s by default.
+    Writer,
+}
+
+/// Lock budget for `role`, overridable through `LOCT_LOCK_TIMEOUT_MS`.
+pub(crate) fn lock_budget(role: LockRole) -> Duration {
+    if let Ok(raw) = env::var(LOCT_LOCK_TIMEOUT_MS_ENV)
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms);
+    }
+    match role {
+        LockRole::Reader => READER_LOCK_BUDGET,
+        LockRole::Writer => WRITER_LOCK_BUDGET,
+    }
+}
+
+/// Typed lock timeout, carried inside `io::Error` with kind `TimedOut`.
+/// Recover it with [`LockTimeoutError::from_io`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockTimeoutError {
+    pub lock_path: PathBuf,
+    pub owner_pid: Option<u32>,
+    pub waited_ms: u64,
+    pub shared: bool,
+}
+
+impl LockTimeoutError {
+    pub fn from_io(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+impl std::fmt::Display for LockTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let owner = match self.owner_pid {
+            Some(pid) => format!("held by PID {pid}"),
+            None => "owner PID unknown".to_string(),
+        };
+        write!(
+            f,
+            "timed out after {} ms waiting for {} lock {} ({owner}); \
+             retry after that process finishes or raise {LOCT_LOCK_TIMEOUT_MS_ENV}",
+            self.waited_ms,
+            if self.shared { "shared" } else { "exclusive" },
+            self.lock_path.display()
+        )
+    }
+}
+
+impl std::error::Error for LockTimeoutError {}
+
+/// Acquire a file lock within the role's budget. Never blocks indefinitely:
+/// polls `try_lock_*` with capped exponential backoff and returns a
+/// [`LockTimeoutError`] naming the lock path and recorded owner PID.
+pub(crate) fn lock_file_bounded(
+    file: &File,
+    lock_path: &Path,
+    shared: bool,
+    role: LockRole,
+) -> io::Result<()> {
+    let budget = lock_budget(role);
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(2);
+    loop {
+        let acquired = if shared {
+            FileExt::try_lock_shared(file)?
+        } else {
+            FileExt::try_lock_exclusive(file)?
+        };
+        if acquired {
+            return Ok(());
+        }
+        let waited = started.elapsed();
+        if waited >= budget {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                LockTimeoutError {
+                    lock_path: lock_path.to_path_buf(),
+                    owner_pid: read_lock_owner_pid(lock_path),
+                    waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    shared,
+                },
+            ));
+        }
+        std::thread::sleep(pause.min(budget - waited));
+        pause = (pause * 2).min(Duration::from_millis(100));
+    }
+}
+
+/// Stamp this process's PID into an exclusively held lock file. The kernel
+/// lock stays the only authority; the PID is diagnostics for timeouts,
+/// `doctor` and `--no-rescan`.
+pub(crate) fn record_lock_owner(file: &File) {
+    use std::io::{Seek, SeekFrom};
+    let mut handle = file;
+    let _ = handle.set_len(0);
+    let _ = handle.seek(SeekFrom::Start(0));
+    let _ = handle.write_all(format!("{}\n", std::process::id()).as_bytes());
+    let _ = handle.flush();
+}
+
+/// PID recorded in a lock file's metadata (may be stale; pair with a
+/// contention probe before trusting it).
+pub(crate) fn read_lock_owner_pid(lock_path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(lock_path).ok()?;
+    raw.lines()
+        .next()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+}
+
+/// PID currently holding `root`'s snapshot-cache lock exclusively, if any.
+/// Opens the lock read-only and never creates it.
+pub(crate) fn snapshot_lock_owner_pid(root: &Path) -> Option<u32> {
+    let lock_path = project_cache_lock_path(root);
+    let file = OpenOptions::new().read(true).open(&lock_path).ok()?;
+    match FileExt::try_lock_shared(&file) {
+        Ok(true) => {
+            let _ = FileExt::unlock(&file);
+            None
+        }
+        Ok(false) => read_lock_owner_pid(&lock_path),
+        Err(_) => None,
+    }
+}
+
+/// Liveness probe for recorded lock owners. Non-Unix hosts report alive
+/// (conservative: never reclaim what cannot be checked).
+pub(crate) fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
+            Ok(()) => true,
+            Err(errno) => errno == nix::errno::Errno::EPERM,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Clear dead-owner PID metadata from an idle lock file under maintenance
+/// exclusion. A lock currently held by anyone is left untouched, and the
+/// inode is never unlinked (a waiter may already hold a descriptor to it).
+pub(crate) fn reclaim_dead_lock_metadata(lock_path: &Path) -> io::Result<bool> {
+    let file = match OpenOptions::new().read(true).write(true).open(lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !FileExt::try_lock_exclusive(&file)? {
+        return Ok(false);
+    }
+    let reclaimed = match read_lock_owner_pid(lock_path) {
+        Some(pid) if !pid_is_alive(pid) => {
+            file.set_len(0)?;
+            true
+        }
+        _ => false,
+    };
+    FileExt::unlock(&file)?;
+    Ok(reclaimed)
+}
+
+/// Set to `1`/`true`/`on` to re-enable publishing the 0.15 JSON snapshot
+/// (`projects/<id>/<scan>/snapshot.json`) beside the SQLite checkout store.
+///
+/// DB-first cutover (0.16.0): the per-checkout SQLite store is the default
+/// and authoritative publication. Legacy JSON publication is a deprecated
+/// opt-in escape hatch for consumers that have not migrated yet; explicit
+/// exports go through `loct snapshot export` instead.
+pub const LOCT_SNAPSHOT_JSON_ENV: &str = "LOCT_SNAPSHOT_JSON";
+
+pub(crate) fn legacy_json_publish_enabled() -> bool {
+    match env::var(LOCT_SNAPSHOT_JSON_ENV) {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Identity of one published JSON snapshot alias: the view's
+/// `payload_sha256` plus the alias file's length and mtime. Any rewrite of
+/// the payload bytes (hand edits, corruption, another producer) changes it,
+/// so a store bound to the old value stops shadowing the JSON path.
+fn legacy_json_binding(snapshot_path: &Path) -> Option<String> {
+    let sha = store::view_payload_sha256(snapshot_path).ok().flatten()?;
+    let meta = fs::metadata(snapshot_path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{sha}:{}:{mtime}", meta.len()))
+}
+
+/// Commit `snapshot` to the per-checkout SQLite store and, from clean
+/// trees, record its analyses as cross-worktree seeds. On failure the
+/// existing store is hidden (invalid marker) so readers never prefer an
+/// older generation.
+fn persist_checkout_store(
+    root: &Path,
+    snapshot: &Snapshot,
+    legacy_binding: Option<&str>,
+    metadata: Option<&SnapshotMetadata>,
+    input_key: Option<&str>,
+) -> io::Result<u64> {
+    validate_cache_base_for_root(root)?;
+    match crate::snapshot_db::write_snapshot(root, snapshot, legacy_binding, metadata, input_key) {
+        Ok(generation) => {
+            if is_git_dirty(root) == Some(false) {
+                // Fails open by contract; never affects the save.
+                let _ = crate::snapshot_db::blobs::record_clean_tree(root, snapshot);
+            }
+            Ok(generation)
+        }
+        Err(err) => {
+            if let Err(marker_err) = crate::snapshot_db::invalidate(root) {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{err}; additionally failed to mark the stale store invalid: {marker_err}"
+                    ),
+                ));
+            }
+            Err(err)
+        }
+    }
 }
 
 fn project_cache_lock_path(root: &Path) -> PathBuf {
@@ -294,8 +647,56 @@ fn open_snapshot_cache_lock_file(lock_path: &Path) -> io::Result<File> {
 pub(crate) fn acquire_snapshot_cache_lock(root: &Path) -> io::Result<SnapshotCacheLock> {
     let lock_path = project_cache_lock_path(root);
     let file = open_snapshot_cache_lock_file(&lock_path)?;
-    FileExt::lock_exclusive(&file)?;
+    lock_file_bounded(&file, &lock_path, false, LockRole::Writer)?;
+    record_lock_owner(&file);
     Ok(SnapshotCacheLock { file })
+}
+
+/// Bounded shared lock for read-only loads. Opens an existing lock file only
+/// (read paths never create cache state); `Ok(None)` when no writer has ever
+/// created it.
+fn acquire_snapshot_cache_read_lock(root: &Path) -> io::Result<Option<SnapshotCacheLock>> {
+    let lock_path = project_cache_lock_path(root);
+    match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(file) => {
+            lock_file_bounded(&file, &lock_path, true, LockRole::Reader)?;
+            Ok(Some(SnapshotCacheLock { file }))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Lock path guarding one shared seed-store generation under `base`
+/// (`blobs/<generation>`). Seed writers and readers hold it shared; GC takes
+/// it exclusive, so a blob bucket is never unlinked underneath an active
+/// seeding pass.
+pub(crate) fn blobs_generation_lock_path_in(base: &Path, generation: &str) -> PathBuf {
+    base.join("locks").join(format!("blobs-{generation}.lock"))
+}
+
+/// Exclusive, non-blocking GC lease on one seed-store generation.
+pub(crate) fn try_acquire_blobs_gc_lock_in(
+    base: &Path,
+    generation: &str,
+) -> Result<SnapshotCacheLock, SnapshotCacheLockError> {
+    try_acquire_snapshot_cache_lock_at(&blobs_generation_lock_path_in(base, generation))
+}
+
+/// Shared (reader/writer) lease on one seed-store generation. `Ok(None)`
+/// means GC holds the bucket exclusively right now: callers fail open and
+/// skip seeding, never block a scan.
+pub(crate) fn try_acquire_blobs_shared_lease_in(
+    base: &Path,
+    generation: &str,
+) -> io::Result<Option<std::fs::File>> {
+    let lock_path = blobs_generation_lock_path_in(base, generation);
+    let file = open_snapshot_cache_lock_file(&lock_path)?;
+    match FileExt::try_lock_shared(&file) {
+        Ok(true) => Ok(Some(file)),
+        Ok(false) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn try_acquire_snapshot_cache_lock_at(
@@ -303,7 +704,10 @@ fn try_acquire_snapshot_cache_lock_at(
 ) -> Result<SnapshotCacheLock, SnapshotCacheLockError> {
     let file = open_snapshot_cache_lock_file(lock_path).map_err(SnapshotCacheLockError::Io)?;
     match FileExt::try_lock_exclusive(&file) {
-        Ok(true) => Ok(SnapshotCacheLock { file }),
+        Ok(true) => {
+            record_lock_owner(&file);
+            Ok(SnapshotCacheLock { file })
+        }
         Ok(false) => Err(SnapshotCacheLockError::Contended),
         Err(err) => Err(SnapshotCacheLockError::Io(err)),
     }
@@ -797,7 +1201,7 @@ pub fn assert_scan_roots_are_git_repos_with(
 }
 
 fn has_project_marker(root: &Path) -> bool {
-    const MARKERS: [&str; 16] = [
+    const MARKERS: [&str; 17] = [
         "Cargo.toml",
         "package.json",
         "pyproject.toml",
@@ -809,6 +1213,7 @@ fn has_project_marker(root: &Path) -> bool {
         "build.gradle",
         "build.gradle.kts",
         "composer.json",
+        "Package.swift",
         // Python projects without pyproject.toml
         "requirements.txt",
         "setup.py",
@@ -2681,9 +3086,17 @@ impl Snapshot {
 
     /// Check if a snapshot exists for the given root (checks both cache and legacy paths).
     pub fn exists(root: &Path) -> bool {
-        Self::candidate_snapshot_paths(root)
+        if Self::candidate_snapshot_paths(root)
             .iter()
             .any(|p| p.exists())
+        {
+            return true;
+        }
+        // With JSON publication off, the checkout store is the publication.
+        !legacy_json_publish_enabled()
+            && crate::snapshot_db::checkout_dir(root)
+                .join(crate::snapshot_db::SNAPSHOT_DB_FILE)
+                .is_file()
     }
 
     /// Walk upward from `start` looking for a loctree project root.
@@ -2722,6 +3135,14 @@ impl Snapshot {
             // Check global cache — require an actual snapshot, not just an empty dir
             let cache = project_cache_dir(&current);
             if !host_boundary && cache.is_dir() && Self::cache_has_snapshot(&cache) {
+                return Some(current);
+            }
+            // DB-first store: store-only saves leave no `.loctree/` marker and
+            // no legacy cache `snapshot.json` behind, so a published
+            // `checkouts/<id>/snapshot.db` must re-home resolution the same
+            // way — otherwise a scanned subdirectory of a larger repository
+            // climbs to the parent's git root and answers for the wrong tree.
+            if !host_boundary && crate::snapshot_db::store_present(&current) {
                 return Some(current);
             }
             // Hard stop at the nearest git root (worktree `.git` file counts).
@@ -2946,17 +3367,9 @@ impl Snapshot {
     /// This is a lightweight check (commit hash comparison only).
     /// Returns `false` for non-git directories.
     pub fn is_commit_stale(&self, root: &Path) -> bool {
-        if let Some(snapshot_commit) = &self.metadata.git_commit
-            && let Ok(repo) = crate::git::GitRepo::discover(root)
-            && let Ok(current_commit) = repo.head_commit()
-        {
-            // Snapshot stores short hash, head_commit() returns full —
-            // prefix comparison handles both directions.
-            let is_same = current_commit.starts_with(snapshot_commit)
-                || snapshot_commit.starts_with(&current_commit);
-            return !is_same;
-        }
-        false
+        // Snapshot stores short hash, head_commit() returns full — prefix
+        // comparison handles both directions.
+        metadata_commit_is_stale(&self.metadata, root)
     }
 
     /// Check if this snapshot is stale relative to the current repository state.
@@ -3083,12 +3496,58 @@ impl Snapshot {
     /// because it caused stale snapshots to persist through refactoring workflows
     /// (the core use case for loctree). Atomic writes keep this fast enough.
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        self.save_with_input_key(root, None)
+    }
+
+    fn save_with_input_key(&self, root: &Path, input_key: Option<&str>) -> io::Result<()> {
+        let mut normalized;
+        let snapshot = if self.files.iter().any(|file| file.symbol_fragment.is_some()) {
+            normalized = self.clone();
+            normalized.normalize_symbol_fragments();
+            &normalized
+        } else {
+            self
+        };
+        let json_publication = legacy_json_publish_enabled();
+        if !json_publication {
+            // Refuse before taking any lock, so nothing lands in the tree.
+            validate_cache_base_for_root(root)?;
+        }
         let _cache_lock = acquire_snapshot_cache_lock(root)?;
+        if !json_publication {
+            // DB-first default: the SQLite checkout store is the only
+            // publication, so its failure (including an in-checkout
+            // LOCT_CACHE_DIR) is the save's failure. Explicit JSON exports
+            // go through `loct snapshot export`.
+            persist_checkout_store(root, snapshot, None, None, input_key)?;
+            let _ = self.refresh_reuse_fence(root);
+            return Ok(());
+        }
+
         let snapshot_path = Self::snapshot_path(root);
         if let Some(dir) = snapshot_path.parent() {
             fs::create_dir_all(dir)?;
         }
-        store::publish(self, root, &snapshot_path)?;
+        store::publish(snapshot, root, &snapshot_path)?;
+        if let Some(key) = input_key {
+            let _ = store::register_legacy_input(root, key, snapshot);
+        }
+
+        // Mirror the same generation into the checkout store, bound to the
+        // JSON payload hash. JSON stays authoritative for this save, so a
+        // store failure is reported once and never fails the scan.
+        let binding = legacy_json_binding(&snapshot_path);
+        let served = store::view_metadata(&snapshot_path).ok().flatten();
+        if let Err(err) =
+            persist_checkout_store(root, snapshot, binding.as_deref(), served.as_ref(), None)
+        {
+            static STORE_WARNING: std::sync::Once = std::sync::Once::new();
+            STORE_WARNING.call_once(|| {
+                eprintln!(
+                    "[loctree][notice] SQLite checkout store not updated ({err}); the JSON snapshot remains authoritative"
+                );
+            });
+        }
 
         // Best-effort content fence for dirty-worktree query reuse. Synthetic
         // unit-test snapshots often reference files that do not exist on disk,
@@ -3102,10 +3561,70 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Serve a load from the SQLite checkout store when it is the authority.
+    ///
+    /// - Default (DB-first): the store is the authority. Legacy JSON is a
+    ///   deprecated read-only fallback while no store exists yet. A store
+    ///   that exists but cannot be served honestly is an error, never a
+    ///   silent downgrade to an older JSON generation: an unreadable store
+    ///   propagates its error, and a store written by a newer loctree
+    ///   (schema above this build) refuses the load instead of shadowing it
+    ///   with stale JSON.
+    /// - Legacy JSON opt-in (`LOCT_SNAPSHOT_JSON=1`): `Ok(None)`, always.
+    ///   The JSON alias stays the read authority byte for byte as in 0.15,
+    ///   and the store is never opened on this path: WAL readers create and
+    ///   touch `-wal`/`-shm` files, which would break the zero-write contract
+    ///   of read-only verbs (`info`, `--no-scan`, cache previews).
+    ///
+    /// Never takes the project lock: WAL readers see one committed generation.
+    fn load_from_checkout_store(
+        root: &Path,
+        allow_incompatible: bool,
+    ) -> io::Result<Option<(Self, u64)>> {
+        if legacy_json_publish_enabled() {
+            return Ok(None);
+        }
+        let store = match crate::snapshot_db::CheckoutStore::open_read_only(root) {
+            Ok(Some(store)) => store,
+            Ok(None) => {
+                crate::snapshot_db::refuse_newer_schema_store(root)?;
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "SQLite checkout store unreadable ({err}); refusing to silently fall back \
+                         to legacy JSON. Re-run `loct scan` to rebuild the store."
+                    ),
+                ));
+            }
+        };
+        let (snapshot, generation) = store.hydrate_with_generation()?;
+        if schema_major_minor(&snapshot.metadata.schema_version)
+            != schema_major_minor(SNAPSHOT_SCHEMA_VERSION)
+        {
+            eprintln!(
+                "[loctree][warn] Snapshot schema version mismatch: found {}, expected {}. Consider re-running `loctree`.",
+                snapshot.metadata.schema_version, SNAPSHOT_SCHEMA_VERSION
+            );
+        }
+        if !allow_incompatible {
+            snapshot.require_compatible_analysis()?;
+        }
+        Ok(Some((snapshot, generation)))
+    }
+
     /// Load reusable facts from disk. Legacy JSON remains deserializable, but
     /// incompatible analysis semantics require a source scan, not restamping.
     pub fn load(root: &Path) -> io::Result<Self> {
         Self::load_with_options(root, false, false)
+    }
+
+    /// Load the graph and its SQLite generation from the same read transaction.
+    /// Legacy JSON snapshots have no store generation.
+    pub fn load_with_generation(root: &Path) -> io::Result<(Self, Option<u64>)> {
+        Self::load_versioned(root, false, false)
     }
 
     // Only acquisition's explicit stale-permitted mode may serve incompatible
@@ -3118,21 +3637,42 @@ impl Snapshot {
         allow_incompatible: bool,
         read_only: bool,
     ) -> io::Result<Self> {
-        let _cache_lock = if read_only {
-            match OpenOptions::new()
-                .read(true)
-                .open(project_cache_lock_path(root))
-            {
-                Ok(file) => {
-                    FileExt::lock_exclusive(&file)?;
-                    Some(SnapshotCacheLock { file })
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => return Err(err),
-            }
+        Self::load_versioned(root, allow_incompatible, read_only).map(|(snapshot, _)| snapshot)
+    }
+
+    fn load_versioned(
+        root: &Path,
+        allow_incompatible: bool,
+        read_only: bool,
+    ) -> io::Result<(Self, Option<u64>)> {
+        // Writers serialize on the project lock; read-only loads never wait
+        // for it when the SQLite store can answer.
+        let _write_lock = if read_only {
+            None
         } else {
             Some(acquire_snapshot_cache_lock(root)?)
         };
+        if let Some((snapshot, generation)) =
+            Self::load_from_checkout_store(root, allow_incompatible)?
+        {
+            return Ok((snapshot, Some(generation)));
+        }
+        let _read_lock = if read_only {
+            acquire_snapshot_cache_read_lock(root)?
+        } else {
+            None
+        };
+        Self::load_json_candidates(root, allow_incompatible, read_only)
+            .map(|snapshot| (snapshot, None))
+    }
+
+    /// JSON half of [`Self::load_with_options`]; the caller holds whatever
+    /// lock its mode needs.
+    fn load_json_candidates(
+        root: &Path,
+        allow_incompatible: bool,
+        read_only: bool,
+    ) -> io::Result<Self> {
         let cache_candidates = Self::cache_snapshot_paths(root);
         let legacy_candidates = Self::legacy_snapshot_paths(root);
         let cache_snapshot = Self::first_existing_path(&cache_candidates);
@@ -3156,6 +3696,22 @@ impl Snapshot {
                 ));
             }
         };
+
+        // DB-first cutover: serving a legacy JSON publication is a
+        // deprecated fallback for checkouts scanned before 0.16.0. Warn once
+        // per process so agent pipelines see the migration signal without
+        // drowning in repeats. Suppressed in explicit legacy opt-in mode.
+        if !legacy_json_publish_enabled() {
+            static DEPRECATION: std::sync::Once = std::sync::Once::new();
+            DEPRECATION.call_once(|| {
+                eprintln!(
+                    "[loctree][deprecation] serving legacy snapshot.json ({}); run `loct scan` to \
+                     build the SQLite checkout store. JSON exports stay available via `loct \
+                     snapshot export`.",
+                    snapshot_path.display()
+                );
+            });
+        }
 
         // Constrain writes to the approved snapshot
         // roots — the project's global cache directory or the project's
@@ -3189,17 +3745,7 @@ impl Snapshot {
         read_only: bool,
     ) -> io::Result<Self> {
         let _lock = if read_only {
-            match OpenOptions::new()
-                .read(true)
-                .open(project_cache_lock_path(root))
-            {
-                Ok(file) => {
-                    FileExt::lock_exclusive(&file)?;
-                    Some(SnapshotCacheLock { file })
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => return Err(err),
-            }
+            acquire_snapshot_cache_read_lock(root)?
         } else {
             Some(acquire_snapshot_cache_lock(root)?)
         };
@@ -3240,6 +3786,7 @@ impl Snapshot {
             snapshot.require_compatible_analysis()?;
         }
 
+        snapshot.normalize_symbol_fragments();
         Ok(snapshot)
     }
 
@@ -3264,6 +3811,35 @@ impl Snapshot {
         )
     }
 
+    /// Legacy payloads may repeat the graph inside each file. Release those
+    /// allocations on load while retaining the Swift witness owner spans.
+    pub(crate) fn normalize_symbol_fragments(&mut self) {
+        let mut recovered = crate::symbols::SymbolGraph::new();
+        let missing_graph = self.symbol_graph.is_none();
+        for file in &mut self.files {
+            if let Some(fragment) = file.take_symbol_fragment()
+                && missing_graph
+            {
+                append_symbol_fragment(&mut recovered, fragment);
+            }
+        }
+        if missing_graph && !recovered.is_empty() {
+            crate::symbols::replay::prepare(&mut recovered);
+            let imports = self
+                .files
+                .iter()
+                .map(|file| {
+                    (
+                        file.path.clone(),
+                        file.imports.iter().map(|i| i.source.clone()).collect(),
+                    )
+                })
+                .collect();
+            crate::symbols::resolve::resolve_cross_file(&mut recovered, &imports);
+            self.symbol_graph = Some(recovered);
+        }
+    }
+
     /// Get map of file path -> FileAnalysis for incremental reuse
     pub fn cached_analyses(&self) -> HashMap<String, FileAnalysis> {
         if !self.analysis_is_compatible() {
@@ -3280,22 +3856,86 @@ impl Snapshot {
     }
 
     fn require_compatible_analysis(&self) -> io::Result<()> {
-        if self.analysis_is_compatible() {
-            return Ok(());
-        }
-        let found = if self.metadata.analysis_generation.is_empty() {
-            "unknown (legacy)"
-        } else {
-            &self.metadata.analysis_generation
-        };
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Snapshot analysis generation is incompatible: found {found}, expected {ANALYSIS_GENERATION}. Run 'loct scan' (or retry without --no-scan/--fail-stale) to rebuild from source."
-            ),
-        ))
+        require_compatible_generation(&self.metadata)
     }
 
+    /// Snapshot metadata without hydrating file payloads.
+    ///
+    /// Reads the served view metadata (bounded, small) or, for JSON-off
+    /// checkouts, the store's metadata section. Small view-less JSON keeps
+    /// the full read-only load semantics; a view-less payload above 256 MiB
+    /// is stream-parsed for its `metadata` object only.
+    pub(crate) fn load_metadata(root: &Path) -> io::Result<SnapshotMetadata> {
+        const FULL_PARSE_LIMIT: u64 = 256 * 1024 * 1024;
+        if !legacy_json_publish_enabled()
+            && let Some(store) = crate::snapshot_db::CheckoutStore::open_read_only(root)?
+        {
+            let metadata = store.metadata()?;
+            require_compatible_generation(&metadata)?;
+            return Ok(metadata);
+        }
+        let path = Self::first_existing_path(&Self::cache_snapshot_paths(root))
+            .or_else(|| Self::first_existing_path(&Self::legacy_snapshot_paths(root)))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "No snapshot found. Run `loct scan` first to create one.",
+                )
+            })?;
+        if let Some(metadata) = store::view_metadata(&path)? {
+            require_compatible_generation(&metadata)?;
+            return Ok(metadata);
+        }
+        if fs::metadata(&path)?.len() <= FULL_PARSE_LIMIT {
+            return Self::load_with_options(root, false, true).map(|snapshot| snapshot.metadata);
+        }
+        #[derive(Deserialize)]
+        struct MetadataOnly {
+            metadata: SnapshotMetadata,
+        }
+        // `path` is one of this root's own candidate snapshot paths.
+        // Operator-supplied local snapshot path (CLI arg or this root's own cache candidate).
+        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        let file = File::open(&path)?;
+        let parsed: MetadataOnly = serde_json::from_reader(io::BufReader::new(file))
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        require_compatible_generation(&parsed.metadata)?;
+        Ok(parsed.metadata)
+    }
+}
+
+/// HEAD moved since `metadata` was captured (prefix compare: snapshots keep
+/// short hashes). `false` outside git.
+pub(crate) fn metadata_commit_is_stale(metadata: &SnapshotMetadata, root: &Path) -> bool {
+    if let Some(snapshot_commit) = &metadata.git_commit
+        && let Ok(repo) = crate::git::GitRepo::discover(root)
+        && let Ok(current_commit) = repo.head_commit()
+    {
+        let is_same = current_commit.starts_with(snapshot_commit)
+            || snapshot_commit.starts_with(&current_commit);
+        return !is_same;
+    }
+    false
+}
+
+fn require_compatible_generation(metadata: &SnapshotMetadata) -> io::Result<()> {
+    if metadata.analysis_generation == ANALYSIS_GENERATION {
+        return Ok(());
+    }
+    let found = if metadata.analysis_generation.is_empty() {
+        "unknown (legacy)"
+    } else {
+        &metadata.analysis_generation
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "Snapshot analysis generation is incompatible: found {found}, expected {ANALYSIS_GENERATION}. Run 'loct scan' (or retry without --no-scan/--fail-stale) to rebuild from source."
+        ),
+    ))
+}
+
+impl Snapshot {
     /// Update metadata after scan
     pub fn finalize_metadata(&mut self, scan_duration_ms: u64) {
         self.metadata.file_count = self.canonical_file_count();
@@ -3312,23 +3952,28 @@ impl Snapshot {
 
     /// Print summary of the snapshot
     pub fn print_summary(&self, root: &Path) {
-        let snapshot_path = Self::snapshot_path(root);
+        // DB-first: the publication is the per-checkout SQLite store; name the
+        // artifact that actually exists. Legacy opt-in keeps the JSON path.
+        let snapshot_path = if legacy_json_publish_enabled() {
+            Self::snapshot_path(root)
+        } else {
+            crate::snapshot_db::checkout_dir(root).join(crate::snapshot_db::SNAPSHOT_DB_FILE)
+        };
         let pretty_path = snapshot_path
             .strip_prefix(root)
             .map(|p| format!("./{}", p.display()))
             .unwrap_or_else(|_| snapshot_path.display().to_string());
         crate::progress::info(&format!("Saved to {}", pretty_path));
 
-        let languages: Vec<_> = self.metadata.languages.iter().collect();
+        let languages: Vec<&str> = self
+            .metadata
+            .languages
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         if !languages.is_empty() {
-            eprintln!(
-                "Languages: {}",
-                languages
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            eprintln!("Languages: {}", languages.join(", "));
         }
 
         let handler_count = self
@@ -3654,6 +4299,96 @@ pub(crate) struct AcquiredSnapshot {
     pub provenance: AcquisitionProvenance,
 }
 
+impl Snapshot {
+    /// Read-only, in-memory view of this snapshot restricted to `subdir`
+    /// (a snapshot-root-relative path, forward slashes).
+    ///
+    /// Keeps files under `subdir`, edges whose both ends are in scope, and the
+    /// export/command/event/barrel rows that still point at an in-scope file.
+    /// File paths stay snapshot-root-relative and `metadata.roots` is left
+    /// alone, so every consumer keeps resolving sources against the real root.
+    /// `semantic_facts`, `symbol_graph` and `scan_diagnostics` are carried over
+    /// unfiltered. Nothing here touches the persisted store.
+    pub fn scoped_to_subdir(mut self, subdir: &str) -> Snapshot {
+        let prefix = normalize_snapshot_path(subdir)
+            .trim_matches('/')
+            .to_string();
+        if prefix.is_empty() {
+            return self;
+        }
+        let dir_prefix = format!("{prefix}/");
+        let in_scope = |path: &str| path == prefix || path.starts_with(&dir_prefix);
+
+        self.files.retain(|file| in_scope(&file.path));
+        self.edges
+            .retain(|edge| in_scope(&edge.from) && in_scope(&edge.to));
+        self.export_index.retain(|_, files| {
+            files.retain(|path| in_scope(path));
+            !files.is_empty()
+        });
+        self.command_bridges.retain_mut(|bridge| {
+            bridge.frontend_calls.retain(|(path, _)| in_scope(path));
+            if bridge
+                .backend_handler
+                .as_ref()
+                .is_some_and(|(path, _)| !in_scope(path))
+            {
+                bridge.backend_handler = None;
+            }
+            bridge.has_handler = bridge.backend_handler.is_some();
+            bridge.is_called = !bridge.frontend_calls.is_empty();
+            bridge.has_handler || bridge.is_called
+        });
+        self.event_bridges.retain_mut(|bridge| {
+            bridge.emits.retain(|(path, _, _)| in_scope(path));
+            bridge.listens.retain(|(path, _)| in_scope(path));
+            !bridge.emits.is_empty() || !bridge.listens.is_empty()
+        });
+        self.barrels.retain_mut(|barrel| {
+            barrel.targets.retain(|path| in_scope(path));
+            in_scope(&barrel.path)
+        });
+        self.metadata.file_count = self.files.len();
+        self.metadata.total_loc = self.files.iter().map(|file| file.loc).sum();
+        self
+    }
+}
+
+/// Subdirectory read-only guard.
+///
+/// Returns the snapshot-root-relative subdirectory when this request names a
+/// single directory strictly inside a git checkout root. Such a request must
+/// be answered by the full-checkout snapshot plus an in-memory filter
+/// ([`Snapshot::scoped_to_subdir`]). Scanning only the subdirectory would
+/// persist its few files over the checkout's one `snapshot.db`.
+/// A subdirectory scan can otherwise shrink the stored file set.
+///
+/// Not applied for `Exact` roots, ephemeral `--include-ignored` reads, or when
+/// the resolved snapshot root is not itself a git root (project-marker
+/// subpackages and non-git trees keep their own bucket).
+fn read_only_subdir_scope(
+    roots: &[PathBuf],
+    snapshot_root: &Path,
+    opts: &AcquireOptions,
+) -> Option<String> {
+    if opts.strategy != SnapshotRootStrategy::Project || opts.include_ignored {
+        return None;
+    }
+    if find_git_root(snapshot_root).as_deref() != Some(snapshot_root) {
+        return None;
+    }
+    let requested = canonical_roots_for_scan_metadata(roots);
+    let [requested] = requested.as_slice() else {
+        return None;
+    };
+    if requested.as_path() == snapshot_root || !requested.is_dir() {
+        return None;
+    }
+    let rel = requested.strip_prefix(snapshot_root).ok()?;
+    let rel = normalize_snapshot_path(&rel.to_string_lossy());
+    (!rel.is_empty()).then_some(rel)
+}
+
 /// The single snapshot-freshness authority.
 ///
 /// Load an existing snapshot when it is trustworthy, otherwise rescan with
@@ -3717,6 +4452,18 @@ pub(crate) fn acquire_snapshot_with_provenance(
         );
     }
 
+    // Read-only subdirectory guard: answer from the full checkout snapshot and
+    // filter in memory. The recursive call names the git root, so it cannot
+    // re-enter this branch.
+    if let Some(subdir) = read_only_subdir_scope(roots, &snapshot_root, opts) {
+        let full =
+            acquire_snapshot_with_provenance(std::slice::from_ref(&snapshot_root), policy, opts)?;
+        return Ok(AcquiredSnapshot {
+            snapshot: full.snapshot.scoped_to_subdir(&subdir),
+            provenance: full.provenance,
+        });
+    }
+
     if !opts.fresh {
         match Snapshot::load_with_options(&snapshot_root, true, opts.no_scan || opts.fail_stale) {
             Ok(s) => {
@@ -3745,7 +4492,7 @@ pub(crate) fn acquire_snapshot_with_provenance(
                     if opts.no_scan && opts.no_scan_uses_stale && !opts.fail_stale {
                         if !opts.quiet {
                             eprintln!(
-                                "[loct] Using explicitly permitted stale snapshot: {}",
+                                "[loct] --no-rescan: using stale snapshot: {}",
                                 s.require_compatible_analysis()
                                     .expect_err("incompatible analysis")
                             );
@@ -3768,6 +4515,11 @@ pub(crate) fn acquire_snapshot_with_provenance(
                     rebuild_invalid_cache = true;
                 } else if !s.analysis_profile_matches(roots) {
                     if opts.no_scan && opts.no_scan_uses_stale && !opts.fail_stale {
+                        if !opts.quiet {
+                            eprintln!(
+                                "[loct] --no-rescan: using stale snapshot (analysis configuration changed)."
+                            );
+                        }
                         return Ok(AcquiredSnapshot {
                             snapshot: s,
                             provenance: AcquisitionProvenance::Cached,
@@ -3828,7 +4580,7 @@ pub(crate) fn acquire_snapshot_with_provenance(
                     if opts.no_scan && opts.no_scan_uses_stale && !opts.fail_stale {
                         if !opts.quiet {
                             eprintln!(
-                                "[loct] Snapshot stale, but no_scan=true; using stale snapshot."
+                                "[loct] --no-rescan: using stale snapshot (git HEAD changed)."
                             );
                         }
                         return Ok(AcquiredSnapshot {
@@ -3866,7 +4618,7 @@ pub(crate) fn acquire_snapshot_with_provenance(
                     if opts.no_scan && opts.no_scan_uses_stale && !opts.fail_stale {
                         if !opts.quiet {
                             eprintln!(
-                                "[loct] Snapshot source content differs, but no_scan=true; using stale snapshot."
+                                "[loct] --no-rescan: using stale snapshot (source content changed)."
                             );
                         }
                         return Ok(AcquiredSnapshot {
@@ -3893,8 +4645,13 @@ pub(crate) fn acquire_snapshot_with_provenance(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // No snapshot - check if --no-scan forbids auto-scan
                 if opts.no_scan {
+                    let flag = if opts.no_scan_uses_stale {
+                        "--no-rescan"
+                    } else {
+                        "--no-scan"
+                    };
                     return Err(io::Error::other(format!(
-                        "No snapshot found and --no-scan is set. Run 'loct' first to create a snapshot. ({e})"
+                        "No snapshot found and {flag} is set. Run 'loct' first to create a snapshot. ({e})"
                     )));
                 }
                 if !opts.quiet {
@@ -3933,6 +4690,7 @@ pub(crate) fn acquire_snapshot_with_provenance(
     if !opts.fresh
         && !opts.no_scan
         && !opts.fail_stale
+        && !rebuild_invalid_cache
         && roots.len() == 1
         && let Ok(Some(shared)) = store::reuse_input(&snapshot_root, &roots[0])
     {
@@ -4078,6 +4836,65 @@ pub(crate) fn build_snapshot_for_strategy(
     )
 }
 
+/// Join parser output by ownership transfer; the completed snapshot owns it once.
+fn append_symbol_fragment(
+    graph: &mut crate::symbols::SymbolGraph,
+    fragment: crate::symbols::SymbolGraph,
+) {
+    graph.symbols.extend(fragment.symbols);
+    graph.occurrences.extend(fragment.occurrences);
+    graph.edges.extend(fragment.edges);
+    graph.file_projection.extend(fragment.file_projection);
+}
+
+fn c_family_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "swift" | "m" | "mm" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp"
+            )
+        })
+}
+
+/// Split the restored parser graph once (linear time), without cloning topology.
+fn parser_fragments(
+    graph: crate::symbols::SymbolGraph,
+) -> HashMap<String, crate::symbols::SymbolGraph> {
+    let mut files: HashMap<String, crate::symbols::SymbolGraph> = HashMap::new();
+    for node in graph.symbols {
+        if let Some(path) = &node.file {
+            files
+                .entry(path.to_string_lossy().into_owned())
+                .or_default()
+                .symbols
+                .push(node);
+        }
+    }
+    for occurrence in graph.occurrences {
+        files
+            .entry(occurrence.file.to_string_lossy().into_owned())
+            .or_default()
+            .occurrences
+            .push(occurrence);
+    }
+    for edge in graph.edges {
+        if let Some((path, _)) = edge.from.as_str().split_once("::") {
+            files.entry(path.to_owned()).or_default().edges.push(edge);
+        }
+    }
+    for projection in graph.file_projection {
+        files
+            .entry(projection.file.to_string_lossy().into_owned())
+            .or_default()
+            .file_projection
+            .push(projection);
+    }
+    files
+}
+
 /// Use the canonical scan and complete snapshot finalization with watch's raw
 /// analysis cache. Persisted, already-reduced analyses are never mixed into it.
 pub(crate) fn build_snapshot_with_cache(
@@ -4148,10 +4965,11 @@ pub(crate) fn build_snapshot_with_cache(
     // Only reuse cached analyses if the old snapshot is from the same git branch —
     // cross-branch cache reuse can contaminate results (different file contents,
     // same mtimes after branch switch).
+    let mut previous_graph = None;
     let cached_analyses: Option<HashMap<String, FileAnalysis>> =
         if raw_cache.is_none() && !parsed.full_scan && Snapshot::exists(&snapshot_root) {
             match Snapshot::load(&snapshot_root) {
-                Ok(old_snapshot) => {
+                Ok(mut old_snapshot) => {
                     // Validate git context: only reuse cache from same branch.
                     // After branch switch, files may differ despite same mtimes.
                     let current_ctx = Snapshot::git_context_for(&snapshot_root);
@@ -4171,7 +4989,28 @@ pub(crate) fn build_snapshot_with_cache(
                                 old_snapshot.files.len()
                             );
                         }
-                        Some(old_snapshot.cached_analyses())
+                        // Relative-path collisions across multiple roots cannot
+                        // be partitioned by a path-keyed incremental cache.
+                        let unique_paths = old_snapshot
+                            .files
+                            .iter()
+                            .map(|file| file.path.as_str())
+                            .collect::<HashSet<_>>()
+                            .len()
+                            == old_snapshot.files.len();
+                        if unique_paths
+                            && let Some(mut graph) = old_snapshot.symbol_graph.take()
+                            && crate::symbols::replay::restore_parser_graph(&mut graph)
+                        {
+                            previous_graph = Some(graph);
+                        }
+                        Some(
+                            old_snapshot
+                                .files
+                                .into_iter()
+                                .map(|file| (file.path.clone(), file))
+                                .collect(),
+                        )
                     } else {
                         if parsed.verbose {
                             eprintln!(
@@ -4196,6 +5035,39 @@ pub(crate) fn build_snapshot_with_cache(
         } else {
             None
         };
+
+    // No reusable analyses of our own (first scan of this checkout, branch
+    // switch, foreign view): seed from sibling worktrees through the
+    // content-addressed store. Every seed passed the Seed Soundness Rule and
+    // is re-verified by the scanner's mtime/size/content-hash gate.
+    let mut cached_analyses = match cached_analyses {
+        Some(own) => Some(own),
+        None if raw_cache.is_none() && !parsed.full_scan => {
+            match crate::snapshot_db::blobs::seed_analyses(&snapshot_root, &analysis_profile) {
+                Ok(seeds) if !seeds.is_empty() => {
+                    if parsed.verbose {
+                        eprintln!(
+                            "[loctree][incremental] Seeded {} analyses from sibling worktrees",
+                            seeds.len()
+                        );
+                    }
+                    Some(seeds)
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    };
+
+    // A legacy graph without replay data, or a sibling analysis-only seed,
+    // cannot certify C-family topology. Reparse those files once; other cached
+    // languages retain their normal mtime/content-hash reuse path.
+    if previous_graph.is_none()
+        && let Some(cache) = &mut cached_analyses
+    {
+        cache.retain(|path, file| !c_family_path(path) || file.symbol_fragment.is_some());
+    }
+    let mut previous_fragments = previous_graph.map(parser_fragments).unwrap_or_default();
 
     // Log scan mode for clarity (especially in CI)
     let scan_mode = if parsed.full_scan {
@@ -4276,7 +5148,7 @@ pub(crate) fn build_snapshot_with_cache(
     let shared_input_key = persist
         .then(|| store::default_scan_key(&snapshot_root, root_list, &parsed))
         .flatten();
-    let scan_results = scan_roots_with_cache(scan_config, raw_cache)?;
+    let mut scan_results = scan_roots_with_cache(scan_config, raw_cache)?;
 
     // Second spinner for building snapshot (can take a while for large codebases)
     let build_spinner = if quiet_summary {
@@ -4304,8 +5176,17 @@ pub(crate) fn build_snapshot_with_cache(
     }
 
     // Populate files from all contexts
-    for ctx in &scan_results.contexts {
-        snapshot.files.extend(ctx.analyses.clone());
+    for ctx in &mut scan_results.contexts {
+        for file in &mut ctx.analyses {
+            let fragment = file.take_symbol_fragment();
+            let mut snapshot_file = file.clone();
+            snapshot_file.symbol_fragment = fragment;
+            snapshot.files.push(snapshot_file);
+        }
+    }
+    // The global report projection never owns another graph copy.
+    for file in &mut scan_results.global_analyses {
+        file.take_symbol_fragment();
     }
     promote_cfg_test_only_modules(&mut snapshot.files);
     for ctx in &scan_results.contexts {
@@ -4339,28 +5220,35 @@ pub(crate) fn build_snapshot_with_cache(
 
         // Collect languages
         for lang in &ctx.languages {
-            snapshot.metadata.languages.insert(lang.clone());
+            let trimmed = lang.trim();
+            if !trimmed.is_empty() {
+                snapshot.metadata.languages.insert(trimmed.to_string());
+            }
         }
     }
 
-    // Merge per-file C-family symbol fragments (tree-sitter extraction)
-    // into the snapshot-level symbol graph. Fragments stay on the FileAnalysis
-    // so incremental scans keep symbols for unchanged files.
+    // New parser fragments are moved. Unchanged files replay the raw entries
+    // moved from the previous snapshot graph, then bind against today's universe.
     {
         let mut symbol_graph = crate::symbols::SymbolGraph::new();
-        for file in &snapshot.files {
-            if let Some(fragment) = &file.symbol_fragment {
-                symbol_graph
-                    .symbols
-                    .extend(fragment.symbols.iter().cloned());
-                symbol_graph
-                    .occurrences
-                    .extend(fragment.occurrences.iter().cloned());
-                symbol_graph.edges.extend(fragment.edges.iter().cloned());
-                symbol_graph
-                    .file_projection
-                    .extend(fragment.file_projection.iter().cloned());
+        for file in &mut snapshot.files {
+            let fragment = file.take_symbol_fragment().or_else(|| {
+                cached_analyses
+                    .as_ref()
+                    .and_then(|cache| cache.get(&file.path))
+                    .filter(|old| {
+                        !file.content_hash.is_empty() && old.content_hash == file.content_hash
+                    })
+                    .and_then(|_| previous_fragments.remove(&file.path))
+            });
+            if let Some(fragment) = fragment {
+                append_symbol_fragment(&mut symbol_graph, fragment);
             }
+        }
+        drop(previous_fragments);
+        drop(cached_analyses);
+        if !symbol_graph.is_empty() {
+            crate::symbols::replay::prepare(&mut symbol_graph);
         }
         #[cfg(feature = "deep-index")]
         if let Some(scip_graph) = crate::analyzer::scip::import_indexes(root_list) {
@@ -4412,7 +5300,7 @@ pub(crate) fn build_snapshot_with_cache(
             &snapshot.files,
             root_list,
         );
-        if !symbol_graph.is_empty() {
+        if !symbol_graph.is_empty() || symbol_graph.syntax_replay.is_some() {
             if !symbol_graph
                 .engines
                 .iter()
@@ -4583,7 +5471,15 @@ pub(crate) fn build_snapshot_with_cache(
         });
     }
 
-    // Build event bridges from file analyses
+    // Build event bridges from file analyses (resolving cross-file Rust `const` event names)
+    let mut global_rust_event_consts: HashMap<String, String> = HashMap::new();
+    for file in snapshot.files.iter().filter(|f| f.path.ends_with(".rs")) {
+        for (k, v) in &file.event_consts {
+            global_rust_event_consts
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+    }
     let mut event_emits_map: HashMap<String, Vec<(String, usize, String)>> = HashMap::new();
     let mut event_listens_map: HashMap<String, Vec<(String, usize)>> = HashMap::new();
 
@@ -4592,7 +5488,20 @@ pub(crate) fn build_snapshot_with_cache(
             if !crate::analyzer::classify::event_is_indexed(emit) {
                 continue;
             }
-            event_emits_map.entry(emit.name.clone()).or_default().push((
+            let ev_name = if emit.kind == "emit_const_ref" || emit.kind == "emit_ident" {
+                let tail = emit.name.rsplit("::").next().unwrap_or(emit.name.as_str());
+                match global_rust_event_consts
+                    .get(&emit.name)
+                    .or_else(|| global_rust_event_consts.get(tail))
+                {
+                    Some(v) => v.clone(),
+                    None if emit.kind == "emit_const_ref" && !emit.name.contains("::") => continue,
+                    None => emit.name.clone(),
+                }
+            } else {
+                emit.name.clone()
+            };
+            event_emits_map.entry(ev_name).or_default().push((
                 file.path.clone(),
                 emit.line,
                 emit.kind.clone(),
@@ -4602,8 +5511,22 @@ pub(crate) fn build_snapshot_with_cache(
             if !crate::analyzer::classify::event_is_indexed(listen) {
                 continue;
             }
+            let ev_name = if listen.kind == "listen_const_ref" || listen.kind == "listen_ident" {
+                let tail = listen
+                    .name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(listen.name.as_str());
+                global_rust_event_consts
+                    .get(&listen.name)
+                    .or_else(|| global_rust_event_consts.get(tail))
+                    .cloned()
+                    .unwrap_or_else(|| listen.name.clone())
+            } else {
+                listen.name.clone()
+            };
             event_listens_map
-                .entry(listen.name.clone())
+                .entry(ev_name)
                 .or_default()
                 .push((file.path.clone(), listen.line));
         }
@@ -4691,10 +5614,11 @@ pub(crate) fn build_snapshot_with_cache(
     // Layer 3 — semantic facts. Computed on every init so that the persisted
     // snapshot carries the same suppression context that `findings.json` will
     // observe later. Empty when neither shell nor make participate in the scan.
-    snapshot.semantic_facts = Some(crate::semantic::compute_semantic_facts(
-        &snapshot.files,
-        &snapshot_root,
-    ));
+    // Expansion enrichment lands on `snapshot.files` itself, so coverage and
+    // every later consumer of the persisted snapshot see the compiler facts.
+    let semantic_facts =
+        crate::semantic::compute_semantic_facts(&mut snapshot.files, &snapshot_root);
+    snapshot.semantic_facts = Some(semantic_facts);
 
     // Finalize metadata
     let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -4717,10 +5641,13 @@ pub(crate) fn build_snapshot_with_cache(
 
     // Save snapshot (skipped for ephemeral override reads: `persist == false`).
     if persist {
-        snapshot.save(&snapshot_root)?;
-        if let Some(key) = shared_input_key {
-            let _ = store::register_input(&snapshot_root, &root_list[0], &key, &snapshot);
-        }
+        // Only certify a default scan whose inputs stayed stable through the walk.
+        let verified_key = shared_input_key.as_deref().filter(|&key| {
+            snapshot.analysis_profile_matches(root_list)
+                && store::input_key(&snapshot_root, &root_list[0])
+                    .is_ok_and(|current| current == key)
+        });
+        snapshot.save_with_input_key(&snapshot_root, verified_key)?;
     }
 
     // Print summary (unless quiet mode)
@@ -4877,6 +5804,13 @@ pub(crate) fn write_auto_artifacts(
         &scan_results.global_analyses,
     );
 
+    let global_registered_without_handler =
+        crate::analyzer::coverage::compute_registered_without_handler(
+            &scan_results.global_analyses,
+            &focus_set,
+            &exclude_set,
+        );
+
     let global_unregistered_handlers = compute_unregistered_handlers(
         &scan_results.global_be_commands,
         &registered_impls,
@@ -4932,6 +5866,7 @@ pub(crate) fn write_auto_artifacts(
                 be_commands: &scan_results.global_be_commands,
                 missing_handlers: &global_missing_handlers,
                 unregistered_handlers: &global_unregistered_handlers,
+                registered_without_handler: &global_registered_without_handler,
                 unused_handlers: &global_unused_handlers,
                 pipeline_summary: &pipeline_summary,
                 git: Some(&git_ctx),
@@ -5104,7 +6039,12 @@ pub(crate) fn write_auto_artifacts(
 
     view.dead(&mut dead_exports);
 
-    // Build minimal snapshot for SARIF enrichment and findings analysis
+    // Build minimal snapshot for SARIF enrichment and findings analysis.
+    // Semantic facts are computed on the very rows the snapshot carries, so
+    // expansion enrichment is visible to coverage, not lost on a copy.
+    let mut snapshot_files = scan_results.global_analyses.clone();
+    let semantic_facts =
+        crate::semantic::compute_semantic_facts(&mut snapshot_files, snapshot_root);
     let minimal_snapshot = Snapshot {
         cache_lease: Default::default(),
         metadata: metadata_override
@@ -5122,7 +6062,7 @@ pub(crate) fn write_auto_artifacts(
                 git_scan_id: git_ctx.scan_id.clone(),
                 ..Default::default()
             }),
-        files: scan_results.global_analyses.clone(),
+        files: snapshot_files,
         edges: all_graph_edges
             .iter()
             .map(|(from, to, label)| GraphEdge {
@@ -5135,10 +6075,7 @@ pub(crate) fn write_auto_artifacts(
         command_bridges: vec![],
         event_bridges: vec![],
         barrels: vec![],
-        semantic_facts: Some(crate::semantic::compute_semantic_facts(
-            &scan_results.global_analyses,
-            snapshot_root,
-        )),
+        semantic_facts: Some(semantic_facts),
         symbol_graph: None,
         scan_diagnostics: None,
     };
@@ -5150,6 +6087,7 @@ pub(crate) fn write_auto_artifacts(
         dead_exports: &dead_exports,
         circular_imports: &cycles,
         pipeline_summary: &pipeline_summary,
+        policy_violations: &[],
         snapshot: Some(&minimal_snapshot),
     })
     .map_err(|err| io::Error::other(format!("Failed to serialize SARIF: {err}")))?;
@@ -5309,6 +6247,8 @@ pub(crate) fn write_auto_artifacts(
         // Project would replace a selected `dist --src` directory with its
         // Git ancestor while the structural paths stay relative to `src`.
         root_strategy: SnapshotRootStrategy::Exact,
+        atlas_dir: None,
+        clean_legacy_atlas: false,
     };
     // Materialize the Context Atlas first (report.html below points at it).
     // We capture the manifest summary here and announce it AFTER write_report
@@ -5416,6 +6356,204 @@ pub(crate) fn write_auto_artifacts(
     Ok(created)
 }
 
+/// Format tag of `loct snapshot export` files.
+pub const SNAPSHOT_EXPORT_FORMAT: &str = "loctree.snapshot.export.v1";
+
+/// Portable snapshot export: the full `Snapshot` plus the checkout it was
+/// taken from, so an import can refuse a mismatched root.
+#[derive(Serialize, Deserialize)]
+struct SnapshotExportEnvelope {
+    format: String,
+    checkout_root: String,
+    snapshot: Snapshot,
+}
+
+/// What an export or import moved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SnapshotTransferSummary {
+    pub path: PathBuf,
+    pub checkout_root: String,
+    pub files: usize,
+    pub edges: usize,
+    pub rebound: bool,
+}
+
+/// Write `root`'s current snapshot to `out` as one portable JSON document.
+/// Read-only for the cache: never scans, migrates or creates cache state.
+pub fn export_snapshot_json(root: &Path, out: &Path) -> io::Result<SnapshotTransferSummary> {
+    let mut snapshot = Snapshot::load_with_options(root, false, true)?;
+    let checkout = cache_key_root(root);
+    // Resolve aliases while the source still exists. Import must not consult
+    // the destination machine's filesystem for the original checkout.
+    if let [source] = snapshot.metadata.roots.as_slice() {
+        let source = PathBuf::from(source);
+        if source != checkout && cache_key_root(&source) == checkout {
+            crate::git_snapshot::rebind_cached_snapshot_root(&mut snapshot, &source, &checkout)?;
+        }
+    }
+    let checkout_root = checkout.display().to_string();
+    let envelope = SnapshotExportEnvelope {
+        format: SNAPSHOT_EXPORT_FORMAT.to_string(),
+        checkout_root: checkout_root.clone(),
+        snapshot,
+    };
+    let dir = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    fs::create_dir_all(&dir)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".loctree-export-")
+        .tempfile_in(&dir)?;
+    {
+        let mut writer = io::BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer(&mut writer, &envelope)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        writer.flush()?;
+    }
+    tmp.persist(out).map_err(|err| err.error)?;
+    Ok(SnapshotTransferSummary {
+        path: out.to_path_buf(),
+        checkout_root,
+        files: envelope.snapshot.files.len(),
+        edges: envelope.snapshot.edges.len(),
+        rebound: false,
+    })
+}
+
+/// Import an exported snapshot into `root`'s cache (JSON publication and/or
+/// checkout store, exactly like a scan's save).
+///
+/// Refuses an export taken from another checkout unless `rebind` is set, in
+/// which case every root-anchored path is rebound onto `root`. Refuses an
+/// incompatible analysis generation (those facts must be rebuilt by a scan).
+pub fn import_snapshot_json(
+    root: &Path,
+    input: &Path,
+    rebind: bool,
+) -> io::Result<SnapshotTransferSummary> {
+    // Operator-supplied local snapshot path (CLI arg or this root's own cache candidate).
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    let file = File::open(input)?;
+    let envelope: SnapshotExportEnvelope = serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if envelope.format != SNAPSHOT_EXPORT_FORMAT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported snapshot export format '{}' (expected {SNAPSHOT_EXPORT_FORMAT})",
+                envelope.format
+            ),
+        ));
+    }
+    let target_root = cache_key_root(root);
+    // Never opened: used only as a validated prefix for rebinding; writes go to `root`.
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    let origin_root = PathBuf::from(envelope.checkout_root);
+    let mut snapshot = envelope.snapshot;
+    if !origin_root.is_absolute()
+        || origin_root
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid snapshot export checkout root",
+        ));
+    }
+    let rebound = origin_root != target_root;
+    if rebound {
+        if !rebind {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "snapshot was exported from {} and this checkout is {}; refusing to import \
+                     another checkout's facts. Re-run with explicit rebinding (--rebind) to \
+                     rewrite its roots onto this checkout.",
+                    origin_root.display(),
+                    target_root.display()
+                ),
+            ));
+        }
+        if snapshot.metadata.roots.is_empty()
+            || snapshot.metadata.roots.iter().any(|root| {
+                let path = Path::new(root);
+                !path.starts_with(&origin_root)
+                    || path
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot roots do not match the export checkout",
+            ));
+        }
+        crate::git_snapshot::rebind_cached_snapshot_root(
+            &mut snapshot,
+            &origin_root,
+            &target_root,
+        )?;
+    }
+    snapshot.require_compatible_analysis()?;
+    snapshot.save(root)?;
+    Ok(SnapshotTransferSummary {
+        path: input.to_path_buf(),
+        checkout_root: target_root.display().to_string(),
+        files: snapshot.files.len(),
+        edges: snapshot.edges.len(),
+        rebound,
+    })
+}
+
+/// Freshness envelope for `--no-rescan` reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NoRescanStatus {
+    pub stale: bool,
+    pub lock_owner_pid: Option<u32>,
+    pub reasons: Vec<String>,
+}
+
+/// `--no-rescan`: return the existing snapshot immediately.
+///
+/// Never scans and never waits for an active writer (a held project lock is
+/// reported as `lock_owner_pid` and the last published generation is read
+/// without it). Dirty/moved/locked state is reported as `stale: true` with
+/// one notice on stderr. A missing snapshot is a clear `NotFound` error.
+pub fn read_snapshot_no_rescan(root: &Path) -> io::Result<(Snapshot, NoRescanStatus)> {
+    let lock_owner_pid = snapshot_lock_owner_pid(root);
+    let snapshot = match Snapshot::load_from_checkout_store(root, false)? {
+        Some((snapshot, _)) => snapshot,
+        None if lock_owner_pid.is_some() => Snapshot::load_json_candidates(root, false, true)?,
+        None => {
+            let _read_lock = acquire_snapshot_cache_read_lock(root)?;
+            Snapshot::load_json_candidates(root, false, true)?
+        }
+    };
+    let mut reasons = Vec::new();
+    if let Some(pid) = lock_owner_pid {
+        reasons.push(format!("snapshot writer PID {pid} is active"));
+    }
+    if snapshot.is_commit_stale(root) {
+        reasons.push("HEAD moved since the snapshot was taken".to_string());
+    }
+    if is_git_dirty(root) == Some(true) {
+        reasons.push("worktree has uncommitted changes".to_string());
+    }
+    let status = NoRescanStatus {
+        stale: !reasons.is_empty(),
+        lock_owner_pid,
+        reasons,
+    };
+    if status.stale {
+        eprintln!(
+            "[loct][notice] --no-rescan: serving the existing snapshot (stale: {})",
+            status.reasons.join("; ")
+        );
+    }
+    Ok((snapshot, status))
+}
+
 /// Shared test-only environment plumbing for cache isolation.
 ///
 /// Any test that triggers a snapshot save/load through the env-resolved
@@ -5495,6 +6633,13 @@ pub(crate) mod test_env {
             set_env_var(key, value);
             guard
         }
+    }
+
+    /// Opt the holding test into the deprecated legacy JSON publication
+    /// (`LOCT_SNAPSHOT_JSON=1`). For tests that exercise the 0.15 JSON
+    /// view/payload machinery, which the DB-first default no longer runs.
+    pub(crate) fn legacy_json_publication() -> EnvVarGuard {
+        EnvVarGuard::set_str(super::LOCT_SNAPSHOT_JSON_ENV, "1")
     }
 
     /// Temp cache dir + env guards: every snapshot write in the holding test
@@ -5956,6 +7101,7 @@ mod tests {
     #[test]
     #[serial]
     fn acquire_rebuilds_incompatible_cache_without_losing_source_symbols() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
         let tmp = TempDir::new().expect("temp project");
         let root = tmp.path();
@@ -6002,6 +7148,7 @@ mod tests {
     #[test]
     #[serial]
     fn analysis_generation_fences_direct_load_raw_reuse_and_explicit_stale_reads() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache, _guard) = test_env::isolated_cache();
         let tmp = TempDir::new().expect("project");
         let root = tmp.path();
@@ -6116,6 +7263,7 @@ mod tests {
     #[test]
     #[serial]
     fn acquire_invalid_cache_respects_no_scan_and_fail_stale() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
         let tmp = TempDir::new().expect("temp project");
         let root = tmp.path();
@@ -7035,6 +8183,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_find_latest_snapshot_global_cache_from_subdir() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
         let project = TempDir::new().expect("create temp project dir");
         let nested = project.path().join("a/b/c");
@@ -7387,8 +8536,12 @@ mod cache_tests {
         let production = platform_cache_base_dir();
         let expected = dirs::cache_dir()
             .map(|path| path.join("loctree"))
-            .unwrap_or_else(|| PathBuf::from(SNAPSHOT_DIR));
+            .unwrap_or_else(fallback_cache_base_dir);
         assert_eq!(production, expected);
+        assert!(
+            production.is_absolute(),
+            "the cache base must never fall back to a cwd-relative (in-tree) path"
+        );
         if dirs::cache_dir().is_some() {
             assert!(
                 production.is_absolute(),
@@ -7930,5 +9083,352 @@ mod cache_tests {
         let found = found.canonicalize().unwrap_or(found);
         let expected = cache_path.canonicalize().unwrap_or(cache_path);
         assert_eq!(found, expected);
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::test_env::{EnvVarGuard, isolated_cache};
+    use super::*;
+    use serial_test::serial;
+    use tempfile::TempDir;
+
+    fn sample(root: &Path) -> Snapshot {
+        let mut snapshot = Snapshot::new(vec![root.display().to_string()]);
+        let mut file = FileAnalysis::new("src/lib.rs".into());
+        file.content_hash = "ab".repeat(32);
+        snapshot.files.push(file);
+        snapshot.edges.push(GraphEdge {
+            from: "src/main.rs".into(),
+            to: "src/lib.rs".into(),
+            label: "import".into(),
+        });
+        snapshot
+    }
+
+    #[test]
+    #[serial]
+    fn legacy_optin_save_mirrors_into_checkout_store_and_keeps_json_authoritative() {
+        let (_cache, _guard) = isolated_cache();
+        let _json = EnvVarGuard::set_str(LOCT_SNAPSHOT_JSON_ENV, "1");
+        let project = TempDir::new().expect("project");
+        let snapshot = sample(project.path());
+        snapshot.save(project.path()).expect("save");
+
+        assert!(
+            Snapshot::snapshot_path(project.path()).exists(),
+            "JSON stays published under the legacy opt-in"
+        );
+        let store = crate::snapshot_db::CheckoutStore::open_read_only(project.path())
+            .expect("open")
+            .expect("store mirrored by save");
+        assert_eq!(store.generation().expect("generation"), 1);
+        assert!(store.file("src/lib.rs").expect("file").is_some());
+        assert_eq!(store.importers("src/lib.rs").expect("importers").len(), 1);
+        assert!(
+            store.legacy_payload_sha256().expect("binding").is_some(),
+            "the mirror is bound to the JSON generation it shadows"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn default_save_is_store_only_and_loads_from_it() {
+        let (_cache, _guard) = isolated_cache();
+        let project = TempDir::new().expect("project");
+        let snapshot = sample(project.path());
+        snapshot.save(project.path()).expect("save");
+
+        assert!(
+            !Snapshot::snapshot_path(project.path()).exists(),
+            "no compatibility snapshot.json is written by default (DB-first cutover)"
+        );
+        assert!(Snapshot::exists(project.path()));
+        let loaded = Snapshot::load(project.path()).expect("load from store");
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.edges.len(), 1);
+        assert_eq!(loaded.metadata.generated_at, snapshot.metadata.generated_at);
+    }
+
+    #[test]
+    #[serial]
+    fn legacy_json_without_a_store_is_served_as_a_deprecated_fallback() {
+        let (_cache, _guard) = isolated_cache();
+        let project = TempDir::new().expect("project");
+        {
+            let _json = EnvVarGuard::set_str(LOCT_SNAPSHOT_JSON_ENV, "1");
+            sample(project.path()).save(project.path()).expect("save");
+        }
+        // Simulate a pre-0.16 cache: JSON publication exists, no store.
+        let db_dir = crate::snapshot_db::checkout_dir(project.path());
+        if db_dir.exists() {
+            fs::remove_dir_all(&db_dir).expect("drop store");
+        }
+        assert!(Snapshot::snapshot_path(project.path()).exists());
+        let loaded = Snapshot::load(project.path()).expect("legacy fallback load");
+        assert_eq!(loaded.files.len(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn newer_schema_store_blocks_the_legacy_json_fallback() {
+        let (_cache, _guard) = isolated_cache();
+        let project = TempDir::new().expect("project");
+        {
+            let _json = EnvVarGuard::set_str(LOCT_SNAPSHOT_JSON_ENV, "1");
+            sample(project.path()).save(project.path()).expect("save");
+        }
+        // Rewrite the mirrored store as if a newer loctree owned it.
+        let db_path = crate::snapshot_db::checkout_dir(project.path())
+            .join(crate::snapshot_db::SNAPSHOT_DB_FILE);
+        assert!(db_path.is_file(), "mirror must exist for this scenario");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open store rw");
+            conn.pragma_update(None, "user_version", 9_999_i64)
+                .expect("bump user_version");
+        }
+        let err = Snapshot::load(project.path()).expect_err("newer store must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("newer"), "{err}");
+    }
+
+    #[test]
+    #[serial]
+    fn default_mode_rejects_cache_dir_inside_the_checkout() {
+        let project = TempDir::new().expect("project");
+        let _allow = EnvVarGuard::set_str(LOCT_ALLOW_NON_GIT_ROOT_ENV, "1");
+        let _cache = EnvVarGuard::set_str(LOCT_CACHE_DIR_ENV, ".loctree");
+        let err = sample(project.path())
+            .save(project.path())
+            .expect_err("in-tree cache must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("LOCT_CACHE_DIR"), "{err}");
+        assert!(
+            !project.path().join(".loctree").join("checkouts").exists(),
+            "nothing may be written into the working tree"
+        );
+    }
+
+    #[test]
+    fn absolute_cache_dir_inside_the_checkout_is_refused_for_the_store() {
+        let project = TempDir::new().expect("project");
+        let inside = project.path().join("cache-inside");
+        let _cache = EnvVarGuard::set_path(LOCT_CACHE_DIR_ENV, &inside);
+        assert!(validate_cache_base_for_root(project.path()).is_err());
+        assert!(
+            !store_cache_base(project.path()).starts_with(cache_key_root(project.path())),
+            "the store base never resolves into the checkout"
+        );
+        let outside = TempDir::new().expect("outside");
+        let _cache = EnvVarGuard::set_path(LOCT_CACHE_DIR_ENV, outside.path());
+        assert!(validate_cache_base_for_root(project.path()).is_ok());
+    }
+
+    #[test]
+    #[serial]
+    fn contended_writer_lock_times_out_with_owner_pid() {
+        let (_cache, _guard) = isolated_cache();
+        let _budget = EnvVarGuard::set_str(LOCT_LOCK_TIMEOUT_MS_ENV, "60");
+        let project = TempDir::new().expect("project");
+        let held = acquire_snapshot_cache_lock(project.path()).expect("first holder");
+        assert_eq!(
+            snapshot_lock_owner_pid(project.path()),
+            Some(std::process::id())
+        );
+        let started = Instant::now();
+        let err = acquire_snapshot_cache_lock(project.path()).expect_err("bounded");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "never a 300 s hang"
+        );
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let typed = LockTimeoutError::from_io(&err).expect("typed lock timeout");
+        assert_eq!(typed.owner_pid, Some(std::process::id()));
+        assert!(!typed.shared);
+        assert!(err.to_string().contains(&std::process::id().to_string()));
+        drop(held);
+        assert_eq!(snapshot_lock_owner_pid(project.path()), None);
+        acquire_snapshot_cache_lock(project.path()).expect("free after release");
+    }
+
+    #[test]
+    #[serial]
+    fn read_only_load_is_served_by_wal_behind_a_writer_and_legacy_waits_bounded() {
+        let (_cache, _guard) = isolated_cache();
+        let _budget = EnvVarGuard::set_str(LOCT_LOCK_TIMEOUT_MS_ENV, "60");
+        let project = TempDir::new().expect("project");
+        sample(project.path()).save(project.path()).expect("save");
+        let held = acquire_snapshot_cache_lock(project.path()).expect("writer");
+        // DB-first default: WAL readers see the last committed generation and
+        // never queue behind the project writer lock.
+        let loaded = Snapshot::load_with_options(project.path(), false, true)
+            .expect("WAL reader is served behind a writer");
+        assert_eq!(loaded.files.len(), 1);
+
+        // Legacy JSON opt-in keeps the bounded shared-lock contract.
+        let _legacy_json = EnvVarGuard::set_str(LOCT_SNAPSHOT_JSON_ENV, "1");
+        let err = Snapshot::load_with_options(project.path(), false, true)
+            .expect_err("legacy reader must not block indefinitely behind a writer");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(LockTimeoutError::from_io(&err).is_some_and(|e| e.shared));
+        drop(held);
+    }
+
+    #[test]
+    #[serial]
+    fn rebind_after_origin_removed_validates_export_root() {
+        let (_cache, _guard) = isolated_cache();
+        let origin = TempDir::new().unwrap();
+        let source = origin.path().canonicalize().unwrap();
+        let target = TempDir::new().unwrap();
+        let out = target.path().join("export.json");
+        let mut data = sample(&source);
+        data.files[0].path = source.join("src/lib.rs").display().to_string();
+        data.save(&source).unwrap();
+        export_snapshot_json(&source, &out).unwrap();
+        drop(origin);
+        let bytes = fs::read(&out).unwrap();
+        let mut invalid: SnapshotExportEnvelope = serde_json::from_slice(&bytes).unwrap();
+        for bad in ["relative", "/a/../b", "/wrong-origin"] {
+            invalid.checkout_root = bad.into();
+            fs::write(&out, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(import_snapshot_json(target.path(), &out, true).is_err());
+        }
+        fs::write(&out, bytes).unwrap();
+        assert!(
+            import_snapshot_json(target.path(), &out, true)
+                .unwrap()
+                .rebound
+        );
+        let loaded = Snapshot::load(target.path()).unwrap();
+        assert_eq!(
+            Path::new(&loaded.files[0].path),
+            target.path().canonicalize().unwrap().join("src/lib.rs")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn export_import_roundtrip_refuses_foreign_root_unless_rebound() {
+        let (_cache, _guard) = isolated_cache();
+        let origin = TempDir::new().expect("origin");
+        let other = TempDir::new().expect("other");
+        let out_dir = TempDir::new().expect("out");
+        let out = out_dir.path().join("snapshot-export.json");
+        sample(origin.path()).save(origin.path()).expect("save");
+
+        let exported = export_snapshot_json(origin.path(), &out).expect("export");
+        assert_eq!(exported.files, 1);
+        assert!(out.is_file());
+
+        let same = import_snapshot_json(origin.path(), &out, false).expect("same-root import");
+        assert!(!same.rebound);
+
+        let err = import_snapshot_json(other.path(), &out, false).expect_err("foreign root");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--rebind"), "{err}");
+        assert!(
+            !Snapshot::exists(other.path()),
+            "a refused import writes nothing"
+        );
+
+        let rebound = import_snapshot_json(other.path(), &out, true).expect("rebound import");
+        assert!(rebound.rebound);
+        let loaded = Snapshot::load(other.path()).expect("rebound snapshot");
+        // Compare checkout identity, not string form: the publication view may
+        // serve the root as passed (`/var/...` on macOS) while cache_key_root
+        // canonicalizes through the `/var -> /private/var` symlink.
+        let loaded_roots: Vec<PathBuf> = loaded
+            .metadata
+            .roots
+            .iter()
+            .map(|root| cache_key_root(Path::new(root)))
+            .collect();
+        assert_eq!(loaded_roots, vec![cache_key_root(other.path())]);
+        assert!(
+            loaded
+                .files
+                .iter()
+                .all(|file| !file.path.contains(&origin.path().display().to_string())),
+            "no file path may still point at the origin checkout"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn no_rescan_serves_existing_snapshot_without_waiting_for_a_writer() {
+        let (_cache, _guard) = isolated_cache();
+        let _budget = EnvVarGuard::set_str(LOCT_LOCK_TIMEOUT_MS_ENV, "5000");
+        let project = TempDir::new().expect("project");
+        let missing = read_snapshot_no_rescan(project.path()).expect_err("no snapshot yet");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        sample(project.path()).save(project.path()).expect("save");
+        let (_, fresh) = read_snapshot_no_rescan(project.path()).expect("fresh read");
+        assert_eq!(fresh.lock_owner_pid, None);
+
+        let held = acquire_snapshot_cache_lock(project.path()).expect("writer");
+        let started = Instant::now();
+        let (snapshot, status) = read_snapshot_no_rescan(project.path()).expect("locked read");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must not wait for the writer"
+        );
+        assert_eq!(snapshot.files.len(), 1);
+        assert!(status.stale);
+        assert_eq!(status.lock_owner_pid, Some(std::process::id()));
+        drop(held);
+    }
+
+    #[test]
+    fn lock_budget_defaults_and_override() {
+        let _clear = EnvVarGuard::clear(LOCT_LOCK_TIMEOUT_MS_ENV);
+        assert_eq!(lock_budget(LockRole::Reader), Duration::from_secs(5));
+        assert_eq!(lock_budget(LockRole::Writer), Duration::from_secs(30));
+        let _set = EnvVarGuard::set_str(LOCT_LOCK_TIMEOUT_MS_ENV, "1500");
+        assert_eq!(lock_budget(LockRole::Reader), Duration::from_millis(1500));
+        assert_eq!(lock_budget(LockRole::Writer), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn dead_owner_metadata_is_reclaimed_but_live_locks_are_untouched() {
+        let dir = TempDir::new().expect("dir");
+        let lock_path = dir.path().join("x.lock");
+        // PID far above any real pid_max: certainly dead.
+        fs::write(&lock_path, "999999999\n").expect("stale metadata");
+        assert!(reclaim_dead_lock_metadata(&lock_path).expect("reclaim"));
+        assert_eq!(read_lock_owner_pid(&lock_path), None);
+        assert!(lock_path.exists(), "the lock inode is never unlinked");
+
+        let file = open_snapshot_cache_lock_file(&lock_path).expect("open");
+        lock_file_bounded(&file, &lock_path, false, LockRole::Writer).expect("hold");
+        record_lock_owner(&file);
+        assert!(!reclaim_dead_lock_metadata(&lock_path).expect("held lock"));
+        assert_eq!(read_lock_owner_pid(&lock_path), Some(std::process::id()));
+    }
+
+    #[test]
+    fn drift_diagnostics_never_go_to_stdout() {
+        // `[DRIFT]` notices share the process with `--json` payloads on
+        // stdout; they must be emitted with `eprintln!`. Markers are built
+        // with `concat!` so this test does not match itself.
+        let source = include_str!("snapshot.rs");
+        let marker = concat!("[", "DRIFT", "]");
+        let stdout_print = concat!("print", "ln!(");
+        let mut emitters = 0;
+        for (index, line) in source.lines().enumerate() {
+            if !line.contains(marker) {
+                continue;
+            }
+            assert!(
+                !line.trim_start().starts_with(stdout_print),
+                "line {} prints a drift notice to stdout: {line}",
+                index + 1
+            );
+            if line.contains(concat!("eprint", "ln!(")) {
+                emitters += 1;
+            }
+        }
+        assert!(emitters >= 2, "expected the drift emitters on stderr");
     }
 }

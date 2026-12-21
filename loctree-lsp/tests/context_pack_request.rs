@@ -189,7 +189,7 @@ fn context_pack_returns_gone_when_atlas_fingerprint_changes_mid_cursor() {
         .expect("first page");
     let cursor = first.next_cursor.expect("next cursor");
 
-    let manifest_path = project.path().join(".loctree/context-atlas/manifest.json");
+    let manifest_path = loctree::atlas::atlas_dir_for_project(project.path()).join("manifest.json");
     let mut manifest: Value =
         serde_json::from_str(&fs::read_to_string(&manifest_path).expect("manifest"))
             .expect("manifest json");

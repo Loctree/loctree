@@ -175,12 +175,12 @@ pub struct ContextOptions {
     /// Natural-language task hint for context narrowing.
     pub task: Option<String>,
 
-    /// Deterministic structural scope selectors. Repeatable; default combine is AND.
+    /// Deterministic structural scope selectors. Repeatable; default combine is OR.
     /// Comma-joined selectors in one value (`path:a,path:b`) are a union.
     pub scopes: Vec<String>,
 
-    /// How repeated `--scope` flags combine. Default [`ScopeMode::All`] (AND).
-    /// `--scope-mode any` unions them. Comma-joined values stay a union
+    /// How repeated `--scope` flags combine. Default [`ScopeMode::Any`] (OR).
+    /// `--scope-mode all` intersects them. Comma-joined values stay a union
     /// regardless of this flag.
     pub scope_mode: ScopeMode,
 
@@ -230,6 +230,13 @@ pub struct ContextOptions {
     /// stay on `--src`. This is not a CLI flag and it is not part of the
     /// ContextPack JSON schema.
     pub root_strategy: SnapshotRootStrategy,
+
+    /// Explicit Context Atlas directory. `None` uses the checkout-cache
+    /// resolver (`atlas_dir_for_project`). Not part of the ContextPack JSON.
+    pub atlas_dir: Option<PathBuf>,
+
+    /// Safely remove stale Loctree-generated files from `.loctree/context-atlas`.
+    pub clean_legacy_atlas: bool,
 }
 
 /// Provenance label attached to every fact in the ContextPack.
@@ -929,6 +936,74 @@ enum ScanKind {
     Fresh,
 }
 
+/// Default number of targets one `loct context` / prism composition expands.
+/// Every target pays for structural, runtime, risk, action and memory slices;
+/// ranked targets beyond this budget add cost long before they add signal.
+const DEFAULT_CONTEXT_TARGET_BUDGET: usize = 12;
+
+/// Targets kept after the budget; `LOCT_CONTEXT_MAX_TARGETS=0` disables the cap.
+fn context_target_budget() -> Option<usize> {
+    match std::env::var("LOCT_CONTEXT_MAX_TARGETS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+    {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(DEFAULT_CONTEXT_TARGET_BUDGET),
+    }
+}
+
+/// Keep the first (highest-signal) targets within the budget and return how
+/// many were omitted, so callers can say so instead of truncating silently.
+fn cap_context_targets(targets: &mut Vec<String>) -> usize {
+    let Some(budget) = context_target_budget() else {
+        return 0;
+    };
+    if targets.len() <= budget {
+        return 0;
+    }
+    let omitted = targets.len() - budget;
+    targets.truncate(budget);
+    omitted
+}
+
+/// Snapshot-global facts the per-target slice composers would otherwise
+/// recompute for every target: git HEAD and dirty state (two subprocesses), the
+/// direct-importer map (O(edges)) and the project stack (filesystem probes).
+///
+/// One instance lives for one pack composition. Each value is computed on
+/// first use and then shared across all targets. The public slice composers
+/// build a fresh instance per call, so their behavior is unchanged.
+#[derive(Default)]
+pub(crate) struct PackSharedIndex {
+    git_head: std::sync::OnceLock<Option<String>>,
+    git_dirty: std::sync::OnceLock<Option<bool>>,
+    importer_counts: std::sync::OnceLock<HashMap<String, usize>>,
+    stack: std::sync::OnceLock<ProjectStack>,
+}
+
+impl PackSharedIndex {
+    fn git_head(&self, root: &Path) -> Option<&str> {
+        self.git_head
+            .get_or_init(|| current_git_head(root))
+            .as_deref()
+    }
+
+    fn git_dirty(&self, root: &Path) -> Option<bool> {
+        *self.git_dirty.get_or_init(|| git_worktree_dirty(root))
+    }
+
+    fn importer_counts(&self, snapshot: &Snapshot) -> &HashMap<String, usize> {
+        self.importer_counts
+            .get_or_init(|| importer_counts_direct(snapshot))
+    }
+
+    fn stack(&self, project_root: &Path) -> &ProjectStack {
+        self.stack
+            .get_or_init(|| detect_project_stack(project_root))
+    }
+}
+
 pub fn compose_context_pack(
     opts: &ContextOptions,
     project_root: &Path,
@@ -942,6 +1017,19 @@ pub(crate) fn compose_context_pack_with_global(
     project_root: &Path,
     global: &GlobalOptions,
 ) -> Result<ContextPack, ContextLoadError> {
+    compose_context_pack_and_snapshot(opts, project_root, global).map(|(pack, _snapshot)| pack)
+}
+
+/// Load the snapshot once, compose the pack from it, and hand BOTH back.
+///
+/// `loct context` needs the snapshot again for render metadata, scope
+/// discovery and artifacts; returning it here removes a second `snapshot.db`
+/// hydration of the same checkout (the dominant cost on large repos).
+pub(crate) fn compose_context_pack_and_snapshot(
+    opts: &ContextOptions,
+    project_root: &Path,
+    global: &GlobalOptions,
+) -> Result<(ContextPack, Snapshot), ContextLoadError> {
     let mut effective_opts = opts.clone();
     if effective_opts.project.is_none() {
         effective_opts.project = Some(project_root.to_path_buf());
@@ -975,6 +1063,10 @@ pub(crate) fn compose_context_pack_with_global(
             determine_targets(&effective_opts, &snapshot)
         };
         retain_context_targets(&mut targets);
+        // The budget bounds user-derived lists (--task, --changed, --scope).
+        // The bare default scope is already bounded by construction and keeps
+        // its runtime roots, hubs, recents and overlay files.
+        let mut omitted_targets = cap_context_targets(&mut targets);
         if targets.is_empty() && bare_context && resolved_scope.is_none() {
             targets = compose_default_scope(
                 &snapshot,
@@ -983,6 +1075,13 @@ pub(crate) fn compose_context_pack_with_global(
                 overlay_state.as_ref(),
             );
             retain_context_targets(&mut targets);
+            omitted_targets += cap_context_targets(&mut targets);
+        }
+        if omitted_targets > 0 && !global.quiet {
+            eprintln!(
+                "[loct][context] target budget: composed {} highest-signal target(s), {omitted_targets} omitted; narrow with --file/--scope or raise LOCT_CONTEXT_MAX_TARGETS (0 = unlimited)",
+                targets.len()
+            );
         }
         bind_pack_coverage(&mut pack, &snapshot, targets.len());
         if targets.is_empty() && resolved_scope.is_some() {
@@ -999,15 +1098,24 @@ pub(crate) fn compose_context_pack_with_global(
                 merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
             }
         } else if !targets.is_empty() {
+            // Snapshot-global facts (git status, importer map, project stack)
+            // are computed once per invocation, not once per target.
+            let shared = PackSharedIndex::default();
             for target in targets {
                 let mut single_opts = effective_opts.clone();
                 single_opts.file = Some(context_target_path(&target));
 
                 let structural = compose_structural_slice(&single_opts, &snapshot);
                 let runtime = compose_runtime_slice(&single_opts, &snapshot);
-                let risk = compose_risk_slice(&single_opts, &snapshot, &structural);
-                let action =
-                    compose_action_slice(&single_opts, &snapshot, &structural, &runtime, &risk);
+                let risk = compose_risk_slice_shared(&single_opts, &snapshot, &structural, &shared);
+                let action = compose_action_slice_shared(
+                    &single_opts,
+                    &snapshot,
+                    &structural,
+                    &runtime,
+                    &risk,
+                    &shared,
+                );
                 let memory =
                     compose_memory_slice(&single_opts, &structural, &runtime, aicx_client.as_ref());
 
@@ -1075,7 +1183,7 @@ pub(crate) fn compose_context_pack_with_global(
         );
     }
 
-    Ok(pack)
+    Ok((pack, snapshot))
 }
 
 pub fn compose_context_pack_from_snapshot(
@@ -1110,6 +1218,9 @@ pub fn compose_context_pack_from_snapshot(
         determine_targets(&effective_opts, snapshot)
     };
     retain_context_targets(&mut targets);
+    // Same budget contract as `compose_context_pack_and_snapshot`: user-derived
+    // lists are capped, the bare default scope is not.
+    cap_context_targets(&mut targets);
     if targets.is_empty() && bare_context && resolved_scope.is_none() {
         targets = compose_default_scope(
             snapshot,
@@ -1118,6 +1229,7 @@ pub fn compose_context_pack_from_snapshot(
             overlay_state.as_ref(),
         );
         retain_context_targets(&mut targets);
+        cap_context_targets(&mut targets);
     }
     bind_pack_coverage(&mut pack, snapshot, targets.len());
 
@@ -1130,14 +1242,22 @@ pub fn compose_context_pack_from_snapshot(
             merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
         }
     } else if !targets.is_empty() {
+        let shared = PackSharedIndex::default();
         for target in targets {
             let mut single_opts = effective_opts.clone();
             single_opts.file = Some(context_target_path(&target));
 
             let structural = compose_structural_slice(&single_opts, snapshot);
             let runtime = compose_runtime_slice(&single_opts, snapshot);
-            let risk = compose_risk_slice(&single_opts, snapshot, &structural);
-            let action = compose_action_slice(&single_opts, snapshot, &structural, &runtime, &risk);
+            let risk = compose_risk_slice_shared(&single_opts, snapshot, &structural, &shared);
+            let action = compose_action_slice_shared(
+                &single_opts,
+                snapshot,
+                &structural,
+                &runtime,
+                &risk,
+                &shared,
+            );
             let memory =
                 compose_memory_slice(&single_opts, &structural, &runtime, aicx_client.as_ref());
 
@@ -1286,6 +1406,16 @@ fn context_wants_json(opts: &ContextOptions, global: &GlobalOptions) -> bool {
     opts.json || opts.full || global.json
 }
 
+/// Load (or auto-scan) the snapshot a context composition would use, so a
+/// caller composing several packs (prism) can load it ONCE and compose each
+/// pack with [`compose_context_pack_from_snapshot`].
+pub(crate) fn load_context_snapshot(
+    opts: &ContextOptions,
+    global: &GlobalOptions,
+) -> Result<Snapshot, ContextLoadError> {
+    try_load_snapshot_with_auto_scan(opts, global)
+}
+
 fn try_load_snapshot_with_auto_scan(
     opts: &ContextOptions,
     global: &GlobalOptions,
@@ -1293,10 +1423,11 @@ fn try_load_snapshot_with_auto_scan(
     let roots = context_roots(opts);
     let root = context_snapshot_root(opts);
 
-    if global.fresh && (global.no_scan || global.fail_stale) {
+    let read_only = global.no_scan || global.no_rescan || global.fail_stale;
+    if global.fresh && read_only {
         return Err(ContextLoadError::ScanFailed(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--fresh conflicts with read-only --no-scan/--fail-stale",
+            "--fresh conflicts with read-only --no-scan/--no-rescan/--fail-stale",
         )));
     }
 
@@ -1311,14 +1442,11 @@ fn try_load_snapshot_with_auto_scan(
         return load_snapshot_after_scan(&root);
     }
 
-    let cached =
-        match Snapshot::load_with_options(&root, false, global.no_scan || global.fail_stale) {
-            Ok(snapshot) => Ok(Some(snapshot)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                load_latest_snapshot(&root, global.no_scan || global.fail_stale)
-            }
-            Err(err) => Err(err),
-        };
+    let cached = match Snapshot::load_with_options(&root, false, read_only) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => load_latest_snapshot(&root, read_only),
+        Err(err) => Err(err),
+    };
     match cached {
         Ok(Some(snapshot)) => ensure_fresh_with_mtime_check(snapshot, &root, &roots, global),
         Ok(None) => {
@@ -1327,6 +1455,16 @@ fn try_load_snapshot_with_auto_scan(
                     current: current_git_head(&root).unwrap_or_default(),
                     snapshot: "missing".into(),
                 });
+            }
+            // --no-scan permits an empty pack. --no-rescan requires data.
+            if global.no_rescan {
+                return Err(ContextLoadError::LatestSnapshotLoadFailed(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "no snapshot found in {} and --no-rescan is set. Run 'loct scan' first.",
+                        root.display()
+                    ),
+                )));
             }
             if global.no_scan {
                 return Err(ContextLoadError::NoSnapshotNoScanMode { root });
@@ -1341,7 +1479,7 @@ fn try_load_snapshot_with_auto_scan(
             load_snapshot_after_scan(&root)
         }
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-            if global.no_scan || global.fail_stale {
+            if read_only {
                 return Err(ContextLoadError::LatestSnapshotLoadFailed(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -1365,15 +1503,20 @@ fn ensure_fresh_with_mtime_check(
     roots: &[PathBuf],
     global: &GlobalOptions,
 ) -> Result<Snapshot, ContextLoadError> {
+    let read_flag = if global.no_rescan {
+        Some("--no-rescan")
+    } else {
+        global.no_scan.then_some("--no-scan")
+    };
     if !snapshot.analysis_profile_matches(roots) {
         if global.fail_stale {
             return Err(ContextLoadError::StaleAnalysisProfile {
                 root: root.to_path_buf(),
             });
         }
-        if global.no_scan {
+        if let Some(flag) = read_flag {
             eprintln!(
-                "[loct][context] snapshot analysis configuration differs, but --no-scan is in effect - using stale data. Surfaces may be inaccurate."
+                "[loct][context] snapshot analysis configuration differs, but {flag} is in effect - using stale data. Surfaces may be inaccurate."
             );
             return Ok(snapshot);
         }
@@ -1401,9 +1544,9 @@ fn ensure_fresh_with_mtime_check(
                 snapshot: snapshot_head,
             });
         }
-        if global.no_scan {
+        if let Some(flag) = read_flag {
             eprintln!(
-                "[loct][context] snapshot is stale (git HEAD {} vs snapshot {}), but --no-scan in effect - using stale data. Surfaces may be inaccurate.",
+                "[loct][context] snapshot is stale (git HEAD {} vs snapshot {}), but {flag} in effect - using stale data. Surfaces may be inaccurate.",
                 short_sha(&current_head),
                 short_sha(&snapshot_head)
             );
@@ -1437,18 +1580,18 @@ fn ensure_fresh_with_mtime_check(
             snapshot: snapshot_head,
         });
     }
-    if global.no_scan {
+    if let Some(flag) = read_flag {
         if content_stale {
             eprintln!(
-                "[loct][context] snapshot content differs from current source, but --no-scan is in effect - using stale data. Surfaces may be inaccurate."
+                "[loct][context] snapshot content differs from current source, but {flag} is in effect - using stale data. Surfaces may be inaccurate."
             );
         } else if changed_files > 0 {
             eprintln!(
-                "[loct][context] snapshot has {changed_files} file(s) changed since last scan, but --no-scan in effect - using stale data. Surfaces may be inaccurate."
+                "[loct][context] snapshot has {changed_files} file(s) changed since last scan, but {flag} in effect - using stale data. Surfaces may be inaccurate."
             );
         } else {
             eprintln!(
-                "[loct][context] snapshot is older than {}, but --no-scan in effect - using stale data. Surfaces may be inaccurate.",
+                "[loct][context] snapshot is older than {}, but {flag} in effect - using stale data. Surfaces may be inaccurate.",
                 format_duration(max_age)
             );
         }
@@ -1663,6 +1806,7 @@ pub fn compose_structural_slice(opts: &ContextOptions, snapshot: &Snapshot) -> S
     let slice_config = SliceConfig {
         include_consumers: true,
         max_depth: 2,
+        ..Default::default()
     };
     let slice = match HolographicSlice::from_path(snapshot, &normalized_target, &slice_config) {
         Some(s) => s,
@@ -1863,6 +2007,7 @@ pub fn compose_runtime_slice(opts: &ContextOptions, snapshot: &Snapshot) -> Runt
         collect_env_contracts(facts, &target, &mut slice);
     }
 
+    collect_file_env_truth_reads(snapshot, &target, &mut slice);
     collect_tauri_commands(&snapshot.command_bridges, &target, &mut slice);
     collect_tauri_events(&snapshot.event_bridges, &target, &mut slice);
     collect_framework_hints(snapshot, &target, &mut slice);
@@ -2212,6 +2357,87 @@ fn collect_env_contracts(facts: &SemanticFacts, target: &str, slice: &mut Runtim
         slice
             .env_contracts
             .push(runtime_env_contract_from_semantic(contract));
+    }
+    slice.env_contracts.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
+fn push_runtime_env_entry(
+    slice: &mut RuntimeSlice,
+    name: String,
+    file: String,
+    line: u32,
+    access_kind: String,
+) {
+    let occ = RuntimeEnvOccurrence {
+        file: file.clone(),
+        line,
+        access_kind,
+        default: None,
+        required: false,
+    };
+    if let Some(existing) = slice.env_contracts.iter_mut().find(|c| c.name == name) {
+        if !existing.used_in_files.iter().any(|f| f == &file) {
+            existing.used_in_files.push(file);
+        }
+        if !existing
+            .occurrences
+            .iter()
+            .any(|o| o.file == occ.file && o.line == occ.line && o.access_kind == occ.access_kind)
+        {
+            existing.occurrences.push(occ);
+        }
+    } else {
+        slice.env_contracts.push(RuntimeEnvContract {
+            name,
+            used_in_files: vec![file],
+            required_for: Vec::new(),
+            occurrences: vec![occ],
+            required: false,
+            authority: AuthorityLabel::RepoVerified,
+        });
+    }
+}
+
+/// Merge per-file env reads discovered by `env_truth::source_reads` +
+/// cross-process parent->child env writes into `loct context --file` so files
+/// using Rust/Swift/JS/Python env accessors, `env!()`, `BaseSettings`, shell
+/// scripts, or `Command::env` never surface `0 env vars` when
+/// `semantic_facts.env_contracts` omits them.
+fn collect_file_env_truth_reads(snapshot: &Snapshot, target: &str, slice: &mut RuntimeSlice) {
+    let project_root = snapshot
+        .metadata
+        .roots
+        .first()
+        .map(Path::new)
+        .unwrap_or_else(|| Path::new("."));
+    let lang = snapshot
+        .files
+        .iter()
+        .find(|f| f.path == target)
+        .map(|f| f.language.as_str())
+        .unwrap_or("");
+    let reads = crate::analyzer::env_truth::source_reads::collect_source_env_reads_for_file(
+        project_root,
+        target,
+        lang,
+    );
+    for read in reads {
+        push_runtime_env_entry(slice, read.name, read.file, read.line, read.access_kind);
+    }
+    let child_writes =
+        crate::analyzer::env_truth::cross_process::collect_cross_process_env_for_file(
+            project_root,
+            target,
+            lang,
+        );
+    for write in child_writes {
+        push_runtime_env_entry(
+            slice,
+            write.name,
+            write.file,
+            write.line.unwrap_or(1),
+            "child_env_write".to_string(),
+        );
     }
     slice.env_contracts.sort_by(|a, b| a.name.cmp(&b.name));
 }
@@ -2828,16 +3054,25 @@ pub fn compose_risk_slice(
     snapshot: &Snapshot,
     structural: &StructuralSlice,
 ) -> RiskSlice {
+    compose_risk_slice_shared(opts, snapshot, structural, &PackSharedIndex::default())
+}
+
+fn compose_risk_slice_shared(
+    opts: &ContextOptions,
+    snapshot: &Snapshot,
+    structural: &StructuralSlice,
+    shared: &PackSharedIndex,
+) -> RiskSlice {
     const HOTSPOT_LIMIT: usize = 5;
     const HIGH_FAN_IN_THRESHOLD: usize = 10;
 
     let snapshot_root = context_snapshot_root(opts);
-    let current_head = current_git_head(&snapshot_root);
-    let git_dirty = git_worktree_dirty(&snapshot_root);
+    let current_head = shared.git_head(&snapshot_root);
+    let git_dirty = shared.git_dirty(&snapshot_root);
     let git_unknown = git_dirty.is_none();
     let stale_snapshot = !snapshot.analysis_is_compatible()
         || !snapshot.analysis_profile_matches(&context_roots(opts))
-        || snapshot_commit_is_stale(snapshot, current_head.as_deref());
+        || snapshot_commit_is_stale(snapshot, current_head);
     let dirty_worktree = git_dirty.unwrap_or(false);
     let cache_scope = cache_scope_for(
         snapshot,
@@ -2846,7 +3081,7 @@ pub fn compose_risk_slice(
         dirty_worktree,
         git_unknown,
     );
-    let importer_counts = importer_counts_direct(snapshot);
+    let importer_counts = shared.importer_counts(snapshot);
 
     let mut scoped_counts: Vec<(String, usize)> = risk_scope_files(opts, snapshot, structural)
         .into_iter()
@@ -3047,10 +3282,28 @@ pub fn compose_action_slice(
     runtime: &RuntimeSlice,
     risk: &RiskSlice,
 ) -> ActionSlice {
+    compose_action_slice_shared(
+        opts,
+        snapshot,
+        structural,
+        runtime,
+        risk,
+        &PackSharedIndex::default(),
+    )
+}
+
+fn compose_action_slice_shared(
+    opts: &ContextOptions,
+    snapshot: &Snapshot,
+    structural: &StructuralSlice,
+    runtime: &RuntimeSlice,
+    risk: &RiskSlice,
+    shared: &PackSharedIndex,
+) -> ActionSlice {
     let scope = action_scope_files(opts, snapshot, structural);
     let project_root = action_project_root(opts, snapshot);
-    let stack = detect_project_stack(&project_root);
-    let gates = verification_gates_for(&scope, &stack, &project_root);
+    let stack = shared.stack(&project_root);
+    let gates = verification_gates_for(&scope, stack, &project_root);
     let next_safe_commands = next_safe_commands_for(opts, structural, runtime, risk, snapshot);
     let (likely_tests, likely_tests_source) =
         likely_tests_with_source(&scope, snapshot, likely_tests_limit());
@@ -3788,13 +4041,20 @@ fn stack_derived_verification_gates(
             has_test,
             has_check,
             has_build,
-        } => node_verification_commands(
-            *package_manager,
-            *has_lint,
-            *has_test,
-            *has_check,
-            *has_build,
-        ),
+        } => {
+            let mut commands = node_verification_commands(
+                *package_manager,
+                *has_lint,
+                *has_test,
+                *has_check,
+                *has_build,
+            );
+            if !has_test && let Some(runner) = manifest_test_runner(project_root, *package_manager)
+            {
+                commands.push(runner);
+            }
+            commands
+        }
         ProjectStack::Mixed(stacks) => {
             let mut commands = Vec::new();
             for stack in stacks {
@@ -3824,6 +4084,69 @@ fn stack_derived_verification_gates(
             },
         })
         .collect()
+}
+
+/// Vitest/Jest when `package.json` has the dependency but no `test` script.
+/// Lockfiles pick the runner (`bun`, `pnpm`, `yarn`, otherwise `npx`).
+/// Existing script gates stay untouched: this runs only when `has_test` is false.
+fn manifest_test_runner(root: &Path, package_manager: PackageManager) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let has_dep = |name: &str| {
+        ["dependencies", "devDependencies", "peerDependencies"]
+            .iter()
+            .any(|key| value.get(key).and_then(|obj| obj.get(name)).is_some())
+    };
+    let tool = if has_dep("vitest") {
+        "vitest"
+    } else if has_dep("jest") {
+        "jest"
+    } else {
+        return None;
+    };
+    if !project_has_typescript(root) {
+        return None;
+    }
+    if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
+        return Some(format!("bun x {tool}"));
+    }
+    Some(match package_manager {
+        PackageManager::Pnpm => format!("pnpm exec {tool}"),
+        PackageManager::Yarn => format!("yarn {tool}"),
+        PackageManager::Npm => format!("npx {tool}"),
+    })
+}
+
+fn project_has_typescript(root: &Path) -> bool {
+    fn walk(dir: &Path, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(
+                name.as_ref(),
+                "node_modules" | "target" | ".git" | "dist" | ".loctree"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if walk(&path, depth + 1) {
+                    return true;
+                }
+            } else if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.ends_with(".d.ts")
+            {
+                return true;
+            }
+        }
+        false
+    }
+    walk(root, 0)
 }
 
 fn node_verification_commands(
@@ -4022,6 +4345,55 @@ fn likely_tests_for(scope: &[String], snapshot: &Snapshot, top_n: usize) -> Vec<
     likely_tests_with_source(scope, snapshot, Some(top_n)).0
 }
 
+/// The unit (module / package member) a scope file names: `src/foo/bar.rs` →
+/// `bar`, `pkg/foo/__init__.py` and `src/foo/mod.rs` → `foo`. Crate roots
+/// (`lib`, `main`) and names under three characters name no distinct unit, so
+/// they cannot anchor a naming match.
+fn scope_unit_name(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let stem = path.file_stem()?.to_str()?;
+    let unit = if matches!(stem, "mod" | "__init__" | "index") {
+        path.parent()?.file_name()?.to_str()?
+    } else {
+        stem
+    };
+    (unit.len() >= 3 && !matches!(unit, "lib" | "main")).then(|| unit.to_string())
+}
+
+/// Test naming conventions that tie a test file to a unit: `tests/<unit>.rs`,
+/// `tests/<unit>_*.rs`, `<unit>_test(s).rs|py`, `test_<unit>[_*].py`,
+/// `<unit>.test.ts` / `<unit>.spec.ts`. Case-insensitive.
+fn test_name_matches_unit(test_path: &str, unit: &str) -> bool {
+    let stem = Path::new(test_path)
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = stem
+        .trim_end_matches(".test")
+        .trim_end_matches(".spec")
+        .to_string();
+    let unit = unit.to_ascii_lowercase();
+    let prefixed = format!("{unit}_");
+    stem == unit
+        || stem.starts_with(&prefixed)
+        || stem
+            .strip_prefix("test_")
+            .is_some_and(|rest| rest == unit || rest.starts_with(&prefixed))
+        || stem
+            .strip_suffix("_tests")
+            .or_else(|| stem.strip_suffix("_test"))
+            .is_some_and(|rest| rest == unit)
+}
+
+/// True when an import source (`loctree::pack::compose`, `pkg.foo.bar`,
+/// `../foo/bar`) has a whole path segment equal to `unit`.
+fn import_source_names_unit(source: &str, unit: &str) -> bool {
+    source
+        .split([':', '.', '/', '\\'])
+        .any(|segment| segment == unit)
+}
+
 /// Hub fallback with its provenance: empty → `None`, else `TopHubsFallback`.
 fn hub_fallback_tests(
     snapshot: &Snapshot,
@@ -4063,6 +4435,11 @@ fn likely_tests_with_source(
     }
 
     let mut scores: HashMap<String, usize> = HashMap::new();
+    // Rust integration tests (`tests/*.rs`) and Python suites (`test_*.py`)
+    // reach the code under test through crate/package paths or by naming
+    // convention, not through a relative import that resolves to the scope
+    // file, so they need their own evidence: the unit a scope file names.
+    let scope_units: Vec<Option<String>> = scope.iter().map(|path| scope_unit_name(path)).collect();
 
     // Score every test in the snapshot by how strongly it imports scope files.
     for file in &snapshot.files {
@@ -4073,6 +4450,12 @@ fn likely_tests_with_source(
         for (idx, scope_path) in scope.iter().enumerate() {
             let scope_weight = (scope.len() - idx).max(1);
             let scope_exports = scope_lookup.get(scope_path);
+            let scope_unit = scope_units[idx].as_deref();
+            if let Some(unit) = scope_unit
+                && test_name_matches_unit(&file.path, unit)
+            {
+                total = total.saturating_add(3 * scope_weight);
+            }
             for imp in &file.imports {
                 let resolves_to_scope = imp.resolved_path.as_deref() == Some(scope_path)
                     || imp.source == *scope_path
@@ -4092,7 +4475,13 @@ fn likely_tests_with_source(
                     }
                     if local > 0 {
                         total = total.saturating_add(local * scope_weight);
+                        continue;
                     }
+                }
+                if let Some(unit) = scope_unit
+                    && import_source_names_unit(&imp.source, unit)
+                {
+                    total = total.saturating_add(scope_weight);
                 }
             }
         }
@@ -4420,6 +4809,7 @@ pub fn compose_default_scope(
             .metadata
             .entrypoints
             .iter()
+            .take(6)
             .map(|entrypoint| entrypoint.path.clone()),
     );
     targets.extend(top_hub_files(snapshot, 8));
@@ -5219,10 +5609,13 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
     // synthesis-first; --full was enumeration wall first. Move Risk+Action here
     // (after identity, before bulk Files/Symbols/Imports/Consumers tables).
     // Full enumeration follows as drill-down.
-    for (target, coverage) in &pack.structural.consumer_coverage {
-        for note in coverage.notes() {
-            md.push_str(&format!("- `{target}`: {note}\n"));
-        }
+    for line in crate::context_render::consumer_coverage_document_lines(
+        pack.structural
+            .consumer_coverage
+            .iter()
+            .map(|(target, coverage)| (target.as_str(), coverage)),
+    ) {
+        md.push_str(&format!("- {line}\n"));
     }
     md.push_str(
         "## Risk Slice (synthesis-first — survives truncation in --full)
@@ -6533,7 +6926,7 @@ mod tests {
     /// the file is bare (no entrypoints / routes / fixtures).
     #[test]
     fn compose_runtime_slice_empty_when_no_semantic_facts() {
-        let mut snapshot = Snapshot::new(vec![".".to_string()]);
+        let mut snapshot = Snapshot::new(vec!["/nonexistent-fixture-root".to_string()]);
         let target = "src/lib.rs".to_string();
         let mut file = FileAnalysis::new(target.clone());
         file.language = "rust".to_string();
@@ -7180,6 +7573,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn context_selects_shared_worktree_payload_and_keeps_baton_through_load() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         use std::os::unix::fs::MetadataExt;
         let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
         let _ignore = crate::snapshot::test_env::EnvVarGuard::set_str("LOCT_NO_GITIGNORE", "1");
@@ -7576,6 +7970,52 @@ python_version = "3.12"
                 "pnpm check".to_string(),
                 "pnpm test".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn verification_gates_typescript_vitest_without_test_script_follows_lockfile() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"devDependencies":{"vitest":"2.0.0"}}"#,
+        )
+        .expect("package.json");
+        std::fs::write(tmp.path().join("bun.lock"), "{}\n").expect("bun lock");
+        std::fs::write(tmp.path().join("app.ts"), "export const n = 1;\n").expect("ts");
+
+        let stack = detect_project_stack(tmp.path());
+        let commands: Vec<String> = verification_gates_for(&[], &stack, tmp.path())
+            .into_iter()
+            .map(|gate| gate.command)
+            .collect();
+        assert!(
+            commands.iter().any(|command| command == "bun x vitest"),
+            "expected bun vitest runner, got {commands:?}"
+        );
+        assert!(!commands.iter().any(|command| command.ends_with(" test")));
+    }
+
+    #[test]
+    fn verification_gates_typescript_jest_uses_package_manager_when_no_bun_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"devDependencies":{"jest":"29.0.0"}}"#,
+        )
+        .expect("package.json");
+        std::fs::write(tmp.path().join("yarn.lock"), "# yarn\n").expect("yarn lock");
+        std::fs::create_dir_all(tmp.path().join("src")).expect("src");
+        std::fs::write(tmp.path().join("src/app.tsx"), "export const n = 1;\n").expect("tsx");
+
+        let stack = detect_project_stack(tmp.path());
+        let commands: Vec<String> = verification_gates_for(&[], &stack, tmp.path())
+            .into_iter()
+            .map(|gate| gate.command)
+            .collect();
+        assert!(
+            commands.iter().any(|command| command == "yarn jest"),
+            "expected yarn jest, got {commands:?} stack={stack:?}"
         );
     }
 
@@ -8550,9 +8990,9 @@ python_version = "3.12"
     fn compose_memory_slice_includes_source_chunk_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
         let payload = r#"[
-            {"kind":"decision","summary":"context composer chooses absolute paths","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/tmp/workspace/.aicx/store/loctree/2026/04/28/sa.md"},
-            {"kind":"task","summary":"context source chunk wiring test","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"sb","source_chunk":"/tmp/workspace/.aicx/store/loctree/2026/04/28/sb.md"},
-            {"kind":"task","summary":"another context follow-up referencing same chunk","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:02:00Z","session_id":"sc","source_chunk":"/tmp/workspace/.aicx/store/loctree/2026/04/28/sb.md"}
+            {"kind":"decision","summary":"context composer chooses absolute paths","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/Users/op/.aicx/store/loctree/2026/04/28/sa.md"},
+            {"kind":"task","summary":"context source chunk wiring test","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"sb","source_chunk":"/Users/op/.aicx/store/loctree/2026/04/28/sb.md"},
+            {"kind":"task","summary":"another context follow-up referencing same chunk","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:02:00Z","session_id":"sc","source_chunk":"/Users/op/.aicx/store/loctree/2026/04/28/sb.md"}
         ]"#;
         let script = write_mock_aicx(dir.path(), payload);
 
@@ -8601,12 +9041,12 @@ python_version = "3.12"
         assert!(
             memory
                 .source_chunks
-                .contains(&"/tmp/workspace/.aicx/store/loctree/2026/04/28/sa.md".to_string())
+                .contains(&"/Users/op/.aicx/store/loctree/2026/04/28/sa.md".to_string())
         );
         assert!(
             memory
                 .source_chunks
-                .contains(&"/tmp/workspace/.aicx/store/loctree/2026/04/28/sb.md".to_string())
+                .contains(&"/Users/op/.aicx/store/loctree/2026/04/28/sb.md".to_string())
         );
     }
 
@@ -9278,7 +9718,7 @@ python_version = "3.12"
                 "token sk-test_abcdefghijklmnopqrstuvwxyz12".to_string(),
                 "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK8=\n-----END RSA PRIVATE KEY-----"
                     .to_string(),
-                "wrote /tmp/workspace/.ssh/id_rsa".to_string(),
+                "wrote /Users/alice/.ssh/id_rsa".to_string(),
             ],
             scope_paths: Vec::new(),
             refresh_command: "aicx overlay --repo /tmp/loctree --format json".to_string(),
@@ -9298,7 +9738,7 @@ python_version = "3.12"
             kind: "decision".to_string(),
             // Fake PEM fixture exercising the redaction path  — not a credential.
             // nosemgrep: generic.secrets.security.detected-private-key.detected-private-key
-            text: "token sk-test_abcdefghijklmnopqrstuvwxyz12 pem -----BEGIN RSA PRIVATE KEY----- MIIBOgIBAAJBAK8= -----END RSA PRIVATE KEY----- path /tmp/workspace/.ssh/id_rsa".to_string(),
+            text: "token sk-test_abcdefghijklmnopqrstuvwxyz12 pem -----BEGIN RSA PRIVATE KEY----- MIIBOgIBAAJBAK8= -----END RSA PRIVATE KEY----- path /Users/alice/.ssh/id_rsa".to_string(),
             authority: AuthorityLabel::AicxOperator,
             source_chunk: "/tmp/aicx/store/s1.md".to_string(),
             agent: "claude".to_string(),
@@ -9343,7 +9783,7 @@ python_version = "3.12"
             "PEM material must not survive pack markdown: {md}"
         );
         assert!(
-            !md.contains("/tmp/workspace"),
+            !md.contains("/Users/alice"),
             "abs home path must not survive pack markdown: {md}"
         );
         let overlay = pack.memory.overlay.as_ref().expect("overlay");
@@ -9351,7 +9791,7 @@ python_version = "3.12"
         assert!(joined.contains("[redacted]"), "{joined}");
         assert!(!joined.contains("sk-test_"), "{joined}");
         assert!(!joined.contains("BEGIN RSA"), "{joined}");
-        assert!(!joined.contains("/tmp/workspace"), "{joined}");
+        assert!(!joined.contains("/Users/alice"), "{joined}");
         assert_eq!(
             overlay.store_revision,
             format!("sr1:{}", "a".repeat(64)),

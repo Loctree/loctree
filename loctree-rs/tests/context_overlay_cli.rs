@@ -30,10 +30,30 @@ fn loct() -> Command {
     cmd
 }
 
+/// A scanned fixture: the repo lives in `<tmp>/repo` and its cache in the
+/// sibling `<tmp>/loct-cache` — the DB-first store refuses a LOCT_CACHE_DIR
+/// inside the scanned checkout.
+struct ScannedRepo {
+    _dir: TempDir,
+    root: std::path::PathBuf,
+}
+
+impl ScannedRepo {
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn fixture_cache_dir(root: &Path) -> std::path::PathBuf {
+    root.parent().expect("fixture parent").join("loct-cache")
+}
+
 /// Init a git repo with one committed source file and a loctree snapshot.
-fn scanned_repo() -> TempDir {
+fn scanned_repo() -> ScannedRepo {
     let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).expect("repo dir");
+    let root = root.as_path();
     let git = |args: &[&str]| {
         let status = std::process::Command::new("git")
             .args(args)
@@ -58,18 +78,22 @@ fn scanned_repo() -> TempDir {
     loct()
         .arg("scan")
         .current_dir(root)
-        // Keep every artifact inside the tempdir, away from the shared cache.
-        .env("LOCT_CACHE_DIR", root.join(".loct-cache"))
+        // Keep every artifact inside the tempdir, away from the shared cache
+        // (and outside the checkout, which the DB-first store refuses).
+        .env("LOCT_CACHE_DIR", fixture_cache_dir(root))
         .assert()
         .success();
-    dir
+    ScannedRepo {
+        root: root.to_path_buf(),
+        _dir: dir,
+    }
 }
 
 fn context_output(root: &Path, aicx_binary: &str) -> String {
     let output = loct()
         .arg("context")
         .current_dir(root)
-        .env("LOCT_CACHE_DIR", root.join(".loct-cache"))
+        .env("LOCT_CACHE_DIR", fixture_cache_dir(root))
         .env("LOCT_AICX_BINARY", aicx_binary)
         .output()
         .expect("run loct context");
@@ -90,7 +114,7 @@ fn local_identity(root: &Path) -> (String, String, String) {
         .arg("json")
         .arg(root)
         .current_dir(root)
-        .env("LOCT_CACHE_DIR", root.join(".loct-cache"))
+        .env("LOCT_CACHE_DIR", fixture_cache_dir(root))
         .output()
         .expect("run loct anchors");
     assert!(
@@ -235,14 +259,9 @@ fn render_never_waits_for_a_slow_producer() {
         elapsed < Duration::from_secs(5),
         "render must not wait for the producer (plan B), took {elapsed:?}"
     );
-    let grammar = Regex::new(THESIS_GRAMMAR).unwrap();
     assert!(
-        grammar.is_match(&out),
-        "stale render keeps the last correct data, got:\n{out}"
-    );
-    assert!(
-        out.contains("intent layer stale ("),
-        "stale cache must be marked explicitly, got:\n{out}"
+        out.contains("aicx overlay: stale (skipped in "),
+        "The stale overlay check must skip stale deserialization and mark cache explicitly, got:\n{out}"
     );
 }
 

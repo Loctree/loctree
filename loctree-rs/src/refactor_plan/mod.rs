@@ -641,6 +641,7 @@ pub fn generate_refactor_plan(
     let config = FocusConfig {
         include_consumers: true,
         max_depth: 3,
+        ..Default::default()
     };
 
     let focus = HolographicFocus::from_path(snapshot, target_dir, &config)?;

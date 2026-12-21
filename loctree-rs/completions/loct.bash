@@ -9,7 +9,7 @@ _loct_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     # Main subcommands
-    commands="auto agent scan tree slice find dead unused cycles commands events info lint report help query diff crowd tagmap twins suppress routes dist coverage impact focus hotspots layoutmap"
+    commands="auto agent scan tree slice find dead unused cycles commands events info lint report help query diff tagmap twins suppress routes dist coverage impact focus hotspots layoutmap"
 
     # Global options
     global_opts="--json --quiet --verbose --color --library-mode --python-library --py-root --help --help-full --help-legacy --version"
@@ -47,12 +47,7 @@ _loct_completions() {
             return 0
             ;;
         twins)
-            local opts="--json --dead-only --include-suppressed --include-tests"
-            COMPREPLY=( $(compgen -W "${opts}" -- ${cur}) )
-            return 0
-            ;;
-        crowd)
-            local opts="--json --root"
+            local opts="--json --dead-only --include-suppressed --include-tests --subsystems"
             COMPREPLY=( $(compgen -W "${opts}" -- ${cur}) )
             return 0
             ;;

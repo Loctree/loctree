@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::barrels::BarrelAnalysis;
-use super::crowd::types::Crowd;
 use super::dead_parrots::DeadExport;
 use super::dist::DistResult;
 use crate::refactor_plan::{Move, PlanStats, RefactorPhase, RefactorPlan, Shim};
@@ -236,6 +235,11 @@ pub struct ReportSection {
     /// Backend handlers that exist (`#[tauri::command]`) but are never
     /// registered via `tauri::generate_handler![...]`.
     pub unregistered_handlers: Vec<CommandGap>,
+    /// `generate_handler!` entries that name no command function anywhere in
+    /// the scan. Always `Confidence::Smell`: the function may live in a crate
+    /// the scan did not cover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registered_without_handler: Vec<CommandGap>,
     pub unused_handlers: Vec<CommandGap>,
     pub command_counts: (usize, usize),
     /// Full command bridges for FE↔BE comparison table
@@ -257,9 +261,6 @@ pub struct ReportSection {
     /// Import fan-in hotspots.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hotspots: Vec<HotspotFile>,
-    /// Crowd analysis results (naming collision detection)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub crowds: Vec<Crowd>,
     /// Dead exports (exported but never imported)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dead_exports: Vec<DeadExport>,

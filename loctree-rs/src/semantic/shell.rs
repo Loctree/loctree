@@ -45,6 +45,8 @@ impl RuntimeSemanticAnalyzer for ShellSemantics {
         registry: &IdiomRegistry,
         out: &mut SemanticFacts,
     ) -> anyhow::Result<()> {
+        let mut parsed_shell: Vec<(&FileAnalysis, String, Vec<String>, BTreeSet<String>)> =
+            Vec::new();
         for file in files {
             if file.language != LANG_STR {
                 continue;
@@ -64,7 +66,72 @@ impl RuntimeSemanticAnalyzer for ShellSemantics {
 
             self.extract_dispatch_graph(file, &stripped, out);
             self.resolve_source_includes(file, &stripped, files, out);
-            self.detect_env_contracts(file, &stripped, registry, out);
+
+            let sourced = parse_source_directives(&stripped)
+                .into_iter()
+                .chain(parse_shellcheck_sources(&content))
+                .collect::<Vec<_>>();
+            let own_assigned = collect_assigned_shell_vars(&stripped);
+            parsed_shell.push((file, stripped, sourced, own_assigned));
+        }
+
+        // Propagate shell assignments along `source` / `.` includes (and earlier
+        // sibling `source`d helpers ordered before a target in a caller script, e.g.
+        // `source _gemeinsam.sh; source _android.sh`).
+        let mut own_by_path: std::collections::HashMap<&str, &BTreeSet<String>> =
+            std::collections::HashMap::new();
+        for (file, _, _, assigned) in &parsed_shell {
+            own_by_path.insert(file.path.as_str(), assigned);
+        }
+        let mut effective_by_path: std::collections::HashMap<&str, BTreeSet<String>> = parsed_shell
+            .iter()
+            .map(|(file, _, _, assigned)| (file.path.as_str(), assigned.clone()))
+            .collect();
+        for _ in 0..3 {
+            let snapshot_map = effective_by_path.clone();
+            for (file, _, sourced, _) in &parsed_shell {
+                let mut resolved_targets: Vec<&str> = Vec::new();
+                for directive in sourced {
+                    for (cand, _, _, _) in &parsed_shell {
+                        if cand.path != file.path
+                            && path_matches_source_directive(directive, &cand.path, &file.path)
+                        {
+                            resolved_targets.push(cand.path.as_str());
+                        }
+                    }
+                }
+                if let Some(target_set) = effective_by_path.get_mut(file.path.as_str()) {
+                    for tgt in &resolved_targets {
+                        if let Some(vars) = snapshot_map.get(tgt) {
+                            target_set.extend(vars.iter().cloned());
+                        }
+                    }
+                }
+                // Sequential sibling propagation: if `file` sources A then B,
+                // B runs after A and inherits A's exported/script globals.
+                let mut accumulated: BTreeSet<String> = BTreeSet::new();
+                if let Some(caller_vars) = own_by_path.get(file.path.as_str()) {
+                    accumulated.extend(caller_vars.iter().cloned());
+                }
+                for tgt in resolved_targets {
+                    if !accumulated.is_empty()
+                        && let Some(sib_set) = effective_by_path.get_mut(tgt)
+                    {
+                        sib_set.extend(accumulated.iter().cloned());
+                    }
+                    if let Some(vars) = snapshot_map.get(tgt) {
+                        accumulated.extend(vars.iter().cloned());
+                    }
+                }
+            }
+        }
+
+        for (file, stripped, _, _) in &parsed_shell {
+            let assigned = effective_by_path
+                .get(file.path.as_str())
+                .cloned()
+                .unwrap_or_default();
+            self.detect_env_contracts_with_assigned(file, stripped, &assigned, registry, out);
         }
 
         self.compute_reachability(files, out);
@@ -134,19 +201,20 @@ impl ShellSemantics {
         }
     }
 
-    fn detect_env_contracts(
+    fn detect_env_contracts_with_assigned(
         &self,
         file: &FileAnalysis,
         stripped_content: &str,
+        assigned: &BTreeSet<String>,
         registry: &IdiomRegistry,
         out: &mut SemanticFacts,
     ) {
         // Assignment-scope predicate: a `$VAR` read is an env contract
-        // ONLY when the file never assigns `VAR=` itself and VAR is not a
-        // shell/CI-managed builtin. SHOUTING_CASE alone is a character class,
-        // not semantics — `APP_NAME=x; echo $APP_NAME` is a script-local
-        // variable, not an environment dependency.
-        let assigned = collect_assigned_shell_vars(stripped_content);
+        // ONLY when the file (or a script it sources / runs after) never
+        // assigns `VAR=` itself and VAR is not a shell/CI-managed builtin.
+        // SHOUTING_CASE alone is a character class, not semantics —
+        // `APP_NAME=x; echo $APP_NAME` is a script-local variable, not an
+        // environment dependency.
         for env_name in extract_env_var_references(stripped_content) {
             if assigned.contains(&env_name) || is_shell_runtime_var(&env_name) {
                 continue;
@@ -367,35 +435,91 @@ fn extract_branch_edge(line: &str, line_idx: usize, file_path: &str) -> Option<D
 /// Split a shell command body on `;`, `&&`, `||`, and `;;` to surface
 /// individual commands. Naive: does not respect quotes or subshells, but the
 /// content has been comment- and heredoc-stripped, so noise is bounded.
-fn split_command_segments(body: &str) -> Vec<&str> {
+pub(crate) fn split_command_segments(body: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
     let mut start = 0;
     let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut brace_depth = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
-        let two = if i + 1 < bytes.len() {
-            &bytes[i..=i + 1]
-        } else {
-            &bytes[i..=i]
-        };
-        if two == b";;" || two == b"&&" || two == b"||" {
-            out.push(&body[start..i]);
-            i += 2;
-            start = i;
+        if c == b'\\' && !in_single {
+            i = (i + 2).min(bytes.len());
             continue;
         }
-        if c == b';' {
-            out.push(&body[start..i]);
+        if c == b'\'' && !in_double {
+            in_single = !in_single;
             i += 1;
-            start = i;
             continue;
+        }
+        if c == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                brace_depth += 1;
+                i += 2;
+                continue;
+            }
+            if c == b'}' && brace_depth > 0 {
+                brace_depth -= 1;
+                i += 1;
+                continue;
+            }
+        }
+        if !in_single && !in_double && brace_depth == 0 {
+            let two = if i + 1 < bytes.len() {
+                &bytes[i..=i + 1]
+            } else {
+                &bytes[i..=i]
+            };
+            if two == b";;" || two == b"&&" || two == b"||" {
+                out.push(&body[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            if c == b';' {
+                out.push(&body[start..i]);
+                i += 1;
+                start = i;
+                continue;
+            }
         }
         i += 1;
     }
     if start < bytes.len() {
         out.push(&body[start..]);
     }
+    out
+}
+
+/// Extract targets named by `# shellcheck source=...` comments.
+pub(crate) fn parse_shellcheck_sources(raw_content: &str) -> Vec<String> {
+    let mut sources = Vec::new();
+    for line in raw_content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('#')
+            && let Some((_, target)) = rest.split_once("shellcheck")
+            && let Some((_, path)) = target.split_once("source=")
+        {
+            let clean = path.split_whitespace().next().unwrap_or("").trim();
+            if !clean.is_empty() {
+                sources.push(clean.to_string());
+            }
+        }
+    }
+    sources
+}
+
+pub(crate) fn extract_shell_source_targets(raw_content: &str) -> Vec<String> {
+    let stripped = strip_comments_and_heredocs(raw_content);
+    let mut out = parse_source_directives(&stripped);
+    out.extend(parse_shellcheck_sources(raw_content));
     out
 }
 
@@ -547,10 +671,14 @@ static RE_FOR_VAR: Lazy<Regex> = Lazy::new(|| {
 /// script-local data flow, not an environment contract.
 pub(crate) fn collect_assigned_shell_vars(stripped_content: &str) -> BTreeSet<String> {
     let mut assigned: BTreeSet<String> = BTreeSet::new();
-    for re in [&*RE_SHELL_ASSIGN, &*RE_SHELL_DECL, &*RE_FOR_VAR] {
-        for caps in re.captures_iter(stripped_content) {
-            if let Some(m) = caps.get(1) {
-                assigned.insert(m.as_str().to_string());
+    for line in stripped_content.lines() {
+        for stmt in split_command_segments(line) {
+            for re in [&*RE_SHELL_ASSIGN, &*RE_SHELL_DECL, &*RE_FOR_VAR] {
+                for caps in re.captures_iter(stmt) {
+                    if let Some(m) = caps.get(1) {
+                        assigned.insert(m.as_str().to_string());
+                    }
+                }
             }
         }
     }
@@ -612,7 +740,8 @@ const SHELL_BUILTIN_VARS: &[&str] = &[
 /// listed here — they are genuine environment inputs and remain contracts;
 /// env-truth separately suppresses them from orphan warnings.
 pub(crate) fn is_shell_runtime_var(name: &str) -> bool {
-    name.starts_with("BASH_")
+    name == "_"
+        || name.starts_with("BASH_")
         || name.starts_with("COMP_")
         || name.starts_with("ZSH_")
         || name.starts_with("GITHUB_")
@@ -624,7 +753,11 @@ pub(crate) fn is_shell_runtime_var(name: &str) -> bool {
 /// Match a directive like `./lib.sh`, `lib.sh`, `$(dirname "$0")/lib.sh`
 /// against a candidate file path. Strategy: substitute shell expressions out,
 /// then prefer canonical relative resolution; fall back to basename equality.
-fn path_matches_source_directive(directive: &str, candidate: &str, source_file: &str) -> bool {
+pub(crate) fn path_matches_source_directive(
+    directive: &str,
+    candidate: &str,
+    source_file: &str,
+) -> bool {
     let cleaned = strip_shell_expressions(directive);
     if cleaned.is_empty() {
         return false;

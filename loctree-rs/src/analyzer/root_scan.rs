@@ -180,9 +180,18 @@ pub(crate) fn scan_roots_with_cache(
     thread::scope(|s| {
         // Process roots in chunks for bounded parallelism
         for chunk in cfg.roots.chunks(MAX_PARALLEL_ROOTS) {
+            let shared_resolver_cache = super::resolvers::current_rust_resolver_cache();
+            let cfg = &cfg;
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|root_path| s.spawn(|| scan_single_root(root_path, &cfg, raw_cache)))
+                .map(|root_path| {
+                    let shared_resolver_cache = shared_resolver_cache.clone();
+                    s.spawn(move || {
+                        let _resolver_cache =
+                            super::resolvers::bind_rust_resolver_cache(shared_resolver_cache);
+                        scan_single_root(root_path, cfg, raw_cache)
+                    })
+                })
                 .collect();
 
             for (handle, root_path) in handles.into_iter().zip(chunk.iter()) {
@@ -302,6 +311,19 @@ pub(crate) fn scan_roots_with_cache(
         ts_resolver_config,
         py_roots: all_py_roots,
     })
+}
+
+/// Wrapper edges use root-relative keys. Resolve them before reducing usage
+/// and before overlapping paths from independent roots can meet.
+fn propagate_ipc_flows(root: &Path, analyses: &mut [FileAnalysis]) {
+    let read = |rel: &str| crate::fs_utils::read_to_string_within(root, &root.join(rel)).ok();
+    let report = crate::analyzer::ast_js::dataflow::propagate_ipc_calls(analyses, &read);
+    if report.files_read > 0 {
+        eprintln!(
+            "loct: ipc propagation: {} files read, {} calls resolved, {} events resolved",
+            report.files_read, report.resolved_calls, report.resolved_events
+        );
+    }
 }
 
 /// Sequential scanning (original implementation, used for single root)
@@ -616,6 +638,9 @@ fn scan_single_root(
             match analyze_file(&file, &analyze_ctx) {
                 Ok(mut a) => {
                     a.mtime = current_mtime;
+                    // SQLite diet: strip minified/vendored megablob symbol
+                    // tables once, here, so memory and the stores agree.
+                    crate::snapshot_diet::diet_analysis(&root_canon, &file, &mut a, true);
                     a
                 }
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -639,17 +664,6 @@ fn scan_single_root(
             .as_ref()
             .map(|m| path_matches_ignore(m, &abs_for_match))
             .unwrap_or(false);
-        let is_excluded_for_commands = cfg
-            .exclude_set
-            .as_ref()
-            .map(|set| {
-                let canon = abs_for_match
-                    .canonicalize()
-                    .unwrap_or_else(|_| abs_for_match.clone());
-                set.is_match(&canon)
-            })
-            .unwrap_or(false);
-
         loc_map.insert(analysis.path.clone(), analysis.loc);
         // Exclude test fixtures from export index to avoid false positive duplicates
         let is_test_fixture = super::classify::should_exclude_from_reports(&analysis.path);
@@ -914,6 +928,24 @@ fn scan_single_root(
                 }
             }
         }
+        languages.insert(analysis.language.clone());
+        analyses.push(analysis);
+    }
+
+    propagate_ipc_flows(&root_canon, &mut analyses);
+    for analysis in &analyses {
+        let is_excluded_for_commands = cfg
+            .exclude_set
+            .as_ref()
+            .map(|set| {
+                let abs_for_match = root_canon.join(&analysis.path);
+                let canon = abs_for_match
+                    .canonicalize()
+                    .unwrap_or_else(|_| abs_for_match.clone());
+                set.is_match(&canon)
+            })
+            .unwrap_or(false);
+
         // Exclude test fixtures from command analysis to avoid false positives
         let is_test_fixture = super::classify::should_exclude_from_reports(&analysis.path);
         if !is_excluded_for_commands && !is_test_fixture {
@@ -962,8 +994,6 @@ fn scan_single_root(
                 ));
             }
         }
-        languages.insert(analysis.language.clone());
-        analyses.push(analysis);
     }
 
     let mut barrel_map: HashMap<String, BarrelInfo> = HashMap::new();
@@ -1272,9 +1302,17 @@ fn scan_single_root(
                 {
                     continue;
                 }
-                let parent_defines_items = rust_files
-                    .get(parent_rel.as_str())
-                    .is_some_and(|pa| !pa.exports.is_empty() || !pa.local_symbols.is_empty());
+                // A `mod` declaration is a route, not an item the glob hands to
+                // the child: a call through that name already resolves to the
+                // module's own file. Counting it would put the parent back as
+                // an import target for every `#[path]`/`mod` sibling call.
+                let parent_defines_items = rust_files.get(parent_rel.as_str()).is_some_and(|pa| {
+                    !pa.exports.is_empty()
+                        || pa
+                            .local_symbols
+                            .iter()
+                            .any(|symbol| symbol.kind != "module")
+                });
                 let resolved_via_call = rust_call_edges
                     .iter()
                     .any(|(from, _)| from == &analysis.path);
@@ -2797,6 +2835,55 @@ mod tests {
                 .iter()
                 .any(|export| export.name == "alpha")
         );
+    }
+
+    #[test]
+    fn wrapper_usage_is_collected_per_root_before_merge() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let roots = [
+            a.path().canonicalize().unwrap(),
+            b.path().canonicalize().unwrap(),
+        ];
+        for (root, name) in roots.iter().zip(["first_job", "second_job"]) {
+            std::fs::write(root.join("ipc.ts"), "import { invoke as run } from '@tauri-apps/api/core'; export const forward = (x:string) => run(x);").unwrap();
+            std::fs::write(
+                root.join("ui.ts"),
+                format!("import {{ forward }} from './ipc'; forward('{name}');"),
+            )
+            .unwrap();
+        }
+        let parsed = crate::snapshot::unified_scan_args(&roots[0], false);
+        for count in [1, 2] {
+            let result = scan_roots(ScanConfig {
+                roots: &roots[..count],
+                parsed: &parsed,
+                extensions: Some(crate::analyzer::runner::default_analyzer_exts()),
+                focus_set: &None,
+                exclude_set: &None,
+                ignore_exact: HashSet::new(),
+                ignore_prefixes: Vec::new(),
+                py_stdlib: &HashSet::new(),
+                cached_analyses: None,
+                collect_edges: true,
+                custom_command_macros: &[],
+                command_detection: Default::default(),
+            })
+            .unwrap();
+            for name in &["first_job", "second_job"][..count] {
+                assert_eq!(result.global_fe_commands[*name].len(), 1);
+                assert_eq!(result.global_fe_payloads[*name].len(), 1);
+                assert_eq!(
+                    result
+                        .global_analyses
+                        .iter()
+                        .flat_map(|a| &a.command_calls)
+                        .filter(|c| c.name == *name)
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]

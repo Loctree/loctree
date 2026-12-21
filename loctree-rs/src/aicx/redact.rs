@@ -110,13 +110,13 @@ mod tests {
         let raw = concat!(
             "token sk-test_abcdefghijklmnopqrstuvwxyz12 ",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK8=\n-----END RSA PRIVATE KEY----- ",
-            "path /tmp/workspace/.ssh/id_rsa ip 10.1.2.3",
+            "path /Users/alice/.ssh/id_rsa ip 10.1.2.3",
         );
         let result = redact_secrets(raw);
         assert!(result.count >= 4, "count={}", result.count);
         assert!(!result.text.contains("sk-test_"), "{}", result.text);
         assert!(!result.text.contains("BEGIN RSA"), "{}", result.text);
-        assert!(!result.text.contains("/tmp/workspace"), "{}", result.text);
+        assert!(!result.text.contains("/Users/alice"), "{}", result.text);
         assert!(!result.text.contains("10.1.2.3"), "{}", result.text);
         assert!(result.text.contains(REDACTED), "{}", result.text);
         assert!(result.text.contains("/.ssh/id_rsa"), "{}", result.text);

@@ -402,6 +402,7 @@ mod tests {
 
     #[test]
     fn shared_active_payload_survives_history_alias_retirement() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (cache, _guard) = isolated_cache();
         let project = tempfile::tempdir().expect("project");
         let snapshot = Snapshot::new(vec![project.path().display().to_string()]);
@@ -441,6 +442,7 @@ mod tests {
 
     #[test]
     fn active_historical_view_survives_until_its_generation_lease_is_dropped() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (cache, _guard) = isolated_cache();
         let project = tempfile::tempdir().expect("project");
         let old = Snapshot::new(vec![project.path().display().to_string()]);
@@ -455,6 +457,19 @@ mod tests {
         current
             .save(project.path())
             .expect("publish same payload with a new current binding");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let live = current_path.with_file_name(VIEW);
+            let historical_view = historical.join(VIEW);
+            let live_meta = fs::metadata(&live).expect("live view metadata");
+            let old_meta = fs::metadata(&historical_view).expect("historical view metadata");
+            assert_ne!(
+                (live_meta.dev(), live_meta.ino()),
+                (old_meta.dev(), old_meta.ino()),
+                "republish must leave the leased historical view on its own inode"
+            );
+        }
         assert_eq!(
             fs::read_dir(cache.path().join("objects"))
                 .expect("objects")

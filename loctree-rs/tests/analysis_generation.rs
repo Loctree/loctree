@@ -1,4 +1,9 @@
 //! Derived facts must cross analyzer upgrades through the shared acquisition authority.
+//!
+//! These fixtures model LEGACY JSON producers (0.15 caches rewritten in
+//! place), so every run opts into the deprecated JSON publication via
+//! `LOCT_SNAPSHOT_JSON=1`. DB-first generation fencing is covered by the
+//! library `store_tests` and the e2e incompatible-cache regression.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use git2::{Repository, Signature};
@@ -43,6 +48,7 @@ fn run(root: &Path, cache: &Path, args: &[&str]) -> Output {
         .env("LOCT_CACHE_DIR", cache)
         .env("LOCT_NO_GITIGNORE", "1")
         .env("LOCT_OPEN_BROWSER", "0")
+        .env("LOCT_SNAPSHOT_JSON", "1")
         .args(args)
         .output()
         .expect("CLI")
@@ -225,11 +231,19 @@ fn compatible_schema_patch_and_producer_changes_do_not_invalidate_analysis() {
         s["metadata"]["schema_version"] = "0.11.999".into();
         s["metadata"]["producer_version"] = "a-different-cli-or-mcp-build".into();
     });
-    let before = contents(cache.path());
+    // The project lock records its holder's pid, and a
+    // compatible warm read serializes on that lock before trusting the
+    // snapshot. The pid is coordination metadata, not analysis cache
+    // content, so it stays out of the "nothing was invalidated" comparison.
+    let scrub_locks = |mut files: BTreeMap<PathBuf, Vec<u8>>| {
+        files.retain(|path, _| !path.components().any(|part| part.as_os_str() == "locks"));
+        files
+    };
+    let before = scrub_locks(contents(cache.path()));
     for _ in 0..2 {
         json(run(root.path(), cache.path(), &["cycles", "--json"]));
     }
-    assert_eq!(contents(cache.path()), before);
+    assert_eq!(scrub_locks(contents(cache.path())), before);
 }
 
 #[test]

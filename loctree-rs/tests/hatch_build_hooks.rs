@@ -68,7 +68,7 @@ fn assert_registered(manifest: &str, config: &str, path: &str, source: &str, sym
         "module-wide immunity: {unrelated}"
     );
     assert_eq!(unrelated["entrypoint"], false);
-    let findings = query(root.path(), cache.path(), &["findings"]);
+    let findings = query(root.path(), cache.path(), &["findings", "--json"]);
     let wins = findings["quick_wins"].as_array().expect("quick wins");
     for symbol in symbols {
         assert!(!wins.iter().any(|w| w["symbol"] == *symbol), "{wins:?}");

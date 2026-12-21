@@ -27,6 +27,7 @@ OPTIONS:
     --root <PATH>        Project root for resolving relative imports
     --project <PATH>     Alias for --root (same spelling as context/find)
     --rescan             Force snapshot update before slicing
+    --include-locals     Include local symbols alongside exports
     --include-untracked  Slice a fresh untracked file without a full rescan
     --help, -h           Show this help message
 
@@ -44,6 +45,10 @@ EXAMPLES:
         match arg.as_str() {
             "--consumers" | "-c" => {
                 opts.consumers = true;
+                i += 1;
+            }
+            "--include-locals" => {
+                opts.include_locals = true;
                 i += 1;
             }
             "--no-consumers" => {
@@ -88,7 +93,7 @@ EXAMPLES:
                 return Err(format_unknown_analysis_option(
                     "slice",
                     arg,
-                    "--consumers/-c, --no-consumers, --depth, --root, --project, --rescan, --include-untracked, --help",
+                    "--consumers/-c, --no-consumers, --depth, --root, --project, --rescan, --include-untracked, --include-locals, --help",
                 ));
             }
         }
@@ -159,6 +164,17 @@ pub(super) fn parse_context_command(args: &[String]) -> Result<Command, String> 
                     .ok_or_else(|| "--project requires a path".to_string())?;
                 opts.project = Some(PathBuf::from(value));
                 i += 2;
+            }
+            "--atlas-dir" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--atlas-dir requires a path".to_string())?;
+                opts.atlas_dir = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--clean-legacy-atlas" => {
+                opts.clean_legacy_atlas = true;
+                i += 1;
             }
             "--aicx-project" | "--aicx-bucket" => {
                 // operator override for the AICX
@@ -317,6 +333,11 @@ EXAMPLES:
                 opts.handler = Some(value.clone());
                 i += 2;
             }
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
+                i += 1;
+            }
             "--limit" => {
                 let value = args
                     .get(i + 1)
@@ -460,6 +481,10 @@ pub(super) fn parse_focus_command(args: &[String]) -> Result<Command, String> {
         match arg.as_str() {
             "--consumers" | "-c" => {
                 opts.consumers = true;
+                i += 1;
+            }
+            "--include-locals" => {
+                opts.include_locals = true;
                 i += 1;
             }
             "--no-consumers" => {
@@ -620,6 +645,11 @@ pub(super) fn parse_hotspots_command(args: &[String]) -> Result<Command, String>
                     })?);
                 i += 2;
             }
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
+                i += 1;
+            }
             "--limit" => {
                 let value = args
                     .get(i + 1)
@@ -770,7 +800,7 @@ mod tests {
                     "tag:cli".to_string(),
                 ]
             );
-            assert_eq!(opts.scope_mode, crate::context_scope::ScopeMode::All);
+            assert_eq!(opts.scope_mode, crate::context_scope::ScopeMode::Any);
         } else {
             panic!("Expected Context command");
         }
@@ -789,6 +819,27 @@ mod tests {
         let result = parse_context_command(&args).unwrap();
         if let Command::Context(opts) = result {
             assert_eq!(opts.scope_mode, crate::context_scope::ScopeMode::Any);
+        } else {
+            panic!("Expected Context command");
+        }
+    }
+
+    #[test]
+    fn parse_scope_mode_all_and_atlas_dir() {
+        let args = vec![
+            "--scope".into(),
+            "path:a".into(),
+            "--scope".into(),
+            "path:b".into(),
+            "--scope-mode".into(),
+            "all".into(),
+            "--atlas-dir".into(),
+            "/tmp/atlas".into(),
+        ];
+        let result = parse_context_command(&args).unwrap();
+        if let Command::Context(opts) = result {
+            assert_eq!(opts.scope_mode, crate::context_scope::ScopeMode::All);
+            assert_eq!(opts.atlas_dir, Some(PathBuf::from("/tmp/atlas")));
         } else {
             panic!("Expected Context command");
         }

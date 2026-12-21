@@ -8,10 +8,53 @@
 
 use std::path::Path;
 
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde_yaml::Value;
 
 use super::io_helpers::{hash_value, mtime_info, relativize};
-use super::types::{EnvSource, EnvSourceKind, ValuePresence};
+use super::types::{EnvReadSite, EnvSource, EnvSourceKind, ValuePresence};
+
+static COMPOSE_INTERP_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\$\{(?P<name>[A-Z][A-Z0-9_]*)(?:[:\-=?+][^}]*)?\}").unwrap());
+
+/// Extract host-env `${VAR}` / `${VAR:-default}` interpolation reads from
+/// a docker-compose YAML file.
+pub fn parse_compose_host_reads(path: &Path, root: &Path) -> Vec<(String, EnvReadSite)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let rel = relativize(path, root);
+    let mut reads = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let lhs_key = trimmed
+            .trim_start_matches('-')
+            .trim()
+            .split([':', '='])
+            .next()
+            .map(str::trim);
+        for caps in COMPOSE_INTERP_RE.captures_iter(line) {
+            if let Some(name) = caps.name("name")
+                && lhs_key != Some(name.as_str())
+            {
+                reads.push((
+                    name.as_str().to_string(),
+                    EnvReadSite {
+                        file: rel.clone(),
+                        line: Some((idx + 1) as u32),
+                        symbol: Some("docker_compose_interp".to_string()),
+                        required_for: Vec::new(),
+                    },
+                ));
+            }
+        }
+    }
+    reads
+}
 
 /// Parse a docker-compose YAML file. Returns:
 /// - inline declarations (`environment:`)

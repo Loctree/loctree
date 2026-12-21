@@ -436,6 +436,13 @@ EXAMPLES:
                 opts.path_filter = Some(value.clone());
                 i += 2;
             }
+            "--root" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--root requires a directory".to_string())?;
+                opts.roots.push(PathBuf::from(value));
+                i += 2;
+            }
             _ if !arg.starts_with('-') => {
                 opts.roots.push(PathBuf::from(arg));
                 i += 1;

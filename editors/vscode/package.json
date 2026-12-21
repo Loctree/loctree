@@ -2,7 +2,7 @@
   "name": "loctree",
   "displayName": "Loctree",
   "description": "One-shot full repository context for AI agents: literal occurrences, symbol bodies, context packs, and blast-radius navigation powered by loctree",
-  "version": "0.15.3",
+  "version": "0.17.3",
   "publisher": "libraxis",
   "license": "MIT",
   "repository": {
@@ -61,6 +61,7 @@
     "onCommand:loctree.analyzeImpact",
     "onCommand:loctree.findConsumers",
     "onCommand:loctree.showSlice",
+    "onCommand:loctree.astQuery",
     "onCommand:loctree.showCycleDetails",
     "onCommand:loctree.navigateToFile",
     "onCommand:loctree.ignoreCycle",
@@ -130,7 +131,7 @@
       },
       {
         "command": "loctree.analyzeImpact",
-        "title": "Loctree: Analyze Change Impact",
+        "title": "Loctree: Show Loctree Impact",
         "icon": "$(git-compare)"
       },
       {
@@ -140,8 +141,13 @@
       },
       {
         "command": "loctree.showSlice",
-        "title": "Loctree: Show File Slice",
+        "title": "Loctree: Show Loctree Slice",
         "icon": "$(symbol-namespace)"
+      },
+      {
+        "command": "loctree.astQuery",
+        "title": "Loctree: AST Query",
+        "icon": "$(search)"
       },
       {
         "command": "loctree.showCycleDetails",
@@ -243,11 +249,6 @@
           "default": "",
           "description": "Optional override path to loctree-lsp. Leave empty to use the bundled binary, verified download/cache, or PATH fallback."
         },
-        "loctree.autoRefresh": {
-          "type": "boolean",
-          "default": false,
-          "description": "Automatically refresh analysis on file save."
-        },
         "loctree.autoScanOnStartup": {
           "type": "boolean",
           "default": false,
@@ -273,7 +274,28 @@
           "default": "",
           "description": "Release tag to download loctree-lsp from (e.g., v0.12.3). Leave empty to use this extension's exact version tag."
         },
+        "loctree.diagnostics.severity": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "information",
+              "info",
+              "hint"
+            ]
+          },
+          "description": "Override severity by diagnostic code, for example dead-export or circular-import. Reload the window to apply."
+        },
+        "loctree.diagnostics.highConfidenceOnly": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show only high-confidence diagnostics. Reload the window to apply."
+        },
         "loctree.diagnosticSeverity": {
+          "deprecationMessage": "Set dead-export in loctree.diagnostics.severity instead. Explicit legacy values apply only when that code has no override.",
           "type": "string",
           "enum": [
             "error",
@@ -348,6 +370,7 @@
     "uuid": "^14.0.0",
     "encoding-sniffer": "^1.0.2",
     "brace-expansion": "^5.0.9",
+    "minimatch@^10.0.0": "^11.0.8",
     "ovsx": {
       "@vscode/vsce": "^4.0.0"
     }

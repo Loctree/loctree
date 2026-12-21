@@ -17,8 +17,10 @@ permissions:
 
 jobs:
   semgrep:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Scan
-    runs-on: ubuntu-latest
+    # The public mirror uses ubuntu-latest.
+    runs-on: ${{ github.repository == 'Loctree/loctree' && fromJSON('["self-hosted", "build-runner"]') || 'ubuntu-latest' }}
 
     steps:
       - name: Allow git in GitHub Actions workspace
@@ -27,8 +29,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Install Semgrep
-        run: python -m pip install --upgrade pip && pip install semgrep
+      - name: Ensure Semgrep is available
+        run: |
+          if command -v semgrep >/dev/null 2>&1; then
+            semgrep --version
+          else
+            python -m pip install --upgrade pip && pip install semgrep
+          fi
+          jq --version
 
       - name: Run Semgrep
         run: semgrep scan --config auto --config p/rust --config p/typescript --sarif --output semgrep.sarif .

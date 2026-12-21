@@ -22,7 +22,8 @@
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
 mod calls;
-mod config;
+pub(crate) mod config;
+pub mod dataflow;
 mod exports;
 mod imports;
 mod sfc;
@@ -34,7 +35,10 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
-use oxc_ast_visit::{Visit, walk::walk_expression};
+use oxc_ast_visit::{
+    Visit,
+    walk::{walk_expression, walk_method_definition},
+};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::GetSpan;
@@ -333,7 +337,10 @@ pub(crate) fn analyze_js_file_ast(
         }
 
         if !local_symbols.is_empty() {
-            visitor.analysis.local_symbols = local_symbols;
+            // `extend`, not assignment: class methods are recorded by
+            // `visit_method_definition` during the AST walk (they are property
+            // keys, not scope bindings, so `oxc_semantic` never yields them).
+            visitor.analysis.local_symbols.extend(local_symbols);
         }
         if !symbol_usages.is_empty() {
             visitor.analysis.symbol_usages = symbol_usages;
@@ -553,6 +560,16 @@ impl<'a> Visit<'a> for JsVisitor<'a> {
         self.visit_expression(&call.callee);
 
         self.handle_call_expression(call);
+    }
+
+    // Class methods: `ClassBody` -> `MethodDefinition`. Methods are property
+    // keys rather than scope bindings, so the semantic pass above never sees
+    // them; without this hook `where-symbol` / `body` cannot resolve a name
+    // like `verifySession` that only exists as `async verifySession(...)`
+    // inside a class, however the signature is wrapped across lines.
+    fn visit_method_definition(&mut self, method: &MethodDefinition<'a>) {
+        self.handle_method_definition(method);
+        walk_method_definition(self, method);
     }
 
     fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
@@ -1086,6 +1103,78 @@ let count = $state(0);
             !analysis.has_weak_collections,
             "Should NOT flag regular Map as WeakMap"
         );
+    }
+
+    #[test]
+    fn test_class_method_multiline_async_promise_is_local_symbol() {
+        // canary: a multiline `async verifySession(...): Promise<...>`
+        // class method must resolve as a symbol (`where-symbol` / `body`
+        // depend on `local_symbols`). Constructors are noise and TS overload
+        // signatures are bodiless, so only the implementation is recorded.
+        let content = r#"
+export class SessionService {
+    constructor(private readonly store: Store) {}
+
+    async verifySession(
+        token: string,
+        opts: { strict: boolean },
+    ): Promise<
+        Result<Session, VerifyError>
+    > {
+        return this.store.get(token);
+    }
+
+    async refresh(): Promise<void> {}
+
+    private overloaded(a: string): void;
+    private overloaded(a: number): void;
+    private overloaded(a: any): void {}
+}
+"#;
+
+        let analysis = analyze_js_file_ast(
+            content,
+            Path::new("src/session.ts"),
+            Path::new("src"),
+            None,
+            None,
+            "session.ts".to_string(),
+            &CommandDetectionConfig::default(),
+        );
+
+        let verify = analysis
+            .local_symbols
+            .iter()
+            .find(|s| s.name == "verifySession")
+            .expect("verifySession must be a local symbol");
+        assert_eq!(verify.kind, "method");
+        assert_eq!(
+            verify.line,
+            Some(5),
+            "line is the method NAME line, not the closing `> {{`"
+        );
+        assert!(
+            analysis.local_symbols.iter().any(|s| s.name == "refresh"),
+            "single-line async method is recorded too"
+        );
+        assert!(
+            !analysis
+                .local_symbols
+                .iter()
+                .any(|s| s.name == "constructor"),
+            "constructors are not lookup targets"
+        );
+        let overloads: Vec<_> = analysis
+            .local_symbols
+            .iter()
+            .filter(|s| s.name == "overloaded")
+            .collect();
+        assert_eq!(
+            overloads.len(),
+            1,
+            "bodiless overload signatures are skipped: {overloads:?}"
+        );
+        assert_eq!(overloads[0].line, Some(18));
     }
 
     #[test]

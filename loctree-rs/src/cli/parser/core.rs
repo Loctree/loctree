@@ -19,11 +19,11 @@ use super::helpers::{
     should_treat_unknown_as_subcommand,
 };
 use super::misc_commands::{
-    parse_atlas_command, parse_audit_command, parse_cache_command, parse_crowd_command,
-    parse_dist_command, parse_doctor_command, parse_env_truth_command, parse_health_command,
-    parse_help_command, parse_inventory_command, parse_layoutmap_command, parse_plan_command,
-    parse_prism_command, parse_prune_old_artifacts_command, parse_snapshot_path_command,
-    parse_suppress_command, parse_tagmap_command,
+    parse_atlas_command, parse_audit_command, parse_cache_command, parse_dist_command,
+    parse_doctor_command, parse_env_truth_command, parse_health_command, parse_help_command,
+    parse_inventory_command, parse_layoutmap_command, parse_onboard_command, parse_plan_command,
+    parse_prism_command, parse_prune_old_artifacts_command, parse_snapshot_command,
+    parse_snapshot_path_command, parse_suppress_command, parse_tagmap_command,
 };
 use super::output_commands::{
     parse_anchors_command, parse_diff_command, parse_findings_command, parse_info_command,
@@ -42,6 +42,7 @@ use super::tauri_commands::{parse_commands_command, parse_events_command, parse_
 pub fn uses_new_syntax(args: &[String]) -> bool {
     let mut i = 0;
     let mut findings_alias = false;
+    let mut saw_root_flag = false;
     while i < args.len() {
         let arg = &args[i];
 
@@ -53,6 +54,7 @@ pub fn uses_new_syntax(args: &[String]) -> bool {
             || arg == "--python-library"
             || arg == "--fresh"
             || arg == "--no-scan"
+            || arg == "--no-rescan"
             || arg == "--fail-stale"
             || arg == "--include-ignored"
             || arg == "--force-non-git"
@@ -99,6 +101,20 @@ pub fn uses_new_syntax(args: &[String]) -> bool {
             i += 2;
             continue;
         }
+        // `--root DIR` ahead of the subcommand (`loct --root DIR find ...`) is
+        // the same contract as after it. Skip the pair so the subcommand behind
+        // it is still reached; without one the invocation stays legacy (see the
+        // end-of-args return below).
+        if arg == "--root" {
+            saw_root_flag = true;
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--root=") {
+            saw_root_flag = true;
+            i += 1;
+            continue;
+        }
         // If we hit a flag, it's likely legacy syntax
         if arg.starts_with('-') {
             return false;
@@ -112,8 +128,46 @@ pub fn uses_new_syntax(args: &[String]) -> bool {
             || is_jq_filter(arg)
             || should_treat_unknown_as_subcommand(args, arg);
     }
-    // No arguments = default to auto (new syntax)
-    true
+    // No arguments = default to auto (new syntax). A bare `--root DIR` with no
+    // subcommand keeps its legacy meaning.
+    !saw_root_flag
+}
+
+/// Route the unified `--root DIR` flag to the spelling each subcommand parser
+/// owns, so every analysis subcommand accepts the same flag.
+///
+/// - Parsers that natively take `--root` keep it verbatim.
+/// - Parsers whose positional argument IS the scan root (`scan`, `cycles`,
+///   `routes`, ...) receive `DIR` as that positional.
+/// - `prism` / `context` own `--project` (kept as the compatible spelling) and
+///   `suppress` owns `--path`.
+/// - `dist` has no single root (it takes `--src` plus source maps), so the flag
+///   is refused with a pointed message instead of being silently dropped.
+fn route_root_flag(subcommand: &str, value: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let canonical = Command::canonical_subcommand(subcommand).unwrap_or(subcommand);
+    match canonical {
+        "auto" | "scan" | "cycles" | "commands" | "events" | "routes" | "pipelines" | "audit"
+        | "health" | "env-truth" | "suppressions" | "twins" => out.push(value.to_string()),
+        "prism" | "context" => {
+            out.push("--project".to_string());
+            out.push(value.to_string());
+        }
+        "suppress" => {
+            out.push("--path".to_string());
+            out.push(value.to_string());
+        }
+        "dist" => {
+            return Err(
+                "--root is not supported by 'dist': it takes --src <DIR> and --source-map <PATH>."
+                    .to_string(),
+            );
+        }
+        _ => {
+            out.push("--root".to_string());
+            out.push(value.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Parse command-line arguments into a ParsedCommand.
@@ -139,6 +193,8 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
     let mut legacy_findings_alias = false;
     let mut legacy_summary_only = false;
     let mut unknown_subcommand: Option<String> = None;
+    // `--root DIR` given before the subcommand; routed once the subcommand is known.
+    let mut deferred_root: Option<String> = None;
 
     // `loct --artifact findings '.dead_parrots'` reads naturally with the flag
     // in front, but every other jq option is parsed after the filter. Rotate
@@ -160,6 +216,32 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+
+        // Preserve adjacency before stripping globals: in --out --json file,
+        // the destination is missing and "file" must never be opened.
+        if matches!(
+            (subcommand.as_deref(), arg.as_str()),
+            (Some("snapshot"), "--out" | "--in")
+                | (Some("atlas"), "--out")
+                | (Some("plan" | "report"), "--output" | "-o")
+                | (Some("dist"), "--report")
+                | (
+                    Some(
+                        "snapshot"
+                            | "snapshot-path"
+                            | "atlas"
+                            | "inventory"
+                            | "prism"
+                            | "doctor"
+                            | "onboard"
+                    ),
+                    "--project"
+                )
+        ) {
+            remaining_args.extend(args[i..].iter().take(2).cloned());
+            i += 2;
+            continue;
+        }
 
         match arg.as_str() {
             "--json" => {
@@ -211,6 +293,10 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
             }
             "--no-scan" => {
                 global.no_scan = true;
+                i += 1;
+            }
+            "--no-rescan" => {
+                global.no_rescan = true;
                 i += 1;
             }
             "--fail-stale" => {
@@ -305,6 +391,38 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
                 remaining_args.extend_from_slice(&args[i..]);
                 break;
             }
+            "--root" if subcommand.is_none() => {
+                // Before the subcommand: remember it, apply once the subcommand is known.
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--root requires a directory".to_string())?;
+                deferred_root = Some(value.clone());
+                i += 2;
+            }
+            _ if subcommand.is_none() && arg.starts_with("--root=") => {
+                deferred_root = Some(arg.trim_start_matches("--root=").to_string());
+                i += 1;
+            }
+            "--root" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--root requires a directory".to_string())?;
+                route_root_flag(
+                    subcommand.as_deref().unwrap_or(""),
+                    value,
+                    &mut remaining_args,
+                )?;
+                i += 2;
+            }
+            _ if arg.starts_with("--root=") => {
+                let value = arg.trim_start_matches("--root=");
+                route_root_flag(
+                    subcommand.as_deref().unwrap_or(""),
+                    value,
+                    &mut remaining_args,
+                )?;
+                i += 1;
+            }
             _ if arg.starts_with('-') => {
                 // Unknown flag - pass to command-specific parser
                 remaining_args.push(arg.clone());
@@ -331,6 +449,14 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
 
     if subcommand.is_none() && watch_alias {
         subcommand = Some("scan".to_string());
+    }
+
+    if let Some(root) = deferred_root {
+        route_root_flag(
+            subcommand.as_deref().unwrap_or("auto"),
+            &root,
+            &mut remaining_args,
+        )?;
     }
 
     if legacy_findings_alias && subcommand.is_some() {
@@ -361,6 +487,10 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
             }),
             global,
         )));
+    }
+
+    if global.no_rescan && global.include_ignored {
+        return Err("--no-rescan conflicts with --include-ignored, which requires a scan".into());
     }
 
     if legacy_findings_alias {
@@ -442,7 +572,7 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
         Some("impact") => parse_impact_command(&remaining_args)?,
         Some("diff") => parse_diff_command(&remaining_args)?,
         Some("history") => super::output_commands::parse_history_command(&remaining_args)?,
-        Some("crowd") => parse_crowd_command(&remaining_args)?,
+        Some("crowd") => Command::Crowd,
         Some("tagmap") => parse_tagmap_command(&remaining_args)?,
         Some("twins") => parse_twins_command(&remaining_args)?,
         Some("suppress") => parse_suppress_command(&remaining_args)?,
@@ -471,8 +601,10 @@ pub fn parse_command(args: &[String]) -> Result<Option<ParsedCommand>, String> {
         Some("cache") => parse_cache_command(&remaining_args)?,
         Some("prune-old-artifacts") => parse_prune_old_artifacts_command(&remaining_args)?,
         Some("snapshot-path") => parse_snapshot_path_command(&remaining_args)?,
+        Some("snapshot") => parse_snapshot_command(&remaining_args)?,
         Some("inventory") => parse_inventory_command(&remaining_args)?,
         Some("atlas") => parse_atlas_command(&remaining_args)?,
+        Some("onboard") => parse_onboard_command(&remaining_args)?,
         Some(unknown) => return Err(format_unknown_subcommand_error(unknown)),
     };
 
@@ -860,26 +992,15 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_crowd_command() {
-        let args = vec!["crowd".into(), "message".into()];
-        let result = parse_command(&args).unwrap().unwrap();
-        assert_eq!(result.command.name(), "crowd");
-        if let Command::Crowd(opts) = result.command {
-            assert_eq!(opts.pattern, Some("message".into()));
-        } else {
-            panic!("Expected Crowd command");
-        }
-    }
-
-    #[test]
-    fn test_parse_crowd_auto_detect() {
-        let args = vec!["crowd".into(), "--auto".into()];
-        let result = parse_command(&args).unwrap().unwrap();
-        if let Command::Crowd(opts) = result.command {
-            assert!(opts.auto_detect);
-            assert!(opts.pattern.is_none());
-        } else {
-            panic!("Expected Crowd command");
+    fn test_parse_crowd_command_routes_to_migration_pointer() {
+        for args in [
+            vec!["crowd".into(), "message".into()],
+            vec!["crowd".into(), "--auto".into()],
+            vec!["crowd".into(), "--full-crowds".into()],
+        ] {
+            let result = parse_command(&args).unwrap().unwrap();
+            assert_eq!(result.command.name(), "crowd");
+            assert!(matches!(result.command, Command::Crowd));
         }
     }
 
@@ -925,6 +1046,41 @@ mod tests {
             assert_eq!(opts.string_args[0].1, "value");
         } else {
             panic!("Expected JqQuery command");
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_ambiguous_paths_before_dispatch() {
+        for args in [
+            "snapshot export --out --rebind",
+            "snapshot export --out --json result",
+            "snapshot export --out -name",
+            "snapshot export first --out second",
+            "snapshot export --out first second",
+            "snapshot export --out first --out second",
+            "snapshot export --project --rebind file",
+            "snapshot import --in --rebind",
+            "snapshot import first --in second",
+            "snapshot import --in first --in second",
+            "snapshot-path --project --verbose .",
+            "atlas --out --project dir",
+            "atlas --out first --out second",
+            "report --output --serve",
+            "report -o first --output second",
+            "plan --output --json path",
+            "dist --report --src dir",
+            ".metadata --snapshot --raw-output",
+            ".metadata --snapshot first --snapshot second",
+        ] {
+            let argv = args
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert!(parse_command(&argv).is_err(), "{args}");
+        }
+        for (action, flag) in [("export", "--out"), ("import", "--in")] {
+            let args = ["snapshot", action, flag, "./-name"].map(String::from);
+            assert!(parse_command(&args).unwrap().is_some());
         }
     }
 

@@ -40,16 +40,61 @@ fn find_cache_artifact(cache: &std::path::Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Check that a scan populated the given cache dir with a snapshot artifact.
+/// DB-first cutover: the publication is `checkouts/<id>/snapshot.db`; a
+/// legacy `projects/**/snapshot.json` still counts for opt-in fixtures.
 fn cache_has_snapshot(cache: &std::path::Path) -> bool {
-    find_cache_artifact(cache, "snapshot.json").is_some()
+    cache_snapshot_db(cache).is_some() || find_cache_artifact(cache, "snapshot.json").is_some()
 }
 
-/// Deserialize the snapshot a scan just wrote into an isolated cache dir.
-fn snapshot_from_cache(cache: &std::path::Path) -> loctree::snapshot::Snapshot {
-    let path = find_cache_artifact(cache, "snapshot.json")
-        .expect("snapshot.json in isolated cache after scan");
-    let content = std::fs::read_to_string(&path).expect("read snapshot.json");
-    serde_json::from_str(&content).expect("deserialize snapshot")
+/// The per-checkout `snapshot.db` under an isolated cache's `checkouts/`.
+fn cache_checkout_atlas_manifest(cache: &std::path::Path) -> PathBuf {
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(cache.join("checkouts")) {
+        for entry in entries.flatten() {
+            let manifest = entry.path().join("context-atlas").join("manifest.json");
+            if manifest.is_file() {
+                found.push(manifest);
+            }
+        }
+    }
+    assert_eq!(
+        found.len(),
+        1,
+        "expected one checkout context atlas, found {found:?}"
+    );
+    found.pop().expect("manifest")
+}
+
+fn cache_snapshot_db(cache: &std::path::Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(cache.join("checkouts")).ok()?.flatten() {
+        let candidate = entry.path().join(loctree::snapshot_db::SNAPSHOT_DB_FILE);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Deserialize the snapshot a scan just wrote, through the canonical
+/// consumer contract: `loct snapshot export` (never a raw cache-file read —
+/// snapshot.json is no longer published by default).
+fn snapshot_from_cache(
+    root: &std::path::Path,
+    cache: &std::path::Path,
+) -> loctree::snapshot::Snapshot {
+    let out_dir = TempDir::new().expect("export dir");
+    let out = out_dir.path().join("export.json");
+    loct()
+        .current_dir(root)
+        .env("LOCT_CACHE_DIR", cache)
+        .arg("snapshot")
+        .arg("export")
+        .arg(&out)
+        .assert()
+        .success();
+    let envelope: Value =
+        serde_json::from_slice(&std::fs::read(&out).expect("read export")).expect("export JSON");
+    serde_json::from_value(envelope["snapshot"].clone()).expect("snapshot payload")
 }
 
 /// Get path to test fixtures
@@ -453,6 +498,8 @@ selectors = ["path:src/"]
                 "path:src/",
                 "--scope",
                 "path:README.md",
+                "--scope-mode",
+                "all",
                 "--no-aicx",
                 "--full",
             ])
@@ -609,7 +656,7 @@ mod scan_mode {
             .clone();
         let scan_count = parse_scan_banner_count(&scan);
 
-        let snapshot = snapshot_from_cache(cache.path());
+        let snapshot = snapshot_from_cache(temp.path(), cache.path());
         let metadata_count = snapshot.metadata.file_count;
 
         let repo_view = loct()
@@ -622,13 +669,13 @@ mod scan_mode {
             .clone();
         let repo_view: Value = parse_json_output(&repo_view);
         let repo_view_count = repo_view
-            .pointer("/summary/files_analyzed")
+            .pointer("/summary/files")
             .and_then(Value::as_u64)
-            .expect("repo-view summary.files_analyzed") as usize;
+            .expect("repo-view summary.files") as usize;
 
         let findings = loct()
             .env("LOCT_CACHE_DIR", cache.path())
-            .args(["findings", project])
+            .args(["findings", "--json", project])
             .assert()
             .success()
             .get_output()
@@ -666,7 +713,7 @@ mod scan_mode {
             .assert()
             .success();
 
-        let snapshot = snapshot_from_cache(cache.path());
+        let snapshot = snapshot_from_cache(temp.path(), cache.path());
         let index = snapshot
             .files
             .iter()
@@ -712,7 +759,7 @@ mod scan_mode {
             .assert()
             .success();
 
-        let snapshot = snapshot_from_cache(cache.path());
+        let snapshot = snapshot_from_cache(temp.path(), cache.path());
         let counter = snapshot
             .files
             .iter()
@@ -2224,7 +2271,23 @@ esac
 
     #[test]
     fn context_json_python_project_uses_python_verification_gates() {
-        let fixture = fixtures_path().join("python_project");
+        // Copy the fixture into a subdirectory of a fresh git repository, the
+        // way the checked-in fixture lives inside this repository's checkout.
+        // Store-only saves leave no `.loctree/` behind, so root resolution
+        // must find the subdirectory's published store instead of climbing to
+        // the enclosing git root (where the stack is not Python).
+        let repo = TempDir::new().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        let fixture = repo.path().join("python_project");
+        copy_dir_all(&fixtures_path().join("python_project"), &fixture).unwrap();
+        let stray_loctree = fixture.join(".loctree");
+        if stray_loctree.exists() {
+            std::fs::remove_dir_all(&stray_loctree).unwrap();
+        }
         let cache = TempDir::new().unwrap();
 
         loct()
@@ -2344,30 +2407,6 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result
     Ok(())
 }
 
-/// Copy directory tree, skipping a named top-level entry (e.g. ".loctree").
-fn copy_dir_excluding(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    exclude: &str,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    let allowed_root = fixture_copy_root(src);
-    for entry in read_dir_within_root(&allowed_root, src)? {
-        let entry = entry?;
-        if entry.file_name() == exclude {
-            continue;
-        }
-        let ty = entry.file_type()?;
-        let dest_path = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_all(&entry.path(), &dest_path)?;
-        } else {
-            std::fs::copy(entry.path(), dest_path)?;
-        }
-    }
-    Ok(())
-}
-
 fn run_git(repo: &std::path::Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .args(args)
@@ -2416,6 +2455,95 @@ mod auto_scan {
         temp
     }
 
+    #[test]
+    fn snapshot_rejects_wrong_direction_before_io() {
+        let repo = create_git_repo();
+        let cache = TempDir::new().unwrap();
+        scan_repo(repo.path(), &cache);
+        let input = repo.path().join("existing.json");
+        std::fs::write(&input, "preserve me").unwrap();
+        for (action, flag) in [("export", "--in"), ("import", "--out")] {
+            loct()
+                .current_dir(repo.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args(["snapshot", action, flag, "existing.json"])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(flag));
+            assert_eq!(std::fs::read_to_string(&input).unwrap(), "preserve me");
+        }
+    }
+
+    #[test]
+    fn focus_and_slice_opt_in_to_local_symbols() {
+        let repo = create_git_repo();
+        let cache = TempDir::new().unwrap();
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            "pub fn visible() { hidden_marker(); }\nfn hidden_marker() {}\n",
+        )
+        .unwrap();
+        scan_repo(repo.path(), &cache);
+        for (cmd, target) in [("focus", "src"), ("slice", "src/lib.rs")] {
+            loct()
+                .args([cmd, "--help"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("--include-locals"));
+            for include in [false, true] {
+                let mut run = loct();
+                run.current_dir(repo.path())
+                    .env("LOCT_CACHE_DIR", cache.path())
+                    .args([cmd, target, "--json"]);
+                if include {
+                    run.arg("--include-locals");
+                }
+                let output = run.assert().success();
+                let json: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+                let symbols = json["coreSymbols"].as_array().unwrap();
+                assert!(symbols.iter().any(|s| s["name"] == "visible"));
+                assert_eq!(
+                    symbols.iter().any(|s| s["name"] == "hidden_marker"),
+                    include,
+                    "{cmd}: {symbols:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_path_reports_checkout_db_without_json() {
+        let repo = create_git_repo();
+        let cache = TempDir::new().unwrap();
+        scan_repo(repo.path(), &cache);
+        let db = cache_snapshot_db(cache.path()).unwrap();
+        let output = loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["snapshot-path", "--json"])
+            .assert()
+            .success();
+        let json: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(json["exists"], true);
+        assert_eq!(json["snapshot_format"], "sqlite");
+        assert_eq!(
+            json["snapshot_path"],
+            json["artifacts"]["snapshot.db"]["path"]
+        );
+        assert_eq!(
+            PathBuf::from(json["snapshot_path"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            db.canonicalize().unwrap()
+        );
+        assert_eq!(json["artifacts"]["snapshot.db"]["exists"], true);
+        assert_eq!(json["artifacts"]["snapshot.json"]["exists"], false);
+        assert_eq!(
+            json["legacy_snapshot_path"],
+            json["artifacts"]["snapshot.json"]["path"]
+        );
+    }
+
     fn scan_repo(root: &std::path::Path, cache: &TempDir) {
         loct()
             .current_dir(root)
@@ -2432,20 +2560,35 @@ mod auto_scan {
     /// `latest_snapshot_path` panics on an empty cache by design; the
     /// read-only tests need the negative answer.
     fn cache_holds_snapshot(cache: &TempDir) -> bool {
-        fn visit(dir: &std::path::Path) -> bool {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return false;
-            };
-            entries.flatten().any(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path)
-                } else {
-                    path.file_name().and_then(|name| name.to_str()) == Some("snapshot.json")
-                }
-            })
-        }
-        visit(cache.path())
+        cache_has_snapshot(cache.path())
+    }
+
+    /// Rewrite one top-level `sections` payload of the per-checkout
+    /// snapshot.db in place (staleness / incompatibility probes). The store
+    /// is the default publication, so fixtures mutate it where 0.15 fixtures
+    /// edited snapshot.json or the view JSON.
+    fn rewrite_store_section(db: &std::path::Path, name: &str, payload: &str) {
+        let conn = rusqlite::Connection::open(db).expect("open snapshot.db fixture");
+        conn.execute(
+            "INSERT INTO sections (name, payload_json) VALUES (?1, ?2) \
+             ON CONFLICT(name) DO UPDATE SET payload_json = excluded.payload_json",
+            rusqlite::params![name, payload],
+        )
+        .expect("rewrite section");
+        // Fold the WAL back into the main file so byte-level comparisons in
+        // the tests observe the mutation.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint");
+    }
+
+    fn read_store_section(db: &std::path::Path, name: &str) -> Option<String> {
+        let conn = rusqlite::Connection::open(db).expect("open snapshot.db fixture");
+        conn.query_row(
+            "SELECT payload_json FROM sections WHERE name = ?1",
+            [name],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
     }
 
     fn latest_snapshot_path_in(cache: &std::path::Path) -> PathBuf {
@@ -2467,6 +2610,10 @@ mod auto_scan {
             }
         }
 
+        // DB-first cutover: the publication is the per-checkout snapshot.db.
+        if let Some(db) = cache_snapshot_db(cache) {
+            return db;
+        }
         let mut snapshots = Vec::new();
         visit(cache, &mut snapshots);
         let scoped: Vec<PathBuf> = snapshots
@@ -2487,7 +2634,18 @@ mod auto_scan {
         });
         snapshots
             .pop()
-            .expect("snapshot.json should exist in cache")
+            .expect("snapshot.db or legacy snapshot.json should exist in cache")
+    }
+
+    /// Quiet context exports may name the resolved atlas directory. Scan
+    /// progress and other diagnostics stay forbidden on that path.
+    fn context_stderr_is_only_atlas_notice(stderr: &[u8]) -> bool {
+        String::from_utf8_lossy(stderr).lines().all(|line| {
+            let line = line.trim();
+            line.is_empty()
+                || line.starts_with("atlas_dir: ")
+                || line.starts_with("stale in-tree context atlas at ")
+        })
     }
 
     #[test]
@@ -2535,14 +2693,14 @@ mod auto_scan {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
-                output.stderr.is_empty(),
+                context_stderr_is_only_atlas_notice(&output.stderr),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(!output.stdout.is_empty());
         }
 
-        let snapshot = snapshot_from_cache(cache.path());
+        let snapshot = snapshot_from_cache(temp.path(), cache.path());
         let main = snapshot
             .files
             .iter()
@@ -2586,6 +2744,9 @@ mod auto_scan {
             .unwrap();
         assert!(verbose.status.success());
         assert!(String::from_utf8_lossy(&verbose.stderr).contains("scan completed in"));
+        // The atlas now lives in the checkout cache, so a context run no
+        // longer dirties the worktree. Advance HEAD with a real file.
+        std::fs::write(temp.path().join("stale-touch.txt"), "touch\n").unwrap();
         commit_all(temp.path(), "stale snapshot");
         let refused = loct()
             .current_dir(temp.path())
@@ -2602,12 +2763,12 @@ mod auto_scan {
         let temp = create_git_repo();
         let cache = TempDir::new().unwrap();
         scan_repo(temp.path(), &cache);
-        let path = latest_snapshot_path(&cache);
-        let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        value["symbol_graph"] = serde_json::json!({"symbols": [{"language": "python"}]});
-        let incompatible = serde_json::to_vec(&value).unwrap();
-        for flag in ["--no-scan", "--fail-stale"] {
-            std::fs::write(&path, &incompatible).unwrap();
+        // A syntactically valid store payload with an unknown enum variant, as
+        // seen when switching binaries with different symbol-language support.
+        let path = cache_snapshot_db(cache.path()).expect("snapshot.db after scan");
+        let incompatible = r#"{"symbols": [{"language": "future_language"}]}"#;
+        for flag in ["--no-scan", "--no-rescan", "--fail-stale"] {
+            rewrite_store_section(&path, "symbol_graph", incompatible);
             loct()
                 .current_dir(temp.path())
                 .env("LOCT_CACHE_DIR", cache.path())
@@ -2615,7 +2776,11 @@ mod auto_scan {
                 .assert()
                 .failure()
                 .stderr(predicate::str::contains("loct scan --fresh"));
-            assert_eq!(std::fs::read(&path).unwrap(), incompatible);
+            assert_eq!(
+                read_store_section(&path, "symbol_graph").as_deref(),
+                Some(incompatible),
+                "a refused read-only load must not rewrite the store"
+            );
         }
         let output = loct()
             .current_dir(temp.path())
@@ -2636,16 +2801,21 @@ mod auto_scan {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            output.stderr.is_empty(),
+            context_stderr_is_only_atlas_notice(&output.stderr),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("initial_marker"));
-        assert!(snapshot_from_cache(cache.path()).files.iter().any(|file| {
-            file.exports
+        assert!(
+            snapshot_from_cache(temp.path(), cache.path())
+                .files
                 .iter()
-                .any(|symbol| symbol.name == "initial_marker")
-        }));
+                .any(|file| {
+                    file.exports
+                        .iter()
+                        .any(|symbol| symbol.name == "initial_marker")
+                })
+        );
     }
 
     #[test]
@@ -2986,6 +3156,85 @@ mod auto_scan {
     }
 
     #[test]
+    fn no_rescan_context_requires_a_snapshot() {
+        let temp = create_git_repo();
+        let cache = TempDir::new().unwrap();
+        for args in [
+            &["context", "--no-aicx"][..],
+            &["context", "--fresh", "--no-aicx"],
+            &["prism", "--task", "first", "--task", "second", "--no-aicx"],
+            &["find", "initial_marker"],
+            &["dist", "--src", ".", "--source-map", "bundle.map"],
+        ] {
+            loct()
+                .current_dir(temp.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args(args)
+                .arg("--no-rescan")
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("--no-rescan"));
+            assert!(!cache_holds_snapshot(&cache));
+        }
+    }
+
+    #[test]
+    fn no_rescan_warns_only_after_content_drift() {
+        let temp = create_git_repo();
+        let cache = TempDir::new().unwrap();
+        scan_repo(temp.path(), &cache);
+        let mut query = loct();
+        query
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["occurrences", "initial_marker", "--no-rescan", "--json"]);
+        query.assert().success().stderr(predicate::str::is_empty());
+        std::fs::write(temp.path().join("src/lib.rs"), "pub fn initial_marker() {}").unwrap();
+        query
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("using stale snapshot"));
+        loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["context", "--no-aicx", "--no-rescan", "--json"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("using stale data"));
+    }
+
+    #[test]
+    fn no_rescan_warns_on_stale_context_and_quiet_queries() {
+        let temp = create_git_repo();
+        let cache = TempDir::new().unwrap();
+        scan_repo(temp.path(), &cache);
+        let before = snapshot_from_cache(temp.path(), cache.path()).metadata;
+        std::fs::write(temp.path().join("src/added.rs"), "pub fn added() {}").unwrap();
+        commit_all(temp.path(), "move HEAD");
+        for args in [
+            &["find", "initial_marker"][..],
+            &["find", "--literal", "initial_marker"],
+            &["find", "--regex", "initial_marker"],
+            &["occurrences", "initial_marker"],
+            &["body", "initial_marker"],
+            &["context", "--no-aicx"],
+        ] {
+            loct()
+                .current_dir(temp.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args(args)
+                .args(["--no-rescan", "--json"])
+                .assert()
+                .success()
+                .stderr(predicate::str::contains("stale"))
+                .stderr(predicate::str::contains("--no-rescan"));
+        }
+        let after = snapshot_from_cache(temp.path(), cache.path()).metadata;
+        assert_eq!(before.git_commit, after.git_commit);
+        assert_eq!(before.generated_at, after.generated_at);
+    }
+
+    #[test]
     fn no_scan_flag_preserves_missing_snapshot_behavior() {
         let temp = create_git_repo();
         let cache = TempDir::new().unwrap();
@@ -3114,23 +3363,19 @@ mod auto_scan {
             .assert()
             .success();
 
-        // Checkout time/provenance lives in the authenticated view; the shared
-        // full payload remains immutable. All three aliases share this view inode.
-        let snapshot_path = latest_snapshot_path_in(cache.path());
-        let bucket = cache.path().join("projects");
-        let view_path = walkdir::WalkDir::new(&bucket)
-            .into_iter()
-            .filter_map(Result::ok)
-            .map(|entry| entry.into_path())
-            .find(|path| {
-                path.file_name()
-                    .is_some_and(|name| name == "snapshot.view.json")
-            })
-            .expect("checkout view");
-        let mut view: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&view_path).expect("view")).expect("JSON");
-        view["metadata"]["generated_at"] = serde_json::Value::from("2020-01-01T00:00:00Z");
-        std::fs::write(view_path, serde_json::to_vec(&view).expect("view JSON")).expect("age view");
+        // Scan time lives in the store's metadata section (DB-first). Age the
+        // snapshot in place so LOCT_CACHE_MAX_AGE sees a stale scan.
+        let snapshot_path = cache_snapshot_db(cache.path()).expect("snapshot.db after scan");
+        let metadata_json =
+            read_store_section(&snapshot_path, "metadata").expect("metadata section");
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&metadata_json).expect("metadata JSON");
+        metadata["generated_at"] = serde_json::Value::from("2020-01-01T00:00:00Z");
+        rewrite_store_section(
+            &snapshot_path,
+            "metadata",
+            &serde_json::to_string(&metadata).expect("metadata JSON"),
+        );
         assert!(snapshot_path.exists());
         let output = loct()
             .current_dir(temp.path())
@@ -3157,11 +3402,10 @@ mod auto_scan {
     }
 
     #[test]
-    fn auto_writes_atlas_to_dotloctree() {
-        // The materialized Context Atlas must land
-        // at `<repo_root>/.loctree/context-atlas/`, not in the global cache.
-        // Verifies `atlas_dir_for_project` returns the per-repo path and that
-        // `materialize_context_atlas` creates `.loctree/` even when missing.
+    fn auto_writes_atlas_to_checkout_cache() {
+        // The Context Atlas lands in the checkout cache
+        // (`<LOCT_CACHE_DIR>/checkouts/<id>/context-atlas`), not in the
+        // worktree. A legacy in-tree directory is left in place.
         let temp = create_git_repo();
         let cache = TempDir::new().unwrap();
 
@@ -3185,15 +3429,18 @@ mod auto_scan {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        let atlas_dir = temp.path().join(".loctree").join("context-atlas");
-        let manifest_json = atlas_dir.join("manifest.json");
+        let manifest_json = cache_checkout_atlas_manifest(cache.path());
         assert!(
-            manifest_json.exists(),
-            "atlas manifest missing at {} (expected in the atlas directory)",
-            manifest_json.display()
+            !temp.path().join(".loctree").join("context-atlas").exists(),
+            "context must not write an in-tree atlas"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("atlas_dir:"),
+            "stderr did not name the atlas directory:\n{stderr}"
         );
 
-        // Manifest is well-formed and points at the per-repo location.
+        // Manifest is well-formed and points at the checkout-cache location.
         let raw = std::fs::read_to_string(&manifest_json).unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
@@ -3205,8 +3452,9 @@ mod auto_scan {
             .and_then(|v| v.as_str())
             .expect("manifest atlas_dir present");
         assert!(
-            manifest_atlas_dir.ends_with(".loctree/context-atlas"),
-            "atlas_dir does not end with .loctree/context-atlas: {manifest_atlas_dir}"
+            manifest_atlas_dir.contains("/checkouts/")
+                && manifest_atlas_dir.ends_with("/context-atlas"),
+            "atlas_dir is not the checkout cache: {manifest_atlas_dir}"
         );
         assert!(
             value
@@ -4176,47 +4424,41 @@ mod analysis_commands {
     }
 
     // ----------------------------------------
-    // Crowd Command Tests
+    // Crowd Command Migration Pointer Tests
     // ----------------------------------------
 
     #[test]
-    fn crowd_help_shows_usage() {
+    fn crowd_prints_migration_pointer_and_exits_2() {
+        let expected = "[loct][deprecated] 'loct crowd' has been removed in 0.17 (replaced by Semantic Subsystem Twins). Run 'loct twins --subsystems' instead.";
+        for args in [
+            vec!["crowd"],
+            vec!["crowd", "greet"],
+            vec!["crowd", "greet", "--json"],
+            vec!["crowd", "--auto", "--full-crowds"],
+        ] {
+            loctree()
+                .args(&args)
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(expected));
+        }
+    }
+
+    #[test]
+    fn crowd_help_is_unknown_topic_with_did_you_mean() {
         loctree()
             .args(["crowd", "--help"])
             .assert()
-            .success()
-            .stdout(
-                predicate::str::contains("crowd")
-                    .or(predicate::str::contains("cluster"))
-                    .or(predicate::str::contains("keyword")),
-            );
-    }
+            .failure()
+            .stderr(predicate::str::contains("unknown topic"))
+            .stderr(predicate::str::contains("twins"));
 
-    #[test]
-    fn crowd_with_keyword() {
-        let fixture = fixtures_path().join("simple_ts");
-
-        loctree()
-            .current_dir(&fixture)
-            .args(["crowd", "greet"])
+        loct()
+            .args(["help", "crowd"])
             .assert()
-            .success();
-    }
-
-    #[test]
-    fn crowd_json_output() {
-        // Copy fixture to temp WITHOUT .loctree/ to force auto-scan,
-        // verifying --json stdout stays clean even when scanning triggers.
-        let temp = TempDir::new().unwrap();
-        let fixture = fixtures_path().join("simple_ts");
-        copy_dir_excluding(&fixture, temp.path(), ".loctree").unwrap();
-
-        loctree()
-            .current_dir(temp.path())
-            .args(["crowd", "greet", "--json"])
-            .assert()
-            .success()
-            .stdout(predicate::str::starts_with("{").or(predicate::str::starts_with("[")));
+            .failure()
+            .stderr(predicate::str::contains("unknown topic"))
+            .stderr(predicate::str::contains("twins"));
     }
 
     // ----------------------------------------
@@ -4835,6 +5077,525 @@ mod management_commands {
                 .count(),
             1,
             "size budget must keep one of the two 4-byte buckets"
+        );
+    }
+
+    struct CheckoutDbFixture<'a> {
+        checkout_id: &'a str,
+        root: &'a str,
+        org_repo: &'a str,
+        generation: &'a str,
+        files: &'a [(&'a str, &'a str)],
+        padding_bytes: usize,
+        modified_at: std::time::SystemTime,
+    }
+
+    fn seed_checkout_db_fixture(
+        cache: &std::path::Path,
+        spec: CheckoutDbFixture<'_>,
+    ) -> std::path::PathBuf {
+        let dir = cache.join("checkouts").join(spec.checkout_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("snapshot.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS files (rel_path TEXT PRIMARY KEY NOT NULL, ord INTEGER NOT NULL, content_hash TEXT NOT NULL, payload_json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS overlapping_files (ord INTEGER PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS edges (from_path TEXT NOT NULL, to_path TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS sections (name TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL) WITHOUT ROWID;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params!["generation", "1"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params!["analysis_generation", spec.generation],
+        )
+        .unwrap();
+        let meta_json = json!({
+            "schema_version": "0.16.0",
+            "generated_at": "2026-12-15T12:00:00Z",
+            "roots": [spec.root],
+            "git_owner_repo": spec.org_repo,
+            "git_branch": "main",
+            "git_commit": "abc123"
+        });
+        conn.execute(
+            "INSERT INTO sections (name, payload_json) VALUES ('metadata', ?1)",
+            rusqlite::params![meta_json.to_string()],
+        )
+        .unwrap();
+        let filler = "x".repeat(spec.padding_bytes);
+        for (ord, (rel, hash)) in spec.files.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO files (rel_path, ord, content_hash, payload_json) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![rel, ord as i64, hash, filler],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .unwrap()
+            .set_modified(spec.modified_at)
+            .unwrap();
+        dir
+    }
+
+    fn seed_blobs_db_fixture(
+        cache: &std::path::Path,
+        generation: &str,
+        rows: &[(&str, &str, &str)],
+        payload_bytes_per_row: usize,
+        modified_at: std::time::SystemTime,
+    ) -> std::path::PathBuf {
+        let dir = cache.join("blobs").join(generation);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("analyses.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS analyses (
+                seed_key TEXT PRIMARY KEY NOT NULL,
+                rel_path TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                resolver_fingerprint TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            ) WITHOUT ROWID;",
+        )
+        .unwrap();
+        let filler = "b".repeat(payload_bytes_per_row);
+        for (idx, (seed_key, rel, hash)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO analyses (seed_key, rel_path, content_hash, resolver_fingerprint, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![seed_key, rel, hash, format!("fp-{idx}"), filler],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .unwrap()
+            .set_modified(modified_at)
+            .unwrap();
+        dir
+    }
+
+    fn dir_bytes(path: &std::path::Path) -> u64 {
+        if !path.exists() {
+            return 0;
+        }
+        walkdir::WalkDir::new(path)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    #[test]
+    fn cache_list_all_accounts_for_projects_checkouts_and_blobs() {
+        let cache = TempDir::new().unwrap();
+        let now = std::time::SystemTime::now();
+
+        let proj = cache.path().join("projects").join("co_only_proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("note.txt"), b"tiny").unwrap();
+
+        seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_only_proj",
+                root: "/tmp/repo-one",
+                org_repo: "Loctree/repo-one",
+                generation: "gen-v10",
+                files: &[("src/a.rs", "h1")],
+                padding_bytes: 64 * 1024,
+                modified_at: now,
+            },
+        );
+        seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_without_proj",
+                root: "/tmp/repo-two",
+                org_repo: "Loctree/repo-two",
+                generation: "gen-v10",
+                files: &[("src/b.rs", "h2")],
+                padding_bytes: 64 * 1024,
+                modified_at: now,
+            },
+        );
+        seed_blobs_db_fixture(
+            cache.path(),
+            "gen-v10",
+            &[("k1", "src/a.rs", "h1"), ("k2", "src/b.rs", "h2")],
+            128 * 1024,
+            now,
+        );
+
+        let output = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "list", "--all"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cache list --all failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Loctree/repo-one | /tmp/repo-one |"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("Loctree/repo-two | /tmp/repo-two |"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("2 cache bucket(s)"), "{stdout}");
+        assert!(stdout.contains("projects,"), "{stdout}");
+        assert!(stdout.contains("checkouts,"), "{stdout}");
+        assert!(stdout.contains("blobs)"), "{stdout}");
+
+        let stats_out = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "stats"])
+            .output()
+            .unwrap();
+        assert!(stats_out.status.success());
+        assert!(String::from_utf8_lossy(&stats_out.stdout).contains("checkouts"));
+    }
+
+    #[test]
+    fn cache_prune_max_size_dry_run_and_force_prunes_checkouts_and_orphaned_blobs() {
+        let cache = TempDir::new().unwrap();
+        let now = std::time::SystemTime::now();
+        let older = now - std::time::Duration::from_secs(3600);
+
+        let old_co = seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_old",
+                root: "/tmp/old",
+                org_repo: "Loctree/old",
+                generation: "gen-v10",
+                files: &[("src/old.rs", "h_old")],
+                padding_bytes: 200 * 1024,
+                modified_at: older,
+            },
+        );
+        let new_co = seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_new",
+                root: "/tmp/new",
+                org_repo: "Loctree/new",
+                generation: "gen-v10",
+                files: &[("src/keep.rs", "h_keep")],
+                padding_bytes: 120 * 1024,
+                modified_at: now,
+            },
+        );
+        let blob_dir = seed_blobs_db_fixture(
+            cache.path(),
+            "gen-v10",
+            &[
+                ("k_keep", "src/keep.rs", "h_keep"),
+                ("k_old", "src/old.rs", "h_old"),
+                ("k_orphan1", "src/orphan1.rs", "h_orp1"),
+                ("k_orphan2", "src/orphan2.rs", "h_orp2"),
+                ("k_orphan3", "src/orphan3.rs", "h_orp3"),
+            ],
+            80 * 1024,
+            now,
+        );
+
+        let before_total = dir_bytes(cache.path());
+        assert!(before_total > 600 * 1024);
+
+        // Budget allows `co_new` (~140 KB) + its 1 referenced blob row (~90 KB),
+        // but NOT `co_old` (~220 KB) + 4 orphaned rows (~350 KB).
+        let budget = "350KB";
+
+        // Dry-run must preview breakdown without mutating files or creating locks/.
+        let dry = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "prune", "--max-size", budget])
+            .output()
+            .unwrap();
+        assert!(
+            !dry.status.success(),
+            "dry-run without --force exits non-zero"
+        );
+        let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+        assert!(dry_stderr.contains("Dry-run prune plan:"), "{dry_stderr}");
+        assert!(dry_stderr.contains("projects:"), "{dry_stderr}");
+        assert!(dry_stderr.contains("checkouts:"), "{dry_stderr}");
+        assert!(dry_stderr.contains("blobs:"), "{dry_stderr}");
+        assert!(dry_stderr.contains("Use --force"), "{dry_stderr}");
+        assert!(old_co.exists(), "dry-run must not delete old checkout");
+        assert!(new_co.exists(), "dry-run must not delete new checkout");
+        assert!(
+            !cache.path().join("locks").exists(),
+            "dry-run must not create locks/"
+        );
+
+        // --force executes the prune down to <= 350KB while keeping `co_new` and its seed row.
+        let run = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "prune", "--max-size", budget, "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "cache prune --force failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(!old_co.exists(), "old checkout must be pruned");
+        assert!(
+            new_co.exists(),
+            "newest checkout must survive within budget"
+        );
+        assert!(
+            blob_dir.join("analyses.db").is_file(),
+            "referenced blob DB survives"
+        );
+
+        let conn = rusqlite::Connection::open(blob_dir.join("analyses.db")).unwrap();
+        let keys: Vec<String> = conn
+            .prepare("SELECT seed_key FROM analyses ORDER BY seed_key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(keys, vec!["k_keep".to_string()]);
+        assert!(
+            dir_bytes(cache.path()) <= 350_000,
+            "cache total {} must be <= 350KB after prune",
+            dir_bytes(cache.path())
+        );
+    }
+
+    #[test]
+    fn cache_prune_all_combines_with_max_size_and_older_than() {
+        let cache = TempDir::new().unwrap();
+        let now = std::time::SystemTime::now();
+        let ten_days_ago = now - std::time::Duration::from_secs(10 * 86_400);
+
+        let old_co = seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_ten_days",
+                root: "/tmp/old",
+                org_repo: "Loctree/old",
+                generation: "gen-v10",
+                files: &[("src/old.rs", "h_old")],
+                padding_bytes: 150 * 1024,
+                modified_at: ten_days_ago,
+            },
+        );
+        let recent_co = seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_recent",
+                root: "/tmp/recent",
+                org_repo: "Loctree/recent",
+                generation: "gen-v10",
+                files: &[("src/new.rs", "h_new")],
+                padding_bytes: 50 * 1024,
+                modified_at: now,
+            },
+        );
+
+        let older_out = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "prune", "--all", "--older-than", "5d", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            older_out.status.success(),
+            "prune --all --older-than failed: {}",
+            String::from_utf8_lossy(&older_out.stderr)
+        );
+        assert!(
+            !old_co.exists(),
+            "10d checkout must be removed by --all --older-than 5d"
+        );
+        assert!(
+            recent_co.exists(),
+            "recent checkout must NOT be wiped by --all --older-than 5d"
+        );
+
+        let size_out = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "prune", "--all", "--max-size", "500KB", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            size_out.status.success(),
+            "prune --all --max-size failed: {}",
+            String::from_utf8_lossy(&size_out.stderr)
+        );
+        assert!(
+            recent_co.exists(),
+            "recent checkout within 500KB must survive --all --max-size"
+        );
+    }
+
+    #[test]
+    fn cache_prune_preserves_referenced_blobs_until_checkout_pruned() {
+        let cache = TempDir::new().unwrap();
+        let now = std::time::SystemTime::now();
+        let ten_days_ago = now - std::time::Duration::from_secs(10 * 86_400);
+
+        let old_co = seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_a",
+                root: "/tmp/a",
+                org_repo: "Loctree/a",
+                generation: "gen-v10",
+                files: &[("src/a.rs", "ha")],
+                padding_bytes: 8 * 1024,
+                modified_at: ten_days_ago,
+            },
+        );
+        let new_co = seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_b",
+                root: "/tmp/b",
+                org_repo: "Loctree/b",
+                generation: "gen-v10",
+                files: &[("src/b.rs", "hb")],
+                padding_bytes: 8 * 1024,
+                modified_at: now,
+            },
+        );
+        let blob_dir = seed_blobs_db_fixture(
+            cache.path(),
+            "gen-v10",
+            &[
+                ("ka", "src/a.rs", "ha"),
+                ("kb", "src/b.rs", "hb"),
+                ("k_orphan", "src/orphan.rs", "h_orp"),
+            ],
+            64 * 1024,
+            now,
+        );
+
+        // Step 1: prune >5d old checkouts -> co_a goes, co_b stays; ka + k_orphan reclaimed, kb stays.
+        let step1 = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "prune", "--older-than", "5d", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            step1.status.success(),
+            "{}",
+            String::from_utf8_lossy(&step1.stderr)
+        );
+        assert!(!old_co.exists());
+        assert!(new_co.exists());
+        let conn = rusqlite::Connection::open(blob_dir.join("analyses.db")).unwrap();
+        let keys: Vec<String> = conn
+            .prepare("SELECT seed_key FROM analyses")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(keys, vec!["kb".to_string()]);
+        drop(conn);
+
+        // Step 2: prune to tiny max-size -> co_b goes, kb becomes orphaned and whole blob store is reclaimed.
+        let step2 = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "prune", "--max-size", "1KB", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            step2.status.success(),
+            "{}",
+            String::from_utf8_lossy(&step2.stderr)
+        );
+        assert!(!new_co.exists());
+        assert!(
+            !blob_dir.exists(),
+            "blob dir must be reclaimed once all checkouts are pruned"
+        );
+    }
+
+    #[test]
+    fn cache_prune_overflow_prunes_remaining_blobs_safely_preserving_locks() {
+        let cache = TempDir::new().unwrap();
+        let now = std::time::SystemTime::now();
+        let older = now - std::time::Duration::from_secs(7200);
+
+        let locks_dir = cache.path().join("locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let lock_file = locks_dir.join("0123456789abcdef.lock");
+        std::fs::write(&lock_file, b"").unwrap();
+
+        let blob_old = seed_blobs_db_fixture(
+            cache.path(),
+            "gen-old",
+            &[("k1", "src/a.rs", "ha")],
+            200 * 1024,
+            older,
+        );
+        let blob_new = seed_blobs_db_fixture(
+            cache.path(),
+            "gen-new",
+            &[("k2", "src/b.rs", "hb")],
+            200 * 1024,
+            now,
+        );
+        // Referenced by a checkout whose atlas dir would otherwise keep total > 0, or test direct blob overflow:
+        // Without checkouts, Phase 1 sees both blob dirs as unreferenced; test non-SQLite blob dir kept by
+        // active checkout while older blob dir overflows budget:
+        let co = seed_checkout_db_fixture(
+            cache.path(),
+            CheckoutDbFixture {
+                checkout_id: "co_active",
+                root: "/tmp/active",
+                org_repo: "Loctree/active",
+                generation: "gen-new",
+                files: &[("src/b.rs", "hb")],
+                padding_bytes: 4 * 1024,
+                modified_at: now,
+            },
+        );
+        assert!(co.exists());
+
+        // Budget 10KB cannot hold gen-new (~200KB), so both co_active and gen-old/gen-new must be pruned,
+        // and locks/0123456789abcdef.lock must NEVER be deleted.
+        let out = loct()
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["cache", "prune", "--max-size", "10KB", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!blob_old.exists(), "older blob store must be pruned");
+        assert!(!blob_new.exists(), "overflowing blob store must be pruned");
+        assert!(
+            lock_file.exists(),
+            "lock files in locks/ must never be deleted"
         );
     }
 
@@ -5758,7 +6519,9 @@ export const app = bootOnly + lazyThing;
         .unwrap();
         std::fs::write(
             temp.path().join("src/dead.ts"),
-            "export const deadThing = 4;",
+            // Not a primitive literal: bundlers inline `const x = 4`, so a
+            // literal here would (correctly) classify as possible_inlined.
+            "export const deadThing = Math.max(4, 0);",
         )
         .unwrap();
         std::fs::write(
@@ -5967,7 +6730,11 @@ export const app = bootOnly + lazyThing;
             String::from_utf8_lossy(&first.stderr)
         );
 
-        std::fs::write(temp.path().join("src/new.ts"), "export const stray = 1;").unwrap();
+        std::fs::write(
+            temp.path().join("src/new.ts"),
+            "export function stray() {\n  return 1;\n}\n",
+        )
+        .unwrap();
         // untracked sources no longer break the indexed reuse fence
         // (`--include-untracked` is the overlay). Dist `--src` still uses
         // Strict acquire, which reuses when the fence matches. Stage the new
@@ -7935,11 +8702,16 @@ mod find_literal_cli {
     /// and no fuzzy candidates promoted into primary matches.
     #[test]
     fn find_literal_returns_exact_non_symbol_token_hits() {
-        let fixture = fixtures_path().join("occurrences_backdrop");
+        let fixture = TempDir::new().unwrap();
+        copy_dir_all(
+            &fixtures_path().join("occurrences_backdrop"),
+            fixture.path(),
+        )
+        .unwrap();
         let cache = TempDir::new().unwrap();
 
         let output = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args(["find", "--literal", "checkout=success", "--json"])
             .assert()
@@ -7991,11 +8763,16 @@ mod find_literal_cli {
     /// it is raw literal evidence agents compare against filesystem search.
     #[test]
     fn find_literal_returns_exact_phrase_hits() {
-        let fixture = fixtures_path().join("occurrences_backdrop");
+        let fixture = TempDir::new().unwrap();
+        copy_dir_all(
+            &fixtures_path().join("occurrences_backdrop"),
+            fixture.path(),
+        )
+        .unwrap();
         let cache = TempDir::new().unwrap();
 
         let output = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args(["find", "--literal", "snapshot fresh", "--json"])
             .assert()
@@ -8067,7 +8844,12 @@ mod occurrences_quality_cli {
     use std::fs;
 
     fn run_occurrences(args: &[&str]) -> Value {
-        let fixture = fixtures_path().join("occurrences_backdrop");
+        let fixture = TempDir::new().unwrap();
+        copy_dir_all(
+            &fixtures_path().join("occurrences_backdrop"),
+            fixture.path(),
+        )
+        .unwrap();
         // Isolate the loctree cache per invocation. Several tests in this module
         // scan the same fixture path, so sharing the global cache races on the
         // project snapshot under parallel `cargo test` — yielding flaky empty
@@ -8075,7 +8857,7 @@ mod occurrences_quality_cli {
         // isolation used elsewhere in this file.
         let cache = TempDir::new().unwrap();
         let output = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args(args)
             .assert()
@@ -8128,12 +8910,18 @@ mod occurrences_quality_cli {
     fn find_literal_and_occurrences_are_at_parity() {
         let occ_json = run_occurrences(&["occurrences", "backdrop", "--json"]);
 
-        let fixture = fixtures_path().join("occurrences_backdrop");
+        let fixture = TempDir::new().unwrap();
+        copy_dir_all(
+            &fixtures_path().join("occurrences_backdrop"),
+            fixture.path(),
+        )
+        .unwrap();
         // Isolated cache: same fixture path as run_occurrences above; a shared
         // global cache would race under parallel `cargo test`.
         let cache = TempDir::new().unwrap();
+
         let find_out = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args(["find", "--literal", "backdrop", "--json"])
             .assert()
@@ -8177,10 +8965,15 @@ mod occurrences_quality_cli {
     /// CSS/TSX files, and every hit carries line/range metadata.
     #[test]
     fn find_literal_file_scope_returns_only_requested_file_with_range() {
-        let fixture = fixtures_path().join("occurrences_backdrop");
+        let fixture = TempDir::new().unwrap();
+        copy_dir_all(
+            &fixtures_path().join("occurrences_backdrop"),
+            fixture.path(),
+        )
+        .unwrap();
         let cache = TempDir::new().unwrap();
         let find_out = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args([
                 "find",
@@ -8217,7 +9010,7 @@ mod occurrences_quality_cli {
         );
 
         let stem_out = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args([
                 "find",
@@ -8247,7 +9040,7 @@ mod occurrences_quality_cli {
         );
 
         let empty_out = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args([
                 "find",
@@ -8271,7 +9064,7 @@ mod occurrences_quality_cli {
         assert_eq!(empty_json["literal_trust"]["absence_trustworthy"], true);
 
         let unresolved_out = loctree()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args([
                 "find",
@@ -9135,11 +9928,13 @@ pub enum Commands {
 
     #[test]
     fn query_auto_scan_suppresses_summary_boilerplate() {
-        let fixture = fixtures_path().join("rust_impl_methods");
+        let fixture = TempDir::new().expect("temp fixture dir");
+        copy_dir_all(&fixtures_path().join("rust_impl_methods"), fixture.path())
+            .expect("copy rust_impl_methods fixture");
         let cache = TempDir::new().expect("temp cache dir");
 
         let output = loct()
-            .current_dir(&fixture)
+            .current_dir(fixture.path())
             .env("LOCT_CACHE_DIR", cache.path())
             .args(["occurrences", "Recorder", "--json"])
             .assert()
@@ -9316,10 +10111,10 @@ mod snapshot_authority_golden {
         let cache = TempDir::new().expect("temp cache");
         let root = temp.path();
 
-        // Initial scan (bare `loct`). This writes `.loctree/context-atlas/`
-        // into the worktree; the fixture has no `.gitignore`, so loct's own
-        // artifacts sit there as untracked git dirt — the default
-        // first-touch state the guardian must NOT mistake for content drift.
+        // Initial scan (bare `loct`). The context atlas and the snapshot
+        // store live in the checkout cache, outside the worktree. The
+        // guardian must not treat that cache, or a missing `.gitignore`,
+        // as content drift.
         loct_in(root, cache.path()).assert().success();
 
         // Clean tree, same commit: the analytic sequence must execute with
@@ -9347,11 +10142,10 @@ mod snapshot_authority_golden {
         }
     }
 
-    /// The guardian must be blind to `.loctree/` even when
-    /// the entry NEVER lands in .gitignore. `LOCT_NO_GITIGNORE=1` suppresses
-    /// the first-scan append, so loct's own artifacts stay untracked git dirt
-    /// for the whole analytic sequence — the exact fail-log state
-    /// (2026-06-10: self-sustaining [DRIFT] loop on loct's own artifact).
+    /// acceptance after the atlas left the worktree.
+    /// `LOCT_NO_GITIGNORE=1` suppresses the first-scan append. Scan artifacts,
+    /// including the context atlas, stay in the checkout cache, so read verbs
+    /// must not `[DRIFT]`-rescan and must not invent a `.gitignore`.
     #[test]
     fn zero_drift_without_gitignore_entry() {
         let temp = mixed_universe_repo();
@@ -9363,8 +10157,12 @@ mod snapshot_authority_golden {
             .assert()
             .success();
         assert!(
-            root.join(".loctree").exists(),
-            "scan must write its artifacts into ./.loctree/"
+            !root.join(".loctree").join("context-atlas").exists(),
+            "context atlas must stay out of the worktree"
+        );
+        assert!(
+            cache_checkout_atlas_manifest(cache.path()).is_file(),
+            "scan materializes the context atlas in the checkout cache"
         );
         assert!(
             !root.join(".gitignore").exists(),
@@ -9548,14 +10346,14 @@ mod snapshot_authority_golden {
         let repo_view: Value =
             serde_json::from_slice(&output.stdout).expect("repo-view must emit JSON");
         assert_eq!(
-            repo_view["summary"]["files_analyzed"].as_u64(),
+            repo_view["summary"]["files"].as_u64(),
             Some(initial_count),
             "repo-view summary must report the unified universe"
         );
 
         // 5. findings.summary reports the same universe.
         let output = loct_in(root, cache.path())
-            .args(["findings"])
+            .args(["findings", "--json"])
             .assert()
             .success()
             .get_output()
@@ -9680,7 +10478,7 @@ mod dead_truth {
         // 1. quick_wins: zero "delete" verdicts anywhere, and neither
         //    declared bin file ever appears as a delete candidate.
         let output = loct_at(fixture.path(), cache.path())
-            .args(["findings"])
+            .args(["findings", "--json"])
             .assert()
             .success()
             .get_output()
@@ -10278,5 +11076,88 @@ mod answers_not_dead_ends {
             .success()
             .stdout(predicate::str::contains("handler"))
             .stdout(predicate::str::contains("invoke('greet')"));
+    }
+
+    #[test]
+    fn find_positional_path_scopes_to_file_without_repo_wide_fuzzy_dump() {
+        let temp = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        let dir = temp.path().join("path/to");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("OverlayChannelStatusView.swift"),
+            "struct OverlayChannelStatusView {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("OverlayConversationView.swift"),
+            "public let draftMicrophone = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("OverlayChannelMapView.swift"),
+            "struct OverlayChannelMapView {}\n",
+        )
+        .unwrap();
+
+        let mut scan = loct();
+        scan.current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["scan", "--full-scan"])
+            .assert()
+            .success();
+
+        let scoped_miss = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args([
+                "find",
+                "draftMicrophone",
+                "path/to/OverlayChannelStatusView.swift",
+                "--json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let miss_json: Value = serde_json::from_slice(&scoped_miss).expect("valid find json");
+        assert_eq!(miss_json["literal_matches"]["total"], 0);
+        assert_eq!(miss_json["literal_matches"]["universe"]["indexed_files"], 1);
+        assert_eq!(miss_json["literal_matches"]["universe"]["scanned_files"], 1);
+        assert_eq!(miss_json["literal_matches"]["file_scope"]["resolved"], true);
+        assert_eq!(
+            miss_json["literal_matches"]["file_scope"]["matched_paths"],
+            serde_json::json!(["path/to/OverlayChannelStatusView.swift"])
+        );
+        let fuzzy = miss_json["fuzzy_suggestions"]
+            .as_array()
+            .expect("fuzzy_suggestions array");
+        assert!(
+            fuzzy.is_empty(),
+            "scoped find must not emit unrelated repo-wide fuzzy matches: {miss_json}"
+        );
+
+        let scoped_hit = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args([
+                "find",
+                "draftMicrophone",
+                "path/to/OverlayConversationView.swift",
+                "--json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let hit_json: Value = serde_json::from_slice(&scoped_hit).expect("valid find json");
+        assert_eq!(hit_json["literal_matches"]["total"], 1);
+        assert_eq!(hit_json["literal_matches"]["files_matched"], 1);
+        assert_eq!(
+            hit_json["literal_matches"]["occurrences"][0]["file"],
+            "path/to/OverlayConversationView.swift"
+        );
     }
 }

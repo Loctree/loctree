@@ -39,6 +39,11 @@ pub struct GlobalOptions {
     /// Fail if no snapshot exists instead of auto-scanning (--no-scan)
     pub no_scan: bool,
 
+    /// Serve the existing snapshot immediately, even when stale, and never
+    /// scan (--no-rescan). A missing snapshot is an error; staleness is
+    /// reported on stderr.
+    pub no_rescan: bool,
+
     /// Fail if snapshot is stale (different git HEAD) - for CI (--fail-stale)
     pub fail_stale: bool,
 

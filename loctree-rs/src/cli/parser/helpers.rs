@@ -83,6 +83,7 @@ pub(crate) fn format_unknown_help_topic(topic: &str) -> String {
     let retirement = Command::retired_command_message(topic);
     let suggestion = match topic {
         "sniff" | "zombie" => Some("findings"),
+        "crowd" => Some("twins"),
         _ => suggest_similar_command(topic),
     };
     let mut message = format!("unknown topic '{topic}'");

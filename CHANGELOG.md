@@ -6,6 +6,228 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-12-21
+
+### Fixed
+
+- Scope positional paths in `loct find` and align MCP search results with the CLI (#101).
+- Parse Rust `emit_to` calls with tree-sitter and compare resolved event names when reporting pipeline mismatches (#103).
+- Return a result for each requested term in `--where-symbol` queries (#105).
+
+### Performance
+
+- Share the MCP snapshot cache across requests (#101).
+- Deduplicate symbol graphs in stored snapshots and reconstruct them during loading (#102).
+
+### Performance
+
+- Persist C-family/Swift symbol topology once in `Snapshot.symbol_graph`, moving parser fragments out of file rows and releasing legacy duplicate fragments on load. A compact resolver replay journal preserves incremental binding when definitions are added, renamed, made ambiguous, or deleted; Swift protocol witness credits retain only owner names and ranges. Storage profiles fence older fragment-dependent writers without changing the snapshot or symbol-graph schema versions. Legacy caches remain readable; their first scan refreshes C-family topology, and analysis-only sibling seeds reparse C-family files.
+- Bound MCP snapshot retention by both project count and a 512 MiB estimated weight budget (twice streamed serialized bytes). Oversized snapshots serve the current request without remaining cached; the budget does not cap in-flight request memory or process RSS.
+
+
+## [0.17.1] - 2026-12-17
+
+### Added
+
+- **`loct onboard` Section 5 (`Install Skill + MCP`, #99):**
+  - Idempotent detection and installation of the canonical `loctree` skill across Claude Code (`~/.claude/skills/loctree`), Agents (`~/.agents/skills/loctree`), Codex (`~/.codex/skills/loctree`), and Gemini/AGY (`~/.gemini/config/skills/loctree`) using symlink-first with copy fallback and non-destructive `loctree.bak*` backups.
+  - Safe, idempotent `loctree-mcp` registration across `~/.claude.json`, `~/.claude/mcp.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, `~/.gemini/settings.json`, `~/.cursor/mcp.json`, and optional `<project>/.mcp.json` while preserving existing servers and secrets.
+  - Extended TUI wizard to 5 steps, added Section 5 (`GET/POST /api/integrations` with CSRF guard) to the offline Mineral Editorial HTTP configurator, and added `--install-skill` / `--no-install-skill`, `--install-mcp` / `--no-install-mcp`, `--install-all`, and `--integrations` CLI flags.
+- **Declarative graph policy lint (`.loctree/policy.toml`, #98):**
+  - Added language-agnostic `analyzer::policy` supporting `[[forbid_import]]`, `[[forbid_reach]]` / `[[forbid_call]]` (cross-file reachability over unified `FileAnalysis`, `SymbolGraph`, and cross-boundary edges with shortest witness path and hop count), and `[[max_fan_in]]`.
+  - Auto-discovers `<root>/.loctree/policy.toml` or loads `--policy <PATH>` inside `loct lint`, integrated across human stdout, `--json`, `--sarif` (SARIF 2.1.0), and `--fail` (exit `1` on `error`-severity violations only; exit `2` on invalid/missing policy).
+- **Safe legacy in-tree `.loctree/context-atlas` cleanup (#98):**
+  - Added `clean_legacy_in_tree_atlas` with symlink/path-traversal protection, newer-`mtime` refusal, and strict Loctree-generated file allowlist (preserving user files and `.loctree/policy.toml`), wired into `loct doctor --fix` and `loct context --clean-legacy-atlas`.
+
+### Performance
+
+- **Parallel SQLite snapshot hydration (`snapshot_db/checkout.rs`, `snapshot_store.rs`, #99):**
+  - Added 64 MiB read cache + `PRAGMA temp_store = MEMORY`, single-tx `meta`/`sections` reads, covering-index `GraphEdge` scan (`edges_from_to`) skipping payload JSON decoding, WAL read tx closure before JSON decode, and LPT-scheduled `std::thread::scope` parallel payload deserialization (`>256 KiB`), plus fast `stored_input_key` check before hashing workspace inputs.
+  - Measured on `lu-mlx` (6,063 files, 21,478 edges, 194 MB DB): cold hydration `5.015s -> 1.216s` (`4.1x`), warm hydration `1.281s -> 123.8ms` (`10.3x`), CLI `--no-rescan slice` `1.042s -> 0.37s` (`2.8x`).
+
+### Fixed
+
+- Kept `loct findings` and `loct audit` cycle reporting aligned under capped traversal (#86).
+- Aligned `loctree-plugin/skills/loctree/SKILL.md` and `loctree-find` references with the `0.17.x` SQLite store and `loct find` pagination contract (#97).
+- Pulled Debian 12 musl release smoke image from mirror before Docker Hub in release CI (#96).
+
+## [0.17.0] - 2026-12-16
+
+### Added
+
+- Added `loct onboard` 4-section CLI onboarding wizard (`tui` and offline `127.0.0.1`
+  `--web` / `--mode http` Mineral Editorial configurator with CSRF-protected
+  `POST /api/config`), user-level (`~/.loctree/config.toml` / `LOCTREE_CONFIG_DIR`)
+  and project-level (`.loctree/config.toml`) config merging, atomic `0600`
+  `config.toml` writes (`onboarding_completed`), `--non-interactive`, `--reset`,
+  and a TTY-only first-run auto-onboarding guard on bare `loct`.
+- **Power Tech & Deep Semantics (0.17):**
+  - **Sealed E2E Pipelines, Routes & Native Bridges (`pipelines.rs`, `swift_routes.rs`, `proxy_bridges.rs`, `c_family.rs`, `zig.rs`):**
+    - Unified `loct routes` / `loct pipelines` extraction across Hummingbird (`use:`, trailing closures, `router.group`, `ServerAPIKeyMiddleware` `isExempt` auth scope, `:param`↔`{param}` `ParamSyntaxDrift`), Swift SSE clients, LoopbackHTTP + `NSXPCProtocol` pairs, FastAPI (`@websocket`, 2-level `APIRouter(prefix)` + `""` normalization, `BaseHTTPRequestHandler`, `[test]` exclusion by default), Node HTTP/Nitro (`node_http`, `nitro`), Nginx/Caddy `EXTERNAL_BOUNDARY` vs `--roots`, and Tauri `invoke` `camelCase↔snake_case`/`rename_all` parameter validation (`CLOSED` vs `OPEN`).
+    - Transparent `*_ffi.swift` UniFFI bridge extraction (`uniffi::Object`/`impl`/`fn`/`Record`/`Enum`/`callback_interface`), C/C++/ObjC bridging header extraction (`c_family_syntax.rs` / `semantic/c_family.rs`), and deterministic Zig analyzer (`zig.rs` + `is_zig_language_alias`/`is_zig_path`) wired through `extract_bridge_edges` into `CrossBoundaryEdge`.
+    - Two-level Tauri stack anti-FP gating (`has_tauri_stack` + per-file suppression for JS/Node scripts and `logger.emit`) and bounded `<32 KB` text outputs across `routes` and `pipelines`.
+    - Bumped `ANALYSIS_GENERATION` to `loctree-structural-v12-wave-b-routes-uniffi-cfam-zig`.
+  - **Deep Impact, Semantic Subsystem Twins, Suppressions×Impact & Extended Env-Truth (`impact.rs`, `semantic_twins.rs`, `suppression_inventory.rs`, `env_truth/*`, `aicx/overlay.rs`):**
+    - `loct impact <file> [--symbol <name>] [--reverse] [--include-tests] [--limit N|--all]`: multi-hop symbol witness paths traversing `CrossBoundaryEdge` bridges (UniFFI/Tauri/XPC/HTTP/C-ABI), separating `prod_reachers` from `test_reachers`.
+    - `loct suppressions [--prod|--test] [--missing-reason] [--since <ref>]`: production/test separation, missing-reason triage, blast-radius ranking, and `forgotten_gems` discovery across non-hidden project trees.
+    - `loct env-truth` + `loct context --file`: cross-process `Command::env` / `Process.environment` / `spawn` / `subprocess` / `services.yaml` pairing with near-name mismatch hints (`written-by-parent, never-read-by-child` / `read-by-child, never-passed-by-parent`), shell/Makefile/`env!()`/`Info.plist`/Pydantic `BaseSettings` sensors (with statement splitting and sourced-script assignment propagation), `<32 KB` text cap, `child_env_write` + read surfacing in `context --file`, and `<150 ms` pre-deserialization AICX freshness gating on large stale overlays.
+
+- **SQLite diet, build-dir ignores, stdout budgets, config universe & parser parity (0.17):**
+  - **Snapshot diet & build-artifact ignores (`snapshot_diet.rs`, `fs_utils.rs`, `detect.rs`):**
+    Minified/vendored megablobs (`*.min.js`, `*.bundle.js`, `*.min.css`, or JS/TS/CSS `>=16 KiB` with avg line `>400 B` or max line `>4096 B`) shed `symbol_usages` and `local_symbols` at analysis time while keeping their graph node (`resource_kind = "vendored"`) and preserving generated `*_ffi.swift` UniFFI bindings. `.build`, `.swiftpm`, `DerivedData`, and `.next` are skipped by default unless `--scan-all`. `detect_stack` also recognizes Swift/Xcode manifests and `next.config.*` `.next` ignores, and `Package.swift` is recognized as an explicit project marker.
+  - **Config & infra text universe (`text_universe.rs`, `loctree-mcp`):**
+    Tracked config/infra files (`*.conf`, `Caddyfile*`, `*.plist`, `.env*`, etc.) join `find --literal`, `occurrences`, `find --regex`, `slice`, `focus`, and `body`, with MCP `find` (`literal: true`) at CLI parity and bounded output budgets.
+  - **TypeScript, Swift, CSS & CLI ergonomics:**
+    Indexed multiline TS/TSX class methods (`ast_js` + `loctree-ast::extractors::ts::class_method_definitions`), Swift extension/OS-entry dispatch credits (`NSApplicationDelegate`, `UIApplicationDelegate`, `UIWindowSceneDelegate`, `NSExtensionRequestHandling`, `NSXPCListenerDelegate`, `beginRequest`, `scene`, `listener`), single-line CSS selectors + Tailwind disclosure in `layoutmap`, unified `--root` alias across subcommands, `--limit` alias on `dead`, `--all` paging bypass, and `cycles --limit`. Bumped `ANALYSIS_GENERATION` (`v11`) so cached `0.16.0` stores cleanly rebuild new TS method, Swift OS-entry, and diet facts.
+
+### Changed
+
+- Migrated PR and push CI workflows (`ci.yml`, `loctree-ci.yml`, `semgrep.yml`,
+  `coverage.yml`, `vscode-extension.yml`, `jetbrains-plugin.yml`) from paid
+  GitHub-hosted runners (`ubuntu-latest` / `macos-latest`) onto isolated rootless
+  Podman self-hosted runners with strict
+  fork-PR guards and preinstalled toolchain verification, removed 6 legacy
+  hosted bot workflows (`claude.yml`, `gemini-*.yml`), and updated
+  `tests/preflight_contract.sh` to enforce runner selection.
+- **Hard-delete legacy `crowd/` module (replaced by `loct twins --subsystems`):**
+  - Removed `loctree-rs/src/analyzer/crowd/` (`clustering.rs`, `mod.rs`, `output.rs`, `similarity.rs`, `types.rs`) and `crowds` fields/components from `output.rs`, `report.rs`, `for_ai.rs`, `analysis_reports.rs`, `reports/` (`crowds.rs`, `crowds_graph.js`, `ReportSection.crowds`), `tagmap`, and `loctree-mcp` `find`.
+  - `loct crowd` now prints a migration pointer (`[loct][deprecated] 'loct crowd' has been removed in 0.17 (replaced by Semantic Subsystem Twins). Run 'loct twins --subsystems' instead.`) to stderr and exits with code `2`.
+- **Remove custom JS/TS linters from `loct findings` & `loct lint` (delegated to `oxlint` / `clippy`):**
+  - Removed `loctree-rs/src/analyzer/{react_lint,ts_lint,memory_lint}.rs`, `FindingsLint` / `lint_js_ts_single_pass`, `react_lint`/`ts_lint`/`memory_lint` fields from `Findings`, `FindingsSummary`, and `AgentBundle`, and `--deep`/`--ts`/`--react`/`--memory` flags from `loct lint`.
+  - `loct findings` text output and `findings --json` (`delegated_linting`) now explicitly document that generic JS/TS/Rust syntax & style linting is delegated to `oxlint` (JS/TS) and `clippy` (Rust), keeping Loctree focused on agent-era structural truth.
+- **Subdirectory read-only guard (semantic delta):** Read-only queries targeting a subdirectory strictly inside an enclosing git checkout (`read_only_subdir_scope` + `Snapshot::scoped_to_subdir`) now answer from an in-memory filtered view of the root snapshot instead of overwriting the root `snapshot.db`; subdirectory read commands emit git-root-relative paths.
+- **`loct findings` default output (semantic delta):** Bare `loct findings` emits a bounded `<4 KB` human summary (`findings_text.rs`) instead of full JSON; pass `--json` for the full artifact (`--summary` continues emitting summary JSON).
+- **`loct dist` TS/JS calibration (semantic delta):** Type-only exports are excluded from runtime dead-export candidates (`typeOnlySkipped`), and primitive-literal `const` / TS `enum` exports are downgraded to `verify_first` (`possible_inlined`) rather than reported as `deadExports`.
+
+### Fixed
+
+- `loct cache list` / `stats` / `prune` / `clean` now account for `checkouts/` and `blobs/` alongside `projects/`, GC orphaned seed rows in `blobs/*/analyses.db` before evicting oldest checkouts/projects/blobs, and allow `--all` with `--max-size` and `--older-than`.
+- **Live audit and Rust 1.100 stabilization (0.17):**
+  - `loct pipelines` / `loct events` / `loct routes`: scoped Tauri `emit()`/`emit_to()` linkage strictly to enclosing/called Rust function spans (eliminating file-level sibling smear), constrained cross-file `internal_call` hops to resolved module/import qualifiers (excluding test callers from prod `sealedPipelines` and bounding hop chains), stripped Rust comments before `#[tauri::command]` parameter extraction while treating Tauri v2 `Channel<T>` as a JS-passed parameter, unquoted event literals and resolved cross-file `pub(...) const` `emit_to` targets, matched Swift `.camelCaseMethod()` UniFFI `Object` calls, and tagged `*fixture*` JS/MJS route scripts as `[test]` (exposed via `loct routes --include-tests`).
+  - `loct impact --symbol --reverse`: removed `<module>` file-import fallback when the caller does not reference the target method/symbol, and classified inline `#[cfg(test)]` / `#[test]` / `#[tokio::test]` callers inside `src/*.rs` into `test_reachers`.
+  - `loct env-truth` / `loct twins --subsystems` / `loct snapshot`: excluded synthetic `<dynamic>` reads and external Apple/Tauri signing env vars from `orphan_reads` and twin feature vectors, deduplicated repeated file paths in `env-truth` Markdown, vetoed transitive merges of same-app sibling `routers/`/`routes/` modules without shared HTTP endpoints, filtered empty language labels from `SnapshotMetadata.languages` and `Languages:` summaries, bypassed `store::reuse_input` on `rebuild_invalid_cache` so incompatible-generation rebuilds persist cleanly to `snapshot.db`, and resolved Rust 1.100 `clippy::needless_bool` lints across modified files.
+
+- **`loct doctor` & `loct context` / `loct prism` / `loct body`:**
+  - `loct doctor --json` and `loct doctor --project "$PWD" --json` now share text mode's default project-local checks, surface stale in-tree `.loctree/context-atlas` warnings naming the active `atlas_dir`, and exit non-zero on corrupt stores.
+  - `loct body` borrows `&Snapshot` and prefilters `--file` before disk reads; `loct context` / `loct prism` hoist snapshot-global work, enforce `DEFAULT_CONTEXT_TARGET_BUDGET = 10` (`omitted_targets`), and surface Rust `tests/*.rs` and Python `test_*.py` in `likely_tests`.
+  - `loct audit` removes crowds from default output, fixes header metadata (`AuditBreakdown` + `Dead exports: N high + M low`), unifies canonical twin selection (`choose_canonical_twin_index` sorting barrel files after defining files), and enforces `<20 KB` stdout caps across `twins`, `commands`, `occurrences`, and `focus`.
+  - `loct occurrences` / `loct find --literal` resolve snapshot-relative paths against `snapshot.metadata.roots` when reading subdirectory-scoped snapshots.
+- Unified CLI `loct repo-view` and MCP `repo-view` onto one DB-first compact
+  builder (`loctree::repo_view::build_repo_view`), replacing CLI's legacy
+  `Mode::ForAi` full-scan `AgentBundle` dump with the bounded ~3.5–4.6 KB
+  overview and fixing `cycles` and `twins` count drift (`find_cycles_classified_with_lazy`
+  + `ReviewedView::cycle_suppressed`, `canonical_exact_twins_with_sources` +
+  `!omit_from_duplicate_groups`).
+- `loct doctor` now reads `checkouts/<id>/snapshot.db` (DB-first checkout store)
+  alongside legacy `projects/<id>/snapshot.json` buckets, instead of reporting
+  `corrupt (no canonical_root in cached snapshot)` or `not-found` on healthy
+  DB-first repositories while still flagging corrupt/uninitialized SQLite stores
+  or missing metadata.
+- The LSP reparses changed full-document saves and replacements so live
+  symbols match the new buffer. Saving shorter TypeScript or JavaScript
+  files could previously crash the server before it queued a refresh.
+- Cycle enumeration sorts each node's adjacency list before Tarjan and the
+  capped DFS, so `loct findings` and `loct audit` report the same directed
+  rings on the same graph regardless of edge insertion order. Existing
+  per-SCC caps, lazy-vs-strict split, and suppression are unchanged.
+
+## [0.16.0] - 2026-12-12
+
+### Snapshot store (DB-first)
+
+- Every checkout gets its own SQLite snapshot store (`snapshot.db`) under the
+  loctree cache, with a point-query reader and bounded locks. It is the default
+  publication; `snapshot.json` stays available through
+  `loct snapshot export|import`, and a legacy JSON snapshot is still served
+  with a deprecation note until `loct scan` builds the store.
+- Read and Edit hooks recognize published SQLite snapshots without an
+  in-tree `.loctree/` directory. Both Grep hooks respect nested Git roots.
+- `loct cache clean` never removes a store that a reader still holds open.
+- `--no-rescan` is honored by `loct context` too: a missing snapshot is an
+  error and a stale one is served with a warning on stderr.
+- `--no-rescan` requires an existing snapshot for context, prism, dist and
+  queries. Stale reads warn on stderr even when query progress is quiet.
+- SQLite saves commit or clear the reuse key with the graph. Imports cannot
+  inherit a previous scan's key. Automatic `loctjq` discovery prefers an
+  export from the checkout store before falling back to legacy JSON.
+- Snapshot transfers reject duplicate paths and options in place of paths.
+  Use `./-name` for a file whose name starts with a dash.
+- `tree --root` and segment-anchored plain filters support Windows paths.
+  Explicit regular expressions still see the original path.
+- Blob garbage collection respects leases. `LOCT_CACHE_DIR` refuses path traversal.
+- The Rust resolver cache is scoped to one scan, so overlapping scans never
+  serve each other stale edges.
+- The Context Atlas is written to the checkout cache instead of the working
+  tree; an old in-tree `.loctree/context-atlas` is left in place and reported.
+
+### Analysis precision
+
+- Cross-crate re-exports resolve in Cargo workspaces; Tauri `macro_rules`
+  handlers, plugin calls and inter-file IPC parameter propagation for JS/TS;
+  an opt-in cached compiler macro-expansion lane.
+- `uniffi::export` Rust symbols link to their Swift call sites; Swift
+  synthesized roots are excluded and `cfg` platform variants are classified.
+- Python: single-emission symbols, LEGB shadow detection, dynamic loaders and
+  Starlette lifespan; imports stay confined to the workspace.
+- Lint precision for comments, store cleanup, `isActive` guards and CSS theme
+  tokens.
+
+### Query surface
+
+- One shared tree-sitter S-expression query engine behind MCP
+  `find(mode="ast")`, the LSP and the editors' AST query runner (the CLI has
+  no AST query mode yet). Exact file
+  paths take precedence over suffix matches. Disk reads stay inside the project.
+- `slice` and `focus` are slim by default; `--include-locals` adds locals.
+- `where-symbol` accepts several names at once and member kinds;
+  `occurrences` reports roles and filters by them.
+- `body` extraction is syntax-grounded and survives braces inside strings,
+  comments and macros.
+
+### MCP
+
+- Large payloads spill out of the tree (7-day TTL GC); AICX lookups fail open
+  after 15 seconds; graph results are budgeted and say when they were bounded;
+  `slice` accepts a batch of files; Streamable HTTP sessions recover after a
+  reconnect.
+- The HTTP transport refuses a present but blank or undecodable `Origin`
+  header (only an absent header is treated as a non-browser client).
+- MCP tools refuse `expand_macros`; compiler macro expansion stays an opt-in
+  lane of standalone CLI scans only. Payload GC deletes only expired regular
+  payload files and refuses symlinked cache components.
+- Cloud relay protocol scaffolding (frames, backoff, stream table) is compiled
+  only in unit tests: release binaries contain no relay code and `--relay-url`
+  only logs that the relay is not linked. There is no relay transport yet, and
+  `/mcp/ws` is not mounted.
+
+### Editors
+
+- `loctree-lsp` refreshes calmly (no refresh storms) and the VS Code watcher
+  is cleaned up; blast-radius CodeLens/hover, tiered diagnostics, a slice and
+  impact explorer, and the shared AST query runner.
+- The JetBrains plugin discovers `loctree-lsp` deterministically and verifies
+  it with SHA-256.
+- Editors recognise a legacy `snapshot.json` cache when the checkout store is
+  missing; JetBrains restarts the server with the newly selected binary; VS Code
+  forwards diagnostic severity overrides and opens explorer rows in the
+  requesting workspace.
+- VS Code no longer advertises `loctree.autoRefresh`, which had no effect:
+  the server refreshes after each save.
+- LSP columns are UTF-16 (no panic on multi-byte text) and CodeLens counts
+  stay on one snapshot generation.
+
+### Distribution
+
+- The public mirror export keeps Rust literals intact, stays rustfmt-clean and
+  refuses private checkout roots and the operator home anywhere in the tree;
+  `component-sync.sh` gains `--branch <ref>` and `--profile public-core|full`
+  (fail-closed).
+- Homebrew formulas render from the signed `Loctree/loctree-release` archives
+  for the mirror to publish; the suite workflows no longer push taps.
+- The export rejects staged symlinks and private paths inside binary files.
+- Agent hooks: `loctree-first-guard.py` judges the search target, the new-file
+  edit hook is quiet and read context is throttled.
+
 ## [0.15.3] - 2026-12-09
 
 - Prebuilt-First Homebrew tap formulas (`scripts/render-homebrew-formula.sh`,
@@ -658,21 +880,117 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 - Preserve AICX CLI stdout/stderr until the existing invocation deadline; delayed
   pipe delivery now returns complete semantic data or an explicit timeout, never empty success.
-- Restore the established manual npm trusted publisher using signed released bundles.
-- Wait for public npm registry visibility before publishing dependent wrappers.
+
+- Packaging overlays create hook-compliant automation commits without disabling repository hooks.
+
+- Preserve the proven public npm trusted-publisher identity and publish signed
+  release bundles through hosted OIDC with provenance.
+- Wait for exact npm versions to become publicly visible before advancing to
+  dependent wrapper publication; registry 404 propagation has a bounded deadline.
+
+- Public source exports include the current editor/plugin wrappers so new LSP
+  contracts are not paired with stale public clients; generated editor caches
+  and binary outputs stay excluded.
+- Component exports inherit workspace dependency versions and features from
+  the selected source instead of silently downgrading the MCP protocol SDK.
+
+### Security
+
+- npm publication accepts only the pinned GPG primary key and checks out the exact signed tag.
+
+- Tagged crate publication applies a reviewed packaging overlay only to its
+  exact pinned base SHA, keeping immutable binary tags and clean Cargo source.
+- Unreferenced historical compiled renderer WASM is excluded from public
+  packages and source exports; it carried personal build paths.
+- Public source exports and renderer crate packages exclude historical local
+  reports and generated HTML; examples use synthetic workspace/session values.
 
 ## [0.15.0] - 2026-10-14
 
-### Added
-- Question-led structural [Recipes](https://loctree.com/docs/recipes) for ownership,
-  impact, runtime contracts, dependencies and evidence.
-
 ### Fixed
-- Literal/regex search coverage and explicit unsupported untracked-discovery modes.
-- Python multiline annotations, consumed default-object members and Zig root containment.
-- MCP startup/shutdown handling and nullable editor health contracts.
-- Registry-selected signed installation and editor clients aligned with 0.15.0 servers.
 
+- VS Code and JetBrains preserve an unknown (`null`) LSP health score instead
+  of displaying `null/100` or an invented zero, including briefs and tooltips.
+- `find --discover`, definition lookup, and file-only search reject
+  `--include-untracked` with an actionable error instead of silently ignoring
+  it. Default/literal and regex searches retain their in-memory overlay.
+- Members synthesized from a default-exported JS object inherit consumption of
+  the default binding. Unused named exports and unconsumed object members remain
+  dead-code candidates.
+- Python type usage extraction retains parameter annotations continued after
+  a newline or comment inside parentheses without treating suite bodies or
+  parentheses in strings as type annotations.
+- Zig imports outside the canonical scan root, including symlink escapes, no
+  longer become absolute phantom targets in the local dependency graph.
+- MCP installs Unix shutdown handlers before announcing HTTP readiness, so an
+  immediate SIGTERM cannot bypass lock cleanup through the default signal action.
+- The public installer resolves the published stable release index instead of
+  requesting the source tree's unpublished development version. Exact stable
+  overrides remain supported; invalid or prerelease selections fail closed.
+- A scan whose cache directory is removed while artifacts are being written
+  (`loct cache clean`, a manual cleanup) now fails with a non-zero exit and a
+  message naming the cause and the remedy, instead of printing
+  `[loctree][warn] failed to write auto artifacts` and exiting 0 with the
+  snapshot already gone. Best-effort artifact failures (e.g. an HTML render)
+  with the snapshot still in place remain a warning.
+- Crowd detection no longer dominates a bare `loct` scan on large repos. On
+  oh-my-pi (8.7k files, 21k edges) the walk took 3.5 s and the scan returned
+  after 13 min: importer counts rescanned every edge per file, per name
+  pattern, allocating a string per comparison. Edges are now indexed once by
+  slash-boundary target suffix and importer counts are computed once per run
+  and shared by all patterns. Matching is now boundary-exact: `src/myfoo.rs`
+  no longer counts as an importer of `foo.rs`, and `src/abc.ts` not of
+  `src/a`; folder ↔ `index.{ts,tsx,js}` barrel normalization is kept.
+- Report graph truncation (`MAX_GRAPH_NODES` 8000 / `MAX_GRAPH_EDGES` 12000,
+  `--max-nodes` / `--max-edges`) now keeps the most connected surface instead
+  of the alphabetically first paths: nodes are ranked by degree over the full
+  edge list and edges by the degree of their endpoints, with path as the
+  deterministic tie-break. On large repos the old cut silently dropped the
+  alphabetical tail (`sdk/`, `scripts/`, `types/`…) including real hubs. The
+  stderr warning now reports the counts actually kept after the cut.
+
+### Security
+
+- Updated Rustls to 0.23.46 and editor packaging dependencies to clear the
+  release dependency audits. VSCE 4 and OVSX 1.2 run on Node 22 in CI.
+- Build-farm bundles remain in draft until the release team completes
+  Darwin signing/notarization, GPG signing and artifact verification.
+- CodeQL follows the active organization-managed default setup. Removed the
+  conflicting advanced workflow and its repository-wide logging-query exclusion;
+  intentional CLI result output is assessed per alert.
+- Removed `.github/workflows/codex-auto-fix.yml` from the suite line. It ran
+  a privileged `workflow_run` job (`contents: write`, `pull-requests: write`,
+  `OPENAI_API_KEY`) over the failed run's untrusted `head_sha`. The public
+  line dropped it on 2026-08-21; the cut had not reached `develop`.
+  `vscode-extension.yml` now defaults `GITHUB_TOKEN` to `contents: read`.
+
+### Documentation
+
+- README install section now matches the published channels: the Homebrew
+  formulas `loctree/cli/loct` and `loctree/mcp/loct-mcp` exist and are named,
+  `cargo add` is unpinned, and the manual bundle download uses the public
+  `https://loctree.com/releases/<version>/` path with SHA-256 and GPG
+  verification instead of a token-gated private release URL. Maintainer
+  notarization setup moved to `distribution/macos/README.md`.
+- License statements are consistent: `report-leptos` README says BUSL-1.1
+  (it inherits the workspace license; it said MIT), and the JetBrains plugin
+  and Claude Code plugin READMEs state the existing split — MIT wrapper,
+  BUSL-1.1 engine — as the VS Code README already did.
+
+## [0.15.0-dev] - 2026-09-27
+
+### Changed
+
+- The `loctree-first` hook has two modes. Every copy shipped to external users
+  (codex marketplace plugin, `loctree-plugin`) defaults to **advisory**: it
+  never blocks a command and never mutates tool output — a repo-wide grep/rg
+  runs unchanged and gets a short `loct` recipe attached as additional
+  context. **Strict** (`LOCTREE_FIRST_GUARD=strict`, wired by
+  `install-ai-hooks.sh` on our own machines) denies any in-repo grep/rg —
+  including `command grep`/`command rg` — with the full recipe map and the
+  feedback contract. Pipes, file listing, and out-of-repo
+  searches always pass; `LOCTREE_FIRST_GUARD=0` disables the hook. Both
+  shipped guard copies share one quote- and heredoc-aware implementation.
 
 ## [0.14.5] - 2026-09-20
 
@@ -913,8 +1231,6 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Test suites no longer read or write the operator's real cache.
 
 ### Security
-
-- npm publication accepts only the pinned GPG primary key and checks out the exact signed tag.
 
 - VS Code extension lockfile: `fast-uri` 3.1.4, `linkify-it` 5.0.2.
 

@@ -636,6 +636,14 @@ pub fn run_import_analyzer(root_list: &[PathBuf], parsed: &ParsedArgs) -> io::Re
         &global_analyses,
     );
 
+    // generate_handler! entries that name no visible command function.
+    let global_registered_without_handler =
+        crate::analyzer::coverage::compute_registered_without_handler(
+            &global_analyses,
+            &focus_set,
+            &exclude_set,
+        );
+
     // Handlers that have #[tauri::command] but are never registered via generate_handler!.
     let global_unregistered_handlers = compute_unregistered_handlers(
         &global_be_commands,
@@ -730,6 +738,7 @@ pub fn run_import_analyzer(root_list: &[PathBuf], parsed: &ParsedArgs) -> io::Re
             dead_exports: &dead_exports,
             circular_imports: &circular_imports,
             pipeline_summary: &pipeline_summary,
+            policy_violations: &[],
             snapshot: Some(&minimal_snapshot),
         })
         .map_err(|err| io::Error::other(format!("Failed to serialize SARIF: {err}")))?;
@@ -749,6 +758,7 @@ pub fn run_import_analyzer(root_list: &[PathBuf], parsed: &ParsedArgs) -> io::Re
                 be_commands: &global_be_commands,
                 missing_handlers: &global_missing_handlers,
                 unregistered_handlers: &global_unregistered_handlers,
+                registered_without_handler: &global_registered_without_handler,
                 unused_handlers: &global_unused_handlers,
                 pipeline_summary: &pipeline_summary,
                 git: Some(&git_ctx),

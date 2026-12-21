@@ -176,6 +176,7 @@ pub fn config_from_params(params: &SliceParams) -> SliceConfig {
     SliceConfig {
         include_consumers: params.consumers,
         max_depth: params.depth.unwrap_or(defaults.max_depth),
+        ..Default::default()
     }
 }
 

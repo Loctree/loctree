@@ -1,19 +1,73 @@
 //! Configuration file support for loctree.
 //!
-//! Loads optional `.loctree/config.toml` from project root.
+//! Loads optional user-level (`~/.loctree/config.toml`) and project-level
+//! (`.loctree/config.toml`) configuration, merging user defaults under project
+//! overrides cleanly.
 
 #[cfg(test)]
 use crate::test_env as env;
 #[cfg(not(test))]
 use std::env;
 
-use serde::Deserialize;
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Scope for reading or writing `config.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigScope {
+    /// Global user configuration (`~/.loctree/config.toml` or `$LOCTREE_CONFIG_DIR/config.toml`).
+    #[default]
+    User,
+    /// Project-local configuration (`<project>/.loctree/config.toml`).
+    Project,
+}
+
+/// User-facing onboarding preferences written into `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingPreferences {
+    pub auto_clean: bool,
+    pub max_size: String,
+    pub older_than: String,
+    pub parser: String,
+    pub library_mode: bool,
+}
+
+impl Default for OnboardingPreferences {
+    fn default() -> Self {
+        let defaults = LoctreeConfig::default();
+        Self {
+            auto_clean: defaults.cache.auto_clean,
+            max_size: defaults.cache.max_size,
+            older_than: defaults.cache.older_than,
+            parser: defaults.analyzer.parser,
+            library_mode: defaults.library_mode,
+        }
+    }
+}
+
+impl OnboardingPreferences {
+    /// Extract onboarding-managed fields from an existing [`LoctreeConfig`].
+    pub fn from_config(config: &LoctreeConfig) -> Self {
+        Self {
+            auto_clean: config.cache.auto_clean,
+            max_size: config.cache.max_size.clone(),
+            older_than: config.cache.older_than.clone(),
+            parser: normalize_parser_strategy(&config.analyzer.parser).to_string(),
+            library_mode: config.library_mode,
+        }
+    }
+}
 
 /// Root configuration structure
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoctreeConfig {
+    /// Whether interactive onboarding has been completed.
+    #[serde(default)]
+    pub onboarding_completed: bool,
     /// Automatic snapshot retention. Uses the same units as `loct cache clean`.
     pub cache: CacheConfig,
     pub tauri: TauriConfig,
@@ -41,10 +95,40 @@ pub struct LoctreeConfig {
     /// Complements same-file wrapper autodetection on the Rust side.
     #[serde(default)]
     pub event_wrappers: Vec<String>,
+    /// Per-repo vocabulary for `loct twins --subsystems` (`[semantic_twins]`).
+    #[serde(default)]
+    pub semantic_twins: SemanticTwinsConfig,
+}
+
+/// Project vocabulary for subsystem twins.
+///
+/// The built-in synonym table lives in `analyzer::semantic_twins`; this
+/// section only *adds* buckets. A config bucket never merges into a built-in
+/// one — a name that collides with a built-in bucket becomes a separate bucket
+/// (`config:<name>`), so a project cannot silently re-wire the shared table
+/// and polysemous words (`session`) can never bridge two domains.
+///
+/// ```toml
+/// [semantic_twins]
+/// # Two spellings of one concept, compared only with each other.
+/// aliases = [["LOCAL_API_BASE", "REMOTE_MEDIA_BASE"], ["exampleapp", "a1bus"]]
+/// # A named domain bucket of its own.
+/// [semantic_twins.synonyms]
+/// media_base = ["media_base", "house_media", "local_api"]
+/// ```
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SemanticTwinsConfig {
+    /// Named extra buckets: `name = ["token", "token", ...]`.
+    pub synonyms: BTreeMap<String, Vec<String>>,
+    /// Equivalence groups; each group is its own bucket.
+    pub aliases: Vec<Vec<String>>,
+    /// Override of the per-bucket member cap (default `MAX_BUCKET_MEMBERS`).
+    pub max_bucket_members: Option<usize>,
 }
 
 /// Retention limits apply to idle, unleased generations; never to snapshot facts.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {
     pub auto_clean: bool,
@@ -69,7 +153,7 @@ impl Default for CacheConfig {
 /// Cold-scan parser strategy. `oxc` is the default and tracks current
 /// behavior; `ts` switches JS/TS dispatch over to the
 /// tree-sitter extractor pipeline. Per-language opt-in is intentionally
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalyzerConfig {
     /// Parser knob name. Any unknown value falls back to `oxc`.
@@ -77,12 +161,20 @@ pub struct AnalyzerConfig {
     pub parser: String,
 }
 
+impl Default for AnalyzerConfig {
+    fn default() -> Self {
+        Self {
+            parser: default_parser_strategy(),
+        }
+    }
+}
+
 fn default_parser_strategy() -> String {
     "oxc".to_string()
 }
 
 /// Tauri-specific configuration
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TauriConfig {
     /// Additional attribute macros that generate Tauri commands.
@@ -100,12 +192,145 @@ pub struct TauriConfig {
     pub invalid_command_names: Vec<String>,
 }
 
+/// Resolve the user-level Loctree config directory (`~/.loctree`).
+///
+/// Precedence:
+/// 1. `LOCTREE_CONFIG_DIR` (if non-empty)
+/// 2. `HOME` + `/.loctree` (if non-empty)
+/// 3. `dirs::home_dir()` + `/.loctree`
+pub fn user_config_dir() -> Option<PathBuf> {
+    if let Some(custom) = env::var_os("LOCTREE_CONFIG_DIR") {
+        let custom_str = custom.to_string_lossy();
+        let trimmed = custom_str.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let home_str = home.to_string_lossy();
+        if !home_str.trim().is_empty() {
+            return Some(PathBuf::from(home).join(".loctree"));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(profile) = env::var_os("USERPROFILE") {
+        let profile_str = profile.to_string_lossy();
+        if !profile_str.trim().is_empty() {
+            return Some(PathBuf::from(profile).join(".loctree"));
+        }
+    }
+    dirs::home_dir().map(|home| home.join(".loctree"))
+}
+
+/// Resolve the user-level `config.toml` path (`~/.loctree/config.toml`).
+pub fn user_config_path() -> Option<PathBuf> {
+    user_config_dir().map(|dir| dir.join("config.toml"))
+}
+
+/// Resolve the project-level `config.toml` path (`<root>/.loctree/config.toml`).
+pub fn project_config_path(root: &Path) -> PathBuf {
+    crate::snapshot::project_config_dir(root).join("config.toml")
+}
+
+/// Resolve the target `config.toml` path for the requested scope.
+pub fn config_path_for_scope(scope: ConfigScope, project_root: Option<&Path>) -> Option<PathBuf> {
+    match scope {
+        ConfigScope::User => user_config_path(),
+        ConfigScope::Project => {
+            let root = project_root.unwrap_or_else(|| Path::new("."));
+            Some(project_config_path(root))
+        }
+    }
+}
+
+fn read_toml_table(path: &Path) -> Option<toml::Table> {
+    if !path.exists() {
+        return None;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(content) => match toml::from_str::<toml::Table>(&content) {
+            Ok(table) => Some(table),
+            Err(e) => {
+                eprintln!("[loctree][warn] Failed to parse {}: {}", path.display(), e);
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("[loctree][warn] Failed to read {}: {}", path.display(), e);
+            None
+        }
+    }
+}
+
+fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base_sub)), toml::Value::Table(overlay_sub)) => {
+                merge_toml_tables(base_sub, overlay_sub);
+            }
+            (_, val) => {
+                base.insert(key, val);
+            }
+        }
+    }
+}
+
+fn validate_cache_retention(config: &mut LoctreeConfig, source_label: &str) {
+    if config.cache.auto_clean
+        && (parse_cache_size(&config.cache.max_size).is_none()
+            || parse_cache_age(&config.cache.older_than).is_none())
+    {
+        eprintln!(
+            "[loctree][warn] Invalid cache retention in {source_label}: cache.max_size must use size units (e.g. 8GB) and cache.older_than must use days (e.g. 7d). Using default cache retention; automatic cleanup remains enabled."
+        );
+        config.cache = CacheConfig::default();
+    }
+}
+
 impl LoctreeConfig {
-    /// Load config from `.loctree/config.toml` in the given root directory.
-    /// Returns default config if file doesn't exist or is invalid.
+    /// Load merged config: user-level `~/.loctree/config.toml` defaults overlaid
+    /// with project-level `.loctree/config.toml`.
+    /// Returns default config if neither file exists or is valid.
     pub fn load(root: &Path) -> Self {
-        let config_path = crate::snapshot::project_config_dir(root).join("config.toml");
-        Self::load_from_path(&config_path)
+        let user_table = user_config_path().and_then(|path| read_toml_table(&path));
+        let project_path = project_config_path(root);
+        let project_table = read_toml_table(&project_path);
+
+        let mut merged = user_table.unwrap_or_default();
+        if let Some(proj) = project_table {
+            merge_toml_tables(&mut merged, proj);
+        }
+
+        if merged.is_empty() {
+            return Self::default();
+        }
+
+        match toml::Value::Table(merged).try_into::<Self>() {
+            Ok(mut config) => {
+                validate_cache_retention(&mut config, &project_path.display().to_string());
+                config
+            }
+            Err(e) => {
+                eprintln!(
+                    "[loctree][warn] Failed to deserialize merged config for {}: {}",
+                    project_path.display(),
+                    e
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// Load only user-level `~/.loctree/config.toml` (without project overrides).
+    pub fn load_user() -> Self {
+        user_config_path()
+            .map(|path| Self::load_from_path(&path))
+            .unwrap_or_default()
+    }
+
+    /// Load only project-level `.loctree/config.toml` (without user defaults).
+    pub fn load_project_only(root: &Path) -> Self {
+        Self::load_from_path(&project_config_path(root))
     }
 
     /// Load config from a specific path.
@@ -117,16 +342,7 @@ impl LoctreeConfig {
         match std::fs::read_to_string(path) {
             Ok(content) => match toml::from_str::<Self>(&content) {
                 Ok(mut config) => {
-                    if config.cache.auto_clean
-                        && (parse_cache_size(&config.cache.max_size).is_none()
-                            || parse_cache_age(&config.cache.older_than).is_none())
-                    {
-                        eprintln!(
-                            "[loctree][warn] Invalid cache retention in {}: cache.max_size must use size units (e.g. 8GB) and cache.older_than must use days (e.g. 7d). Using default cache retention; automatic cleanup remains enabled.",
-                            path.display()
-                        );
-                        config.cache = CacheConfig::default();
-                    }
+                    validate_cache_retention(&mut config, &path.display().to_string());
                     config
                 }
                 Err(e) => {
@@ -163,7 +379,176 @@ impl LoctreeConfig {
     }
 }
 
-fn normalize_parser_strategy(value: &str) -> &'static str {
+/// Returns `true` if either user-level `~/.loctree/config.toml` or
+/// project-level `.loctree/config.toml` marks `onboarding_completed = true`.
+pub fn is_onboarding_completed(project_root: Option<&Path>) -> bool {
+    if LoctreeConfig::load_user().onboarding_completed {
+        return true;
+    }
+    project_root.is_some_and(|root| LoctreeConfig::load_project_only(root).onboarding_completed)
+}
+
+/// Atomically write `content` to `path` via a same-directory temp file,
+/// enforcing `0600` permissions on Unix before renaming into place.
+pub fn write_atomic_config(path: &Path, content: &str) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path has no parent directory",
+        )
+    })?;
+    std::fs::create_dir_all(dir)?;
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".config.toml.tmp")
+        .tempfile_in(dir)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    tmp.write_all(content.as_bytes())?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+/// Render an updated TOML representation preserving unrelated keys from
+/// `existing_table` (if any) and validating against [`LoctreeConfig`].
+pub fn render_onboarding_toml(
+    existing_table: Option<toml::Table>,
+    prefs: &OnboardingPreferences,
+    onboarding_completed: bool,
+) -> std::io::Result<String> {
+    if prefs.auto_clean {
+        if parse_cache_size(&prefs.max_size).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Invalid cache.max_size '{}': expected size like '1GB', '2GB', or '500MB'",
+                    prefs.max_size
+                ),
+            ));
+        }
+        if parse_cache_age(&prefs.older_than).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Invalid cache.older_than '{}': expected age in days like '7d' or '30d'",
+                    prefs.older_than
+                ),
+            ));
+        }
+    }
+
+    let parser = match prefs.parser.trim().to_ascii_lowercase().as_str() {
+        "ts" | "tree-sitter" | "treesitter" => "ts",
+        "oxc" | "" => "oxc",
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid analyzer.parser '{other}': expected 'oxc' or 'ts'"),
+            ));
+        }
+    };
+
+    let mut root = existing_table.unwrap_or_default();
+    root.insert(
+        "onboarding_completed".to_string(),
+        toml::Value::Boolean(onboarding_completed),
+    );
+    root.insert(
+        "library_mode".to_string(),
+        toml::Value::Boolean(prefs.library_mode),
+    );
+
+    let mut cache_table = match root.remove("cache") {
+        Some(toml::Value::Table(t)) => t,
+        _ => toml::Table::new(),
+    };
+    cache_table.insert(
+        "auto_clean".to_string(),
+        toml::Value::Boolean(prefs.auto_clean),
+    );
+    cache_table.insert(
+        "max_size".to_string(),
+        toml::Value::String(prefs.max_size.trim().to_string()),
+    );
+    cache_table.insert(
+        "older_than".to_string(),
+        toml::Value::String(prefs.older_than.trim().to_string()),
+    );
+    root.insert("cache".to_string(), toml::Value::Table(cache_table));
+
+    let mut analyzer_table = match root.remove("analyzer") {
+        Some(toml::Value::Table(t)) => t,
+        _ => toml::Table::new(),
+    };
+    analyzer_table.insert(
+        "parser".to_string(),
+        toml::Value::String(parser.to_string()),
+    );
+    root.insert("analyzer".to_string(), toml::Value::Table(analyzer_table));
+
+    // Verify rendered TOML round-trips cleanly through LoctreeConfig before writing.
+    let body = toml::to_string_pretty(&root).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Failed to serialize TOML config: {err}"),
+        )
+    })?;
+    let rendered = format!("# Loctree configuration\n{body}");
+    let _parsed: LoctreeConfig = toml::from_str(&rendered).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Rendered config failed LoctreeConfig validation: {err}"),
+        )
+    })?;
+    Ok(rendered)
+}
+
+/// Atomically save onboarding preferences to `path`, setting
+/// `onboarding_completed` and preserving unrelated existing keys.
+pub fn save_onboarding_config(
+    path: &Path,
+    prefs: &OnboardingPreferences,
+    onboarding_completed: bool,
+) -> std::io::Result<String> {
+    let existing = read_toml_table(path);
+    let rendered = render_onboarding_toml(existing, prefs, onboarding_completed)?;
+    write_atomic_config(path, &rendered)?;
+    Ok(rendered)
+}
+
+/// Reset `onboarding_completed = false` in `path` atomically (`0600` on Unix),
+/// preserving all other configured keys.
+pub fn reset_onboarding_flag(path: &Path) -> std::io::Result<()> {
+    let mut root = read_toml_table(path).unwrap_or_default();
+    root.insert(
+        "onboarding_completed".to_string(),
+        toml::Value::Boolean(false),
+    );
+    let body = toml::to_string_pretty(&root).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Failed to serialize TOML config: {err}"),
+        )
+    })?;
+    let rendered = format!("# Loctree configuration\n{body}");
+    let _parsed: LoctreeConfig = toml::from_str(&rendered).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Rendered config failed LoctreeConfig validation: {err}"),
+        )
+    })?;
+    write_atomic_config(path, &rendered)
+}
+
+pub(crate) fn normalize_parser_strategy(value: &str) -> &'static str {
     match value.trim().to_ascii_lowercase().as_str() {
         "ts" | "tree-sitter" | "treesitter" => "ts",
         "oxc" | "" => "oxc",
@@ -235,9 +620,14 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
 
+    fn isolate_user_config_dir(dir: &Path) {
+        crate::test_env::set_var("LOCTREE_CONFIG_DIR", dir);
+    }
+
     #[test]
     fn test_default_config() {
         let config = LoctreeConfig::default();
+        assert!(!config.onboarding_completed);
         assert!(config.tauri.command_macros.is_empty());
         assert!(config.tauri.dom_exclusions.is_empty());
         assert!(config.tauri.non_invoke_exclusions.is_empty());
@@ -247,6 +637,8 @@ mod tests {
 
     #[test]
     fn test_load_missing_file() {
+        let user_dir = TempDir::new().expect("user dir");
+        isolate_user_config_dir(user_dir.path());
         let temp = TempDir::new().expect("temp dir");
         let config = LoctreeConfig::load(temp.path());
         assert!(config.tauri.command_macros.is_empty());
@@ -254,6 +646,8 @@ mod tests {
 
     #[test]
     fn test_load_valid_config() {
+        let user_dir = TempDir::new().expect("user dir");
+        isolate_user_config_dir(user_dir.path());
         let temp = TempDir::new().expect("temp dir");
         let loctree_dir = temp.path().join(".loctree");
         std::fs::create_dir_all(&loctree_dir).expect("create .loctree");
@@ -319,6 +713,8 @@ invalid_command_names = ["npm"]
     #[test]
     #[serial_test::serial(loctree_parser_env)]
     fn parser_strategy_respects_config_field() {
+        let user_dir = TempDir::new().expect("user dir");
+        isolate_user_config_dir(user_dir.path());
         {
             crate::test_env::remove_var("LOCTREE_PARSER");
         }
@@ -352,6 +748,8 @@ parser = "ts"
 
     #[test]
     fn test_load_empty_config() {
+        let user_dir = TempDir::new().expect("user dir");
+        isolate_user_config_dir(user_dir.path());
         let temp = TempDir::new().expect("temp dir");
         let loctree_dir = temp.path().join(".loctree");
         std::fs::create_dir_all(&loctree_dir).expect("create .loctree");
@@ -361,6 +759,146 @@ parser = "ts"
 
         let config = LoctreeConfig::load(temp.path());
         assert!(config.tauri.command_macros.is_empty());
+    }
+
+    #[test]
+    fn user_config_dir_honors_loctree_config_dir_and_home() {
+        let custom = TempDir::new().expect("custom config dir");
+        crate::test_env::set_var("LOCTREE_CONFIG_DIR", custom.path());
+        assert_eq!(user_config_dir().as_deref(), Some(custom.path()));
+        assert_eq!(
+            user_config_path().as_deref(),
+            Some(custom.path().join("config.toml").as_path())
+        );
+
+        let home = TempDir::new().expect("fake home");
+        crate::test_env::remove_var("LOCTREE_CONFIG_DIR");
+        crate::test_env::set_var("HOME", home.path());
+        assert_eq!(
+            user_config_dir().as_deref(),
+            Some(home.path().join(".loctree").as_path())
+        );
+    }
+
+    #[test]
+    fn user_defaults_merge_cleanly_under_project_overrides() {
+        let user_dir = TempDir::new().expect("user dir");
+        isolate_user_config_dir(user_dir.path());
+        let project_dir = TempDir::new().expect("project dir");
+
+        std::fs::write(
+            user_dir.path().join("config.toml"),
+            r#"
+onboarding_completed = true
+library_mode = true
+
+[cache]
+auto_clean = false
+max_size = "2GB"
+older_than = "14d"
+
+[analyzer]
+parser = "ts"
+"#,
+        )
+        .expect("write user config");
+
+        let proj_loctree = project_dir.path().join(".loctree");
+        std::fs::create_dir_all(&proj_loctree).expect("create .loctree");
+        std::fs::write(
+            proj_loctree.join("config.toml"),
+            r#"
+[cache]
+max_size = "5GB"
+
+[tauri]
+command_macros = ["custom_cmd"]
+"#,
+        )
+        .expect("write project config");
+
+        let merged = LoctreeConfig::load(project_dir.path());
+        assert!(merged.onboarding_completed);
+        assert!(merged.library_mode);
+        assert!(!merged.cache.auto_clean);
+        assert_eq!(merged.cache.max_size, "5GB");
+        assert_eq!(merged.cache.older_than, "14d");
+        assert_eq!(merged.analyzer.parser, "ts");
+        assert_eq!(merged.tauri.command_macros, vec!["custom_cmd"]);
+    }
+
+    #[test]
+    fn save_onboarding_config_writes_atomically_with_0600_and_preserves_existing_keys() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("nested/config.toml");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &path,
+            "event_wrappers = [\"emit_custom\"]\n\n[tauri]\ncommand_macros = [\"my_macro\"]\n",
+        )
+        .expect("seed existing config");
+
+        let prefs = OnboardingPreferences {
+            auto_clean: true,
+            max_size: "2GB".to_string(),
+            older_than: "30d".to_string(),
+            parser: "ts".to_string(),
+            library_mode: true,
+        };
+
+        let written = save_onboarding_config(&path, &prefs, true).expect("save onboarding config");
+        assert!(written.contains("onboarding_completed = true"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = LoctreeConfig::load_from_path(&path);
+        assert!(loaded.onboarding_completed);
+        assert!(loaded.library_mode);
+        assert!(loaded.cache.auto_clean);
+        assert_eq!(loaded.cache.max_size, "2GB");
+        assert_eq!(loaded.cache.older_than, "30d");
+        assert_eq!(loaded.analyzer.parser, "ts");
+        assert_eq!(loaded.event_wrappers, vec!["emit_custom"]);
+        assert_eq!(loaded.tauri.command_macros, vec!["my_macro"]);
+
+        reset_onboarding_flag(&path).expect("reset flag");
+        let after_reset = LoctreeConfig::load_from_path(&path);
+        assert!(!after_reset.onboarding_completed);
+        assert_eq!(after_reset.cache.max_size, "2GB");
+        assert_eq!(after_reset.tauri.command_macros, vec!["my_macro"]);
+    }
+
+    #[test]
+    fn is_onboarding_completed_checks_user_or_project() {
+        let user_dir = TempDir::new().expect("user dir");
+        isolate_user_config_dir(user_dir.path());
+        let project_dir = TempDir::new().expect("project dir");
+
+        assert!(!is_onboarding_completed(Some(project_dir.path())));
+
+        let proj_cfg = project_config_path(project_dir.path());
+        save_onboarding_config(&proj_cfg, &OnboardingPreferences::default(), true)
+            .expect("save project config");
+        assert!(is_onboarding_completed(Some(project_dir.path())));
+        assert!(!is_onboarding_completed(None));
+
+        reset_onboarding_flag(&proj_cfg).expect("reset project flag");
+        assert!(!is_onboarding_completed(Some(project_dir.path())));
+
+        let user_cfg = user_config_path().expect("user path");
+        save_onboarding_config(&user_cfg, &OnboardingPreferences::default(), true)
+            .expect("save user config");
+        assert!(is_onboarding_completed(Some(project_dir.path())));
+        assert!(is_onboarding_completed(None));
     }
 
     fn load_cache_policy(text: &str) -> LoctreeConfig {

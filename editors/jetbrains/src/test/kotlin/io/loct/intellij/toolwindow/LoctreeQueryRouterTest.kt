@@ -163,4 +163,18 @@ class LoctreeQueryRouterTest {
         assertEquals("loctree/slice", next!!.method)
         assertEquals("consumers-cursor-2", next.params["cursor"])
     }
+
+    @Test
+    fun derivesOffsetContinuationFromTruncatedAstQuery() {
+        val request = LoctreeQueryRouter.requestFor(QueryMode.AstQuery, "(function_declaration) @fn")
+        val result = JsonParser.parseString(
+            """{"matches":[{"file":"src/a.ts"},{"file":"src/b.ts"}],"total":4,"truncated":true}""",
+        )
+
+        val next = LoctreeQueryRouter.continuationFor(request, result)
+
+        assertNotNull(next)
+        assertEquals("loctree/astQuery", next!!.method)
+        assertEquals(2, next.params["offset"])
+    }
 }

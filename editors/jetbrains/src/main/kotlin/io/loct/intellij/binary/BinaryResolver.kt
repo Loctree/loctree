@@ -33,6 +33,10 @@ data class ResolvedRuntime(
     val source: ResolutionSource,
     val identity: String,
     val warning: String? = null,
+    /** Which discovery rule produced [command]. Tooltip text, not a second enum. */
+    val rule: String = source.name,
+    /** True only when both the binary and the plugin version parse as semver. */
+    val outdated: Boolean = false,
 )
 
 class BinaryResolver(
@@ -43,6 +47,11 @@ class BinaryResolver(
     private val pathEnv: String = System.getenv("PATH").orEmpty(),
     private val userHome: String = System.getProperty("user.home").orEmpty(),
     private val pluginVersion: String? = detectPluginVersion(),
+    /**
+     * Directories searched after a download, before PATH. Tests that expect
+     * a missing runtime pass `emptyList()` so a host install cannot leak in.
+     */
+    private val systemBinaries: List<Path> = builtinBins(userHome),
 ) {
     private val log = logger<BinaryResolver>()
 
@@ -58,6 +67,16 @@ class BinaryResolver(
      * notification.
      */
     fun resolve(): ResolvedRuntime {
+        if (refusesEdt()) {
+            val command = PlatformAsset.binaryName(os)
+            return ResolvedRuntime(
+                command,
+                ResolutionSource.PATH_FALLBACK,
+                "version unavailable",
+                "Loctree refused to spawn or download a binary on the UI thread",
+                rule = "EDT",
+            )
+        }
         val configured = settings.serverPath.trim()
         if (configured.isNotEmpty()) {
             val configuredBinary = configuredBinary(configured)
@@ -98,12 +117,20 @@ class BinaryResolver(
             }
         }
 
-        val preferred = preferredInstalledBinary()
         val pathMatch = pathBinary()
-        if (preferred != null) {
-            val shadowed = pathMatch?.takeIf { canonical(it) != canonical(preferred) }
-            val runtime = resolvedRuntime(preferred, ResolutionSource.PREFERRED_INSTALL)
-            return if (shadowed == null) {
+        val discovered = ruledBins().firstNotNullOfOrNull { (rule, path) ->
+            executable(path)?.let { rule to it }
+        }
+        if (discovered != null) {
+            val (rule, path) = discovered
+            val source = if (rule == "PREFERRED_INSTALL") {
+                ResolutionSource.PREFERRED_INSTALL
+            } else {
+                ResolutionSource.PATH_FALLBACK
+            }
+            val runtime = resolvedRuntime(path, source, rule)
+            val shadowed = pathMatch?.takeIf { canonical(it) != canonical(path) }
+            return if (shadowed == null || source != ResolutionSource.PREFERRED_INSTALL) {
                 runtime
             } else {
                 val shadowedPath = canonical(shadowed).toString()
@@ -115,7 +142,7 @@ class BinaryResolver(
             }
         }
         if (pathMatch != null) {
-            return resolvedRuntime(pathMatch, ResolutionSource.PATH_FALLBACK)
+            return resolvedRuntime(pathMatch, ResolutionSource.PATH_FALLBACK, "PATH")
         }
         // Nothing resolved anywhere. Returning a bare command name keeps the
         // "never throws" contract, but a user must never be left with a plugin
@@ -130,7 +157,8 @@ class BinaryResolver(
                 "$RUNTIME_MISSING_WARNING downloading loctree-lsp tag '${downloadTag()}' failed " +
                     "($downloadFailure) and no local install was found. The release tag may not be " +
                     "published yet — install loctree-lsp manually (for example into ~/.local/bin), " +
-                    "set its path under Settings | Tools | Loctree, or set the release tag to 'latest'."
+                    "set its path under Settings | Tools | Loctree, or set the release tag to 'latest'." +
+                    checksumNote(downloadFailure)
             else ->
                 "$RUNTIME_MISSING_WARNING no loctree-lsp was found locally and automatic download is " +
                     "disabled. Install loctree-lsp manually or enable auto-download under " +
@@ -140,18 +168,35 @@ class BinaryResolver(
         return ResolvedRuntime(command, ResolutionSource.PATH_FALLBACK, "version unavailable", warning)
     }
 
-    private fun resolvedRuntime(path: Path, source: ResolutionSource): ResolvedRuntime {
+    private fun resolvedRuntime(
+        path: Path,
+        source: ResolutionSource,
+        rule: String = source.name,
+    ): ResolvedRuntime {
         val command = canonical(path).toString()
-        return ResolvedRuntime(command, source, probeVersion(command))
+        val identity = probeVersion(command)
+        return ResolvedRuntime(
+            command,
+            source,
+            identity,
+            rule = rule,
+            outdated = isOutdated(identity),
+        )
+    }
+
+    private fun ruledBins(): List<Pair<String, Path>> {
+        val name = PlatformAsset.binaryName(os)
+        return systemBinaries.map { dir -> ruleFor(dir) to dir.resolve(name) }
+    }
+
+    private fun isOutdated(identity: String): Boolean {
+        val runtime = semverOf(identity) ?: return false
+        val plugin = semverOf(pluginVersion.orEmpty()) ?: return false
+        return compareSemver(runtime, plugin) < 0
     }
 
     private fun canonical(path: Path): Path =
         runCatching { path.toRealPath() }.getOrElse { path.toAbsolutePath().normalize() }
-
-    private fun preferredInstalledBinary(): Path? {
-        if (userHome.isBlank()) return null
-        return executable(Paths.get(userHome, ".local", "bin", PlatformAsset.binaryName(os)))
-    }
 
     private fun pathBinary(): Path? = pathEnv
         .split(java.io.File.pathSeparatorChar)
@@ -271,6 +316,77 @@ class BinaryResolver(
         const val UNSUPPORTED_PLATFORM_WARNING = "Loctree runtime unavailable for this platform:"
         const val RUNTIME_MISSING_WARNING = "Loctree runtime not found:"
         private const val VERSION_TIMEOUT_SECONDS = 5L
+
+        /**
+         * True when this call is on the Swing EDT outside unit tests.
+         * A missing Application (bare JUnit) is not the EDT.
+         */
+        fun refusesEdt(): Boolean = runCatching {
+            val app = com.intellij.openapi.application.ApplicationManager.getApplication()
+                ?: return false
+            app.isDispatchThread && !app.isUnitTestMode
+        }.getOrDefault(false)
+
+        fun builtinBins(userHome: String): List<Path> {
+            val bins = mutableListOf<Path>()
+            if (userHome.isNotBlank()) {
+                bins.add(Paths.get(userHome, ".local", "bin"))
+                bins.add(Paths.get(userHome, ".cargo", "bin"))
+                System.getenv("npm_config_prefix")?.takeIf { it.isNotBlank() }?.let {
+                    bins.add(Paths.get(it, "bin"))
+                }
+                bins.add(Paths.get(userHome, ".npm-global", "bin"))
+                val profile = System.getenv("USERPROFILE")?.takeIf { it.isNotBlank() } ?: userHome
+                bins.add(Paths.get(profile, ".cargo", "bin"))
+                System.getenv("APPDATA")?.takeIf { it.isNotBlank() }?.let {
+                    bins.add(Paths.get(it, "npm"))
+                }
+            }
+            bins.add(Paths.get("/opt/homebrew/bin"))
+            bins.add(Paths.get("/usr/local/bin"))
+            bins.add(Paths.get("/home/linuxbrew/.linuxbrew/bin"))
+            return bins.distinct()
+        }
+
+        private fun ruleFor(dir: Path): String = when {
+            dir.endsWith(Paths.get(".local", "bin")) -> "PREFERRED_INSTALL"
+            dir.endsWith(Paths.get(".cargo", "bin")) -> "CARGO_BIN"
+            dir.endsWith(Paths.get(".npm-global", "bin")) -> "NPM_GLOBAL"
+            dir.fileName?.toString() == "npm" -> "NPM"
+            dir == Paths.get("/opt/homebrew/bin") -> "HOMEBREW"
+            dir == Paths.get("/usr/local/bin") -> "USR_LOCAL"
+            dir == Paths.get("/home/linuxbrew/.linuxbrew/bin") -> "LINUXBREW"
+            else -> "SYSTEM"
+        }
+
+        private fun semverOf(text: String): IntArray? {
+            val match = Regex("""(\d+)\.(\d+)\.(\d+)""").find(text) ?: return null
+            return intArrayOf(
+                match.groupValues[1].toInt(),
+                match.groupValues[2].toInt(),
+                match.groupValues[3].toInt(),
+            )
+        }
+
+        private fun compareSemver(left: IntArray, right: IntArray): Int {
+            for (index in 0..2) {
+                val delta = left[index].compareTo(right[index])
+                if (delta != 0) return delta
+            }
+            return 0
+        }
+
+        private fun checksumNote(failure: String?): String {
+            val text = failure.orEmpty()
+            return if (text.contains("checksum", ignoreCase = true) ||
+                text.contains("sha256", ignoreCase = true) ||
+                text.contains("sha-256", ignoreCase = true)
+            ) {
+                " Checksum failed."
+            } else {
+                ""
+            }
+        }
 
         /**
          * The installed plugin's own version, used to pin runtime downloads.

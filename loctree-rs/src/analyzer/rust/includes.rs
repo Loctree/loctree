@@ -46,6 +46,19 @@ pub(crate) fn is_build_script(path: &str) -> bool {
 }
 
 pub(crate) fn parse_rust_string_literal(s: &str) -> Option<String> {
+    fold_rust_string(s, false)
+}
+
+/// Fold a string or a `concat!` of string literals into an event name.
+///
+/// Include analysis records `env!("CARGO_MANIFEST_DIR")` and `env!("OUT_DIR")`
+/// as `env:` markers. Those markers are paths, not events, so event folding
+/// rejects any `env!` piece instead of publishing `env:CARGO_MANIFEST_DIR/ready`.
+pub(crate) fn parse_static_event_literal(s: &str) -> Option<String> {
+    fold_rust_string(s, true)
+}
+
+fn fold_rust_string(s: &str, reject_env: bool) -> Option<String> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -97,21 +110,21 @@ pub(crate) fn parse_rust_string_literal(s: &str) -> Option<String> {
     // Check for concat!(...)
     if s.starts_with("concat!(") && s.ends_with(')') {
         let inner = &s["concat!(".len()..s.len() - 1];
-        return parse_concat_args(inner);
+        return parse_concat_args(inner, reject_env);
     }
     if s.starts_with("concat![") && s.ends_with(']') {
         let inner = &s["concat![".len()..s.len() - 1];
-        return parse_concat_args(inner);
+        return parse_concat_args(inner, reject_env);
     }
     if s.starts_with("concat!{") && s.ends_with('}') {
         let inner = &s["concat!{".len()..s.len() - 1];
-        return parse_concat_args(inner);
+        return parse_concat_args(inner, reject_env);
     }
 
     None
 }
 
-fn parse_concat_args(args_str: &str) -> Option<String> {
+fn parse_concat_args(args_str: &str, reject_env: bool) -> Option<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut depth: usize = 0;
@@ -163,6 +176,10 @@ fn parse_concat_args(args_str: &str) -> Option<String> {
     for part in parts {
         let part_trimmed = part.trim();
         if part_trimmed.starts_with("env!(") && part_trimmed.ends_with(')') {
+            // Event names cannot use the include-path `env:` markers.
+            if reject_env {
+                return None;
+            }
             let env_var = part_trimmed["env!(".len()..part_trimmed.len() - 1].trim();
             let parsed_env =
                 parse_rust_string_literal(env_var).unwrap_or_else(|| env_var.to_string());
@@ -180,7 +197,7 @@ fn parse_concat_args(args_str: &str) -> Option<String> {
                 _ => return None,
             }
         } else {
-            let lit = parse_rust_string_literal(part_trimmed)?;
+            let lit = fold_rust_string(part_trimmed, reject_env)?;
             result.push_str(&lit);
         }
     }
@@ -390,6 +407,20 @@ mod tests {
             Some("env:CARGO_MANIFEST_DIR/data/x.json".to_string())
         );
         assert_eq!(parse_rust_string_literal("VARIABLE_PATH"), None);
+        assert_eq!(
+            parse_static_event_literal(r#"concat!("phone-", "call-saved")"#),
+            Some("phone-call-saved".to_string())
+        );
+        assert_eq!(
+            parse_static_event_literal(r#"concat!(env!("CARGO_MANIFEST_DIR"), "/ready")"#),
+            None,
+            "event folding must not publish an env: marker"
+        );
+        assert_eq!(
+            parse_rust_string_literal(r#"concat!(env!("CARGO_MANIFEST_DIR"), "/ready")"#),
+            Some("env:CARGO_MANIFEST_DIR/ready".to_string()),
+            "include analysis keeps the env marker"
+        );
     }
 
     #[test]
