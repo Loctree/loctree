@@ -83,6 +83,7 @@ fn params_with_glob(language: &str, query: &str, glob: &str) -> AstQueryParams {
             glob: Some(glob.into()),
         },
         limit: None,
+        offset: None,
         project: None,
     }
 }

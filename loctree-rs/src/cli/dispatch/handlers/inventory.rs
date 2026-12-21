@@ -5,7 +5,7 @@
 //! - `loct inventory` — stream compact per-file rows as JSONL + coverage receipt
 //! - `loct atlas` — materialize a small `loctree.repo-atlas.v1` pack of pointers
 //!
-//! Design law: snapshot.json is inventory SoT and is queryable, not promptable.
+//! The checkout store and legacy JSON artifacts live in separate cache buckets.
 //! Context packs / repo-view remain sense surfaces (hubs, health), not full file lists.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::cli::command::{AtlasOptions, GlobalOptions, InventoryOptions, SnapshotPathOptions};
+use crate::cli::command::{
+    AtlasOptions, GlobalOptions, InventoryOptions, SnapshotPathOptions, SnapshotTransferAction,
+    SnapshotTransferOptions,
+};
 use crate::snapshot::{Snapshot, project_cache_dir};
 
 use super::super::{DispatchResult, load_or_create_snapshot};
@@ -31,6 +34,7 @@ pub const REPO_ATLAS_PROTOCOL: &str = "loctree.repo-atlas.v1";
 pub const INVENTORY_RATIO_THRESHOLD: f64 = 0.95;
 
 const ARTIFACT_NAMES: &[&str] = &[
+    crate::snapshot_db::SNAPSHOT_DB_FILE,
     "snapshot.json",
     "agent.json",
     "findings.json",
@@ -63,10 +67,39 @@ pub fn resolve_snapshot_path(root: &Path) -> PathBuf {
     Snapshot::find_latest_snapshot_in(root).unwrap_or_else(|_| Snapshot::snapshot_path(root))
 }
 
-fn artifact_status(dir: &Path) -> BTreeMap<String, ArtifactPresence> {
+struct SnapshotPaths {
+    legacy: PathBuf,
+    db: PathBuf,
+    sqlite: bool,
+}
+
+impl SnapshotPaths {
+    fn resolve(root: &Path) -> Self {
+        let effective = Snapshot::find_loctree_root(root).unwrap_or_else(|| root.to_owned());
+        let db =
+            crate::snapshot_db::checkout_dir(&effective).join(crate::snapshot_db::SNAPSHOT_DB_FILE);
+        let sqlite = !crate::snapshot::legacy_json_publish_enabled()
+            && crate::snapshot_db::store_present(&effective);
+        Self {
+            legacy: resolve_snapshot_path(&effective),
+            db,
+            sqlite,
+        }
+    }
+
+    fn publication(&self) -> &Path {
+        if self.sqlite { &self.db } else { &self.legacy }
+    }
+}
+
+fn artifact_status(dir: &Path, db: &Path) -> BTreeMap<String, ArtifactPresence> {
     let mut out = BTreeMap::new();
     for name in ARTIFACT_NAMES {
-        let path = dir.join(name);
+        let path = if *name == crate::snapshot_db::SNAPSHOT_DB_FILE {
+            db.to_owned()
+        } else {
+            dir.join(name)
+        };
         let exists = path.is_file();
         let bytes = if exists {
             fs::metadata(&path).map(|m| m.len()).ok()
@@ -97,6 +130,65 @@ struct ArtifactPresence {
 // snapshot-path
 // ---------------------------------------------------------------------------
 
+/// `loct snapshot export|import`: portable snapshot transfer with the
+/// versioned `loctree.snapshot.export.v1` envelope.
+pub fn handle_snapshot_transfer(
+    opts: &SnapshotTransferOptions,
+    global: &GlobalOptions,
+) -> DispatchResult {
+    let root = match resolve_project_root(opts.project.as_ref()) {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("{err}");
+            return DispatchResult::Exit(2);
+        }
+    };
+    let Some(path) = opts.path.as_ref() else {
+        eprintln!("loct snapshot: missing file path");
+        return DispatchResult::Exit(2);
+    };
+    let (action, result) = match opts.action {
+        SnapshotTransferAction::Export => {
+            ("export", crate::snapshot::export_snapshot_json(&root, path))
+        }
+        SnapshotTransferAction::Import => (
+            "import",
+            crate::snapshot::import_snapshot_json(&root, path, opts.rebind),
+        ),
+    };
+    match result {
+        Ok(summary) => {
+            if opts.json || global.json {
+                println!(
+                    "{}",
+                    json!({
+                        "protocol": "loctree.snapshot-transfer.v1",
+                        "action": action,
+                        "path": summary.path,
+                        "checkout_root": summary.checkout_root,
+                        "files": summary.files,
+                        "edges": summary.edges,
+                        "rebound": summary.rebound,
+                    })
+                );
+            } else {
+                println!(
+                    "snapshot {action}: {} ({} files, {} edges{})",
+                    summary.path.display(),
+                    summary.files,
+                    summary.edges,
+                    if summary.rebound { ", rebound" } else { "" }
+                );
+            }
+            DispatchResult::Exit(0)
+        }
+        Err(err) => {
+            eprintln!("loct snapshot {action}: {err}");
+            DispatchResult::Exit(1)
+        }
+    }
+}
+
 pub fn handle_snapshot_path(opts: &SnapshotPathOptions, global: &GlobalOptions) -> DispatchResult {
     let root = match resolve_project_root(opts.project.as_ref()) {
         Ok(p) => p,
@@ -106,19 +198,21 @@ pub fn handle_snapshot_path(opts: &SnapshotPathOptions, global: &GlobalOptions) 
         }
     };
 
-    let snapshot_path = resolve_snapshot_path(&root);
-    let artifacts_dir = snapshot_path
+    let paths = SnapshotPaths::resolve(&root);
+    let snapshot_path = paths.publication();
+    let artifacts_dir = paths
+        .legacy
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| project_cache_dir(&root));
     let exists = snapshot_path.is_file();
     let bytes = if exists {
-        fs::metadata(&snapshot_path).map(|m| m.len()).ok()
+        fs::metadata(snapshot_path).map(|m| m.len()).ok()
     } else {
         None
     };
     let git = Snapshot::git_context_for(&root);
-    let artifacts = artifact_status(&artifacts_dir);
+    let artifacts = artifact_status(&artifacts_dir, &paths.db);
 
     // Global `--json` is stripped before subcommand parsers see remaining args.
     let as_json = opts.json || global.json;
@@ -127,6 +221,8 @@ pub fn handle_snapshot_path(opts: &SnapshotPathOptions, global: &GlobalOptions) 
             "protocol": SNAPSHOT_PATH_PROTOCOL,
             "project": root.display().to_string(),
             "snapshot_path": snapshot_path.display().to_string(),
+            "snapshot_format": if paths.sqlite { "sqlite" } else { "json" },
+            "legacy_snapshot_path": paths.legacy.display().to_string(),
             "artifacts_dir": artifacts_dir.display().to_string(),
             "exists": exists,
             "bytes": bytes,
@@ -138,7 +234,7 @@ pub fn handle_snapshot_path(opts: &SnapshotPathOptions, global: &GlobalOptions) 
             },
             "artifacts": artifacts,
             "hint": if exists {
-                "Do not cat snapshot.json into an LLM. Use `loct inventory --jsonl` or `loct '.files[] | .path'`."
+                "Use `loct inventory --jsonl` for rows or `loct snapshot export FILE` for JSON."
             } else {
                 "No snapshot yet. Run `loct` (or `loct scan`) to materialize one."
             },
@@ -435,10 +531,9 @@ pub fn handle_inventory(opts: &InventoryOptions, global: &GlobalOptions) -> Disp
         }
     };
 
-    let snapshot_path = resolve_snapshot_path(&root);
     let snapshot = acquire_report_snapshot("inventory", &root, global);
-
-    let receipt = build_receipt(&root, &snapshot_path, snapshot.as_ref());
+    let paths = SnapshotPaths::resolve(&root);
+    let receipt = build_receipt(&root, paths.publication(), snapshot.as_ref());
 
     if opts.receipt_only {
         match serde_json::to_string_pretty(&receipt) {
@@ -537,14 +632,16 @@ pub fn handle_atlas(opts: &AtlasOptions, global: &GlobalOptions) -> DispatchResu
         }
     };
 
-    let snapshot_path = resolve_snapshot_path(&root);
-    let artifacts_dir = snapshot_path
+    let snapshot = acquire_report_snapshot("atlas", &root, global);
+    let paths = SnapshotPaths::resolve(&root);
+    let snapshot_path = paths.publication();
+    let artifacts_dir = paths
+        .legacy
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| project_cache_dir(&root));
-    let snapshot = acquire_report_snapshot("atlas", &root, global);
-    let receipt = build_receipt(&root, &snapshot_path, snapshot.as_ref());
-    let artifacts = artifact_status(&artifacts_dir);
+    let receipt = build_receipt(&root, snapshot_path, snapshot.as_ref());
+    let artifacts = artifact_status(&artifacts_dir, &paths.db);
     let git = Snapshot::git_context_for(&root);
 
     let atlas_dir = opts

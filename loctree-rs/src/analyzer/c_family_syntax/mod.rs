@@ -11,7 +11,7 @@
 //! `SymbolProvenance::TreeSitter`, every occurrence/edge is
 //! `Confidence::Heuristic`. Tier 1 never claims `Precise`.
 
-mod includes;
+pub(crate) mod includes;
 mod symbols;
 mod usages;
 
@@ -104,6 +104,23 @@ pub fn analyze_c_family_file(content: &str, relative: String, ext: &str) -> File
             tool_version: None,
         });
         analysis.symbol_fragment = Some(fragment);
+    }
+
+    // Populate `symbol_usage_names` for C/C++/ObjC headers and sources from
+    // non-definition identifier occurrences so bridging headers and `impact`
+    // can match cross-language symbol references.
+    if lang != LanguageId::Swift
+        && let Some(frag) = &analysis.symbol_fragment
+    {
+        for occ in &frag.occurrences {
+            if matches!(
+                occ.role,
+                crate::symbols::OccurrenceRole::Call | crate::symbols::OccurrenceRole::Reference
+            ) && let Some(name) = occ.symbol_id.as_str().strip_prefix("unresolved::")
+            {
+                analysis.symbol_usage_names.insert(name.to_string());
+            }
+        }
     }
 
     analysis

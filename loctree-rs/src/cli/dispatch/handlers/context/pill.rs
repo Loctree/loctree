@@ -210,18 +210,15 @@ fn render_tldr(input: &PillInput<'_>, m: &Metrics) -> Section {
     lines.push(what);
     lines.push(String::new());
 
-    let qualified: Vec<_> = input
-        .pack
-        .structural
-        .consumer_coverage
-        .iter()
-        .filter(|(_, coverage)| !coverage.diagnostics.is_empty())
-        .collect();
-    for (target, coverage) in &qualified {
-        lines.push(format!(
-            "`{target}`: {} (LoctreeDerived).",
-            coverage.notes().join(" ")
-        ));
+    for line in crate::context_render::consumer_coverage_document_lines(
+        input
+            .pack
+            .structural
+            .consumer_coverage
+            .iter()
+            .map(|(target, coverage)| (target.as_str(), coverage)),
+    ) {
+        lines.push(format!("{line} (LoctreeDerived)."));
     }
 
     // Where you stand
@@ -1430,6 +1427,58 @@ mod tests {
             markdown.find("Consumer coverage (").expect("coverage")
                 < markdown.find("## Where You Are").expect("body")
         );
+        assert_eq!(
+            markdown
+                .matches("snapshot-global, target relevance unknown, 3 observations")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pill_emits_snapshot_global_consumer_coverage_once() {
+        use crate::slicer::{
+            ConsumerCoverage, ConsumerDiagnostic, ConsumerDiagnosticReason, ConsumerDiagnosticScope,
+        };
+
+        let mut pack = fixture_pack();
+        let scope = fixture_scope();
+        let global = ConsumerDiagnostic {
+            reason: ConsumerDiagnosticReason::UnresolvedReexports,
+            scope: ConsumerDiagnosticScope::SnapshotGlobal,
+            count: 3,
+            message: "Unresolved re-exports; not measured missing target consumers.".into(),
+        };
+        let reachable = ConsumerDiagnostic {
+            reason: ConsumerDiagnosticReason::UnresolvedReexports,
+            scope: ConsumerDiagnosticScope::TargetReachable,
+            count: 1,
+            message: "one target-reachable gap".into(),
+        };
+        pack.structural.consumer_coverage.insert(
+            "a.ts".into(),
+            ConsumerCoverage {
+                diagnostics: vec![global.clone(), reachable],
+                ..Default::default()
+            },
+        );
+        pack.structural.consumer_coverage.insert(
+            "b.ts".into(),
+            ConsumerCoverage {
+                diagnostics: vec![global],
+                ..Default::default()
+            },
+        );
+        let markdown = render_pill(input_with(&pack, &scope, AicxRenderStatus::Disabled));
+        assert_eq!(
+            markdown
+                .matches("snapshot-global, target relevance unknown, 3 observations")
+                .count(),
+            1,
+            "snapshot-global coverage must appear once per document:\n{markdown}"
+        );
+        assert!(markdown.contains("`a.ts`: Consumer coverage (target-reachable"));
+        assert!(!markdown.contains("`b.ts`: Consumer coverage (target-reachable"));
     }
 
     #[test]
@@ -1854,7 +1903,7 @@ mod tests {
     fn pill_aicx_memory_does_not_leak_absolute_aicx_store_paths() {
         let mut pack = fixture_pack();
         let leaky_path =
-            "/home/tester/.aicx/store/Loctree/loctree-suite/2026_0525/conversations/claude/s1.md";
+            "/Users/tester/.aicx/store/Loctree/loctree-suite/2026_0525/conversations/claude/s1.md";
         pack.memory = MemorySlice {
             entries: vec![MemoryEntry {
                 kind: "decision".to_string(),
@@ -1899,15 +1948,15 @@ mod tests {
 
     #[test]
     fn chunk_ref_is_stable_short_hash() {
-        let a = chunk_ref("/home/op/.aicx/store/proj/2026/01/01/sess.md");
-        let b = chunk_ref("/home/op/.aicx/store/proj/2026/01/01/sess.md");
+        let a = chunk_ref("/Users/op/.aicx/store/proj/2026/01/01/sess.md");
+        let b = chunk_ref("/Users/op/.aicx/store/proj/2026/01/01/sess.md");
         assert_eq!(a, b, "same path must hash to same chunk ref");
         assert!(
             a.starts_with("chunk:") && a.len() == "chunk:".len() + 8,
             "chunk ref must be 8-char hex prefix: {a}"
         );
         assert_eq!(chunk_ref(""), "chunk:none");
-        let c = chunk_ref("/home/op/.aicx/store/proj/2026/01/02/sess.md");
+        let c = chunk_ref("/Users/op/.aicx/store/proj/2026/01/02/sess.md");
         assert_ne!(a, c, "different paths must hash to different refs");
     }
 

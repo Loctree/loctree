@@ -17,6 +17,21 @@ fn fixtures_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dest = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dest)?;
+        } else {
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
 fn loct() -> Command {
     let mut cmd = cargo_bin_cmd!("loct");
     cmd.env("LOCT_OPEN_BROWSER", "0");
@@ -76,10 +91,15 @@ fn explicit_literal_keeps_the_flat_per_hit_output() {
 /// exists in the scanned universe; `missing.h` must not become a graph node.
 #[test]
 fn c_include_edges_require_an_existing_target() {
-    let fixture = fixtures_path().join("recipes_n10_c_includes");
+    let fixture = TempDir::new().expect("temp fixture");
+    copy_dir_all(
+        &fixtures_path().join("recipes_n10_c_includes"),
+        fixture.path(),
+    )
+    .expect("copy recipes_n10_c_includes");
     let cache = TempDir::new().expect("temp cache");
     let output = loct()
-        .current_dir(&fixture)
+        .current_dir(fixture.path())
         .env("LOCT_CACHE_DIR", cache.path())
         .arg("[.edges[]]")
         .assert()

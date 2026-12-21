@@ -13,8 +13,8 @@
 //! Layer 1 sensor at `analyzer/rust/` is read-only from this module.
 //!
 //! Out of scope (deferred to later cuts):
-//!   - Macro expansion (treat `#[derive]` as a known pattern; do not expand)
-//!   - `cargo expand`-level analysis
+//!   - The default pass recognizes derives from syntax. Optional compiler evidence
+//!     is collected by `analyzer::rust::expand` before semantic classification.
 //!   - Tauri command detection (Cut 3B T3)
 //!   - Tree-sitter migration (Cut 2.5+; current implementation is regex/state-machine)
 //!
@@ -85,6 +85,48 @@ impl RuntimeSemanticAnalyzer for RustRuntimeSemantics {
 
         self.compute_reachability(out);
         Ok(())
+    }
+}
+
+/// Preserve compiler evidence in the semantic projection even for snapshot
+/// readers that retain only the original Layer 1 analyses.
+pub(super) fn record_compiler_facts(
+    original: &[FileAnalysis],
+    expanded: &[FileAnalysis],
+    out: &mut SemanticFacts,
+) {
+    for (before, after) in original.iter().zip(expanded) {
+        for export in after.exports.iter().skip(before.exports.len()) {
+            out.idiom_tags.entry(format!("{}::{}", after.path, export.name)).or_default().push(IdiomTag {
+                name: export.name.clone(), classifier: Classifier::Custom("rust:uniffi_export".into()),
+                runtime_role: RuntimeRole::PublicEntrypoint, source: TagSource::InferredFromCode,
+                reasoning: "Compiler expansion contains a UniFFI function export for this source symbol.".into(),
+            });
+        }
+        for method in after.impl_methods.iter().skip(before.impl_methods.len()) {
+            let symbol = format!("{}::{}::{}", after.path, method.qualifier, method.name);
+            out.idiom_tags.entry(symbol).or_default().push(IdiomTag {
+                name: method.name.clone(),
+                classifier: Classifier::Custom("rust:expanded_impl_method".into()),
+                runtime_role: RuntimeRole::LibraryHelper,
+                source: TagSource::InferredFromCode,
+                reasoning: format!(
+                    "Compiler expansion defines this method on {}.",
+                    method.qualifier
+                ),
+            });
+        }
+        for route in after.routes.iter().skip(before.routes.len()) {
+            if let Some(handler) = &route.name {
+                out.dispatch_edges.push(crate::semantic::DispatchEdge {
+                    from_file: after.path.clone(),
+                    from_line: 0,
+                    dispatch_kind: crate::semantic::DispatchKind::HttpRoute,
+                    handler_symbol: handler.clone(),
+                    handler_file: Some(after.path.clone()),
+                });
+            }
+        }
     }
 }
 
@@ -522,7 +564,7 @@ fn derived_method_names(trait_name: &str) -> &'static [&'static str] {
 
 /// Find `#[cfg(test)] mod NAME { ... }` blocks and return inclusive
 /// (start_line, end_line) pairs (1-based lines) covering attribute through `}`.
-fn parse_cfg_test_modules(stripped: &str) -> Vec<(usize, usize)> {
+pub(crate) fn parse_cfg_test_modules(stripped: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let bytes = stripped.as_bytes();
     for caps in RE_CFG_TEST_MOD.captures_iter(stripped) {
@@ -548,6 +590,63 @@ fn parse_cfg_test_modules(stripped: &str) -> Vec<(usize, usize)> {
         out.push((start_line, end_line));
     }
     out
+}
+
+/// Collect inclusive 1-based test line ranges in a Rust source file:
+/// both `#[cfg(test)] mod ... { ... }` blocks and individual `#[test]` /
+/// `#[tokio::test]` / `#[rstest]` / `#[cfg(test)]` annotated `fn` definitions.
+pub(crate) fn collect_rust_test_line_ranges(src: &str) -> Vec<(usize, usize)> {
+    let mut ranges = parse_cfg_test_modules(src);
+    let lines: Vec<&str> = src.lines().collect();
+    let mut pending_test_attr = false;
+    for (idx, raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if t.starts_with("#[") {
+            if t == "#[test]"
+                || t.ends_with("::test]")
+                || t.starts_with("#[test(")
+                || t.contains("::test(")
+                || t.contains("rstest")
+                || t == "#[cfg(test)]"
+            {
+                pending_test_attr = true;
+            }
+            continue;
+        }
+        if pending_test_attr {
+            let is_fn = t.contains("fn ");
+            let line_no = idx + 1;
+            if is_fn {
+                // Find the end line of the fn body if present.
+                let mut depth = 0i32;
+                let mut saw_brace = false;
+                let mut end_line = line_no;
+                for (j, body_line) in lines.iter().enumerate().skip(idx) {
+                    for ch in body_line.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            saw_brace = true;
+                        } else if ch == '}' {
+                            depth -= 1;
+                            if saw_brace && depth <= 0 {
+                                end_line = j + 1;
+                                break;
+                            }
+                        }
+                    }
+                    if saw_brace && depth <= 0 {
+                        break;
+                    }
+                }
+                ranges.push((line_no, end_line));
+            }
+            pending_test_attr = false;
+        }
+    }
+    ranges
 }
 
 /// Find `#[cfg(feature = "X")]` attributes and return a map from the line of
@@ -634,8 +733,10 @@ fn byte_offset_to_line(content: &str, offset: usize) -> usize {
 }
 
 /// Strip `// ... ` line comments and `/* ... */` block comments, replacing
-/// stripped chars with spaces so column-position semantics are preserved
-/// (one input char produces exactly one output char).
+/// stripped chars with spaces so BYTE-offset semantics are preserved: each
+/// stripped char becomes as many spaces as its UTF-8 byte length, so byte
+/// offsets into the stripped text are byte offsets into the original (the
+/// declaration-offset contract from Band 1's UTF-8 fix).
 ///
 /// Naive but adequate after Layer 1 has already filtered non-Rust content:
 ///   - Rust string literals and char literals are skipped intact.
@@ -663,7 +764,11 @@ pub(crate) fn strip_comments(content: &str) -> String {
                 in_block_comment = false;
                 continue;
             }
-            out.push(if c == '\n' { '\n' } else { ' ' });
+            if c == '\n' {
+                out.push(c);
+            } else {
+                out.push_str(&"    "[..c.len_utf8()]);
+            }
             continue;
         }
 
@@ -708,7 +813,7 @@ pub(crate) fn strip_comments(content: &str) -> String {
                     break;
                 }
                 chars.next();
-                out.push(' ');
+                out.push_str(&"    "[..peeked.len_utf8()]);
             }
             continue;
         }
@@ -796,7 +901,8 @@ mod tests {
         );
 
         // Comments containing UTF-8 should be replaced with spaces (one space
-        // per input char), while the trailing newline is preserved verbatim.
+        // per input BYTE, so byte offsets stay stable), while the trailing
+        // newline is preserved verbatim.
         let input = "// żółć comment\nlet x = 1;\n";
         let out = strip_comments(input);
         let lines: Vec<&str> = out.split('\n').collect();
@@ -807,8 +913,11 @@ mod tests {
             "comment line must be all spaces: {:?}",
             lines[0]
         );
-        // One space per input char (`// żółć comment` = 15 chars).
-        assert_eq!(lines[0].chars().count(), 15);
+        // One space per input byte (`// żółć comment` = 19 bytes: 15 chars,
+        // four of them 2-byte). Byte-length parity keeps declaration offsets
+        // computed on the stripped copy valid in the original source.
+        assert_eq!(lines[0].len(), input.lines().next().unwrap().len());
+        assert_eq!(lines[0].len(), 19);
         // Code line survives.
         assert_eq!(lines[1], "let x = 1;");
 

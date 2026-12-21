@@ -20,9 +20,10 @@
 //!
 //! Guards must hold before and after the repair. The JS and TS-ASI guards pin
 //! values measured on 35895401 (unchanged by the repair), so that B cannot
-//! leak into JS or into spaced TS comparisons. One `known_gap_` test pins a
-//! result that is wrong on purpose: it records a case the contract leaves
-//! uncovered, so any change to it is visible. It is not a contract.
+//! leak into JS or into spaced TS comparisons. The spaced generic arrow
+//! (`= <T extends { … }>`) used to be a `known_gap_` pin of the wrong 1–1
+//! brace. That gap is closed: the pin is now the 1–3 brace the old comment
+//! named.
 //!
 //! Every test pins `start_line`, `end_line`, `extent`, `truncated`,
 //! `total_lines`, the last source line and the absence of the next item, via
@@ -729,13 +730,10 @@ fn guard_ts_asi_spaced_comparison_before_brace_keeps_current_result() {
 // Known gap: pinned on purpose, NOT a contract
 // ===========================================================================
 
-/// KNOWN GAP, not a contract. A generic arrow whose `<` follows a space
-/// (`= <T extends { id: string }>`) is outside B's adjacency rule, so the
-/// constraint object `{ id: string }` is still taken for the body. The correct
-/// extent would be 1–3 `brace`; the pinned value is the wrong one the repair
-/// leaves (1–1 `brace`, closing on the constraint's `}`). This test exists so
-/// that any change here, fix or further regression, is noticed. When the gap
-/// is closed, replace the pin with 1–3.
+/// Spaced generic arrow (`= <T extends { id: string }>`). This replaced
+/// `known_gap_ts_spaced_generic_arrow_takes_constraint_object_for_body`, which
+/// pinned the wrong 1–1 `brace` on purpose and said to replace that pin with
+/// 1–3 once the constraint object stopped being taken for the body.
 const TS_SPACED_GENERIC_ARROW: &str = r#"export const firstId = <T extends { id: string }>(x: T) => {
   return x.id;
 };
@@ -746,16 +744,16 @@ export function afterFirstId(): number {
 "#;
 
 #[test]
-fn known_gap_ts_spaced_generic_arrow_takes_constraint_object_for_body() {
+fn ts_spaced_generic_arrow_constraint_object_is_not_the_body() {
     assert_body(
         &[("src/first_id.ts", TS_SPACED_GENERIC_ARROW)],
         "firstId",
         Shape {
             start: 1,
-            end: 1,
+            end: 3,
             extent: BRACE,
-            last_line: "export const firstId = <T extends { id: string }>(x: T) => {",
+            last_line: "};",
         },
-        &["afterFirstId", "return x.id"],
+        &["afterFirstId"],
     );
 }

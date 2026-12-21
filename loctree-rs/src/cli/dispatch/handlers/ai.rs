@@ -1,153 +1,25 @@
 //! AI and code analysis command handlers
 //!
-//! Handles: crowd, twins, sniff, suppress
+//! Handles: crowd (migration pointer), tagmap, twins, sniff, suppress
 
-use super::super::super::command::{
-    CrowdOptions, SniffOptions, SuppressOptions, TagmapOptions, TwinsOptions,
-};
+use super::super::super::command::{SniffOptions, SuppressOptions, TagmapOptions, TwinsOptions};
 use super::super::{DispatchResult, GlobalOptions, is_test_file, load_or_create_snapshot};
 use super::deprecation::warn_deprecated;
+use crate::output_budget::more_tail;
 use crate::progress::Spinner;
 use crate::suppressions::{SuppressionType, Suppressions};
 use crate::tagmap::{collect_tagmap_facts, tagmap_matches, tagmap_normalize};
 
-/// Handle the crowd command - detect functional crowds
-pub fn handle_crowd_command(opts: &CrowdOptions, global: &GlobalOptions) -> DispatchResult {
-    use crate::analyzer::crowd::{
-        detect_all_crowds_with_edges, detect_crowd_with_edges, format_crowd, format_crowds_summary,
-    };
-    use std::path::Path;
-
-    // Show spinner unless in quiet/json mode
-    let spinner = if !global.quiet && !global.json {
-        Some(Spinner::new("Detecting functional crowds..."))
-    } else {
-        None
-    };
-
-    // Load snapshot (auto-scan if missing)
-    let root = opts
-        .roots
-        .first()
-        .map(|p| p.as_path())
-        .unwrap_or(Path::new("."));
-    let snapshot = match load_or_create_snapshot(root, global) {
-        Ok(s) => s,
-        Err(e) => {
-            if let Some(s) = spinner {
-                s.finish_error(&format!("Failed to load snapshot: {}", e));
-            } else {
-                eprintln!("[loct][error] {}", e);
-            }
-            return DispatchResult::Exit(1);
-        }
-    };
-
-    use crate::analyzer::classify::{ArtifactClass, artifact_class};
-
-    // Filter out test files and non-product artifacts unless --include-tests is specified
-    let files: Vec<_> = snapshot
-        .files
-        .iter()
-        .filter(|f| {
-            if !opts.include_tests && (f.is_test || is_test_file(&f.path)) {
-                return false;
-            }
-            if f.language == "make" {
-                return false;
-            }
-            match artifact_class(&f.path, None) {
-                ArtifactClass::Product => true,
-                ArtifactClass::Fixture => opts.include_tests,
-                _ => false,
-            }
-        })
-        .cloned()
-        .collect();
-
-    // Detect crowds (using edges for accurate transitive importer counting)
-    let crowds = if let Some(ref pattern) = opts.pattern {
-        // Single pattern mode
-        vec![detect_crowd_with_edges(&files, pattern, &snapshot.edges)]
-    } else {
-        // Auto-detect mode
-        let mut all_crowds = detect_all_crowds_with_edges(&files, &snapshot.edges);
-
-        // Apply min_size filter
-        if let Some(min_size) = opts.min_size {
-            all_crowds.retain(|c| c.members.len() >= min_size);
-        }
-
-        // Apply limit
-        if let Some(limit) = opts.limit {
-            all_crowds.truncate(limit);
-        }
-
-        all_crowds
-    };
-
-    // Filter out empty crowds
-    let crowds: Vec<_> = crowds
-        .into_iter()
-        .filter(|c| !c.members.is_empty())
-        .collect();
-
-    if crowds.is_empty() {
-        if let Some(s) = spinner {
-            if let Some(ref pattern) = opts.pattern {
-                s.finish_warning(&format!("No files found matching pattern '{}'", pattern));
-            } else {
-                s.finish_warning("No crowds detected in codebase");
-            }
-        } else if !global.quiet {
-            if let Some(ref pattern) = opts.pattern {
-                eprintln!(
-                    "[loct][crowd] No files found matching pattern '{}'",
-                    pattern
-                );
-            } else {
-                eprintln!("[loct][crowd] No crowds detected in codebase");
-            }
-        }
-        return DispatchResult::Exit(0);
-    }
-
-    // Finish spinner with success message
-    if let Some(s) = spinner {
-        let total_members: usize = crowds.iter().map(|c| c.members.len()).sum();
-        s.finish_success(&format!(
-            "Found {} crowd(s) with {} total members",
-            crowds.len(),
-            total_members
-        ));
-    }
-
-    // Output results
-    if global.json {
-        match serde_json::to_string_pretty(&crowds) {
-            Ok(json) => println!("{}", json),
-            Err(e) => {
-                eprintln!("[loct][error] Failed to serialize crowds: {}", e);
-                return DispatchResult::Exit(1);
-            }
-        }
-    } else {
-        // Human-readable output
-        if crowds.len() == 1 {
-            // Single crowd - detailed view
-            println!("{}", format_crowd(&crowds[0], global.verbose));
-        } else {
-            // Multiple crowds - summary view
-            println!("{}", format_crowds_summary(&crowds));
-        }
-    }
-
-    DispatchResult::Exit(0)
+/// Handle the removed `crowd` command with a migration pointer to `loct twins --subsystems`.
+pub fn handle_crowd_command() -> DispatchResult {
+    eprintln!(
+        "[loct][deprecated] 'loct crowd' has been removed in 0.17 (replaced by Semantic Subsystem Twins). Run 'loct twins --subsystems' instead."
+    );
+    DispatchResult::Exit(2)
 }
 
 /// Handle the tagmap command - unified search around a keyword
 pub fn handle_tagmap_command(opts: &TagmapOptions, global: &GlobalOptions) -> DispatchResult {
-    use crate::analyzer::crowd::detect_crowd_with_edges;
     use crate::analyzer::dead_parrots::{DeadFilterConfig, find_dead_exports};
     use std::path::Path;
 
@@ -204,10 +76,7 @@ pub fn handle_tagmap_command(opts: &TagmapOptions, global: &GlobalOptions) -> Di
     // 2. Rank the complete shared evidence universe before applying --limit.
     let fact_matches = collect_tagmap_facts(&files, &opts.keyword);
 
-    // 3. Detect crowd for this keyword
-    let crowd = detect_crowd_with_edges(&files, &opts.keyword, &snapshot.edges);
-
-    // 4. Find dead exports related to keyword
+    // 3. Find dead exports related to keyword
     let dead_ok_globs = crate::fs_utils::load_loctignore_dead_ok_globs(root);
     let mut all_dead = find_dead_exports(
         &files,
@@ -231,10 +100,9 @@ pub fn handle_tagmap_command(opts: &TagmapOptions, global: &GlobalOptions) -> Di
     // Finish spinner
     if let Some(s) = spinner {
         s.finish_success(&format!(
-            "Found {} files, {} facts, {} crowd members, {} dead exports",
+            "Found {} files, {} facts, {} dead exports",
             matching_files.len(),
             fact_matches.len(),
-            crowd.members.len(),
             dead_for_keyword.len()
         ));
     }
@@ -242,7 +110,6 @@ pub fn handle_tagmap_command(opts: &TagmapOptions, global: &GlobalOptions) -> Di
     let limit = opts.limit.unwrap_or(usize::MAX);
     let files_omitted = matching_files.len().saturating_sub(limit);
     let facts_omitted = fact_matches.len().saturating_sub(limit);
-    let crowd_omitted = crowd.members.len().saturating_sub(limit);
     let dead_omitted = dead_for_keyword.len().saturating_sub(limit);
 
     // Output results
@@ -272,17 +139,6 @@ pub fn handle_tagmap_command(opts: &TagmapOptions, global: &GlobalOptions) -> Di
                     None
                 },
                 "items": fact_matches.iter().take(limit).collect::<Vec<_>>()
-            },
-            "crowd": {
-                "pattern": crowd.pattern,
-                "members": crowd.members.len(),
-                "omitted_by_limit": if opts.limit.is_some() && crowd_omitted > 0 {
-                    Some(crowd_omitted)
-                } else {
-                    None
-                },
-                "score": crowd.score,
-                "issues": crowd.issues.len()
             },
             "dead_exports": {
                 "count": dead_for_keyword.len(),
@@ -343,32 +199,6 @@ pub fn handle_tagmap_command(opts: &TagmapOptions, global: &GlobalOptions) -> Di
             }
         }
 
-        if !crowd.members.is_empty() {
-            println!(
-                "\nCROWD ANALYSIS ({} files, score {:.1}/10):",
-                crowd.members.len(),
-                crowd.score
-            );
-            for member in crowd.members.iter().take(limit) {
-                println!("  {} ({} importers)", member.file, member.importer_count);
-            }
-            if opts.limit.is_some() && crowd_omitted > 0 {
-                println!(
-                    "  {} additional crowd member(s) omitted by --limit",
-                    crowd_omitted
-                );
-            }
-            if !crowd.issues.is_empty() {
-                println!(
-                    "  Issues: {} detected (use 'loct crowd {}' for details)",
-                    crowd.issues.len(),
-                    opts.keyword
-                );
-            }
-        } else {
-            println!("\nCROWD ANALYSIS: (no cluster found)");
-        }
-
         if !dead_for_keyword.is_empty() {
             println!("\nDEAD EXPORTS ({}):", dead_for_keyword.len());
             for dead in dead_for_keyword.iter().take(limit) {
@@ -390,14 +220,17 @@ pub fn handle_tagmap_command(opts: &TagmapOptions, global: &GlobalOptions) -> Di
     DispatchResult::Exit(0)
 }
 
+/// Finding groups `loct twins` prints without `--limit` or `--all`.
+const DEFAULT_TWINS_GROUPS: usize = 20;
+
 pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> DispatchResult {
     use crate::analyzer::barrels::{analyze_barrel_chaos, format_barrel_analysis};
     use crate::analyzer::frameworks::detect_frameworks;
-    use crate::analyzer::route_twins::{detect_route_twins, print_route_twins_human};
+    use crate::analyzer::route_twins::{detect_route_twins, format_route_twins_human};
     use crate::analyzer::twins::{
-        TwinCategory, categorize_twin, detect_language, order_twins_for_page, page_family_windows,
-        page_has_more, parse_twin_class_filter, print_exact_twins_human, print_twins_human,
-        retain_twin_classes,
+        TwinCategory, categorize_twin, detect_language, format_exact_twins_human,
+        format_twins_human, order_twins_for_page, page_family_windows, page_has_more,
+        parse_twin_class_filter, retain_twin_classes,
     };
     use std::path::Path;
 
@@ -412,15 +245,31 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
         None => Vec::new(),
     };
 
+    let root = opts.path.as_deref().unwrap_or(Path::new("."));
+
+    if opts.subsystems {
+        let extra_edges = match load_or_create_snapshot(root, global) {
+            Ok(snap) => crate::analyzer::pipelines::cross_boundary_edges_for_snapshot(
+                &snap,
+                &[root.to_path_buf()],
+            ),
+            Err(_) => Vec::new(),
+        };
+        let sub_opts = SubsystemTwinsCommandOptions {
+            path: opts.path.clone(),
+            include_tests: opts.include_tests,
+            limit: opts.limit,
+            all: opts.all,
+        };
+        return handle_subsystem_twins_with_edges(&sub_opts, &extra_edges, global);
+    }
+
     // Show spinner unless in quiet/json mode
     let spinner = if !global.quiet && !global.json {
         Some(Spinner::new("Analyzing semantic duplicates..."))
     } else {
         None
     };
-
-    // Load snapshot (auto-scan if missing)
-    let root = opts.path.as_deref().unwrap_or(Path::new("."));
 
     let snapshot = match load_or_create_snapshot(root, global) {
         Ok(s) => s,
@@ -615,6 +464,16 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
             analysis.inconsistent_paths.len(),
         ]
     });
+    // The human view is bounded by default: without `--limit` or `--all` the
+    // page budget is the top 20 finding groups (1.14 MB on a large monorepo
+    // otherwise). `--json` stays a complete census unless `--limit` pages it:
+    // machine consumers page explicitly with `--limit/--offset`.
+    let default_cap = !global.json && opts.limit.is_none() && !opts.all;
+    let page_limit = if default_cap {
+        Some(DEFAULT_TWINS_GROUPS)
+    } else {
+        opts.limit
+    };
     let windows = page_family_windows(
         &[
             twins.len(),
@@ -625,7 +484,7 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
             barrel_lengths[2],
         ],
         opts.offset,
-        opts.limit,
+        page_limit,
     );
     twins = twins
         .into_iter()
@@ -762,7 +621,7 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
                 return 0;
             };
             let total = items.len();
-            if let Some(limit) = opts.limit {
+            if let Some(limit) = page_limit {
                 items.truncate(limit);
             }
             let omitted = total - items.len();
@@ -789,38 +648,40 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
         }
         output["page"] = serde_json::json!({
             "semantics": "global",
-            "limit": opts.limit,
+            "limit": page_limit,
             "offset": opts.offset,
             "returned": returned_findings,
             "total": page_total,
             "has_more": page_has_more(page_total, opts.offset, returned_findings),
-            "nested_item_limit": opts.limit,
+            "nested_item_limit": page_limit,
             "nested_truncated": nested_items_omitted > 0,
             "nested_items_omitted": nested_items_omitted,
         });
 
         println!("{}", serde_json::to_string_pretty(&output).unwrap());
     } else {
-        // Human-readable mode: separate sections
+        use std::fmt::Write;
+        let mut rendered = String::with_capacity(4096);
         if !opts.omit_dead_parrots {
             if dead_result.dead_parrots.is_empty() && dead_count > 0 {
-                println!(
+                let _ = writeln!(
+                    rendered,
                     "DEAD PARROTS (0 on this page; {} total — use --dead-only or raise --limit)",
                     dead_count
                 );
             } else {
-                print_twins_human(&dead_result);
+                rendered.push_str(&format_twins_human(&dead_result));
             }
         }
 
         if !twins.is_empty() {
-            print_exact_twins_human(&twins);
+            rendered.push_str(&format_exact_twins_human(&twins));
         }
 
         // Route twins surfaced inline with the same human banner shape so
         // operators don't have to chase another command for the runtime
         // contract drift signal.
-        print_route_twins_human(&route_twins);
+        rendered.push_str(&format_route_twins_human(&route_twins));
 
         if let Some(ref ba) = barrel_analysis {
             let has_issues = !ba.missing_barrels.is_empty()
@@ -828,24 +689,99 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
                 || !ba.inconsistent_paths.is_empty();
 
             if has_issues {
-                println!("{}", format_barrel_analysis(ba));
+                let _ = writeln!(rendered, "{}", format_barrel_analysis(ba));
             }
         }
         if returned_findings < page_total {
-            println!(
-                "{} finding(s) outside this --limit/--offset page ({} total eligible)",
-                page_total - returned_findings,
-                page_total,
+            let omitted = page_total - returned_findings;
+            if default_cap && opts.offset == 0 {
+                if let Some(tail) = more_tail(omitted, "groups", "pass --all or --limit <N>") {
+                    let _ = writeln!(rendered, "{tail}");
+                }
+            } else {
+                let _ = writeln!(
+                    rendered,
+                    "{} finding(s) outside this --limit/--offset page ({} total eligible)",
+                    omitted, page_total,
+                );
+            }
+        }
+        if default_cap {
+            print!(
+                "{}",
+                crate::output_budget::cap_to(&rendered, 20_480, 24_576)
             );
+        } else {
+            print!("{rendered}");
         }
     }
 
     DispatchResult::Exit(0)
 }
 
+/// Options for `loct twins --subsystems`.
+///
+/// Lives here until the twins parser carries the flag: `TwinsOptions` and
+/// `parse_twins_command` are Integrator-owned in Wave B. The dispatcher builds
+/// this from `--subsystems` (+ `--include-tests`, `--limit`, `--all`).
+#[derive(Debug, Clone, Default)]
+pub struct SubsystemTwinsCommandOptions {
+    pub path: Option<std::path::PathBuf>,
+    pub include_tests: bool,
+    pub limit: Option<usize>,
+    pub all: bool,
+}
+
+/// `loct twins --subsystems`: deterministic split-brain detection over
+/// domain-vocabulary buckets, the zero-model successor to `crowd`, with Band 4
+/// cross-boundary edges so a caller/handler pair across a language boundary
+/// counts as layers of one pipeline. The per-repo vocabulary comes from
+/// `[semantic_twins]` in `.loctree/config.toml`.
+pub fn handle_subsystem_twins_with_edges(
+    opts: &SubsystemTwinsCommandOptions,
+    extra_edges: &[crate::impact::CrossBoundaryEdge],
+    global: &GlobalOptions,
+) -> DispatchResult {
+    use crate::analyzer::semantic_twins::{
+        DEFAULT_GROUP_LIMIT, SubsystemTwinsOptions, detect_subsystem_twins,
+        format_subsystem_twins_text,
+    };
+    use std::path::Path;
+
+    let root = opts.path.as_deref().unwrap_or(Path::new("."));
+    let snapshot = match load_or_create_snapshot(root, global) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            eprintln!("[loct][error] {}", e);
+            return DispatchResult::Exit(1);
+        }
+    };
+    let config = crate::config::LoctreeConfig::load(root);
+    let options = SubsystemTwinsOptions {
+        include_tests: opts.include_tests,
+        limit: if opts.all {
+            None
+        } else {
+            Some(opts.limit.unwrap_or(DEFAULT_GROUP_LIMIT))
+        },
+    };
+    let result = detect_subsystem_twins(&snapshot, &config.semantic_twins, extra_edges, &options);
+    if global.json {
+        match serde_json::to_string_pretty(&result) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("[loct][error] Failed to serialize: {}", e);
+                return DispatchResult::Exit(1);
+            }
+        }
+    } else {
+        print!("{}", format_subsystem_twins_text(&result));
+    }
+    DispatchResult::Exit(0)
+}
+
 /// Handle the sniff command - aggregate code smells
 pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> DispatchResult {
-    use crate::analyzer::crowd::detect_all_crowds_with_edges;
     use crate::analyzer::health_inputs::canonical_exact_twins_with_sources;
     use crate::analyzer::twins::find_dead_parrots;
     use std::path::Path;
@@ -890,9 +826,8 @@ pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> Disp
     // Collect all findings
     let mut twins_count = 0;
     let mut dead_count = 0;
-    let mut crowds_count = 0;
 
-    let twins = if !opts.crowds_only && !opts.dead_only {
+    let twins = if !opts.dead_only {
         // N13 (audit): the sniff surface was the one remaining direct
         // `detect_exact_twins` caller — every twins-reporting surface goes
         // through the canonical helper over the same files/include_tests
@@ -909,7 +844,7 @@ pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> Disp
         None
     };
 
-    let dead_parrots = if !opts.crowds_only && !opts.twins_only {
+    let dead_parrots = if !opts.twins_only {
         let mut result = find_dead_parrots(&files, false, opts.include_tests);
         crate::suppressions::ReviewedView::for_root(root).parrots(&mut result.dead_parrots);
         dead_count = result.dead_parrots.len();
@@ -918,18 +853,7 @@ pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> Disp
         None
     };
 
-    let crowds = if !opts.twins_only && !opts.dead_only {
-        let mut c = detect_all_crowds_with_edges(&files, &snapshot.edges);
-        if let Some(min_size) = opts.min_crowd_size {
-            c.retain(|crowd| crowd.members.len() >= min_size);
-        }
-        crowds_count = c.len();
-        Some(c)
-    } else {
-        None
-    };
-
-    let total_smells = twins_count + dead_count + crowds_count;
+    let total_smells = twins_count + dead_count;
 
     if let Some(s) = spinner {
         s.finish_success(&format!("Found {} code smell(s)", total_smells));
@@ -959,17 +883,9 @@ pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> Disp
                     "kind": e.kind,
                 })
             }).collect::<Vec<_>>()),
-            "crowds": crowds.as_ref().map(|c| c.iter().map(|crowd| {
-                serde_json::json!({
-                    "pattern": crowd.pattern,
-                    "size": crowd.members.len(),
-                    "members": crowd.members.iter().map(|m| m.file.clone()).collect::<Vec<_>>(),
-                })
-            }).collect::<Vec<_>>()),
             "summary": {
                 "twins": twins_count,
                 "dead_parrots": dead_count,
-                "crowds": crowds_count,
                 "total": total_smells,
             }
         });
@@ -1054,35 +970,6 @@ pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> Disp
                 );
             }
             println!();
-        }
-
-        // Crowds section
-        if let Some(ref crowds_list) = crowds
-            && !crowds_list.is_empty()
-        {
-            println!("📍 CROWDS (similar files) - {} groups", crowds_count);
-            println!("   Consider: these files share many dependencies, possible duplication\n");
-
-            for (idx, crowd) in crowds_list.iter().take(5).enumerate() {
-                println!("   Group {}: {} pattern", idx + 1, crowd.pattern);
-                for member in crowd.members.iter().take(5) {
-                    println!("   ├─ {}", member.file);
-                }
-                if crowd.members.len() > 5 {
-                    println!(
-                        "   └─ {} additional member(s) omitted in sniff summary",
-                        crowd.members.len() - 5
-                    );
-                }
-                println!();
-            }
-
-            if crowds_list.len() > 5 {
-                println!(
-                    "   {} additional crowd group(s) omitted in sniff summary; use `loct findings` for full truth\n",
-                    crowds_list.len() - 5
-                );
-            }
         }
 
         // Summary

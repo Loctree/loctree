@@ -97,7 +97,7 @@ if [ "${#failures[@]}" -ne 0 ]; then
     printf '\nSession id discovery:\n' >&2
     # shellcheck disable=SC2016  # printed for the user to copy, not expanded here
     printf '%s\n' '  echo "${CODEX_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${ATUIN_SESSION:-}}}"' >&2
-    printf '  or read the run meta under ~/.vibecrafted/artifacts/**/reports/*.meta.json\n' >&2
+    printf '  or read the run meta under ~/internal-artifacts/artifacts/**/reports/*.meta.json\n' >&2
     exit 1
 fi
 

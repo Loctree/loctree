@@ -29,26 +29,62 @@ pub(super) fn conflict_marker_anchor_hint(pattern: &str) -> Option<SuggestedNext
         return None;
     }
     Some(SuggestedNext {
-        command: r"loct find --regex '^(<{7} |={7}$|>{7} )'".to_string(),
+        command: r"loct find --regex '^(<{7}( |$)|={7}$|>{7}( |$))'".to_string(),
         reason:
             "unanchored conflict markers match mid-line: `=======` hits every 7th column of a `# =====` banner — anchor to line starts/ends for real conflict hunks"
                 .to_string(),
     })
 }
 
+fn identifier_or_terms(query: &str) -> Vec<&str> {
+    query
+        .split('|')
+        .map(str::trim)
+        .filter(|term| is_identifier(term))
+        .collect()
+}
+
+fn push_symbol_commands(out: &mut Vec<SuggestedNext>, term: &str) {
+    let quoted = shell_quote(term);
+    let has_body = out
+        .iter()
+        .any(|step| step.command.starts_with("loct body ") && step.command.contains(&quoted));
+    if !has_body {
+        out.push(SuggestedNext {
+            command: format!("loct body {quoted} --json"),
+            reason: format!("open the definition/body for `{term}` when available"),
+        });
+    }
+    let has_where = out
+        .iter()
+        .any(|step| step.command.contains("where-symbol") && step.command.contains(&quoted));
+    if !has_where {
+        out.push(SuggestedNext {
+            command: format!("loct query where-symbol {quoted} --json"),
+            reason: format!("locate the definition of `{term}` separately from literal hits"),
+        });
+    }
+}
+
 pub(super) fn suggested_next(query: &str, occurrences: &[LiteralOccurrence]) -> Vec<SuggestedNext> {
     let quoted_query = shell_quote(query);
+    let multi = query.contains('|');
     if occurrences.is_empty() {
-        return vec![
-            SuggestedNext {
-                command: format!("loct find --discover {quoted_query} --json"),
-                reason: "broaden from literal absence to symbol and fuzzy search without treating suggestions as evidence".to_string(),
-            },
-            SuggestedNext {
+        let mut out = vec![SuggestedNext {
+            command: format!("loct find --discover {quoted_query} --json"),
+            reason: "broaden from literal absence to symbol and fuzzy search without treating suggestions as evidence".to_string(),
+        }];
+        if multi {
+            for term in identifier_or_terms(query) {
+                push_symbol_commands(&mut out, term);
+            }
+        } else {
+            out.push(SuggestedNext {
                 command: format!("loct query where-symbol {quoted_query} --json"),
                 reason: "check whether the query is a known symbol definition rather than a literal occurrence".to_string(),
-            },
-        ];
+            });
+        }
+        return out;
     }
 
     let mut out = Vec::new();
@@ -88,7 +124,7 @@ pub(super) fn suggested_next(query: &str, occurrences: &[LiteralOccurrence]) -> 
                     });
                 }
             }
-            "read_only" => {
+            "read_only" if !multi => {
                 out.push(SuggestedNext {
                     command: format!("loct query where-symbol {quoted_query} --json"),
                     reason:
@@ -96,7 +132,7 @@ pub(super) fn suggested_next(query: &str, occurrences: &[LiteralOccurrence]) -> 
                             .to_string(),
                 });
             }
-            "reference_only" => {
+            "reference_only" if !multi => {
                 out.push(SuggestedNext {
                     command: format!("loct query where-symbol {quoted_query} --json"),
                     reason: "no definition role in hits — locate the declaration before interpreting reads"
@@ -107,7 +143,11 @@ pub(super) fn suggested_next(query: &str, occurrences: &[LiteralOccurrence]) -> 
         }
     }
 
-    if is_identifier(query) {
+    if multi {
+        for term in identifier_or_terms(query) {
+            push_symbol_commands(&mut out, term);
+        }
+    } else if is_identifier(query) {
         if !out.iter().any(|s| s.command.starts_with("loct body ")) {
             out.push(SuggestedNext {
                 command: format!("loct body {quoted_query} --json"),

@@ -13,6 +13,9 @@ use crate::types::{
     SymbolUsage,
 };
 
+#[path = "swift_routes.rs"]
+pub mod swift_routes;
+
 // Public declarations:   public final class NAME / struct NAME / func NAME /
 // protocol NAME / actor NAME / extension NAME.
 // Attributes match `RE_SWIFT_CONFORMANCE` (any `@Name` / `@Name(...)`), not
@@ -53,14 +56,31 @@ pub fn analyze_swift_file(content: &str, relative: String) -> FileAnalysis {
     // not a usage. `parse_local_uses` keeps the older line scan on purpose:
     // dead-code still sees the same use sites it saw before this mask.
     let masked = mask_swift_non_code(content);
-    analysis.exports = parse_exports(&masked);
+    let mut owners = HashMap::new();
+    analysis.exports = parse_exports(&masked, &mut owners);
     let (usages, names) = parse_symbol_usages(content, &masked, &analysis.exports);
     analysis.symbol_usages = usages;
     analysis.symbol_usage_names = names;
     analysis.local_uses = parse_local_uses(content, &analysis.exports);
     apply_runtime_dispatch_signals(content, &mut analysis);
-    apply_framework_conformance_credits(content, &mut analysis);
+    apply_framework_conformance_credits(&masked, &owners, &mut analysis);
     credit_uniffi_generated_glue(content, &mut analysis);
+    let route_extract = swift_routes::extract_swift_routes_from_source(content, &analysis.path);
+    for route in &route_extract.routes {
+        if let Some(handler) = &route.handler
+            && !analysis.local_uses.contains(handler)
+        {
+            analysis.local_uses.push(handler.clone());
+        }
+    }
+    for xpc_impl in &route_extract.xpc_impls {
+        for m in &xpc_impl.methods {
+            if !analysis.local_uses.contains(&m.name) {
+                analysis.local_uses.push(m.name.clone());
+            }
+        }
+    }
+    analysis.routes = swift_routes::to_route_infos(&route_extract);
     analysis
 }
 
@@ -363,9 +383,9 @@ fn looks_like_swift_decl_start(trimmed: &str) -> bool {
 ///
 /// Continuation lines are absorbed until `{`, a `where` clause, or a real
 /// declaration start. Line-oriented only — matching the rest of the analyzer.
-fn iter_swift_conformance_clauses(content: &str) -> Vec<(String, String)> {
+fn iter_swift_conformance_clauses(content: &str) -> Vec<(usize, String, String)> {
     let lines: Vec<&str> = content.lines().collect();
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(usize, String, String)> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = strip_line_comment(lines[i]);
@@ -373,6 +393,7 @@ fn iter_swift_conformance_clauses(content: &str) -> Vec<(String, String)> {
             i += 1;
             continue;
         };
+        let declaration_line = i + 1;
         let type_name = caps
             .get(1)
             .map(|m| m.as_str().to_string())
@@ -423,7 +444,7 @@ fn iter_swift_conformance_clauses(content: &str) -> Vec<(String, String)> {
             clause.truncate(idx);
         }
 
-        out.push((type_name, clause));
+        out.push((declaration_line, type_name, clause));
     }
     out
 }
@@ -431,6 +452,8 @@ fn iter_swift_conformance_clauses(content: &str) -> Vec<(String, String)> {
 /// Stored on `FileAnalysis::local_symbols` so a later snapshot-wide pass can
 /// credit witnesses whose protocol is declared in a different file.
 const SWIFT_PROTOCOL_REQUIREMENT_KIND: &str = "swift.protocol.requirement";
+const SWIFT_WITNESS_CANDIDATE: &str = "swift.protocol.candidate";
+pub(super) const SWIFT_SDK_WITNESS: &str = "swift.protocol.sdk_candidate";
 const SWIFT_PROTOCOL_PARENT_KIND: &str = "swift.protocol.parent";
 const SWIFT_PROTOCOL_CONFORMANCE_KIND: &str = "swift.protocol.conformance";
 
@@ -602,11 +625,7 @@ fn requirement_names_for(
     out
 }
 
-fn attach_protocol_index(
-    analysis: &mut FileAnalysis,
-    index: &ProtocolIndex,
-    conformances: &[String],
-) {
+fn attach_protocol_index(analysis: &mut FileAnalysis, index: &ProtocolIndex) {
     for (proto, reqs) in &index.requirements {
         for req in reqs {
             analysis.local_symbols.push(LocalSymbol {
@@ -629,15 +648,22 @@ fn attach_protocol_index(
             });
         }
     }
-    for proto in conformances {
-        analysis.local_symbols.push(LocalSymbol {
-            name: proto.clone(),
-            kind: SWIFT_PROTOCOL_CONFORMANCE_KIND.to_string(),
-            line: None,
-            context: String::new(),
-            is_exported: false,
-        });
-    }
+}
+
+/// SwiftPM source files share a module under Sources/<target>. Outside that
+/// layout, require the same directory before borrowing conformance evidence.
+fn swift_target(path: &str) -> &std::path::Path {
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or(std::path::Path::new(""));
+    dir.ancestors()
+        .find(|ancestor| {
+            ancestor
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|p| p == "Sources" || p == "Tests")
+        })
+        .unwrap_or(dir)
 }
 
 /// Snapshot-wide protocol-witness credits: `(file path → requirement names)`.
@@ -679,29 +705,85 @@ pub(crate) fn protocol_witness_credits(
         parents,
     };
 
+    // Empty extensions can declare conformance for methods in a sibling file.
+    // The existing Swift AST fragment records the ranges of their actual owners.
+    let mut owner_requirements = HashMap::<_, HashSet<String>>::new();
+    for file in analyses.iter().filter(|file| file.path.ends_with(".swift")) {
+        for fact in file
+            .local_symbols
+            .iter()
+            .filter(|s| s.kind == SWIFT_PROTOCOL_CONFORMANCE_KIND && !s.context.is_empty())
+        {
+            owner_requirements
+                .entry((swift_target(&file.path), fact.context.as_str()))
+                .or_default()
+                .extend(requirement_names_for(
+                    &fact.name,
+                    &index,
+                    &mut HashSet::new(),
+                ));
+        }
+    }
+
     let mut credits: HashMap<String, HashSet<String>> = HashMap::new();
     for analysis in analyses {
         if !analysis.path.ends_with(".swift") {
             continue;
         }
-        let mut methods = HashSet::new();
+        let mut credited = HashSet::new();
+        // Pre-owner snapshots have only file-wide conformance markers. Preserve
+        // their previous behavior until the analyzer refreshes the file.
+        let legacy = analysis
+            .local_symbols
+            .iter()
+            .any(|sym| sym.kind == SWIFT_PROTOCOL_CONFORMANCE_KIND && sym.context.is_empty());
         for sym in &analysis.local_symbols {
-            if sym.kind == SWIFT_PROTOCOL_CONFORMANCE_KIND {
-                let mut visiting = HashSet::new();
-                methods.extend(requirement_names_for(&sym.name, &index, &mut visiting));
+            if matches!(
+                sym.kind.as_str(),
+                SWIFT_WITNESS_CANDIDATE | SWIFT_SDK_WITNESS
+            ) {
+                if requirement_names_for(&sym.context, &index, &mut HashSet::new())
+                    .contains(&sym.name)
+                {
+                    credited.insert(sym.name.clone());
+                }
+            } else if legacy && sym.kind == SWIFT_PROTOCOL_CONFORMANCE_KIND {
+                credited.extend(requirement_names_for(
+                    &sym.name,
+                    &index,
+                    &mut HashSet::new(),
+                ));
             }
         }
-        if methods.is_empty() {
-            continue;
+        {
+            let owners: Vec<_> = if let Some(graph) = &analysis.symbol_fragment {
+                FileAnalysis::swift_owners(graph).collect()
+            } else {
+                analysis
+                    .swift_type_owners
+                    .iter()
+                    .map(|(name, range)| (name.as_str(), *range))
+                    .collect()
+            };
+            for exp in analysis
+                .exports
+                .iter()
+                .filter(|exp| matches!(exp.kind.as_str(), "func" | "var" | "let"))
+            {
+                let Some(line) = exp.line else { continue };
+                let owner = owners
+                    .iter()
+                    .filter(|(_, r)| r.start_line <= line && line <= r.end_line)
+                    .min_by_key(|(_, r)| r.end_byte.saturating_sub(r.start_byte));
+                if owner.is_some_and(|(name, _)| {
+                    owner_requirements
+                        .get(&(swift_target(&analysis.path), *name))
+                        .is_some_and(|requirements| requirements.contains(&exp.name))
+                }) {
+                    credited.insert(exp.name.clone());
+                }
+            }
         }
-        let credited: HashSet<String> = analysis
-            .exports
-            .iter()
-            .filter(|exp| {
-                matches!(exp.kind.as_str(), "func" | "var" | "let") && methods.contains(&exp.name)
-            })
-            .map(|exp| exp.name.clone())
-            .collect();
         if !credited.is_empty() {
             credits.insert(analysis.path.clone(), credited);
         }
@@ -768,78 +850,107 @@ pub(crate) fn protocol_witness_credits(
 ///   delegate/datasource lists ([`SWIFT_PROTOCOL_DISPATCH_REQUIREMENTS`])
 ///   as fallback when the protocol is outside the snapshot.
 ///
-/// Gating is file-level, matching the analyzer's line-oriented shape: a
-/// `body`/`previews`/delegate-requirement declaration is only credited when
-/// the same file carries the triggering conformance, so unrelated symbols of
-/// the same name in plain files stay detectable. Multi-line inheritance
-/// clauses are folded (W9-B follow-up) so real AppKit controller headers are
-/// not half-blind. Crediting can only REMOVE a dead flag, never add one.
-fn apply_framework_conformance_credits(content: &str, analysis: &mut FileAnalysis) {
-    let index = index_swift_protocols(content);
-    let mut credited: Vec<String> = Vec::new();
-    let mut has_body_protocol = false;
-    let mut has_preview = false;
-    let mut has_xctest = false;
-    let mut protocol_dispatch_methods: HashSet<String> = HashSet::new();
-    let mut conformance_protos: Vec<String> = Vec::new();
-    let mut seen_conformances: HashSet<String> = HashSet::new();
-
-    for (type_name, clause) in iter_swift_conformance_clauses(content) {
+/// A requirement may be implemented in the primary type or an extension.
+fn apply_framework_conformance_credits(
+    masked: &str,
+    owners: &HashMap<usize, String>,
+    analysis: &mut FileAnalysis,
+) {
+    let index = index_swift_protocols(masked);
+    attach_protocol_index(analysis, &index);
+    let mut conformances = HashMap::<String, Vec<(String, bool)>>::new();
+    let mut coding_key_lines = HashSet::new();
+    for (line, owner, clause) in iter_swift_conformance_clauses(masked) {
         for piece in clause.split(',') {
-            // `View where T: Equatable` → `View`; `SwiftUI.App` → `App`.
             let Some(proto) = protocol_base_name(piece) else {
                 continue;
             };
-            if seen_conformances.insert(proto.to_string()) {
-                conformance_protos.push(proto.to_string());
+            if owner == "CodingKeys" && proto == "CodingKey" {
+                coding_key_lines.insert(line);
             }
-            if SWIFT_ENUMERATED_CONFORMANCES.contains(&proto) {
-                if proto == "PreviewProvider" {
-                    has_preview = true;
-                }
-                if proto == "XCTestCase" {
-                    has_xctest = true;
-                }
-                if !type_name.is_empty() {
-                    credited.push(type_name.clone());
-                }
+            let qualified_sdk = piece
+                .trim()
+                .split_once('.')
+                .is_some_and(|(module, _)| analysis.imports.iter().any(|imp| imp.source == module));
+            let probable_sdk = qualified_sdk
+                || (!analysis.imports.is_empty()
+                    && (proto.ends_with("Delegate")
+                        || proto.ends_with("DataSource")
+                        || proto.ends_with("Protocol")));
+            conformances
+                .entry(owner.clone())
+                .or_default()
+                .push((proto.to_owned(), probable_sdk));
+            analysis.local_symbols.push(LocalSymbol {
+                name: proto.into(),
+                context: owner.clone(),
+                line: None,
+                kind: SWIFT_PROTOCOL_CONFORMANCE_KIND.into(),
+                is_exported: false,
+            });
+            if SWIFT_ENUMERATED_CONFORMANCES.contains(&proto)
+                && !analysis.local_uses.contains(&owner)
+            {
+                analysis.local_uses.push(owner.clone());
             }
-            if SWIFT_BODY_REQUIREMENT_PROTOCOLS.contains(&proto) {
-                has_body_protocol = true;
-            }
-            let mut visiting = HashSet::new();
-            protocol_dispatch_methods.extend(requirement_names_for(proto, &index, &mut visiting));
         }
-    }
-
-    attach_protocol_index(analysis, &index, &conformance_protos);
-
-    if !(has_body_protocol || has_preview || has_xctest || !protocol_dispatch_methods.is_empty()) {
-        return;
     }
 
     for exp in &analysis.exports {
-        let name = exp.name.as_str();
-        let dispatched = match exp.kind.as_str() {
-            "var" | "let" => {
-                (has_body_protocol && name == "body")
-                    || (has_preview && name == "previews")
-                    || protocol_dispatch_methods.contains(name)
-            }
-            "func" => {
-                (has_xctest && is_xctest_dispatch_method(name))
-                    || protocol_dispatch_methods.contains(name)
-            }
-            _ => false,
+        let Some(protocols) = exp
+            .line
+            .and_then(|line| owners.get(&line))
+            .and_then(|owner| conformances.get(owner))
+        else {
+            continue;
         };
-        if dispatched {
-            credited.push(name.to_string());
+        let coding_keys = exp.name == "CodingKeys"
+            && exp.kind == "enum"
+            && exp
+                .line
+                .is_some_and(|line| coding_key_lines.contains(&line))
+            && protocols
+                .iter()
+                .any(|(p, _)| matches!(p.as_str(), "Codable" | "Encodable" | "Decodable"));
+        let mut live = coding_keys;
+        if matches!(exp.kind.as_str(), "func" | "var" | "let") {
+            for (proto, sdk) in protocols {
+                let dispatched = requirement_names_for(proto, &index, &mut HashSet::new())
+                    .contains(&exp.name)
+                    || (proto == "PreviewProvider" && exp.name == "previews")
+                    || (proto == "XCTestCase"
+                        && exp.kind == "func"
+                        && is_xctest_dispatch_method(&exp.name));
+                live |= dispatched;
+                if dispatched
+                    || protocol_dispatch_requirement_methods(proto).is_some()
+                    || SWIFT_BODY_REQUIREMENT_PROTOCOLS.contains(&proto.as_str())
+                    || SWIFT_ENUMERATED_CONFORMANCES.contains(&proto.as_str())
+                    || matches!(
+                        proto.as_str(),
+                        "Codable" | "Encodable" | "Decodable" | "CodingKey"
+                    )
+                    || index.requirements.contains_key(proto)
+                {
+                    continue;
+                }
+                let candidate_kind =
+                    if *sdk && !matches!(exp.access.as_str(), "private" | "fileprivate") {
+                        SWIFT_SDK_WITNESS
+                    } else {
+                        SWIFT_WITNESS_CANDIDATE
+                    };
+                analysis.local_symbols.push(LocalSymbol {
+                    name: exp.name.clone(),
+                    context: proto.clone(),
+                    line: exp.line,
+                    kind: candidate_kind.into(),
+                    is_exported: false,
+                });
+            }
         }
-    }
-
-    for name in credited {
-        if !analysis.local_uses.iter().any(|u| u == &name) {
-            analysis.local_uses.push(name);
+        if live && !analysis.local_uses.contains(&exp.name) {
+            analysis.local_uses.push(exp.name.clone());
         }
     }
 }
@@ -891,6 +1002,502 @@ fn credit_uniffi_generated_glue(content: &str, analysis: &mut FileAnalysis) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UniffiKind {
+    Function,
+    Method,
+    Type,
+    Constructor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UniffiLink {
+    pub rust_file: String,
+    pub rust_symbol: String,
+    pub rust_line: usize,
+    pub swift_name: String,
+    pub swift_file: String,
+    pub swift_line: usize,
+    pub kind: UniffiKind,
+}
+
+struct BindingExport {
+    file: String,
+    symbol: String,
+    line: usize,
+    swift_name: String,
+    owner: Option<String>,
+    kind: UniffiKind,
+}
+
+fn node_text<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> &'a str {
+    &source[node.byte_range()]
+}
+
+#[derive(Default)]
+struct BindingAttributes {
+    export: bool,
+    derived_type: bool,
+    rename: Option<String>,
+}
+
+fn binding_attributes(item: tree_sitter::Node<'_>, source: &str) -> BindingAttributes {
+    let mut attrs = BindingAttributes::default();
+    let mut prev = item.prev_named_sibling();
+    while let Some(node) = prev {
+        prev = node.prev_named_sibling();
+        if node.is_extra() {
+            continue;
+        }
+        if node.kind() != "attribute_item" {
+            break;
+        }
+        let Some(attr) = node.named_child(0) else {
+            continue;
+        };
+        let Some(path) = attr.named_child(0) else {
+            continue;
+        };
+        let path = node_text(path, source).replace(char::is_whitespace, "");
+        let args = attr.child_by_field_name("arguments");
+        match path.as_str() {
+            "uniffi::export" | "uniffi::constructor" | "uniffi::method" => {
+                attrs.export |= path == "uniffi::export";
+                if let Some(args) = args {
+                    let mut cursor = args.walk();
+                    let tokens: Vec<_> = args
+                        .children(&mut cursor)
+                        .filter(|child| !child.is_extra())
+                        .map(|child| node_text(child, source))
+                        .collect();
+                    for entry in tokens.windows(3) {
+                        if entry[0] == "name" && entry[1] == "=" {
+                            attrs.rename = entry[2]
+                                .strip_prefix('"')
+                                .and_then(|value| value.strip_suffix('"'))
+                                .map(str::to_owned);
+                        }
+                    }
+                }
+            }
+            "derive" => {
+                if let Some(args) = args {
+                    let mut cursor = args.walk();
+                    let tokens: Vec<_> = args
+                        .children(&mut cursor)
+                        .filter(|child| !child.is_extra())
+                        .map(|child| node_text(child, source))
+                        .collect();
+                    attrs.derived_type |= tokens
+                        .split(|token| matches!(*token, "(" | "," | ")"))
+                        .any(|path| {
+                            matches!(
+                                path,
+                                ["uniffi", "::", "Record" | "Enum" | "Object" | "Error"]
+                            )
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+    attrs
+}
+
+fn collect_binding_exports(
+    scope: tree_sitter::Node<'_>,
+    source: &str,
+    file: &str,
+    owner: Option<&str>,
+    exports: &mut Vec<BindingExport>,
+) {
+    use heck::ToLowerCamelCase;
+    let mut cursor = scope.walk();
+    for item in scope.named_children(&mut cursor) {
+        if item.kind() == "mod_item" {
+            if let Some(body) = item.child_by_field_name("body") {
+                collect_binding_exports(body, source, file, None, exports);
+            }
+            continue;
+        }
+        let attrs = binding_attributes(item, source);
+        if item.kind() == "impl_item" && attrs.export {
+            if let (Some(ty), Some(body)) = (
+                item.child_by_field_name("type"),
+                item.child_by_field_name("body"),
+            ) {
+                let owner = node_text(ty, source)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default();
+                collect_binding_exports(body, source, file, Some(owner), exports);
+            }
+            continue;
+        }
+        let Some(name) = item.child_by_field_name("name") else {
+            continue;
+        };
+        let symbol = node_text(name, source).trim_start_matches("r#");
+        let kind = match (item.kind(), owner) {
+            ("function_item", Some(_)) => {
+                let mut cursor = item.walk();
+                if !item
+                    .named_children(&mut cursor)
+                    .any(|n| n.kind() == "visibility_modifier" && node_text(n, source) == "pub")
+                {
+                    continue;
+                }
+                // `fn new` is the default constructor: generated Swift
+                // exposes it as the `Owner(...)` initializer. A named factory
+                // marked #[uniffi::constructor] (`fn create`) is generated as
+                // a static `Owner.create(...)` and must link as a method on
+                // the owner, never via the initializer (ported from claude
+                // 1c690726).
+                if symbol == "new" {
+                    UniffiKind::Constructor
+                } else {
+                    UniffiKind::Method
+                }
+            }
+            ("function_item", None) if attrs.export => UniffiKind::Function,
+            ("struct_item" | "enum_item", None) if attrs.derived_type => UniffiKind::Type,
+            ("trait_item", None) if attrs.export => UniffiKind::Type,
+            _ => continue,
+        };
+        let exposed = attrs.rename.as_deref().unwrap_or(symbol);
+        let swift_name = match kind {
+            UniffiKind::Constructor => owner.unwrap_or(symbol).to_owned(),
+            UniffiKind::Type => exposed.to_owned(),
+            _ => exposed.to_lower_camel_case(),
+        };
+        exports.push(BindingExport {
+            file: file.into(),
+            symbol: symbol.into(),
+            line: name.start_position().row + 1,
+            swift_name,
+            owner: owner.map(str::to_owned),
+            kind,
+        });
+    }
+}
+
+fn swift_callee(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    match node.kind() {
+        "call_expression" => node.named_child(0),
+        "constructor_expression" => node.child_by_field_name("constructed_type"),
+        "try_expression" | "await_expression" | "optional_chaining_expression" => {
+            swift_callee(node.named_child(node.named_child_count().checked_sub(1)?)?)
+        }
+        _ => None,
+    }
+}
+
+fn clean_swift_type(raw: &str) -> &str {
+    let mut t = raw.trim();
+    for prefix in ["any ", "some ", "weak ", "unowned "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            t = rest.trim();
+        }
+    }
+    t = t.trim_end_matches(['?', '!']).trim();
+    if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        t = inner.trim();
+    }
+    t.split('<').next().unwrap_or(t).trim()
+}
+
+struct SwiftBindingCalls<'a> {
+    path: &'a str,
+    source: &'a str,
+    by_name: &'a HashMap<&'a str, Vec<&'a BindingExport>>,
+    shadowed: &'a HashSet<&'a str>,
+    variables: Vec<(&'a str, &'a str)>,
+    links: &'a mut Vec<UniffiLink>,
+}
+
+impl<'a> SwiftBindingCalls<'a> {
+    fn record(&mut self, node: tree_sitter::Node<'_>, kind: UniffiKind, owner: Option<&str>) {
+        let name = node_text(node, self.source).trim_matches('`');
+        let Some(exports) = self.by_name.get(name) else {
+            return;
+        };
+        if (kind != UniffiKind::Method && self.shadowed.contains(name))
+            || owner.is_some_and(|ty| self.shadowed.contains(ty))
+        {
+            return;
+        }
+        let mut matches = exports.iter().filter(|export| {
+            export.kind == kind && (kind != UniffiKind::Method || owner == export.owner.as_deref())
+        });
+        let first_match = matches.next();
+        let matched_export = if let Some(export) = first_match
+            && matches.next().is_none()
+        {
+            Some(export)
+        } else if kind == UniffiKind::Method
+            && first_match.is_none()
+            && !matches!(owner, Some("self" | "super"))
+        {
+            // When the Swift receiver is an unannotated property or factory return
+            // (e.g. `try await hotkeys.startComposerTurnRecording()` or
+            // `try session.duplicateSocket()`), fall back iff one unique
+            // UniFFI `impl` method in the workspace matches that camelCase name.
+            let mut uniq = exports
+                .iter()
+                .filter(|export| export.kind == UniffiKind::Method);
+            if let Some(only) = uniq.next()
+                && uniq.next().is_none()
+            {
+                Some(only)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(export) = matched_export {
+            self.links.push(UniffiLink {
+                rust_file: export.file.clone(),
+                rust_symbol: export.symbol.clone(),
+                rust_line: export.line,
+                swift_name: name.into(),
+                swift_file: self.path.into(),
+                swift_line: node.start_position().row + 1,
+                kind,
+            });
+        }
+    }
+
+    fn visit(&mut self, node: tree_sitter::Node<'_>) {
+        let bindings_start = self.variables.len();
+        if let Some(callee) = swift_callee(node)
+            .filter(|_| matches!(node.kind(), "call_expression" | "constructor_expression"))
+        {
+            if callee.kind() == "navigation_expression" {
+                if let (Some(target), Some(name)) = (
+                    callee.child_by_field_name("target"),
+                    callee
+                        .child_by_field_name("suffix")
+                        .and_then(|n| n.child_by_field_name("suffix")),
+                ) {
+                    let unwrapped_target = if target.kind() == "optional_chaining_expression" {
+                        target.named_child(0).unwrap_or(target)
+                    } else {
+                        target
+                    };
+                    let ident_raw = node_text(unwrapped_target, self.source);
+                    let ident = ident_raw
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(ident_raw)
+                        .trim_end_matches(['?', '!']);
+                    let owner = if let Some(ctor) = swift_callee(unwrapped_target) {
+                        node_text(ctor, self.source)
+                    } else {
+                        self.variables
+                            .iter()
+                            .rev()
+                            .find(|(var, _)| *var == ident)
+                            .map_or(ident, |(_, ty)| *ty)
+                    };
+                    self.record(name, UniffiKind::Method, Some(owner));
+                }
+            } else if matches!(callee.kind(), "simple_identifier" | "user_type") {
+                let name = node_text(callee, self.source);
+                if !self.variables.iter().rev().any(|(var, _)| *var == name) {
+                    self.record(callee, UniffiKind::Function, None);
+                    self.record(callee, UniffiKind::Constructor, None);
+                    self.record(callee, UniffiKind::Type, None);
+                }
+            }
+        } else if node.kind() == "user_type" {
+            self.record(node, UniffiKind::Type, None);
+        } else if node.kind() == "navigation_expression"
+            && let Some(target) = node.child_by_field_name("target")
+            && target.kind() == "simple_identifier"
+            && !self
+                .variables
+                .iter()
+                .any(|(var, _)| *var == node_text(target, self.source))
+        {
+            // Enum cases are normally used as State.ready, with no call suffix.
+            self.record(target, UniffiKind::Type, None);
+        }
+
+        if matches!(node.kind(), "property_declaration" | "parameter")
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            let mut cursor = node.walk();
+            let annotation = node
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "type_annotation");
+            let ty = node
+                .child_by_field_name("type")
+                .or_else(|| annotation.and_then(|n| n.child_by_field_name("type")))
+                .or_else(|| node.child_by_field_name("value").and_then(swift_callee));
+            // An untyped local still shadows an outer binding of the same name.
+            self.variables.push((
+                node_text(name, self.source),
+                ty.map_or("", |n| clean_swift_type(node_text(n, self.source))),
+            ));
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.visit(child);
+        }
+        if matches!(
+            node.kind(),
+            "function_declaration"
+                | "init_declaration"
+                | "lambda_literal"
+                | "class_declaration"
+                | "statements"
+        ) {
+            self.variables.truncate(bindings_start);
+        }
+    }
+}
+
+/// Read only indexed paths through the caller's source owner. Do not parse Swift
+/// until a Rust source actually declares a UniFFI binding.
+fn binding_evidence(
+    files: &[FileAnalysis],
+    mut read: impl FnMut(&str) -> Option<String>,
+) -> (Vec<BindingExport>, Vec<UniffiLink>) {
+    let mut exports = Vec::new();
+    let mut links = Vec::new();
+    let mut rust_parser = None;
+    for file in files.iter().filter(|f| f.path.ends_with(".rs")) {
+        if let Some(source) = read(&file.path)
+            && source.contains("uniffi")
+        {
+            let parser = match &mut rust_parser {
+                Some(parser) => parser,
+                None => {
+                    let mut parser = tree_sitter::Parser::new();
+                    if parser
+                        .set_language(&tree_sitter_rust::LANGUAGE.into())
+                        .is_err()
+                    {
+                        // Grammar/ABI mismatch: no binding evidence is
+                        // claimed rather than panicking the whole scan.
+                        return (Vec::new(), Vec::new());
+                    }
+                    rust_parser.insert(parser)
+                }
+            };
+            if let Some(tree) = parser.parse(&source, None) {
+                collect_binding_exports(tree.root_node(), &source, &file.path, None, &mut exports);
+            }
+        }
+    }
+    if exports.is_empty() {
+        return (exports, links);
+    }
+    let mut by_name = HashMap::new();
+    for export in &exports {
+        by_name
+            .entry(export.swift_name.as_str())
+            .or_insert_with(Vec::new)
+            .push(export);
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_swift::LANGUAGE.into())
+        .is_err()
+    {
+        // Swift grammar unavailable: exports stay visible, no links claimed.
+        return (exports, links);
+    }
+    for file in files
+        .iter()
+        .filter(|f| f.path.ends_with(".swift") && !f.is_generated)
+    {
+        let Some(source) = read(&file.path) else {
+            continue;
+        };
+        if is_uniffi_generated_bridge(&source) {
+            continue;
+        }
+        if let Some(tree) = parser.parse(&source, None) {
+            let shadowed = file
+                .exports
+                .iter()
+                .filter(|exp| {
+                    !matches!(exp.kind.as_str(), "extension" | "var" | "let" | "protocol")
+                })
+                .map(|exp| exp.name.as_str())
+                .collect();
+            SwiftBindingCalls {
+                path: &file.path,
+                source: &source,
+                by_name: &by_name,
+                shadowed: &shadowed,
+                variables: Vec::new(),
+                links: &mut links,
+            }
+            .visit(tree.root_node());
+        }
+    }
+    let mut seen = HashSet::new();
+    links.retain(|link| seen.insert(link.clone()));
+    (exports, links)
+}
+
+pub fn link_uniffi_exports(
+    files: &[FileAnalysis],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<UniffiLink> {
+    binding_evidence(files, read).1
+}
+
+/// True = linked caller, false = external ABI with no observed Swift caller.
+pub(super) fn uniffi_liveness(
+    files: &[FileAnalysis],
+    sources: &mut super::twins::TwinSources,
+) -> HashMap<String, HashMap<(String, usize), bool>> {
+    let (exports, links) = binding_evidence(files, |path| {
+        sources
+            .read(path)
+            .filter(|source| !path.ends_with(".rs") || source.contains("uniffi"))
+            .map(str::to_owned)
+    });
+    let linked: HashSet<_> = links
+        .iter()
+        .map(|link| {
+            (
+                link.rust_file.clone(),
+                link.rust_symbol.clone(),
+                link.rust_line,
+            )
+        })
+        .collect();
+    // Credit owner `#[derive(uniffi::Object)]` types whenever any method or
+    // constructor on that owner is linked from Swift (even if constructed via
+    // a factory function rather than `Owner(...)`).
+    let mut linked_owners: HashSet<(String, String)> = HashSet::new();
+    for export in &exports {
+        let key = (export.file.clone(), export.symbol.clone(), export.line);
+        if linked.contains(&key)
+            && let Some(owner) = &export.owner
+        {
+            linked_owners.insert((export.file.clone(), owner.clone()));
+        }
+    }
+    let mut by_file = HashMap::new();
+    for export in exports {
+        let is_owner_live = export.kind == UniffiKind::Type
+            && linked_owners.contains(&(export.file.clone(), export.symbol.clone()));
+        let key = (export.file, export.symbol, export.line);
+        let live = linked.contains(&key) || is_owner_live;
+        by_file
+            .entry(key.0)
+            .or_insert_with(HashMap::new)
+            .insert((key.1, key.2), live);
+    }
+    by_file
+}
+
 /// True when the content looks like a UniFFI-generated Swift binding:
 /// 1. the autogenerated header (`autogenerated` + `hand-written` in the head), or
 /// 2. `FfiConverter` density at/above [`UNIFFI_FFICONVERTER_DENSITY_THRESHOLD`].
@@ -940,12 +1547,62 @@ const SWIFT_FRAMEWORK_DISPATCH_METHODS: &[&str] = &[
     "sceneDidEnterBackground",
     "sceneWillResignActive",
     "sceneDidBecomeActive",
+    // `UIWindowSceneDelegate.scene(_:willConnectTo:options:)` and friends
+    "scene",
+    // App/Share/Action extensions: `NSExtensionRequestHandling.beginRequest(with:)`
+    // is invoked by the extension host process, never by app code.
+    "beginRequest",
+    // `NSXPCListenerDelegate.listener(_:shouldAcceptNewConnection:)` is called
+    // by the XPC runtime when a peer connects.
+    "listener",
     // NSObject KVO / NSWindowDelegate (common)
     "observeValue",
     "windowWillClose",
     "windowDidResize",
     "windowShouldClose",
 ];
+
+/// OS-facing protocols whose conformers are instantiated by the system, never
+/// by an in-repo call site: app/scene delegates, extension request handlers and
+/// XPC listener delegates.
+const SWIFT_OS_ENTRY_PROTOCOLS: &[&str] = &[
+    "NSApplicationDelegate",
+    "UIApplicationDelegate",
+    "UIWindowSceneDelegate",
+    "NSExtensionRequestHandling",
+    "NSXPCListenerDelegate",
+];
+
+/// Name of a `class`/`struct`/`actor` declared on this line when it conforms to
+/// one of [`SWIFT_OS_ENTRY_PROTOCOLS`]. Matches the inheritance clause only
+/// (text after the first `:` and before the opening `{`), so a protocol name
+/// elsewhere on the line is not enough.
+///
+/// The caller credits the TYPE NAME as used - the system instantiates it - and
+/// deliberately does NOT fence the whole file: crediting can only remove a dead
+/// flag from this declaration, so genuinely dead helpers in the same file stay
+/// detectable.
+fn os_entry_conformer_name(trimmed: &str) -> Option<&str> {
+    let mut tokens = trimmed.split_whitespace();
+    let name = loop {
+        let token = tokens.next()?;
+        if matches!(token, "class" | "struct" | "actor") {
+            break tokens.next()?;
+        }
+    };
+    let name = name.split([':', '<', '{', '(']).next().unwrap_or(name);
+    if name.is_empty() {
+        return None;
+    }
+    let (_, inheritance) = trimmed.split_once(':')?;
+    let clause = inheritance.split('{').next().unwrap_or(inheritance);
+    let conforms = SWIFT_OS_ENTRY_PROTOCOLS.iter().any(|proto| {
+        clause
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .any(|word| word == *proto || word.rsplit('.').next() == Some(*proto))
+    });
+    conforms.then_some(name)
+}
 
 /// Detect Swift runtime reachability the import graph cannot see:
 /// 1. Entry points — `@main` / `@NSApplicationMain` / `@UIApplicationMain`
@@ -975,6 +1632,15 @@ fn apply_runtime_dispatch_signals(content: &str, analysis: &mut FileAnalysis) {
             || trimmed.contains("UIApplicationMain(")
         {
             is_entry = true;
+        }
+
+        // A type the OS instantiates (app/scene delegate, extension request
+        // handler, XPC listener delegate) is used by construction. Credit the
+        // type name only; no whole-file fence.
+        if let Some(type_name) = os_entry_conformer_name(trimmed)
+            && !analysis.local_uses.iter().any(|u| u == type_name)
+        {
+            analysis.local_uses.push(type_name.to_string());
         }
 
         if trimmed.starts_with("@objc") {
@@ -1080,15 +1746,15 @@ fn parse_imports(content: &str) -> Vec<ImportEntry> {
     imports
 }
 
-fn parse_exports(masked: &str) -> Vec<ExportSymbol> {
+fn parse_exports(masked: &str, owners: &mut HashMap<usize, String>) -> Vec<ExportSymbol> {
     let mut out: Vec<ExportSymbol> = Vec::new();
     // `depth` is the brace depth of the enclosing type body. A `{` that
     // opens a type pushes `(depth, access)` before the increment, and a
     // `}` pops once depth falls back to that value. Closures sit deeper
     // and do not pop the type.
-    let mut stack: Vec<(i32, SwiftAccess)> = Vec::new();
+    let mut stack: Vec<(i32, SwiftAccess, String)> = Vec::new();
     let mut brace_depth: i32 = 0;
-    let mut pending: Option<SwiftAccess> = None;
+    let mut pending: Option<(SwiftAccess, String)> = None;
 
     for (idx, line) in masked.lines().enumerate() {
         let in_declaration_scope = brace_depth >= 0 && brace_depth as usize == stack.len();
@@ -1108,7 +1774,7 @@ fn parse_exports(masked: &str) -> Vec<ExportSymbol> {
                 // is a real enclosing type, not that sentinel: a nested type
                 // defaults to internal even inside a public type, and a
                 // file-level `public` stays public.
-                let effective = match stack.last().map(|(_, access)| *access) {
+                let effective = match stack.last().map(|(_, access, _)| *access) {
                     Some(enclosing) => explicit.restrict(enclosing),
                     None => explicit,
                 };
@@ -1116,22 +1782,28 @@ fn parse_exports(masked: &str) -> Vec<ExportSymbol> {
                     let mut export =
                         ExportSymbol::new(name.to_string(), keyword, "named", Some(idx + 1));
                     export.access = effective.stored().to_string();
+                    if let Some((_, _, owner)) = stack.last() {
+                        owners.insert(idx + 1, owner.clone());
+                    }
                     out.push(export);
                 }
                 if is_swift_type_decl(keyword) {
-                    pending = Some(effective);
+                    pending = Some((effective, name.to_owned()));
                 }
             }
         }
         for ch in line.chars() {
             if ch == '{' {
-                if let Some(access) = pending.take() {
-                    stack.push((brace_depth, access));
+                if let Some((access, owner)) = pending.take() {
+                    stack.push((brace_depth, access, owner));
                 }
                 brace_depth += 1;
             } else if ch == '}' {
                 brace_depth = brace_depth.saturating_sub(1);
-                while stack.last().is_some_and(|(depth, _)| *depth >= brace_depth) {
+                while stack
+                    .last()
+                    .is_some_and(|(depth, _, _)| *depth >= brace_depth)
+                {
                     stack.pop();
                 }
             }
@@ -1866,6 +2538,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uniffi_links_are_typed_and_exclude_generated_and_non_code_sites() {
+        let rust = r#"
+#[uniffi::export(name = "fetch_payload")]
+pub fn load_item() {}
+#[derive(Debug, uniffi::Object)]
+pub struct Worker;
+#[uniffi::export]
+impl Worker {
+    #[uniffi::constructor]
+    pub fn new() -> Self { Self }
+    #[uniffi::constructor]
+    pub fn create() -> Self { Self }
+    pub fn run_task(&self) {}
+}
+#[uniffi::export]
+impl Other {
+    pub fn run_task(&self) {}
+}
+#[uniffi::export]
+pub fn glue_only() {}
+#[derive(uniffi::Record)]
+pub struct Payload;
+#[derive(uniffi::Enum)]
+pub enum State { Ready }
+#[derive(uniffi::Error)]
+pub enum CoreError { Boom }
+#[uniffi::export(callback_interface)]
+pub trait Listener {}
+"#;
+        let swift = r#"
+func perform(_ payload: Payload, _ state: State, _ callback: Listener, _ error: CoreError) {
+    fetchPayload()
+    let worker = Worker()
+    let spare = Worker.create()
+    worker.runTask()
+    // glueOnly()
+    print("glueOnly()")
+}
+"#;
+        let generated = "// autogenerated hand-written\nfunc bridge() { glueOnly() }";
+        let sources = [
+            ("core.rs", rust),
+            ("Consumer.swift", swift),
+            ("Bindings.swift", generated),
+        ];
+        let files = sources
+            .iter()
+            .map(|(path, _)| FileAnalysis::new((*path).into()))
+            .collect::<Vec<_>>();
+        let links = link_uniffi_exports(&files, &|path| {
+            sources
+                .iter()
+                .find(|(file, _)| *file == path)
+                .map(|(_, text)| (*text).into())
+        });
+        let lines: HashSet<_> = links
+            .iter()
+            .map(|l| (l.rust_symbol.as_str(), l.rust_line, l.swift_line))
+            .collect();
+        assert_eq!(
+            lines,
+            HashSet::from([
+                ("load_item", 3, 3),
+                // `Worker()` reaches the type and its default constructor
+                // `fn new`; the named factory links only through the
+                // generated static `Worker.create()` (claude 1c690726).
+                ("Worker", 5, 4),
+                ("new", 9, 4),
+                ("Worker", 5, 5),
+                ("create", 11, 5),
+                ("run_task", 12, 6),
+                ("Payload", 21, 2),
+                ("State", 23, 2),
+                ("CoreError", 25, 2),
+                ("Listener", 27, 2),
+            ])
+        );
+        assert!(links.iter().all(|l| l.swift_file == "Consumer.swift"));
+    }
+
+    #[test]
+    fn ordinary_rust_does_not_read_swift_sources() {
+        let files = ["core.rs", "App.swift"].map(|path| FileAnalysis::new(path.into()));
+        assert!(
+            link_uniffi_exports(&files, &|path| {
+                assert_eq!(path, "core.rs");
+                Some("pub fn hello() {}".into())
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn uniffi_bridge_is_flagged_generated_from_content() {
         let src = "// This file was autogenerated by some hand-written code.\n// Trust me, you don't want to mess with it!\nimport Foundation\n\npublic func lifted() {}\n";
         let analysis = analyze_swift_file(src, "macos/App/Bridge/app_ffi.swift".to_string());
@@ -2289,6 +3054,120 @@ import struct Module.MyStruct
         assert!(imports.contains(&"Foundation".to_string()));
         assert!(imports.contains(&"MyApp".to_string()));
         assert!(imports.contains(&"Module.MyStruct".to_string()));
+    }
+
+    #[test]
+    fn coding_keys_require_a_coding_owner_and_key_conformance() {
+        for (src, live) in [
+            (
+                "struct Payload: Codable {\n enum CodingKeys: String, CodingKey { case value }\n}",
+                true,
+            ),
+            (
+                "struct Payload: Codable {\n enum CodingKeys: String { case value }\n}",
+                false,
+            ),
+            (
+                "struct Payload {\n enum CodingKeys: String, CodingKey { case value }\n}",
+                false,
+            ),
+            ("enum CodingKeys { case unused }", false),
+        ] {
+            let file = analyze_swift_file(src, "Payload.swift".into());
+            let dead = crate::analyzer::dead_parrots::find_dead_exports(
+                &[file],
+                false,
+                None,
+                Default::default(),
+            );
+            assert_eq!(
+                dead.iter().any(|d| d.symbol == "CodingKeys"),
+                !live,
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn separate_extension_credits_only_members_of_the_conforming_owner() {
+        let files = [
+            ("Protocol", "protocol Filter {\n func accept()\n func skip()\n}"),
+            ("Impl", "struct MyFilter {\n func accept() {}\n func unused() {}\n}\nstruct Other {\n func skip() {}\n}"),
+            ("Extension", "extension MyFilter: Filter {}"),
+        ].map(|(file, src)| super::super::c_family_syntax::analyze_c_family_file(
+            src, format!("Sources/App/{file}.swift"), "swift"));
+        let credits = protocol_witness_credits(&files);
+        assert!(credits["Sources/App/Impl.swift"].contains("accept"));
+        assert!(!credits["Sources/App/Impl.swift"].contains("skip"));
+        assert!(!credits["Sources/App/Impl.swift"].contains("unused"));
+    }
+
+    #[test]
+    fn protocol_witness_credits_survive_fragment_move_and_sqlite_load() {
+        let (_cache_dir, _cache_guard) = crate::snapshot::test_env::isolated_cache();
+        let root = tempfile::TempDir::new().expect("Swift witness fixture");
+        let files = [
+            ("Protocol", "protocol Filter {\n func accept()\n func skip()\n}"),
+            ("Impl", "struct MyFilter {\n func accept() {}\n func unused() {}\n}\nstruct Other {\n func skip() {}\n}"),
+            ("Extension", "extension MyFilter: Filter {}"),
+        ].map(|(name, source)| super::super::c_family_syntax::analyze_c_family_file(
+            source, format!("Sources/App/{name}.swift"), "swift"));
+        let expected = protocol_witness_credits(&files);
+        assert!(expected["Sources/App/Impl.swift"].contains("accept"));
+        assert!(!expected["Sources/App/Impl.swift"].contains("skip"));
+        let mut snapshot = crate::Snapshot::new(vec![root.path().display().to_string()]);
+        snapshot.files = files.into();
+        snapshot.normalize_symbol_fragments();
+        assert!(
+            snapshot
+                .files
+                .iter()
+                .all(|file| file.symbol_fragment.is_none())
+        );
+        assert_eq!(expected, protocol_witness_credits(&snapshot.files));
+        snapshot.save(root.path()).expect("Swift witness fixture");
+        let loaded = crate::Snapshot::load(root.path()).expect("Swift witness fixture");
+        assert!(
+            loaded
+                .files
+                .iter()
+                .all(|file| file.symbol_fragment.is_none())
+        );
+        assert_eq!(expected, protocol_witness_credits(&loaded.files));
+        assert_eq!(snapshot.symbol_graph, loaded.symbol_graph);
+    }
+
+    #[test]
+    fn manifest_and_external_witness_controls() {
+        let files = [
+            analyze_swift_file("let unusedManifestValue = 3", "nested/Package.swift".into()),
+            analyze_swift_file(
+                "let unusedSourceValue = 3",
+                "Sources/PackageHelpers.swift".into(),
+            ),
+            analyze_swift_file(
+                "import MySDK\nextension Controller: MySDK.RemoteListener {\n func didReceiveUpdate() {}\n private func forgotten() {}\n}\nfunc freeHelper() {}",
+                "Controller.swift".into(),
+            ),
+        ];
+        let dead = crate::analyzer::dead_parrots::find_dead_exports(
+            &files,
+            false,
+            None,
+            Default::default(),
+        );
+        assert!(!dead.iter().any(|d| d.symbol == "unusedManifestValue"));
+        assert!(
+            dead.iter()
+                .any(|d| d.symbol == "didReceiveUpdate" && d.confidence == "low")
+        );
+        for name in ["forgotten", "freeHelper", "unusedSourceValue"] {
+            assert!(
+                dead.iter()
+                    .any(|d| d.symbol == name && d.confidence == "high"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

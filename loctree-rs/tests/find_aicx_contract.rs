@@ -277,10 +277,10 @@ fn metadata_only_fails_closed_before_reading_private_fields() {
     let resolver = MemoryLink::new(Arc::new(AicxClient::new("fixture/catalog")), None)
         .with_projection(SearchProjection::MetadataOnly);
     let error = resolver
-        .resolve_for_find("private-question", Some("/home/private"), &[], &snapshot)
+        .resolve_for_find("private-question", Some("/Users/private"), &[], &snapshot)
         .unwrap_err();
     let exposed = serde_json::to_string(&error).unwrap();
-    assert!(!exposed.contains("private-question") && !exposed.contains("/home/"));
+    assert!(!exposed.contains("private-question") && !exposed.contains("/Users/"));
 }
 
 #[test]

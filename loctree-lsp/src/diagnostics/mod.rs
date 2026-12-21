@@ -6,28 +6,38 @@
 
 mod cycles;
 mod dead;
+mod policy;
+mod signals;
 mod twins;
 
 pub use cycles::cycle_diagnostics;
 pub use dead::dead_export_diagnostics;
+pub use policy::{SeverityPolicy, policy_from_options};
 pub use twins::twin_diagnostics;
 
 use tower_lsp::lsp_types::Diagnostic;
 
 use crate::snapshot::SnapshotState;
 
-/// Collect all diagnostics for a file
-pub async fn collect_diagnostics(snapshot: &SnapshotState, file_path: &str) -> Vec<Diagnostic> {
+/// Collect all diagnostics for a file.
+pub async fn collect_diagnostics(
+    snapshot: &SnapshotState,
+    file_path: &str,
+    policy: &SeverityPolicy,
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-
-    // Dead exports
-    diagnostics.extend(dead_export_diagnostics(snapshot, file_path).await);
-
-    // Cycles
-    diagnostics.extend(cycle_diagnostics(snapshot, file_path).await);
-
-    // Twins
-    diagnostics.extend(twin_diagnostics(snapshot, file_path).await);
-
+    diagnostics.extend(dead_export_diagnostics(snapshot, file_path, policy).await);
+    diagnostics.extend(cycle_diagnostics(snapshot, file_path, policy).await);
+    diagnostics.extend(twin_diagnostics(snapshot, file_path, policy).await);
+    if let Some(guard) = snapshot.get().await
+        && let Some(loaded) = guard.as_ref()
+    {
+        diagnostics.extend(signals::signal_diagnostics(
+            &loaded.snapshot,
+            &loaded.workspace_root,
+            file_path,
+            policy,
+        ));
+    }
     diagnostics
 }

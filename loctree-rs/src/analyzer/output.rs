@@ -14,7 +14,6 @@ use super::ReportSection;
 use super::barrels::analyze_barrel_chaos;
 use super::classify::language_from_path;
 use super::coverage_gaps::find_coverage_gaps;
-use super::crowd::detect_all_crowds_with_edges;
 use super::cycles;
 use super::dead_parrots::{DeadFilterConfig, find_dead_exports};
 use super::dist::DistResult;
@@ -189,6 +188,7 @@ pub fn attach_dist_to_sections(
         loctree_version: None,
         missing_handlers: Vec::new(),
         unregistered_handlers: Vec::new(),
+        registered_without_handler: Vec::new(),
         unused_handlers: Vec::new(),
         command_counts: (0, 0),
         command_bridges: Vec::new(),
@@ -201,7 +201,6 @@ pub fn attach_dist_to_sections(
         priority_tasks: Vec::new(),
         hub_files: Vec::new(),
         hotspots: Vec::new(),
-        crowds: Vec::new(),
         dead_exports: Vec::new(),
         dist: Some(dist),
         twins_data: None,
@@ -260,6 +259,7 @@ pub struct GlobalContext<'a> {
     pub be_commands: &'a HashMap<String, Vec<(String, usize, String)>>,
     pub missing_handlers: &'a [CommandGap],
     pub unregistered_handlers: &'a [CommandGap],
+    pub registered_without_handler: &'a [CommandGap],
     pub unused_handlers: &'a [CommandGap],
     pub pipeline_summary: &'a serde_json::Value,
     pub git: Option<&'a GitContext>,
@@ -320,6 +320,7 @@ pub fn process_root_context(
 
     let missing_handlers = global.missing_handlers.to_vec();
     let unregistered_handlers = global.unregistered_handlers.to_vec();
+    let registered_without_handler = global.registered_without_handler.to_vec();
     let unused_handlers = global.unused_handlers.to_vec();
 
     let (graph_data, graph_warning) = if parsed.graph && parsed.report_path.is_some() {
@@ -344,18 +345,6 @@ pub fn process_root_context(
         cycles::find_cycles_with_lazy(&cycle_edges);
     circular_imports.retain(|nodes| !view.cycle_suppressed(nodes));
     lazy_circular_imports.retain(|nodes| !view.cycle_suppressed(nodes));
-
-    // Detect crowds (naming collision patterns)
-    // Convert cycle_edges to GraphEdge format for crowd detection
-    let graph_edges_for_crowd: Vec<crate::snapshot::GraphEdge> = cycle_edges
-        .iter()
-        .map(|(from, to, label)| crate::snapshot::GraphEdge {
-            from: from.clone(),
-            to: to.clone(),
-            label: label.clone(),
-        })
-        .collect();
-    let crowds = detect_all_crowds_with_edges(&analyses, &graph_edges_for_crowd);
 
     let mut sorted_paths: Vec<String> = analyses.iter().map(|a| a.path.clone()).collect();
     sorted_paths.sort();
@@ -1515,6 +1504,8 @@ Top duplicate exports (showing {} actionable, {} cross-lang silenced):",
         unused_sorted.sort_by(|a, b| a.name.cmp(&b.name));
         let mut unregistered_sorted = unregistered_handlers.clone();
         unregistered_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut registered_without_handler_sorted = registered_without_handler.clone();
+        registered_without_handler_sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
         // Calculate total LOC
         let total_loc: usize = analyses.iter().map(|a| a.loc).sum();
@@ -1623,6 +1614,7 @@ Top duplicate exports (showing {} actionable, {} cross-lang silenced):",
             loctree_version: Some(crate::BUILD_VERSION.to_string()),
             missing_handlers: missing_sorted,
             unregistered_handlers: unregistered_sorted,
+            registered_without_handler: registered_without_handler_sorted,
             unused_handlers: unused_sorted,
             command_counts: (global.fe_commands.len(), global.be_commands.len()),
             command_bridges: command_bridges.clone(),
@@ -1639,7 +1631,6 @@ Top duplicate exports (showing {} actionable, {} cross-lang silenced):",
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: crowds.clone(),
             dead_exports: dead_exports_for_report.clone(),
             dist: None,
             twins_data: twins_data.clone(),

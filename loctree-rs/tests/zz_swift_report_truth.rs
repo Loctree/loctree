@@ -650,17 +650,14 @@ fn crowds_not_in_health_metrics() {
         "a repository with zero issues scores 100 — no crowd count can move it"
     );
 
-    // End to end: crowds are present in the audit payload and absent from the
-    // scored summary. Losing either half breaks the contract.
+    // End to end: since D1-B removed `crowd`, audit exposes no `crowds` key
+    // at all and the scored summary stays crowd-free.
     let (fixture, cache) = swift_fixture("swift_health_truth");
     let audit = audit_json(fixture.path(), cache.path());
-    let clusters = audit["crowds"]["clusters"]
-        .as_array()
-        .expect("crowds must stay a reporting surface in the audit payload");
     assert!(
-        !clusters.is_empty(),
-        "the fixture must actually produce crowd clusters, otherwise this \
-         fence proves nothing"
+        audit.get("crowds").is_none(),
+        "audit must not expose removed crowds field: {}",
+        audit
     );
 
     let summary = findings_summary(fixture.path(), cache.path());

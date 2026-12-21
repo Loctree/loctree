@@ -1,19 +1,19 @@
 {
   "name": "loctree-first",
-  "version": "0.2.0",
-  "description": "Loctree-first repo mapping with explicit operator-grade grep fallbacks.",
+  "version": "0.3.0",
+  "description": "Advisory Loctree-first context: never blocks, never mutates - attaches loct recipes to broad repo searches.",
   "author": {
     "name": "VetCoders"
   },
   "interface": {
     "displayName": "Loctree First",
-    "shortDescription": "Route working-repo mapping through Loctree.",
-    "longDescription": "Pauses first-choice grep and rg mapping of the active repository, teaches the sharper Loctree path, and permits explicit command grep or command rg fallbacks with feedback to the Loctree factory.",
+    "shortDescription": "Route structural repo questions through Loctree.",
+    "longDescription": "Advisory by default: every command runs untouched. A broad repo-root grep or rg that may be standing in for structural mapping gets a short Loctree recipe attached as context; file listing, known-path lookup, local detail searches, pipe filters, and explicit broad-text fallbacks draw no note. LOCTREE_FIRST_GUARD=strict opts a machine into zero-fallback enforcement.",
     "developerName": "VetCoders",
     "category": "Productivity",
     "capabilities": [
       "Hooks"
     ],
-    "defaultPrompt": "Use Loctree before mapping the active repository."
+    "defaultPrompt": "Use Loctree for structural repo questions; use grep and rg directly for literal and local detail work."
   }
 }

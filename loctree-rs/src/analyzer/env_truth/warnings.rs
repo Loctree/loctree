@@ -71,7 +71,20 @@ pub fn compute_warnings(
     }
 
     // 2. orphan-declaration: declared but never read.
-    if has_env_contracts && decl.reads.is_empty() && !is_synthetic(&decl.name) {
+    //    Pure cross-process writes (`CrossProcessWrite`, `ServicesYaml`) are
+    //    evaluated by `cross_process::evaluate_cross_process_flows` with
+    //    near-name pairing (`WrittenByParentNeverRead`), avoiding duplicate warnings.
+    let has_non_cross_process_source = decl.sources.iter().any(|s| {
+        !matches!(
+            s.kind,
+            EnvSourceKind::CrossProcessWrite | EnvSourceKind::ServicesYaml
+        )
+    });
+    if has_env_contracts
+        && decl.reads.is_empty()
+        && has_non_cross_process_source
+        && !is_synthetic(&decl.name)
+    {
         decl.precedence_warnings
             .push(EnvWarning::OrphanDeclaration {
                 sources: decl.sources.iter().map(|s| s.path.clone()).collect(),
@@ -194,8 +207,26 @@ const SHELL_ANSI_COLOR_NAMES: &[&str] = &[
     "REVERSE",
 ];
 
-/// Names provided by the runtime (OS, shell, CI runner) rather than by any
-/// repo declaration. Exempt from orphan-code-reference warnings.
+/// External Apple / Tauri code-signing & notarization operator inputs. Never
+/// committed to repo manifests by design, so reading them in release scripts
+/// is expected rather than env drift.
+const EXTERNAL_SIGNING_ENV: &[&str] = &[
+    "APPLE_DEVELOPMENT_TEAM",
+    "APPLE_TEAM_ID",
+    "APPLE_ID",
+    "APPLE_PASSWORD",
+    "APPLE_SIGNING_IDENTITY",
+    "APPLE_API_KEY",
+    "APPLE_API_ISSUER",
+    "APPLE_API_KEY_PATH",
+    "LU_SIGNING_IDENTITY",
+    "TAURI_SIGNING_PRIVATE_KEY",
+    "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+];
+
+/// Names provided by the runtime (OS, shell, CI runner, or external signing
+/// credentials) rather than by any repo declaration. Exempt from
+/// orphan-code-reference warnings.
 ///
 /// Shell/CI builtins (`BASH_*`, `COMP_*`, `GITHUB_*`, `RUNNER_*`, `CI`) are
 /// already filtered out of shell *contracts* at the semantic layer; this
@@ -204,6 +235,8 @@ const SHELL_ANSI_COLOR_NAMES: &[&str] = &[
 pub(super) fn is_runtime_provided_env(name: &str) -> bool {
     OS_STANDARD_ENV.contains(&name)
         || SHELL_ANSI_COLOR_NAMES.contains(&name)
+        || EXTERNAL_SIGNING_ENV.contains(&name)
+        || name == "<dynamic>"
         || name.starts_with("LC_")
         || name.starts_with("XDG_")
         || crate::semantic::shell::is_shell_runtime_var(name)

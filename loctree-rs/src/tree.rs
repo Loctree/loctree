@@ -14,9 +14,42 @@ use crate::types::{
     Stats,
 };
 
+/// Compile `--path-filter`.
+///
+/// A plain path (no regex metacharacters, e.g. `src/foo`) matches whole path
+/// segments or a segment stem before an extension dot: `src/foo`,
+/// `src/foo/**` and `src/foo.rs`, never `src/foobar` (pinned by e2e:
+/// `--match image` selects `assets/image.png`). A pattern with regex syntax
+/// (`src/.*\.rs`, `\.ts$`) is honoured verbatim as a regex.
 fn compile_path_filter(pattern: Option<&str>) -> io::Result<Option<regex::Regex>> {
+    compile_path_filter_for_platform(pattern, cfg!(windows))
+}
+
+fn compile_path_filter_for_platform(
+    pattern: Option<&str>,
+    windows: bool,
+) -> io::Result<Option<regex::Regex>> {
     pattern
-        .map(regex::Regex::new)
+        .map(|pattern| {
+            let trimmed = pattern.trim_start_matches("./").trim_matches('/');
+            // Segment test ported from codex `aa85a6db` (tree.rs:19-31):
+            // `-` and `_` are plain path characters, not regex syntax, so
+            // `my-dir` anchors on whole segments instead of degrading to a
+            // substring regex.
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+            {
+                // Only plain filters adapt to native walker paths. Regex
+                // filters still see the original relative_path verbatim.
+                let sep = if windows { r"[/\\]" } else { "/" };
+                let path = regex::escape(trimmed).replace('/', sep);
+                regex::Regex::new(&format!(r"(?:^|{sep}){path}(?:\.|{sep}|$)"))
+            } else {
+                regex::Regex::new(pattern)
+            }
+        })
         .transpose()
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
 }
@@ -844,5 +877,89 @@ mod tests {
 
         let result = run_tree(&roots, &parsed);
         assert!(result.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod path_filter_tests {
+    use super::*;
+
+    fn entry(path: &str) -> LineEntry {
+        LineEntry {
+            label: path.to_string(),
+            loc: None,
+            relative_path: path.to_string(),
+            is_dir: false,
+            is_large: false,
+        }
+    }
+
+    #[test]
+    fn plain_filter_matches_whole_segments_only() {
+        let filter = compile_path_filter(Some("src/foo")).unwrap();
+        assert!(matches_path_filter(&entry("src/foo"), filter.as_ref()));
+        assert!(matches_path_filter(
+            &entry("src/foo/bar.rs"),
+            filter.as_ref()
+        ));
+        assert!(matches_path_filter(
+            &entry("pkg/src/foo/x.rs"),
+            filter.as_ref()
+        ));
+        assert!(!matches_path_filter(
+            &entry("src/foobar.rs"),
+            filter.as_ref()
+        ));
+        assert!(!matches_path_filter(
+            &entry("src/foobar/x.rs"),
+            filter.as_ref()
+        ));
+        // A segment stem before the extension dot still matches: the e2e
+        // contract pins `--match image` selecting `assets/image.png`.
+        let filter = compile_path_filter(Some("image")).unwrap();
+        assert!(matches_path_filter(
+            &entry("assets/image.png"),
+            filter.as_ref()
+        ));
+        assert!(!matches_path_filter(
+            &entry("assets/imagery.png"),
+            filter.as_ref()
+        ));
+        // `-` and `_` are plain path characters, not regex syntax.
+        let filter = compile_path_filter(Some("my-dir")).unwrap();
+        assert!(matches_path_filter(&entry("my-dir/f.rs"), filter.as_ref()));
+        assert!(!matches_path_filter(
+            &entry("x/my-dirx/f.rs"),
+            filter.as_ref()
+        ));
+    }
+
+    #[test]
+    fn windows_plain_filters_accept_both_separators_and_preserve_regex_input() {
+        let unix = compile_path_filter_for_platform(Some("foo"), false).unwrap();
+        assert!(!matches_path_filter(&entry(r"src\foo.rs"), unix.as_ref()));
+        for pattern in ["foo", "src/foo"] {
+            let filter = compile_path_filter_for_platform(Some(pattern), true).unwrap();
+            for path in [r"src\foo.rs", r"pkg\src/foo\mod.rs", "src/foo.rs"] {
+                assert!(
+                    matches_path_filter(&entry(path), filter.as_ref()),
+                    "{pattern} on {path}"
+                );
+            }
+            assert!(!matches_path_filter(
+                &entry(r"src\foobar.rs"),
+                filter.as_ref()
+            ));
+        }
+        let regex = compile_path_filter_for_platform(Some(r"^src\\foo\.rs$"), true).unwrap();
+        assert!(matches_path_filter(&entry(r"src\foo.rs"), regex.as_ref()));
+        assert!(!matches_path_filter(&entry("src/foo.rs"), regex.as_ref()));
+    }
+
+    #[test]
+    fn regex_filter_is_honoured_verbatim() {
+        let filter = compile_path_filter(Some(r"\.rs$")).unwrap();
+        assert!(matches_path_filter(&entry("src/main.rs"), filter.as_ref()));
+        assert!(!matches_path_filter(&entry("src/main.ts"), filter.as_ref()));
     }
 }

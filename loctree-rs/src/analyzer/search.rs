@@ -189,6 +189,21 @@ pub fn aicx_memory_error(error: &crate::aicx::memory_link::MemoryLinkError) -> s
 /// Optional history enrichment must leave local findings available on failure.
 pub type FindMemory = Result<crate::aicx::memory_link::AicxMemoryPayload, serde_json::Value>;
 
+/// Trailing identifier in a match context, or `None` when the line is only
+/// punctuation (`;`, `{`, and the same class). Callers serialize `None` as
+/// JSON null instead of leaking the punctuation as a symbol name.
+pub fn symbol_token_from_context(context: &str) -> Option<&str> {
+    // The last token that can be a name. Digits and bare punctuation are not
+    // symbols: `let value = 1;` resolves to `value`, and `;` / `{` to none.
+    context
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .rfind(|token| {
+            token
+                .chars()
+                .any(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        })
+}
+
 pub fn attach_find_memory(payload: &mut serde_json::Value, memory: Option<&FindMemory>) {
     match memory {
         Some(Ok(memory)) => {
@@ -200,6 +215,9 @@ pub fn attach_find_memory(payload: &mut serde_json::Value, memory: Option<&FindM
             status["ok"] = json!(false);
             status["error"] = error["message"].clone();
             payload["aicx_status"] = status;
+            if let Some(warning) = error.get("aicx_warning").filter(|value| !value.is_null()) {
+                payload["aicx_warning"] = warning.clone();
+            }
         }
         None => {}
     }
@@ -218,6 +236,19 @@ pub fn print_find_memory(memory: Option<&FindMemory>) {
 
 /// Render only the resolver's admitted payload. The resolver owns acceptance,
 /// provenance, projection and distinct impact claims; presentation never upgrades them.
+#[cfg(test)]
+mod symbol_token_tests {
+    use super::symbol_token_from_context;
+
+    #[test]
+    fn punctuation_is_not_a_symbol_name() {
+        assert_eq!(symbol_token_from_context("fn foo() {"), Some("foo"));
+        assert_eq!(symbol_token_from_context(";"), None);
+        assert_eq!(symbol_token_from_context("{"), None);
+        assert_eq!(symbol_token_from_context("let value = 1;"), Some("value"));
+    }
+}
+
 pub fn print_aicx_memory(memory: &crate::aicx::memory_link::AicxMemoryPayload) {
     println!("\nAICX Memory & Decisions:");
     match serde_json::to_string_pretty(memory) {

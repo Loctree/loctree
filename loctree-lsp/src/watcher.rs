@@ -11,13 +11,13 @@
 //!   `run_init_with_options`.
 //! - During the rescan the server emits `loctree/scanProgress`
 //!   notifications (`scanning` → `done` or `scanning` → `failed`).
-//! - Snapshot replacement is atomic: the rescan writes a new
-//!   `snapshot.json` to the global cache, and the LSP backend's
+//! - Snapshot replacement is atomic: the rescan commits a new generation of
+//!   the per-checkout snapshot store in the global cache, and the LSP backend's
 //!   `SnapshotState::load` swaps the in-RAM `Arc<RwLock<...>>` value.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,22 +35,55 @@ pub const DEFAULT_ENABLED: bool = true;
 /// Default polling tick when collecting events from the watcher channel.
 pub const POLL_INTERVAL_MS: u64 = 50;
 
+/// One resident root's pending watcher action.
+///
+/// `reload_only` re-reads `CheckoutStore` and does not acquire a scan.
+/// A later fresh mark clears it: a HEAD change must win over a store touch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RescanRequest {
+    pub fresh: bool,
+    pub reload_only: bool,
+}
+
 /// Coalesce arbitrarily many notifications into one bit per resident root.
 /// The wake channel carries no paths; edits remain pending during scans and
 /// backoff even when its single slot is already occupied.
 #[derive(Clone, Default)]
-pub struct PendingRescans(Arc<Mutex<BTreeMap<PathBuf, bool>>>);
+pub struct PendingRescans(Arc<Mutex<BTreeMap<PathBuf, RescanRequest>>>);
 
 impl PendingRescans {
     pub fn mark(&self, root: &Path, fresh: bool) {
+        self.merge(
+            root,
+            RescanRequest {
+                fresh,
+                reload_only: false,
+            },
+        );
+    }
+
+    pub fn mark_reload_only(&self, root: &Path) {
+        self.merge(
+            root,
+            RescanRequest {
+                fresh: false,
+                reload_only: true,
+            },
+        );
+    }
+
+    pub(crate) fn merge(&self, root: &Path, request: RescanRequest) {
         let mut pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
         pending
             .entry(root.to_path_buf())
-            .and_modify(|value| *value |= fresh)
-            .or_insert(fresh);
+            .and_modify(|value| {
+                value.fresh |= request.fresh;
+                value.reload_only = value.reload_only && request.reload_only;
+            })
+            .or_insert(request);
     }
 
-    pub fn take(&self) -> BTreeMap<PathBuf, bool> {
+    pub fn take(&self) -> BTreeMap<PathBuf, RescanRequest> {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()))
     }
 }
@@ -119,7 +152,38 @@ impl WatcherInputs {
             )
     }
 
+    pub(crate) fn event_request(
+        &self,
+        event: &notify::Event,
+        config: &WatcherConfig,
+    ) -> Option<RescanRequest> {
+        let calm = calm_active(config);
+        let structural = matches!(
+            event.kind,
+            notify::EventKind::Create(_)
+                | notify::EventKind::Remove(_)
+                | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+        );
+        let mut fresh = !calm && (event.need_rescan() || event.paths.is_empty());
+        let mut relevant = fresh;
+        for path in &event.paths {
+            if self.relevant(path, structural, config) {
+                relevant = true;
+                // In calm mode only Git controls require a scan. Even a
+                // create/rename of the DB or WAL is a publication hint.
+                fresh |= self.configuration_input(path) || (!calm && structural);
+            }
+        }
+        relevant.then_some(RescanRequest {
+            fresh,
+            reload_only: calm && !fresh,
+        })
+    }
+
     pub fn relevant(&self, path: &Path, structural: bool, config: &WatcherConfig) -> bool {
+        if calm_active(config) {
+            return calm_relevant(self, path, structural, config);
+        }
         if !should_trigger_rescan(path, config) {
             return false;
         }
@@ -450,6 +514,8 @@ pub struct WatcherConfig {
     pub debounce: Duration,
     pub include_patterns: Vec<String>,
     pub exclude_patterns: Vec<String>,
+    /// Default. Watches HEAD, its branch ref and the checkout store.
+    pub calm: bool,
 }
 
 impl Default for WatcherConfig {
@@ -459,8 +525,168 @@ impl Default for WatcherConfig {
             debounce: Duration::from_millis(DEFAULT_DEBOUNCE_MS),
             include_patterns: Vec::new(),
             exclude_patterns: Vec::new(),
+            calm: true,
         }
     }
+}
+
+/// Calm mode is the default. A non-empty include list opts back into the
+/// source-tree filter so an explicit watcher config keeps its old meaning.
+pub fn calm_active(config: &WatcherConfig) -> bool {
+    config.calm && config.include_patterns.is_empty()
+}
+
+/// HEAD belongs to the worktree, while branch refs belong to the common dir.
+/// Read it on candidate ref events too, so a switch immediately retires the
+/// old ref even if the debounced scan has not started yet.
+fn active_branch_ref(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let head = std::fs::read_to_string(dirs.first()?.join("HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    if branch.contains(['\\', ':'])
+        || branch
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    Some(dirs.last()?.join("refs/heads").join(branch))
+}
+
+/// Watch parents so atomic Git lockfile renames don't detach file watches.
+/// For unborn or packed branches, follow directory creation down to the ref.
+pub fn control_watch_paths(root: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let dirs = git_control_dirs(root);
+    if let Some(git) = dirs.first() {
+        targets.push(git.clone());
+        if let Some(branch) = active_branch_ref(&dirs)
+            && let Some(parent) = branch.ancestors().skip(1).find(|p| p.is_dir())
+            && parent != git
+        {
+            targets.push(parent.to_owned());
+        }
+    }
+    let checkout = loctree::snapshot_db::checkout_dir(root);
+    let _ = std::fs::create_dir_all(&checkout);
+    targets.push(checkout);
+    targets
+}
+
+/// Attach either calm control paths or the legacy recursive root watch.
+pub fn attach_watches<W: notify::Watcher>(
+    watcher: &mut W,
+    root: &Path,
+    calm: bool,
+) -> Vec<PathBuf> {
+    let mut attached = Vec::new();
+    let mut watch = |path: &Path, mode: notify::RecursiveMode| match watcher.watch(path, mode) {
+        Ok(()) => attached.push(path.to_path_buf()),
+        Err(err) => tracing::warn!("loctree watcher.watch failed for {}: {err}", path.display()),
+    };
+    if calm {
+        for target in control_watch_paths(root) {
+            watch(&target, notify::RecursiveMode::NonRecursive);
+        }
+    } else {
+        watch(root, notify::RecursiveMode::Recursive);
+        for git in git_control_dirs(root) {
+            if !git.starts_with(root) {
+                watch(&git, notify::RecursiveMode::Recursive);
+            }
+        }
+    }
+    attached
+}
+
+/// Reconcile the union: two resident roots can share a ref directory.
+pub(crate) fn retarget_controls<W: notify::Watcher>(
+    watcher: &mut W,
+    roots: &BTreeSet<PathBuf>,
+    watched: &mut BTreeSet<PathBuf>,
+) {
+    let desired: BTreeSet<_> = roots
+        .iter()
+        .flat_map(|root| control_watch_paths(root))
+        .collect();
+    for path in &desired {
+        if !watched.contains(path) {
+            match watcher.watch(path, notify::RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watched.insert(path.clone());
+                }
+                Err(err) => tracing::warn!("loctree watcher.watch failed for {path:?}: {err}"),
+            }
+        }
+    }
+    watched.retain(|path| {
+        if desired.contains(path) {
+            return true;
+        }
+        if let Err(err) = watcher.unwatch(path) {
+            tracing::warn!("loctree watcher.unwatch failed for {path:?}: {err}");
+        }
+        false
+    });
+}
+
+fn calm_relevant(
+    inputs: &WatcherInputs,
+    path: &Path,
+    structural: bool,
+    config: &WatcherConfig,
+) -> bool {
+    if config
+        .exclude_patterns
+        .iter()
+        .any(|pat| path.to_string_lossy().contains(pat.as_str()))
+    {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if let Some(git) = inputs.git_dirs.first() {
+        if path == git.join("HEAD") {
+            return true;
+        }
+        if inputs
+            .git_dirs
+            .last()
+            .is_some_and(|common| path.starts_with(common.join("refs")))
+            && let Some(branch) = active_branch_ref(&inputs.git_dirs)
+        {
+            return path == branch || (structural && branch.starts_with(path));
+        }
+    }
+    store_file(name)
+        && path
+            .parent()
+            .is_some_and(|dir| dir == loctree::snapshot_db::checkout_dir(&inputs.root))
+}
+
+fn store_file(name: &str) -> bool {
+    matches!(
+        name,
+        loctree::snapshot_db::SNAPSHOT_DB_FILE | "snapshot.db-wal"
+    )
+}
+
+fn calm_named_control(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    // This public prefilter has no root. WatcherInputs checks the exact
+    // worktree and active branch before the backend accepts a notification.
+    if let Some(refs) = path.ancestors().find(|p| p.ends_with("refs/heads")) {
+        return refs != path && !refs.ends_with("logs/refs/heads");
+    }
+    if path
+        .components()
+        .any(|part| matches!(part.as_os_str().to_str(), Some("logs" | "objects" | "refs")))
+    {
+        return false;
+    }
+    name == "HEAD" || store_file(name)
 }
 
 /// Parse the `initializationOptions` blob the client passed at startup.
@@ -470,6 +696,7 @@ impl Default for WatcherConfig {
 /// - `loctree.watcher.debounceMs`      — u64,  default 300
 /// - `loctree.watcher.includePatterns` — array of glob strings
 /// - `loctree.watcher.excludePatterns` — array of glob strings
+/// - `loctree.watcher.calm`            — bool, default true
 ///
 /// Accepts both nested (`{"loctree":{"watcher":{...}}}`) and flat
 /// (`{"loctree.watcher.enabled":true}`) shapes.
@@ -491,6 +718,9 @@ pub fn config_from_options(options: Option<&Value>) -> WatcherConfig {
     {
         cfg.exclude_patterns = patterns;
     }
+    if let Some(calm) = lookup_bool(options, &["loctree", "watcher", "calm"]) {
+        cfg.calm = calm;
+    }
     cfg
 }
 
@@ -510,7 +740,11 @@ pub fn should_trigger_rescan(path: &Path, cfg: &WatcherConfig) -> bool {
         return false;
     }
     if cfg.include_patterns.is_empty() {
-        return true;
+        return if cfg.calm {
+            calm_named_control(path)
+        } else {
+            true
+        };
     }
     cfg.include_patterns
         .iter()
@@ -588,7 +822,7 @@ mod tests {
         for path in [
             "logs/trace.json",
             "scratch/temp.rs",
-            ".internal-artifacts/log.txt",
+            ".vibecrafted/log.txt",
             ".loctree/snapshot.json",
             "local-cache/objects/123/snapshot.json",
         ] {
@@ -597,9 +831,16 @@ mod tests {
                 "output/noise triggered scan: {path}"
             );
         }
-        assert!(inputs.relevant(&root.join("src/new.rs"), true, &config));
-        assert!(inputs.relevant(&root.join("src/deleted.rs"), true, &config));
-        assert!(inputs.relevant(&root.join("scripts/removed-tool"), true, &config));
+        assert!(!inputs.relevant(&root.join("src/new.rs"), true, &config));
+        assert!(!inputs.relevant(&root.join("src/deleted.rs"), true, &config));
+        assert!(!inputs.relevant(&root.join("scripts/removed-tool"), true, &config));
+        let legacy = WatcherConfig {
+            calm: false,
+            ..WatcherConfig::default()
+        };
+        assert!(inputs.relevant(&root.join("src/new.rs"), true, &legacy));
+        assert!(inputs.relevant(&root.join("src/deleted.rs"), true, &legacy));
+        assert!(inputs.relevant(&root.join("scripts/removed-tool"), true, &legacy));
     }
 
     #[test]
@@ -618,12 +859,24 @@ mod tests {
             ".git/packed-refs",
         ] {
             assert!(
-                inputs.relevant(&root.join(path), false, &config),
-                "lost control input: {path}"
-            );
-            assert!(
                 inputs.configuration_input(&root.join(path)),
                 "not marked fresh: {path}"
+            );
+        }
+        assert!(
+            inputs.relevant(&root.join(".git/HEAD"), false, &config),
+            "HEAD is the calm watch"
+        );
+        for path in [
+            ".loctree/config.toml",
+            ".gitignore",
+            "Cargo.toml",
+            ".git/refs/heads/topic",
+            ".git/packed-refs",
+        ] {
+            assert!(
+                !inputs.relevant(&root.join(path), false, &config),
+                "calm mode rescanned {path}"
             );
         }
         assert!(!inputs.relevant(&root.join(".git/logs/HEAD"), true, &config));
@@ -645,10 +898,19 @@ mod tests {
             format!("gitdir: {}\n", git_dir.display()),
         )
         .expect("gitdir pointer");
+        std::fs::create_dir_all(common.join("refs/heads/team")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/team/topic\n").unwrap();
         let inputs = WatcherInputs::new(&root);
         assert_eq!(inputs.git_dirs, vec![git_dir.clone(), common.clone()]);
         assert!(inputs.relevant(&git_dir.join("HEAD"), false, &WatcherConfig::default()));
         assert!(inputs.relevant(
+            &common.join("refs/heads/team/topic"),
+            true,
+            &WatcherConfig::default()
+        ));
+        assert!(!inputs.relevant(&common.join("HEAD"), true, &WatcherConfig::default()));
+        assert!(control_watch_paths(&root).contains(&common.join("refs/heads/team")));
+        assert!(!inputs.relevant(
             &common.join("refs/heads/topic"),
             false,
             &WatcherConfig::default()
@@ -658,6 +920,41 @@ mod tests {
             true,
             &WatcherConfig::default()
         ));
+    }
+
+    #[test]
+    fn calm_retargets_active_ref_and_handles_detached_head() {
+        let (_dir, root) = git_fixture();
+        let git = root.join(".git");
+        let head = git.join("HEAD");
+        let cfg = WatcherConfig::default();
+        std::fs::write(&head, "ref: refs/heads/first\n").unwrap();
+        let first = git.join("refs/heads/first");
+        let next = git.join("refs/heads/team/next");
+        let inputs = WatcherInputs::new(&root);
+        assert!(inputs.relevant(&first, true, &cfg));
+        assert!(should_trigger_rescan(&first, &cfg));
+        assert!(!inputs.relevant(&next, true, &cfg));
+        let mut watcher = notify::NullWatcher;
+        let mut watched = attach_watches(&mut watcher, &root, true)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let roots = BTreeSet::from([root.clone()]);
+        assert!(watched.contains(&git));
+        assert!(watched.contains(first.parent().unwrap()));
+        std::fs::write(&head, "ref: refs/heads/team/next\r\n").unwrap();
+        assert!(!inputs.relevant(&first, true, &cfg));
+        assert!(inputs.relevant(&next, true, &cfg));
+        assert!(inputs.relevant(&git.join("refs/heads/team"), true, &cfg));
+        std::fs::create_dir_all(next.parent().unwrap()).unwrap();
+        retarget_controls(&mut watcher, &roots, &mut watched);
+        assert!(!watched.contains(first.parent().unwrap()));
+        assert!(watched.contains(next.parent().unwrap()));
+        std::fs::write(&head, "a".repeat(40)).unwrap();
+        assert!(!inputs.relevant(&next, true, &cfg));
+        assert!(inputs.relevant(&head, true, &cfg));
+        retarget_controls(&mut watcher, &roots, &mut watched);
+        assert!(!watched.contains(next.parent().unwrap()));
     }
 
     #[test]
@@ -674,12 +971,12 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         let batch = pending.take();
         assert_eq!(batch.len(), 2);
-        assert!(batch[Path::new("/workspace/first")]);
-        assert!(!batch[Path::new("/workspace/second")]);
+        assert!(batch[Path::new("/workspace/first")].fresh);
+        assert!(!batch[Path::new("/workspace/second")].fresh);
         // An edit arriving while the consumer is scanning remains for the
         // next batch, even though the previous batch has already been taken.
         producer.mark(Path::new("/workspace/second"), true);
-        assert!(pending.take()[Path::new("/workspace/second")]);
+        assert!(pending.take()[Path::new("/workspace/second")].fresh);
         assert!(pending.take().is_empty());
     }
 
@@ -687,6 +984,7 @@ mod tests {
     fn config_defaults_when_no_options() {
         let cfg = config_from_options(None);
         assert!(cfg.enabled);
+        assert!(cfg.calm);
         assert_eq!(cfg.debounce, Duration::from_millis(DEFAULT_DEBOUNCE_MS));
         assert!(cfg.include_patterns.is_empty());
         assert!(cfg.exclude_patterns.is_empty());
@@ -732,7 +1030,10 @@ mod tests {
 
     #[test]
     fn should_trigger_rescan_includes_all_when_no_filters() {
-        let cfg = WatcherConfig::default();
+        let cfg = WatcherConfig {
+            calm: false,
+            ..WatcherConfig::default()
+        };
         assert!(should_trigger_rescan(&PathBuf::from("src/lib.rs"), &cfg));
         assert!(should_trigger_rescan(
             &PathBuf::from("docs/SHIPPING.md"),
@@ -741,8 +1042,87 @@ mod tests {
     }
 
     #[test]
+    fn calm_accepts_only_own_database_and_wal() {
+        let (_dir, root) = git_fixture();
+        let inputs = WatcherInputs::new(&root);
+        let cfg = WatcherConfig::default();
+        let dir = loctree::snapshot_db::checkout_dir(&root);
+        for name in ["snapshot.db", "snapshot.db-wal"] {
+            assert!(inputs.relevant(&dir.join(name), false, &cfg));
+            assert!(!inputs.relevant(&dir.join("nested").join(name), false, &cfg));
+            assert!(!inputs.relevant(&root.join(name), true, &cfg));
+        }
+        assert!(!inputs.relevant(&dir.join("snapshot.db-shm"), true, &cfg));
+    }
+
+    #[test]
+    fn calm_store_events_only_reload_unless_git_also_changed() {
+        use notify::{Event, EventKind, event::*};
+        let (_dir, root) = git_fixture();
+        let inputs = WatcherInputs::new(&root);
+        let cfg = WatcherConfig::default();
+        let dir = loctree::snapshot_db::checkout_dir(&root);
+        let reload = RescanRequest {
+            fresh: false,
+            reload_only: true,
+        };
+        let scan = RescanRequest {
+            fresh: true,
+            reload_only: false,
+        };
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            for name in ["snapshot.db", "snapshot.db-wal"] {
+                let event = Event::new(kind)
+                    .add_path(dir.join("ignored.tmp"))
+                    .add_path(dir.join(name));
+                assert_eq!(inputs.event_request(&event, &cfg), Some(reload));
+                let mixed = event.add_path(root.join(".git/HEAD"));
+                assert_eq!(inputs.event_request(&mixed, &cfg), Some(scan));
+            }
+        }
+        let pending = PendingRescans::default();
+        pending.merge(&root, reload);
+        pending.merge(&root, scan);
+        pending.merge(&root, reload);
+        assert_eq!(pending.take()[&root], scan);
+    }
+
+    #[test]
+    fn calm_default_includes_wal_publications() {
+        let cfg = WatcherConfig::default();
+        assert!(!should_trigger_rescan(&PathBuf::from("src/lib.rs"), &cfg));
+        assert!(!should_trigger_rescan(
+            &PathBuf::from("docs/SHIPPING.md"),
+            &cfg
+        ));
+        assert!(should_trigger_rescan(&PathBuf::from(".git/HEAD"), &cfg));
+        assert!(should_trigger_rescan(
+            &PathBuf::from("checkouts/snapshot.db"),
+            &cfg
+        ));
+        assert!(should_trigger_rescan(
+            &PathBuf::from("checkouts/snapshot.db-wal"),
+            &cfg
+        ));
+        assert!(!should_trigger_rescan(
+            &PathBuf::from(".git/objects/aa/bb"),
+            &cfg
+        ));
+        assert!(!should_trigger_rescan(
+            &PathBuf::from(".git/logs/HEAD"),
+            &cfg
+        ));
+    }
+
+    #[test]
     fn should_trigger_rescan_respects_exclude() {
         let cfg = WatcherConfig {
+            calm: false,
             exclude_patterns: vec!["target/".into(), ".git/".into()],
             ..Default::default()
         };

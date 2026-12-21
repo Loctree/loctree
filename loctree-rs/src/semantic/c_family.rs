@@ -10,7 +10,9 @@ use crate::symbols::{
     SymbolKind, SymbolNode, SymbolProvenance, SymbolVisibility, TextRange,
 };
 use crate::types::FileAnalysis;
-use std::collections::{HashMap, HashSet};
+use once_cell::sync::Lazy;
+use regex::Regex;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +37,8 @@ pub(crate) fn enrich_symbol_graph(
         };
         enrich_source(graph, &file.path, language, &source);
     }
+
+    enrich_bridging_and_c_abi_edges(graph, files, roots);
 
     let added = graph.edges.len().saturating_sub(before);
     if added > 0 {
@@ -488,6 +492,592 @@ fn resolve_source_path(path: &str, roots: &[PathBuf]) -> Option<PathBuf> {
         .iter()
         .map(|root| root.join(path))
         .find(|candidate| candidate.exists())
+}
+
+fn enrich_bridging_and_c_abi_edges(
+    graph: &mut SymbolGraph,
+    files: &[FileAnalysis],
+    roots: &[PathBuf],
+) {
+    let mut node_ids: HashSet<String> = graph
+        .symbols
+        .iter()
+        .map(|s| s.id.as_str().to_string())
+        .collect();
+    let mut edge_ids: HashSet<(String, String, SymbolEdgeKind)> = graph
+        .edges
+        .iter()
+        .map(|e| {
+            (
+                e.from.as_str().to_string(),
+                e.to.as_str().to_string(),
+                e.kind,
+            )
+        })
+        .collect();
+
+    let mut existing_by_file_name: HashMap<(String, String), SymbolId> = HashMap::new();
+    for sym in &graph.symbols {
+        if let Some(file) = &sym.file {
+            existing_by_file_name
+                .entry((file.to_string_lossy().to_string(), sym.name.clone()))
+                .or_insert_with(|| sym.id.clone());
+        }
+    }
+
+    let file_map: HashMap<&str, &FileAnalysis> =
+        files.iter().map(|f| (f.path.as_str(), f)).collect();
+
+    let mut c_impl_sites: HashMap<String, Vec<(String, LanguageId, Option<usize>)>> =
+        HashMap::new();
+    for file in files {
+        let Some(lang) = c_impl_language(&file.path) else {
+            continue;
+        };
+        for local in &file.local_symbols {
+            if is_bridgeable_symbol_name(&local.name)
+                && !matches!(local.kind.as_str(), "declaration" | "prototype" | "import")
+            {
+                c_impl_sites.entry(local.name.clone()).or_default().push((
+                    file.path.clone(),
+                    lang,
+                    local.line,
+                ));
+            }
+        }
+    }
+
+    let swift_files: Vec<&FileAnalysis> = files
+        .iter()
+        .filter(|f| f.path.ends_with(".swift"))
+        .collect();
+
+    // 1. Swift <-> ObjC/C Bridging Headers (`*-Bridging-Header.h` and their `#import`/`#include` headers)
+    for header in files
+        .iter()
+        .filter(|f| crate::analyzer::c_family_syntax::includes::is_bridging_header_path(&f.path))
+    {
+        let reachable_headers = collect_bridging_headers(header, &file_map);
+        let mut declared: Vec<(String, String, Option<usize>)> = Vec::new();
+        let mut seen_decl = HashSet::new();
+
+        for hdr in reachable_headers {
+            for local in &hdr.local_symbols {
+                if is_bridgeable_symbol_name(&local.name)
+                    && seen_decl.insert((hdr.path.clone(), local.name.clone()))
+                {
+                    declared.push((hdr.path.clone(), local.name.clone(), local.line));
+                }
+            }
+            if let Some(source_path) = resolve_source_path(&hdr.path, roots)
+                && let Ok(src) = fs::read_to_string(&source_path)
+            {
+                for (name, line) in extract_header_c_decls(&src) {
+                    if is_bridgeable_symbol_name(&name)
+                        && seen_decl.insert((hdr.path.clone(), name.clone()))
+                    {
+                        declared.push((hdr.path.clone(), name, Some(line)));
+                    }
+                }
+            }
+        }
+
+        for (hdr_path, sym_name, decl_line) in declared {
+            let hdr_lang = language_for_path(&hdr_path).unwrap_or(LanguageId::ObjC);
+            let hdr_id = ensure_bridge_node(
+                graph,
+                &mut node_ids,
+                &existing_by_file_name,
+                BridgeNodeSpec {
+                    file: &hdr_path,
+                    sym_name: &sym_name,
+                    language: hdr_lang,
+                    role: "bridging_decl",
+                    line: decl_line,
+                },
+            );
+
+            // Bridging header -> C / ObjC / C++ implementation
+            if let Some(impls) = c_impl_sites.get(&sym_name) {
+                for (impl_path, impl_lang, impl_line) in impls {
+                    if impl_path == &hdr_path {
+                        continue;
+                    }
+                    let impl_id = ensure_bridge_node(
+                        graph,
+                        &mut node_ids,
+                        &existing_by_file_name,
+                        BridgeNodeSpec {
+                            file: impl_path,
+                            sym_name: &sym_name,
+                            language: *impl_lang,
+                            role: "c_impl",
+                            line: *impl_line,
+                        },
+                    );
+                    push_edge(
+                        graph,
+                        &mut edge_ids,
+                        SymbolEdge {
+                            from: hdr_id.clone(),
+                            to: impl_id,
+                            kind: SymbolEdgeKind::Bridges,
+                            provenance: SymbolProvenance::Heuristic,
+                            confidence: Confidence::Heuristic,
+                        },
+                    );
+                }
+            }
+
+            // Swift consumers referencing symbols exposed by the bridging header
+            for swift in &swift_files {
+                if !file_references_symbol(swift, &sym_name) {
+                    continue;
+                }
+                let use_line = swift
+                    .symbol_usages
+                    .iter()
+                    .find(|u| u.name == sym_name)
+                    .map(|u| u.line);
+                let swift_id = ensure_bridge_node(
+                    graph,
+                    &mut node_ids,
+                    &existing_by_file_name,
+                    BridgeNodeSpec {
+                        file: &swift.path,
+                        sym_name: &sym_name,
+                        language: LanguageId::Swift,
+                        role: "bridging_call",
+                        line: use_line,
+                    },
+                );
+                push_edge(
+                    graph,
+                    &mut edge_ids,
+                    SymbolEdge {
+                        from: swift_id,
+                        to: hdr_id.clone(),
+                        kind: SymbolEdgeKind::Bridges,
+                        provenance: SymbolProvenance::Heuristic,
+                        confidence: Confidence::Heuristic,
+                    },
+                );
+            }
+        }
+    }
+
+    // 2. Cross-language C-ABI (`extern "C"`, `@_cdecl`, `@_silgen_name`, `export fn` / `extern fn`)
+    let mut c_abi_defs: HashMap<String, Vec<(String, LanguageId, usize)>> = HashMap::new();
+    let mut c_abi_decls: Vec<(String, LanguageId, String, usize)> = Vec::new();
+
+    for file in files {
+        let Some(ext) = Path::new(&file.path).extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext,
+            "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "m" | "mm" | "rs" | "swift" | "zig"
+        ) {
+            continue;
+        }
+        let Ok(src) = resolve_source_path(&file.path, roots)
+            .ok_or(())
+            .and_then(|p| fs::read_to_string(p).map_err(|_| ()))
+        else {
+            // Fallback for synthetic FileAnalysis entries without on-disk files (e.g. Zig export_fn/extern_fn)
+            if ext == "zig" {
+                for local in &file.local_symbols {
+                    if local.kind == "export_fn" {
+                        c_abi_defs.entry(local.name.clone()).or_default().push((
+                            file.path.clone(),
+                            LanguageId::C,
+                            local.line.unwrap_or(1),
+                        ));
+                    } else if local.kind == "extern_fn" {
+                        c_abi_decls.push((
+                            file.path.clone(),
+                            LanguageId::C,
+                            local.name.clone(),
+                            local.line.unwrap_or(1),
+                        ));
+                    }
+                }
+            }
+            continue;
+        };
+
+        let lang = c_abi_language_for_ext(ext);
+        match ext {
+            "rs" => {
+                for (name, line) in extract_rust_c_abi_exports(&src) {
+                    c_abi_defs
+                        .entry(name)
+                        .or_default()
+                        .push((file.path.clone(), lang, line));
+                }
+                for (name, line) in extract_rust_extern_decls(&src) {
+                    c_abi_decls.push((file.path.clone(), lang, name, line));
+                }
+            }
+            "swift" => {
+                for (name, line, is_def) in extract_swift_c_abi_attrs(&src) {
+                    if is_def {
+                        c_abi_defs
+                            .entry(name)
+                            .or_default()
+                            .push((file.path.clone(), lang, line));
+                    } else {
+                        c_abi_decls.push((file.path.clone(), lang, name, line));
+                    }
+                }
+            }
+            "zig" => {
+                for local in &file.local_symbols {
+                    if local.kind == "export_fn" {
+                        c_abi_defs.entry(local.name.clone()).or_default().push((
+                            file.path.clone(),
+                            lang,
+                            local.line.unwrap_or(1),
+                        ));
+                    } else if local.kind == "extern_fn" {
+                        c_abi_decls.push((
+                            file.path.clone(),
+                            lang,
+                            local.name.clone(),
+                            local.line.unwrap_or(1),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                let externs = extract_c_family_extern_c(&src);
+                for (name, line) in externs.defs {
+                    c_abi_defs
+                        .entry(name)
+                        .or_default()
+                        .push((file.path.clone(), lang, line));
+                }
+                for (name, line) in externs.decls {
+                    c_abi_decls.push((file.path.clone(), lang, name, line));
+                }
+            }
+        }
+    }
+
+    for (decl_path, decl_lang, sym_name, decl_line) in c_abi_decls {
+        let Some(defs) = c_abi_defs.get(&sym_name) else {
+            continue;
+        };
+        let decl_id = ensure_bridge_node(
+            graph,
+            &mut node_ids,
+            &existing_by_file_name,
+            BridgeNodeSpec {
+                file: &decl_path,
+                sym_name: &sym_name,
+                language: decl_lang,
+                role: "c_abi_decl",
+                line: Some(decl_line),
+            },
+        );
+        for (def_path, def_lang, def_line) in defs {
+            if def_path == &decl_path {
+                continue;
+            }
+            let def_id = ensure_bridge_node(
+                graph,
+                &mut node_ids,
+                &existing_by_file_name,
+                BridgeNodeSpec {
+                    file: def_path,
+                    sym_name: &sym_name,
+                    language: *def_lang,
+                    role: "c_abi_def",
+                    line: Some(*def_line),
+                },
+            );
+            push_edge(
+                graph,
+                &mut edge_ids,
+                SymbolEdge {
+                    from: decl_id.clone(),
+                    to: def_id,
+                    kind: SymbolEdgeKind::Bridges,
+                    provenance: SymbolProvenance::Heuristic,
+                    confidence: Confidence::Heuristic,
+                },
+            );
+        }
+    }
+}
+
+struct BridgeNodeSpec<'a> {
+    file: &'a str,
+    sym_name: &'a str,
+    language: LanguageId,
+    role: &'a str,
+    line: Option<usize>,
+}
+
+fn ensure_bridge_node(
+    graph: &mut SymbolGraph,
+    node_ids: &mut HashSet<String>,
+    existing_by_file_name: &HashMap<(String, String), SymbolId>,
+    spec: BridgeNodeSpec<'_>,
+) -> SymbolId {
+    let BridgeNodeSpec {
+        file,
+        sym_name,
+        language,
+        role,
+        line,
+    } = spec;
+    if let Some(existing) = existing_by_file_name.get(&(file.to_string(), sym_name.to_string())) {
+        return existing.clone();
+    }
+    let id = SymbolId::new(format!(
+        "{file}::bridge::{role}::{}",
+        stable_fragment(sym_name)
+    ));
+    push_node(
+        graph,
+        node_ids,
+        SymbolNode {
+            id: id.clone(),
+            language,
+            kind: SymbolKind::Other(role.to_string()),
+            name: sym_name.to_string(),
+            qualified_name: None,
+            module: None,
+            usr: None,
+            file: Some(PathBuf::from(file)),
+            range: line.map(|l| TextRange {
+                start_byte: 0,
+                end_byte: 0,
+                start_line: l,
+                start_col: 1,
+                end_line: l,
+                end_col: 1,
+            }),
+            signature: None,
+            visibility: Some(SymbolVisibility::Unknown),
+            provenance: SymbolProvenance::Heuristic,
+        },
+    );
+    id
+}
+
+fn collect_bridging_headers<'a>(
+    root_header: &'a FileAnalysis,
+    file_map: &HashMap<&str, &'a FileAnalysis>,
+) -> Vec<&'a FileAnalysis> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((root_header, 0usize));
+
+    while let Some((hdr, depth)) = queue.pop_front() {
+        if !visited.insert(hdr.path.as_str()) {
+            continue;
+        }
+        out.push(hdr);
+        if depth >= 4 {
+            continue;
+        }
+        for imp in &hdr.imports {
+            let Some(resolved) = imp.resolved_path.as_deref() else {
+                continue;
+            };
+            if let Some(&next) = file_map.get(resolved) {
+                queue.push_back((next, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+fn file_references_symbol(file: &FileAnalysis, sym_name: &str) -> bool {
+    file.symbol_usage_names.contains(sym_name)
+        || file.local_uses.iter().any(|u| u == sym_name)
+        || file.symbol_usages.iter().any(|u| u.name == sym_name)
+}
+
+fn c_impl_language(path: &str) -> Option<LanguageId> {
+    match Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some("c") => Some(LanguageId::C),
+        Some("cc") | Some("cpp") | Some("cxx") => Some(LanguageId::Cpp),
+        Some("m") => Some(LanguageId::ObjC),
+        Some("mm") => Some(LanguageId::ObjCpp),
+        _ => None,
+    }
+}
+
+fn c_abi_language_for_ext(ext: &str) -> LanguageId {
+    match ext {
+        "swift" => LanguageId::Swift,
+        "m" | "h" => LanguageId::ObjC,
+        "mm" => LanguageId::ObjCpp,
+        "cc" | "cpp" | "cxx" | "hpp" => LanguageId::Cpp,
+        _ => LanguageId::C,
+    }
+}
+
+fn is_bridgeable_symbol_name(name: &str) -> bool {
+    name.len() >= 3
+        && !matches!(
+            name,
+            "int"
+                | "void"
+                | "char"
+                | "bool"
+                | "float"
+                | "double"
+                | "const"
+                | "static"
+                | "extern"
+                | "struct"
+                | "enum"
+                | "typedef"
+                | "return"
+                | "sizeof"
+                | "NS_ASSUME_NONNULL_BEGIN"
+                | "NS_ASSUME_NONNULL_END"
+        )
+}
+
+static RE_HEADER_FN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^[ \t]*(?:extern\b[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_* \t]+?)[ \t]+([A-Za-z_][A-Za-z0-9_]{2,})[ \t]*\(")
+        .expect("valid header fn regex")
+});
+
+static RE_OBJC_IFACE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^[ \t]*@(?:interface|protocol)[ \t]+([A-Za-z_][A-Za-z0-9_]{2,})")
+        .expect("valid objc iface regex")
+});
+
+fn extract_header_c_decls(source: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for cap in RE_HEADER_FN.captures_iter(source) {
+        if let Some(m) = cap.get(1) {
+            out.push((m.as_str().to_string(), line_number(source, m.start())));
+        }
+    }
+    for cap in RE_OBJC_IFACE.captures_iter(source) {
+        if let Some(m) = cap.get(1) {
+            out.push((m.as_str().to_string(), line_number(source, m.start())));
+        }
+    }
+    out
+}
+
+static RE_RUST_C_EXPORT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?ms)#\[(?:unsafe\()?no_mangle\)?\][^\n]*\n(?:[ \t]*pub(?:\([^)]*\))?[ \t]+)?(?:unsafe[ \t]+)?extern[ \t]+"C"[ \t]+fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)"#,
+    )
+    .expect("valid rust c export regex")
+});
+
+static RE_RUST_EXTERN_DECL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?ms)extern[ \t]+"C"[ \t]*\{([^}]*)\}"#).expect("valid rust extern block regex")
+});
+
+static RE_RUST_FN_SIG: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\bfn[ \t]+([A-Za-z_][A-Za-z0-9_]*)").expect("valid rust fn sig"));
+
+fn extract_rust_c_abi_exports(source: &str) -> Vec<(String, usize)> {
+    RE_RUST_C_EXPORT
+        .captures_iter(source)
+        .filter_map(|cap| {
+            cap.get(1)
+                .map(|m| (m.as_str().to_string(), line_number(source, m.start())))
+        })
+        .collect()
+}
+
+fn extract_rust_extern_decls(source: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for cap in RE_RUST_EXTERN_DECL.captures_iter(source) {
+        if let Some(body) = cap.get(1) {
+            for fn_cap in RE_RUST_FN_SIG.captures_iter(body.as_str()) {
+                if let Some(m) = fn_cap.get(1) {
+                    out.push((
+                        m.as_str().to_string(),
+                        line_number(source, body.start() + m.start()),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+static RE_SWIFT_C_ATTR: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"@_(cdecl|silgen_name)\(\s*"([^"]+)"\s*\)"#).expect("valid swift c attr regex")
+});
+
+fn extract_swift_c_abi_attrs(source: &str) -> Vec<(String, usize, bool)> {
+    RE_SWIFT_C_ATTR
+        .captures_iter(source)
+        .filter_map(|cap| {
+            let attr = cap.get(1)?.as_str();
+            let sym = cap.get(2)?;
+            Some((
+                sym.as_str().to_string(),
+                line_number(source, sym.start()),
+                attr == "cdecl",
+            ))
+        })
+        .collect()
+}
+
+static RE_EXTERN_C_INLINE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?m)extern[ \t]+"C"[ \t]+(?:[A-Za-z_][A-Za-z0-9_* \t]+?)[ \t]+([A-Za-z_][A-Za-z0-9_]{2,})[ \t]*\([^;{}]*\)[ \t]*([;{])"#,
+    )
+    .expect("valid inline extern C regex")
+});
+
+static RE_EXTERN_C_BLOCK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?ms)extern[ \t]+"C"[ \t]*\{(.*?)\n\}"#).expect("valid extern C block")
+});
+
+struct ExternCMatches {
+    defs: Vec<(String, usize)>,
+    decls: Vec<(String, usize)>,
+}
+
+fn extract_c_family_extern_c(source: &str) -> ExternCMatches {
+    let mut defs = Vec::new();
+    let mut decls = Vec::new();
+    for cap in RE_EXTERN_C_INLINE.captures_iter(source) {
+        if let (Some(name), Some(term)) = (cap.get(1), cap.get(2)) {
+            let line = line_number(source, name.start());
+            if term.as_str() == "{" {
+                defs.push((name.as_str().to_string(), line));
+            } else {
+                decls.push((name.as_str().to_string(), line));
+            }
+        }
+    }
+    for cap in RE_EXTERN_C_BLOCK.captures_iter(source) {
+        if let Some(body) = cap.get(1) {
+            for fn_cap in RE_HEADER_FN.captures_iter(body.as_str()) {
+                if let Some(m) = fn_cap.get(1) {
+                    let abs_start = body.start() + m.start();
+                    let line = line_number(source, abs_start);
+                    let tail = &source[abs_start..source.len().min(abs_start + 200)];
+                    let semi = tail.find(';').unwrap_or(usize::MAX);
+                    let brace = tail.find('{').unwrap_or(usize::MAX);
+                    if brace < semi {
+                        defs.push((m.as_str().to_string(), line));
+                    } else {
+                        decls.push((m.as_str().to_string(), line));
+                    }
+                }
+            }
+        }
+    }
+    ExternCMatches { defs, decls }
 }
 
 #[cfg(test)]

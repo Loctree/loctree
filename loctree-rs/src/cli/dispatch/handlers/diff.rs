@@ -93,13 +93,16 @@ fn handle_changed_files_summary(
     DispatchResult::Exit(0)
 }
 
-/// Handle the impact command - analyze impact of a file
+/// Handle the impact command - analyze impact of a file or symbol (`--symbol`)
 pub fn handle_impact_command(
     opts: &ImpactCommandOptions,
     global: &GlobalOptions,
 ) -> DispatchResult {
-    use crate::fs_utils::{SanitizedPath, explain_ignore_for_path};
-    use crate::impact::{ImpactOptions, analyze_impact, format_impact_text};
+    use crate::analyzer::pipelines::cross_boundary_edges_for_snapshot;
+    use crate::impact::{
+        ImpactOptions, ImpactTargetError, analyze_impact_with_edges, format_impact_text,
+        resolve_live_impact_target,
+    };
     use std::path::Path;
 
     let target_path = Path::new(&opts.target);
@@ -121,47 +124,52 @@ pub fn handle_impact_command(
             return DispatchResult::Exit(1);
         }
     };
-    // Rebase target to relative path and validate it exists in snapshot
+    let bridge_edges = cross_boundary_edges_for_snapshot(&snapshot, std::slice::from_ref(&root));
+
+    if let Some(symbol) = opts.symbol.as_deref() {
+        let deep_opts = super::query::DeepImpactCommandOptions {
+            target: opts.target.clone(),
+            symbol: symbol.to_string(),
+            depth: opts.depth,
+            reverse: opts.reverse,
+            include_tests: opts.include_tests,
+            limit: opts.limit,
+            all: opts.all,
+            root: Some(root),
+        };
+        return super::query::handle_deep_impact_with_edges(&deep_opts, &bridge_edges, global);
+    }
+
+    // Rebase target to relative path and resolve it to exactly one indexed
+    // file that still exists on disk. A partial path that matched by plain
+    // `ends_with` used to reach `analyze_impact` unresolved and print a
+    // misleading "0 consumers"; unresolvable targets are typed errors now.
     let rel_target = target_path
         .strip_prefix(&root)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or(opts.target.clone());
-    if !snapshot
-        .files
-        .iter()
-        .any(|f| f.path == rel_target || f.path.ends_with(&rel_target))
-    {
-        let candidate = if target_path.is_absolute() {
-            target_path.to_path_buf()
-        } else {
-            root.join(target_path)
-        };
-        if candidate.is_file()
-            && let Ok(sanitized) = SanitizedPath::within(&root, &candidate)
-            && let Some(note) = explain_ignore_for_path(&root, sanitized.as_path())
-        {
-            eprintln!(
-                "[loct][error] File exists but is excluded from snapshot: {}",
-                rel_target
-            );
-            eprintln!("[loct][hint] Detected exclusion: {}", note);
-            eprintln!(
-                "[loct][hint] Use `loct slice {} --json` for a core-only fallback read, or adjust ignore/include rules and run `loct scan --full-scan`.",
-                rel_target
-            );
+    let resolved = match resolve_live_impact_target(&snapshot, &root, &rel_target) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            if matches!(err, ImpactTargetError::NotInSnapshot { .. }) {
+                report_excluded_target(&root, target_path, &rel_target);
+            }
+            eprintln!("[loct][error] {err}");
+            if !err.candidates().is_empty() {
+                eprintln!("[loct][hint] Candidates: {}", err.candidates().join(", "));
+            }
             return DispatchResult::Exit(1);
         }
-        eprintln!("[loct][error] File not found in snapshot: {}", rel_target);
-        return DispatchResult::Exit(1);
-    }
+    };
 
-    let result = analyze_impact(
+    let result = analyze_impact_with_edges(
         &snapshot,
-        &rel_target,
+        &resolved,
         &ImpactOptions {
             max_depth: opts.depth,
             include_reexports: true,
         },
+        &bridge_edges,
     );
     if global.json {
         match serde_json::to_string_pretty(&result) {
@@ -175,6 +183,31 @@ pub fn handle_impact_command(
         print!("{}", format_impact_text(&result));
     }
     DispatchResult::Exit(0)
+}
+
+/// When a missing impact target exists on disk but the scan excluded it,
+/// explain the exclusion before the generic not-in-snapshot error.
+fn report_excluded_target(root: &std::path::Path, target_path: &std::path::Path, rel_target: &str) {
+    use crate::fs_utils::{SanitizedPath, explain_ignore_for_path};
+    let candidate = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        root.join(target_path)
+    };
+    if candidate.is_file()
+        && let Ok(sanitized) = SanitizedPath::within(root, &candidate)
+        && let Some(note) = explain_ignore_for_path(root, sanitized.as_path())
+    {
+        eprintln!(
+            "[loct][error] File exists but is excluded from snapshot: {}",
+            rel_target
+        );
+        eprintln!("[loct][hint] Detected exclusion: {}", note);
+        eprintln!(
+            "[loct][hint] Use `loct slice {} --json` for a core-only fallback read, or adjust ignore/include rules and run `loct scan --full-scan`.",
+            rel_target
+        );
+    }
 }
 
 /// Handle auto-scan-base diff: export the ref tree (no git worktree), scan, compare.

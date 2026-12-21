@@ -205,6 +205,9 @@ fn classify(node: Node, lang: LanguageId) -> Option<(SymbolKind, OccurrenceRole)
         },
         LanguageId::C => match kind {
             "function_definition" => Some((SymbolKind::Func, OccurrenceRole::Definition)),
+            "declaration" if has_function_declarator(node) => {
+                Some((SymbolKind::Func, OccurrenceRole::Declaration))
+            }
             "struct_specifier" if node.child_by_field_name("body").is_some() => {
                 Some((SymbolKind::Struct, OccurrenceRole::Definition))
             }
@@ -227,6 +230,14 @@ fn classify(node: Node, lang: LanguageId) -> Option<(SymbolKind, OccurrenceRole)
                 },
                 OccurrenceRole::Definition,
             )),
+            "declaration" if has_function_declarator(node) => Some((
+                if has_type_body_ancestor(node) {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Func
+                },
+                OccurrenceRole::Declaration,
+            )),
             "class_specifier" if node.child_by_field_name("body").is_some() => {
                 Some((SymbolKind::Class, OccurrenceRole::Definition))
             }
@@ -242,6 +253,10 @@ fn classify(node: Node, lang: LanguageId) -> Option<(SymbolKind, OccurrenceRole)
             _ => None,
         },
     }
+}
+
+fn has_function_declarator(node: Node) -> bool {
+    find_descendant_of_kind(node, "function_declarator", 4).is_some()
 }
 
 /// Disambiguate Swift `class_declaration` into class/struct/enum/extension by

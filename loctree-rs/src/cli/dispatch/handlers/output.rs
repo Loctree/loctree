@@ -10,6 +10,9 @@ use crate::progress::Spinner;
 pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> DispatchResult {
     use std::path::PathBuf;
 
+    use crate::analyzer::policy::{
+        PolicyReport, PolicySeverity, discover_policy_path, evaluate_policy, load_policy,
+    };
     use crate::analyzer::report::CommandGap;
 
     let sarif_mode = opts.sarif;
@@ -34,6 +37,9 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
     // Fail fast on invalid roots to avoid misleading "missing handlers" noise.
     let missing_roots: Vec<&PathBuf> = roots.iter().filter(|p| !p.exists()).collect();
     if !missing_roots.is_empty() {
+        if let Some(s) = spinner {
+            s.finish_clear();
+        }
         if show_output {
             eprintln!("[loct][lint] Invalid root path(s):");
             for root in missing_roots {
@@ -42,6 +48,29 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
         }
         return DispatchResult::Exit(2);
     }
+
+    let loaded_policy = match discover_policy_path(&roots, opts.policy.as_deref()) {
+        Ok(Some(path)) => match load_policy(&path) {
+            Ok(cfg) => Some((path, cfg)),
+            Err(err) => {
+                if let Some(s) = spinner {
+                    s.finish_error(&err);
+                } else {
+                    eprintln!("[loct][lint][error] {err}");
+                }
+                return DispatchResult::Exit(2);
+            }
+        },
+        Ok(None) => None,
+        Err(err) => {
+            if let Some(s) = spinner {
+                s.finish_error(&err);
+            } else {
+                eprintln!("[loct][lint][error] {err}");
+            }
+            return DispatchResult::Exit(2);
+        }
+    };
 
     let snapshot = match load_or_create_snapshot_for_roots(&roots, global) {
         Ok(s) => s,
@@ -58,6 +87,34 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
     let mut issues_found = 0;
     let mut missing_gaps: Vec<CommandGap> = Vec::new();
     let mut pipeline_summary = serde_json::json!({});
+    let mut event_gaps_json: Vec<serde_json::Value> = Vec::new();
+    let mut entrypoint_drift_count = 0usize;
+
+    let policy_report = if let Some((policy_path, policy_cfg)) = loaded_policy {
+        let violations = match evaluate_policy(&snapshot, &policy_cfg) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(s) = spinner {
+                    s.finish_error(&err);
+                } else {
+                    eprintln!("[loct][lint][error] {err}");
+                }
+                return DispatchResult::Exit(2);
+            }
+        };
+        PolicyReport {
+            policy_path: Some(policy_path.display().to_string()),
+            rules_evaluated: policy_cfg.rule_count(),
+            violations,
+        }
+    } else {
+        PolicyReport::default()
+    };
+
+    let policy_errors = policy_report.count_severity(PolicySeverity::Error);
+    let policy_warnings = policy_report.count_severity(PolicySeverity::Warning);
+    let policy_infos = policy_report.count_severity(PolicySeverity::Info);
+    issues_found += policy_errors;
 
     // Check for missing handlers if requested
     let run_handler_checks = opts.fail || opts.tauri || sarif_mode;
@@ -109,6 +166,7 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
             .flatten()
             .chain(events["orphanListeners"].as_array().into_iter().flatten())
             .collect();
+        event_gaps_json = gaps.iter().map(|v| (*v).clone()).collect();
         if opts.fail && !gaps.is_empty() {
             issues_found += gaps.len();
             if show_output {
@@ -134,6 +192,7 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
             + drift.declared_without_marker.len()
             + drift.code_only_entrypoints.len()
             + drift.declared_unresolved.len();
+        entrypoint_drift_count = drift_count;
         if show_output {
             if entrypoints.is_empty() {
                 eprintln!("[loct][lint] No entrypoints detected");
@@ -174,118 +233,89 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
         }
     }
 
-    let run_ts = opts.deep || opts.ts;
-    let run_react = opts.deep || opts.react;
-    let run_memory = opts.deep || opts.memory;
-
-    if run_ts || run_react || run_memory {
-        let roots: Vec<PathBuf> = if snapshot.metadata.roots.is_empty() {
-            vec![PathBuf::from(".")]
-        } else {
-            snapshot.metadata.roots.iter().map(PathBuf::from).collect()
-        };
-
-        let resolve_path = |rel: &str| -> Option<PathBuf> {
-            roots
-                .iter()
-                .map(|root| root.join(rel))
-                .find(|candidate| candidate.exists())
-        };
-
-        let mut ts_issues = Vec::new();
-        let mut react_issues = Vec::new();
-        let mut memory_issues = Vec::new();
-
-        for file in &snapshot.files {
-            let ext = std::path::Path::new(&file.path)
-                .extension()
-                .and_then(std::ffi::OsStr::to_str)
-                .unwrap_or("");
-            let full_path = match resolve_path(&file.path) {
-                Some(path) => path,
-                None => continue,
-            };
-            let content = match std::fs::read_to_string(&full_path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-
-            if run_ts && matches!(ext, "ts" | "tsx") {
-                ts_issues.extend(crate::analyzer::ts_lint::lint_ts_file(&full_path, &content));
-            }
-
-            if run_react && matches!(ext, "ts" | "tsx" | "js" | "jsx") {
-                react_issues.extend(crate::analyzer::react_lint::analyze_react_file(
-                    &content,
-                    &full_path,
-                    file.path.clone(),
-                ));
-            }
-
-            if run_memory && matches!(ext, "ts" | "tsx" | "js" | "jsx") {
-                memory_issues.extend(crate::analyzer::memory_lint::lint_memory_file(
-                    &full_path, &content,
-                ));
-            }
-        }
-
-        if !ts_issues.is_empty() {
-            issues_found += ts_issues.len();
-            if show_output {
-                eprintln!("[loct][lint] {} TypeScript lint issue(s)", ts_issues.len());
-                for issue in ts_issues.iter().take(10) {
-                    eprintln!(
-                        "  - {}:{}:{} {}",
-                        issue.file, issue.line, issue.column, issue.message
-                    );
-                }
-                if ts_issues.len() > 10 {
-                    eprintln!("  ... and {} more", ts_issues.len() - 10);
-                }
-            }
-        }
-
-        if !react_issues.is_empty() {
-            issues_found += react_issues.len();
-            if show_output {
-                eprintln!("[loct][lint] {} React lint issue(s)", react_issues.len());
-                for issue in react_issues.iter().take(10) {
-                    eprintln!("  - {}:{} {}", issue.file, issue.line, issue.message);
-                }
-                if react_issues.len() > 10 {
-                    eprintln!("  ... and {} more", react_issues.len() - 10);
-                }
-            }
-        }
-
-        if !memory_issues.is_empty() {
-            issues_found += memory_issues.len();
-            if show_output {
-                eprintln!("[loct][lint] {} Memory lint issue(s)", memory_issues.len());
-                for issue in memory_issues.iter().take(10) {
-                    eprintln!("  - {}:{} {}", issue.file, issue.line, issue.message);
-                }
-                if memory_issues.len() > 10 {
-                    eprintln!("  ... and {} more", memory_issues.len() - 10);
-                }
-            }
-        }
-    }
-
     // Determine exit code based on findings and --fail flag
     let exit_code = if opts.fail && issues_found > 0 { 1 } else { 0 };
+    let total_policy_advisories = policy_warnings + policy_infos;
 
     if let Some(s) = spinner {
         if issues_found > 0 {
             s.finish_warning(&format!("Found {} issue(s)", issues_found));
+        } else if total_policy_advisories > 0 {
+            s.finish_warning(&format!(
+                "No error issues found ({total_policy_advisories} policy warning/info)"
+            ));
         } else {
             s.finish_success("No issues found");
         }
     } else if show_output {
-        if issues_found == 0 {
-            println!("[loct][lint] No issues found");
+        let summary = if issues_found == 0 && total_policy_advisories == 0 {
+            "[loct][lint] No issues found".to_string()
+        } else if issues_found == 0 {
+            format!(
+                "[loct][lint] No error issues found ({total_policy_advisories} policy warning/info)"
+            )
         } else {
-            println!("[loct][lint] Found {} issue(s)", issues_found);
+            format!("[loct][lint] Found {} issue(s)", issues_found)
+        };
+        // `--json` keeps stdout machine-parseable: the status line is a
+        // diagnostic, so it goes to stderr there.
+        if global.json {
+            eprintln!("{summary}");
+        } else {
+            println!("{summary}");
+        }
+    }
+
+    if show_output && !global.json && !policy_report.violations.is_empty() {
+        println!(
+            "[loct][lint][policy] {} violation(s) from {}:",
+            policy_report.violations.len(),
+            policy_report
+                .policy_path
+                .as_deref()
+                .unwrap_or(".loctree/policy.toml")
+        );
+        for v in &policy_report.violations {
+            let loc = match v.line {
+                Some(line) => format!("{}:{}", v.file, line),
+                None => v.file.clone(),
+            };
+            println!(
+                "  [{}] {}: {} - {}",
+                v.severity.as_str(),
+                v.rule_id,
+                loc,
+                v.message
+            );
+            if !v.path.is_empty() {
+                println!("    path: {}", v.path.join(" -> "));
+            }
+        }
+    }
+
+    if global.json && !opts.sarif {
+        let payload = serde_json::json!({
+            "policy_path": policy_report.policy_path,
+            "rules_evaluated": policy_report.rules_evaluated,
+            "violations": policy_report.violations,
+            "missing_handlers": missing_gaps,
+            "event_gaps": event_gaps_json,
+            "summary": {
+                "errors": policy_errors,
+                "warnings": policy_warnings,
+                "infos": policy_infos,
+                "missing_handlers": missing_gaps.len(),
+                "event_gaps": event_gaps_json.len(),
+                "entrypoint_drift": entrypoint_drift_count,
+                "total_issues": issues_found,
+            }
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("[loct][error] Failed to emit lint JSON: {}", err);
+                return DispatchResult::Exit(1);
+            }
         }
     }
 
@@ -298,6 +328,7 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
             dead_exports: &[],
             circular_imports: &[],
             pipeline_summary: &pipeline_summary,
+            policy_violations: &policy_report.violations,
             snapshot: Some(&snapshot),
         };
         if let Err(err) = crate::analyzer::sarif::print_sarif(inputs) {
@@ -311,7 +342,7 @@ pub fn handle_lint_command(opts: &LintOptions, global: &GlobalOptions) -> Dispat
 
 /// Handle the dist command - analyze bundle using source maps
 pub fn handle_dist_command(opts: &DistOptions, global: &GlobalOptions) -> DispatchResult {
-    use crate::analyzer::dist::analyze_distribution_with_snapshot;
+    use crate::analyzer::dist::analyze_distribution_with_options;
     use crate::analyzer::root_scan::scan_results_from_snapshot;
 
     let spinner = if !global.quiet && !global.json {
@@ -343,7 +374,11 @@ pub fn handle_dist_command(opts: &DistOptions, global: &GlobalOptions) -> Dispat
         }
     };
 
-    match analyze_distribution_with_snapshot(&source_map_paths, &src_path) {
+    match analyze_distribution_with_options(
+        &source_map_paths,
+        &src_path,
+        super::super::acquire_options_from_global(global),
+    ) {
         Ok((result, snapshot)) => {
             let serialized = if global.json || opts.report_path.is_some() {
                 match serde_json::to_string_pretty(&result) {
@@ -447,6 +482,13 @@ pub fn handle_dist_command(opts: &DistOptions, global: &GlobalOptions) -> Dispat
                 println!("  Reduction:       {}", result.reduction);
                 println!("  Analysis level:  {}", result.analysis_level.as_str());
                 println!("  Bundle coverage: {}%", result.coverage_pct);
+                println!("  Entrypoints:     {}", result.entrypoints.summary());
+                if result.type_only_skipped > 0 {
+                    println!(
+                        "  Type-only exports skipped: {} (erased at compile time, not bundle findings)",
+                        result.type_only_skipped
+                    );
+                }
                 if !result.chunks.is_empty() {
                     println!("  Boot chunks:     {}", boot_chunks);
                     println!("  Feature chunks:  {}", feature_chunks);
@@ -612,7 +654,7 @@ mod tests {
             | DispatchResult::Continue(_) => panic!("parent context did not exit"),
         }
 
-        let parent_atlas = parent.join(".loctree/context-atlas");
+        let parent_atlas = super::super::context::atlas::atlas_dir_for_project(&parent_canon);
         let parent_manifest = read_json(&parent_atlas.join("manifest.json"));
         let parent_core = read_json(&parent_atlas.join("00-core-map.full.json"));
         let _parent_structural = read_json(&parent_atlas.join("01-structural-map.full.json"));
@@ -642,8 +684,14 @@ mod tests {
         };
         run_dist(src_arg, &cache);
         assert!(
-            src.join(".loctree/context-atlas/manifest.json").is_file(),
+            super::super::context::atlas::atlas_dir_for_project(&src_canon)
+                .join("manifest.json")
+                .is_file(),
             "this dist invocation did not write the child atlas"
+        );
+        assert!(
+            !src.join(".loctree").exists(),
+            "dist must not plant an in-tree atlas"
         );
         assert_selected_identity(&src_canon, &parent_canon, &short_head);
         assert_eq!(
@@ -699,7 +747,7 @@ mod tests {
     }
 
     fn assert_selected_identity(src: &Path, parent: &Path, short_head: &str) {
-        let atlas = src.join(".loctree/context-atlas");
+        let atlas = super::super::context::atlas::atlas_dir_for_project(src);
         let manifest: serde_json::Value = read_json(&atlas.join("manifest.json"));
         let core: serde_json::Value = read_json(&atlas.join("00-core-map.full.json"));
         let structural: serde_json::Value = read_json(&atlas.join("01-structural-map.full.json"));

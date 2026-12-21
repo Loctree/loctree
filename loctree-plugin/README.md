@@ -95,7 +95,7 @@ ln -s /path/to/loctree-suite/loctree-plugin/codex/skills    ~/.codex/loctree-ski
 
 ## First run
 
-1. Open any source file in a repo that has `.loctree/` (run `loct repo-view` first if not).
+1. Run `loct scan` in the checkout if it has no snapshot yet, then open a source file.
 2. The SessionStart hook injects `loct context` Agent Context Pack into the conversation.
 3. The PostToolUse hooks fire on every Read/Edit/Grep/rg, surfacing structural context as `additionalContext`.
 4. Try the orchestrator: `/loctree` and let the agent walk you through perception-before-action.
@@ -128,7 +128,7 @@ The file is committed-by-default-ignored (`.gitignore` has `.claude/*.local.md`)
 
 ## Troubleshooting
 
-- **No structural context after Read/Edit** — Verify `.loctree/` exists at repo root: `loct repo-view`. If missing, snapshot needs first scan.
+- **No structural context after Read/Edit** — Run `loct snapshot-path --json` at the nearest Git root. If `exists` is false, run `loct scan` there. Loctree 0.16 stores SQLite snapshots outside the checkout.
 - **`loctree-lsp --version` works but no live AST** — Live tree-sitter is JS/TS/TSX only. Other languages use snapshot.
 - **Cold-start LSP returns `-32001`** — `initialize` is non-blocking; the snapshot loads in background. Retry the request after a few seconds, or trust the `loct` CLI fallback in agents.
 - **Hooks fire but no output** — Check `~/.claude/logs/loct-*.log`. Most hooks log invocations; missing log = hook never matched.

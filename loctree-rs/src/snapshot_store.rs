@@ -28,9 +28,20 @@ pub struct SnapshotLease {
 impl SnapshotLease {
     fn pin_view(mut self, path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
-        FileExt::lock_shared(&file)?;
+        lock_file_bounded(&file, path, true, LockRole::Reader)?;
         self._view = Some(file);
         Ok(self)
+    }
+}
+
+impl Drop for SnapshotLease {
+    fn drop(&mut self) {
+        // Explicitly issue flock(LOCK_UN) before close(fd) so filesystems with
+        // asynchronous FUSE/overlay release paths drop the advisory lease synchronously.
+        if let Some(view) = self._view.as_ref() {
+            let _ = FileExt::unlock(view);
+        }
+        let _ = FileExt::unlock(&self._file);
     }
 }
 
@@ -97,13 +108,15 @@ fn store_lock(root: &Path) -> io::Result<File> {
 fn lock_base(base: &Path) -> io::Result<File> {
     let dir = base.join("objects");
     fs::create_dir_all(&dir)?;
+    let lock_path = dir.join(".store.lock");
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(".store.lock"))?;
-    FileExt::lock_exclusive(&file)?;
+        .open(&lock_path)?;
+    lock_file_bounded(&file, &lock_path, false, LockRole::Writer)?;
+    record_lock_owner(&file);
     Ok(file)
 }
 
@@ -111,8 +124,9 @@ fn read_lock(root: &Path, read_only: bool) -> io::Result<File> {
     if !read_only {
         return store_lock(root);
     }
-    let file = File::open(base(root).join("objects/.store.lock"))?;
-    FileExt::lock_shared(&file)?;
+    let lock_path = base(root).join("objects/.store.lock");
+    let file = File::open(&lock_path)?;
+    lock_file_bounded(&file, &lock_path, true, LockRole::Reader)?;
     Ok(file)
 }
 
@@ -125,7 +139,7 @@ pub(super) fn pin_path(
     let view = path.with_file_name(VIEW);
     if !view.try_exists()? {
         let file = File::open(path)?;
-        FileExt::lock_shared(&file)?;
+        lock_file_bounded(&file, path, true, LockRole::Reader)?;
         if !read_only {
             let marker = path.with_file_name("snapshot.used");
             let recent = marker
@@ -245,6 +259,9 @@ pub(super) fn analysis_profile(
         values.sort();
     }
     let settings = serde_json::json!({
+        // Older scanners require per-file raw fragments. A distinct profile
+        // forces them to reparse rather than reuse fragment-free analyses.
+        "symbol_storage": "snapshot-graph-replay-v1",
         "extensions": extensions,
         "ignore_patterns": parsed.ignore_patterns.iter().map(|v| path(v)).collect::<Vec<_>>(),
         "ignore_symbols": ignore_symbols,
@@ -299,10 +316,9 @@ fn object_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
 }
 
 fn lease(root: &Path, id: &str) -> io::Result<SnapshotLease> {
-    let file = OpenOptions::new()
-        .read(true)
-        .open(object_dir(root, id)?.join("lease"))?;
-    FileExt::lock_shared(&file)?;
+    let lease_path = object_dir(root, id)?.join("lease");
+    let file = OpenOptions::new().read(true).open(&lease_path)?;
+    lock_file_bounded(&file, &lease_path, true, LockRole::Reader)?;
     Ok(SnapshotLease {
         _file: file,
         _view: None,
@@ -891,19 +907,8 @@ pub(super) fn can_reuse_mtime_cache(root: &Path) -> bool {
     }
 }
 
-pub(super) fn register_input(
-    root: &Path,
-    scope: &Path,
-    key: &str,
-    snapshot: &Snapshot,
-) -> io::Result<()> {
-    if !snapshot.analysis_profile_matches(&[scope.to_path_buf()]) {
-        return Ok(());
-    }
-    if input_key(root, scope)? != key {
-        return Ok(());
-    } // source changed during scan
-    let _project = acquire_snapshot_cache_lock(root)?;
+/// Register the JSON view while the publisher still holds the project lock.
+pub(super) fn register_legacy_input(root: &Path, key: &str, snapshot: &Snapshot) -> io::Result<()> {
     let _store = store_lock(root)?;
     let view = fs::read(Snapshot::snapshot_path(root).with_file_name(VIEW))?;
     let binding: View = serde_json::from_slice(&view).map_err(io::Error::other)?;
@@ -921,6 +926,9 @@ pub(super) fn register_input(
 }
 
 pub(crate) fn reuse_input(root: &Path, scope: &Path) -> io::Result<Option<Snapshot>> {
+    if !crate::snapshot::legacy_json_publish_enabled() {
+        return reuse_input_store(root, scope);
+    }
     let key = input_key(root, scope)?;
     let _project = acquire_snapshot_cache_lock(root)?;
     let _store = store_lock(root)?;
@@ -1006,6 +1014,51 @@ pub(crate) fn reuse_input(root: &Path, scope: &Path) -> io::Result<Option<Snapsh
     Ok(Some(snapshot))
 }
 
+/// DB-first commit rebind: when the complete input key captured at scan time
+/// still describes the worktree bytes, the committed store generation is
+/// still true — only git provenance moved. Rebind HEAD inside the store and
+/// serve it instead of rescanning. The key covers the whole scan universe
+/// (every candidate file, present or not), so a commit that adds or removes
+/// an indexed file changes the key and is never certified by the previous
+/// snapshot — the guarantee the indexed-byte fence alone cannot give.
+fn reuse_input_store(root: &Path, scope: &Path) -> io::Result<Option<Snapshot>> {
+    let Some(stored) = crate::snapshot_db::stored_input_key(root)? else {
+        return Ok(None);
+    };
+    let captured = capture_inputs(root, scope)?;
+    if stored != captured.key {
+        return Ok(None);
+    }
+    let _project = acquire_snapshot_cache_lock(root)?;
+    // Re-check under the lock: a concurrent save may have republished.
+    match crate::snapshot_db::stored_input_key(root)? {
+        Some(rechecked) if rechecked == captured.key => {}
+        _ => return Ok(None),
+    }
+    let Some((mut snapshot, _)) = Snapshot::load_from_checkout_store(root, false)? else {
+        return Ok(None);
+    };
+    if !snapshot.analysis_profile_matches(&[scope.to_path_buf()]) {
+        return Ok(None);
+    }
+    snapshot.require_compatible_analysis()?;
+    let git = Snapshot::git_context_for(root);
+    snapshot.metadata.git_branch = git.branch;
+    snapshot.metadata.git_commit = git.commit;
+    snapshot.metadata.git_scan_id = git.scan_id;
+    crate::snapshot_db::rebind_git_context(root, &snapshot.metadata)?;
+    // Content fence for the rebound scan_id, from the exact captured bytes.
+    // DB-first saves do not materialize the legacy `projects/<id>/<scan_id>/`
+    // directory the fence lives in, so create it before the atomic write.
+    let fence = captured_fence(&snapshot, scope, &captured)?;
+    let fence_path = snapshot.reuse_fence_path_for_snapshot(root);
+    if let Some(parent) = fence_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_atomic(&fence_path, fence)?;
+    Ok(Some(snapshot))
+}
+
 fn entries(dir: &Path, count: &mut usize) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     match fs::read_dir(dir) {
@@ -1028,6 +1081,19 @@ fn entries(dir: &Path, count: &mut usize) -> io::Result<Vec<PathBuf>> {
         Err(e) => return Err(e),
     }
     Ok(paths)
+}
+
+/// `payload_sha256` of the view published beside a JSON snapshot alias, or
+/// `None` for legacy/hand-written payloads without a view. Binds the SQLite
+/// checkout store to the exact JSON generation it mirrors.
+pub(super) fn view_payload_sha256(snapshot_path: &Path) -> io::Result<Option<String>> {
+    Ok(read_view(&snapshot_path.with_file_name(VIEW))?.map(|view| view.payload_sha256))
+}
+
+/// Metadata a JSON-served load overlays from the view (canonical roots,
+/// checkout-rebound paths), so the SQLite mirror serves the same facts.
+pub(super) fn view_metadata(snapshot_path: &Path) -> io::Result<Option<SnapshotMetadata>> {
+    Ok(read_view(&snapshot_path.with_file_name(VIEW))?.map(|view| view.metadata))
 }
 
 fn read_view(path: &Path) -> io::Result<Option<View>> {
@@ -1368,6 +1434,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn one_payload_across_roots_provenance_and_aliases() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         use std::os::unix::fs::MetadataExt;
         let (_cache, _guard) = isolated_cache();
         let a = fixture();
@@ -1392,6 +1459,7 @@ mod tests {
 
     #[test]
     fn active_cloned_baseline_survives_zero_budget_then_retires() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache, _guard) = isolated_cache();
         let project = fixture();
         let mut s = snapshot(project.path(), "first");
@@ -1489,7 +1557,30 @@ mod tests {
     }
 
     #[test]
+    fn republishing_without_a_scan_key_prevents_rebind() {
+        let (_cache, _guard) = isolated_cache();
+        let project = fixture();
+        let root = project.path();
+        commit_all(root, "initial");
+        acquire_snapshot(
+            &[root.to_path_buf()],
+            SnapshotReusePolicy::Strict,
+            &AcquireOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::snapshot_db::stored_input_key(root).unwrap(),
+            Some(input_key(root, root).unwrap())
+        );
+        // Import and other ordinary saves have no proof of the scan inputs.
+        snapshot(root, "foreign").save(root).unwrap();
+        assert_eq!(crate::snapshot_db::stored_input_key(root).unwrap(), None);
+        assert!(reuse_input(root, root).unwrap().is_none());
+    }
+
+    #[test]
     fn shared_worktree_acquisition_reuses_complete_payload_and_rebinds_root() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache, _guard) = isolated_cache();
         let project = fixture();
         let repo = git2::Repository::open(project.path()).expect("repo");
@@ -1506,9 +1597,9 @@ mod tests {
         repo.worktree("parallel", &worktree, None)
             .expect("worktree");
         let s = snapshot(project.path(), "full");
-        s.save(project.path()).expect("save");
         let key = input_key(project.path(), project.path()).expect("key");
-        register_input(project.path(), project.path(), &key, &s).expect("register");
+        s.save_with_input_key(project.path(), Some(&key))
+            .expect("save");
         let shared = reuse_input(&worktree, &worktree)
             .expect("lookup")
             .expect("reused");
@@ -1527,6 +1618,7 @@ mod tests {
 
     #[test]
     fn view_mismatch_fails_closed_and_read_only_does_not_write() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache, _guard) = isolated_cache();
         let project = fixture();
         let s = snapshot(project.path(), "full");
@@ -1752,6 +1844,7 @@ mod tests {
 
     #[test]
     fn changed_head_selects_new_view_but_new_source_requires_new_facts() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache, _guard) = isolated_cache();
         let project = fixture();
         commit_all(project.path(), "initial");
@@ -1802,6 +1895,7 @@ mod tests {
     }
     #[test]
     fn handoff_baton_preserves_a_generation_after_the_builder_graph_drops() {
+        let _legacy_json = crate::snapshot::test_env::legacy_json_publication();
         let (_cache, _guard) = isolated_cache();
         let project = fixture();
         let built = snapshot(project.path(), "full");

@@ -91,7 +91,7 @@ build_payload() {
     grok|terminal)
       echo "=== RUNNER: grok (vibecrafted terminal + VIBECRAFTED_PROMPT_PATH + loct) ===" >> "$payload_file"
       echo "VIBECRAFTED_AGENT=${VIBECRAFTED_AGENT:-grok} VIBECRAFTED_RUNTIME=${VIBECRAFTED_RUNTIME:-terminal}" >> "$payload_file"
-      ( cd "$ROOT" && /Users/polyversai/.local/bin/loct context --no-scan 2>/dev/null | head -c 12000 || true ) >> "$payload_file" || true
+      ( cd "$ROOT" && /home/polyversai/.local/bin/loct context --no-scan 2>/dev/null | head -c 12000 || true ) >> "$payload_file" || true
       ;;
     codex|junie)
       echo "=== RUNNER: $mode (documented unavailable for native tap on host) ===" >> "$payload_file"

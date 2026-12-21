@@ -19,12 +19,16 @@ import com.intellij.platform.lsp.api.Lsp4jClient
 import com.intellij.platform.lsp.api.LspServerNotificationsHandler
 import com.intellij.platform.lsp.api.ProjectWideLspServerDescriptor
 import io.loct.intellij.binary.BinaryResolver
+import io.loct.intellij.binary.PlatformAsset
+import io.loct.intellij.binary.ResolvedRuntime
 import io.loct.intellij.statusbar.LoctreeStatusService
 import io.loct.intellij.util.LoctreeNotifier
 import org.eclipse.lsp4j.services.LanguageServer
 
-class LoctreeLspServerDescriptor(project: Project) :
-    ProjectWideLspServerDescriptor(project, "Loctree") {
+class LoctreeLspServerDescriptor(
+    project: Project,
+    private val restartRuntime: ResolvedRuntime? = null,
+) : ProjectWideLspServerDescriptor(project, "Loctree") {
 
     private val log = logger<LoctreeLspServerDescriptor>()
 
@@ -34,7 +38,11 @@ class LoctreeLspServerDescriptor(project: Project) :
     }
 
     override fun createCommandLine(): GeneralCommandLine {
-        val resolved = BinaryResolver().resolve()
+        if (restartRuntime == null && BinaryResolver.refusesEdt()) {
+            log.warn("loctree-lsp resolution refused on the EDT")
+            return GeneralCommandLine(PlatformAsset.binaryName(PlatformAsset.detectOs()))
+        }
+        val resolved = restartRuntime ?: BinaryResolver().resolve()
         log.info(
             "Starting loctree-lsp (${resolved.source}): ${resolved.command} | ${resolved.identity}",
         )

@@ -1,11 +1,13 @@
 # Component Sync Manifest
 
 - Component: `engine`
-- Version: `0.15.3`
+- Version: `0.17.3`
 - Target repo: `Loctree/loctree`
-- Source commit: `8ecc07b5ac95`
-- Generated at: `2026-12-10T11:45:50Z`
+- Source commit: `4fd1066cbc1e`
+- Generated at: `2026-12-21T22:13:55Z`
 - Push mode: `disabled`
+- Profile: `public-core`
+- Review branch: `codex/clean-0.17.3`
 - Dependency mode: `local workspace snapshot`
 
 ## Included Payload

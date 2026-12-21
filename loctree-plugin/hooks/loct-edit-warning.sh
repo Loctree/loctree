@@ -44,8 +44,19 @@ HOOK_INPUT="$(cat)"
 [[ -z "$HOOK_INPUT" ]] && exit 0
 
 # Extract file path from Edit tool
-FILE_PATH="$(printf '%s' "$HOOK_INPUT" | jq -r '.tool_input.file_path // empty' 2>/dev/null)"
+FILE_PATH="$(printf '%s' "$HOOK_INPUT" | jq -j '.tool_input.file_path // empty' 2>/dev/null)"
 [[ -z "$FILE_PATH" ]] && exit 0
+# Walk absolute shell paths, including native Windows input under Git Bash.
+if command -v cygpath >/dev/null 2>&1; then
+  FILE_PATH="$(cygpath -u -- "$FILE_PATH" 2>/dev/null)" || exit 0
+fi
+if [[ "$FILE_PATH" != /* ]]; then
+  SESSION_CWD="$(printf '%s' "$HOOK_INPUT" | jq -j '.session_cwd // .cwd // empty' 2>/dev/null)"
+  if [[ -n "$SESSION_CWD" ]]; then
+    cd -- "$SESSION_CWD" 2>/dev/null || exit 0
+  fi
+  FILE_PATH="$PWD/$FILE_PATH"
+fi
 [[ ! -f "$FILE_PATH" ]] && exit 0
 
 # ---------------------------------------------------------------------------
@@ -68,10 +79,9 @@ if printf '%s' "$FILE_PATH" | grep -qE '(node_modules|/dist/|/build/|/target/|\.
 fi
 
 # ---------------------------------------------------------------------------
-# Find repo root (nearest .git or .loctree; analyze only when it has .loctree)
+# Find the nearest checkout or legacy snapshot directory
 # ---------------------------------------------------------------------------
-FILE_DIR="$(dirname "$FILE_PATH")"
-REPO_ROOT="$FILE_DIR"
+REPO_ROOT="$(dirname "$FILE_PATH")"
 # Stop at the nearest repo boundary (.git dir or worktree/submodule file) or snapshot dir,
 # whichever comes first: a nested checkout never borrows an outer folder's stray .loctree.
 while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]] && [[ ! -e "$REPO_ROOT/.git" ]]; do
@@ -79,12 +89,13 @@ while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]] && [[ ! -e "
 done
 
 if [[ ! -d "$REPO_ROOT/.loctree" ]]; then
-  exit 0
+  # SQLite snapshots live outside the checkout. Probe only this Git root.
+  [[ -e "$REPO_ROOT/.git" ]] || exit 0
+  (cd "$REPO_ROOT" && loct snapshot-path --json) 2>/dev/null |
+    jq -e '.exists == true' >/dev/null 2>&1 || exit 0
 fi
 
-# Make path relative
-REL_PATH="${FILE_PATH#$REPO_ROOT/}"
-[[ "$REL_PATH" == "$FILE_PATH" ]] && REL_PATH="$FILE_PATH"
+REL_PATH="${FILE_PATH#"$REPO_ROOT"/}"
 
 # ---------------------------------------------------------------------------
 # Run loct impact in subshell
@@ -93,7 +104,23 @@ run_loct_in_repo() {
   (cd "$REPO_ROOT" && "$@") 2>&1
 }
 
-IMPACT_OUTPUT="$(run_loct_in_repo loct impact "$REL_PATH")" || true
+impact_status=0
+IMPACT_OUTPUT="$(run_loct_in_repo loct impact "$REL_PATH")" || impact_status=$?
+
+# A file created after the last snapshot is not an impact event. Stay silent
+# so a new file does not look like a backend failure. Any other non-zero
+# loct result stays visible below.
+if printf '%s\n' "$IMPACT_OUTPUT" | grep -q 'File not found in snapshot'; then
+  exit 0
+fi
+
+if [[ "$impact_status" -ne 0 ]]; then
+  if [[ -z "$IMPACT_OUTPUT" ]]; then
+    printf 'loct impact failed (exit %s) for %s\n' "$impact_status" "$REL_PATH" >&2
+    exit 0
+  fi
+  printf 'loct impact exited %s for %s\n' "$impact_status" "$REL_PATH" >&2
+fi
 
 [[ -z "$IMPACT_OUTPUT" ]] && exit 0
 

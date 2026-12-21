@@ -27,7 +27,6 @@ _loct() {
         'query:Quick queries (who-imports, where-symbol)'
         'impact:Show import impact of file'
         'diff:Compare snapshots'
-        'crowd:Find functionally similar files'
         'tagmap:Unified search by keyword'
         'twins:Find semantic duplicates'
         'suppress:Manage false positive suppressions'
@@ -112,13 +111,8 @@ _loct() {
                         '--json[JSON output]' \
                         '--dead-only[Show only dead parrots]' \
                         '--include-suppressed[Include suppressed findings]' \
-                        '--include-tests[Include test files]'
-                    ;;
-                crowd)
-                    _arguments \
-                        '--json[JSON output]' \
-                        '--root[Project root]:path:_files -/' \
-                        '*:pattern'
+                        '--include-tests[Include test files]' \
+                        '--subsystems[Detect semantic subsystem split-brains]'
                     ;;
                 tagmap)
                     _arguments \

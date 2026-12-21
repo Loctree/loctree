@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub mod query;
+pub mod replay;
 pub mod resolve;
 
 /// Wire schema version for the symbol graph. Bump on any breaking change to
@@ -354,6 +355,11 @@ pub struct SymbolGraph {
     /// Per-file projections for `slice`.
     #[serde(default)]
     pub file_projection: Vec<FileSymbolSummary>,
+    /// Compact undo information for reusing the parser facts after cross-file
+    /// binding. Resolved occurrences live only in `occurrences`; candidates
+    /// with no binding are moved into this journal instead of discarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax_replay: Option<replay::SyntaxReplay>,
 }
 
 impl Default for SymbolGraph {
@@ -365,6 +371,7 @@ impl Default for SymbolGraph {
             occurrences: Vec::new(),
             edges: Vec::new(),
             file_projection: Vec::new(),
+            syntax_replay: None,
         }
     }
 }

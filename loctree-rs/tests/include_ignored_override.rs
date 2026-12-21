@@ -191,3 +191,21 @@ fn override_does_not_pollute_persisted_snapshot() {
         "persisted snapshot must remain clean after override reads"
     );
 }
+
+#[test]
+fn no_rescan_rejects_include_ignored_even_without_snapshot() {
+    let repo = ignored_fixture();
+    for flags in [
+        ["--no-rescan", "--include-ignored"],
+        ["--include-ignored", "--no-rescan"],
+    ] {
+        loct()
+            .current_dir(repo.path())
+            .args(flags)
+            .args(["find", "--literal", "MAGIC_TOKEN"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("--no-rescan"))
+            .stderr(predicates::str::contains("--include-ignored"));
+    }
+}

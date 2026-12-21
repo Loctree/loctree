@@ -87,6 +87,11 @@ static RUST_ENV_READ_OPEN: Lazy<Regex> = Lazy::new(|| {
         .expect("valid split std::env read-opener regex")
 });
 
+static RUST_COMPILE_ENV_OPEN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\b(?P<kind>option_env|env)!\s*\(\s*$")
+        .expect("valid split compile-env macro opener regex")
+});
+
 static RUST_ENV_WRAPPER_OPEN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?P<dot>\.)?\b(?P<call>[A-Za-z0-9_]*(?i:env)[A-Za-z0-9_]*)\s*\(\s*$")
         .expect("valid split env-accessor-wrapper opener regex")
@@ -199,6 +204,52 @@ static PY_ENV_INDEX_READ: Lazy<Regex> = Lazy::new(|| {
         .expect("valid Python environ index-read regex")
 });
 
+/// Rust compile-time `env!("KEY")` and `option_env!("KEY")`.
+static RUST_COMPILE_ENV_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"\b(?P<kind>option_env|env)!\s*\(\s*\"(?P<name>[A-Z][A-Z0-9_]*)\""#)
+        .expect("valid Rust compile-time env macro regex")
+});
+
+/// Swift Info.plist key lookups (`Bundle.main.object(forInfoDictionaryKey: "KEY")`
+/// or `infoDictionary?["KEY"]`).
+static SWIFT_INFO_PLIST_READ_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?:forInfoDictionaryKey\s*:\s*|infoDictionary\??\s*\[\s*)\"(?P<name>[A-Za-z][A-Za-z0-9_.-]*)\""#,
+    )
+    .expect("valid Swift Info.plist lookup regex")
+});
+
+/// Python Pydantic `BaseSettings` class header (`class Settings(BaseSettings):`).
+static PY_BASESETTINGS_CLASS_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"^(?P<indent>\s*)class\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\bBaseSettings\b[^)]*\)\s*:",
+    )
+    .expect("valid Python BaseSettings class regex")
+});
+
+static PY_ENV_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"env_prefix\s*=\s*['\"](?P<prefix>[A-Za-z0-9_]*)['\"]"#)
+        .expect("valid Python env_prefix regex")
+});
+
+static PY_FIELD_DEF_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?P<indent>\s+)(?P<field>[a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(?P<rest>.+)$")
+        .expect("valid Python typed field regex")
+});
+
+static PY_ALIAS_ENV_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?:validation_alias|alias|env)\s*=\s*['\"](?P<name>[A-Za-z_][A-Za-z0-9_]*)['\"]"#)
+        .expect("valid Python Field alias/env regex")
+});
+
+static PY_ALIAS_CHOICES_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"AliasChoices\s*\((?P<body>[^)]+)\)"#).expect("valid Python AliasChoices regex")
+});
+
+static PY_QUOTED_ENV_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"['\"](?P<name>[A-Z][A-Z0-9_]*)['\"]"#).expect("valid Python quoted env key regex")
+});
+
 pub(crate) fn collect_source_env_reads(
     project_root: &Path,
     snapshot: &Snapshot,
@@ -206,22 +257,21 @@ pub(crate) fn collect_source_env_reads(
     let mut inventory = SourceEnvInventory {
         classes: vec![
             "javascript_process_env".to_string(),
+            "pydantic_base_settings".to_string(),
             "python_os_environ".to_string(),
+            "rust_compile_env".to_string(),
             "rust_env_accessor_wrapper".to_string(),
             "rust_key_registry_const".to_string(),
             "rust_std_env".to_string(),
+            "swift_info_plist_key".to_string(),
             "swift_process_environment".to_string(),
         ],
         ..SourceEnvInventory::default()
     };
 
     for file in &snapshot.files {
-        let class = match file.language.as_str() {
-            "rs" | "rust" => "rust",
-            "swift" => "swift",
-            "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => "javascript",
-            "py" | "python" => "python",
-            _ => continue,
+        let Some(class) = language_class(&file.language, &file.path) else {
+            continue;
         };
         let Some(path) = safe_project_path(project_root, &file.path) else {
             continue;
@@ -242,6 +292,58 @@ pub(crate) fn collect_source_env_reads(
     });
     inventory.reads.dedup();
     inventory
+}
+
+/// Collect env reads for a single file (used by `pack.rs` `loct context --file`).
+pub(crate) fn collect_source_env_reads_for_file(
+    project_root: &Path,
+    rel_path: &str,
+    language: &str,
+) -> Vec<SourceEnvRead> {
+    let Some(path) = safe_project_path(project_root, rel_path) else {
+        return Vec::new();
+    };
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut reads = Vec::new();
+    if matches!(language, "sh" | "bash" | "zsh" | "shell")
+        || rel_path.ends_with(".sh")
+        || rel_path.ends_with(".bash")
+        || rel_path.ends_with(".zsh")
+    {
+        let mut shell_reads = Vec::new();
+        super::shell_build::collect_shell_script_reads(rel_path, &source, &mut shell_reads);
+        for (name, site) in shell_reads {
+            reads.push(SourceEnvRead {
+                name,
+                file: site.file,
+                line: site.line.unwrap_or(1),
+                access_kind: site.symbol.unwrap_or_else(|| "shell_env_read".to_string()),
+            });
+        }
+    } else if let Some(class) = language_class(language, rel_path) {
+        collect_file_reads(class, rel_path, &source, &mut reads);
+    }
+    reads.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.line.cmp(&b.line)));
+    reads.dedup();
+    reads
+}
+
+fn language_class(language: &str, path: &str) -> Option<&'static str> {
+    match language {
+        "rs" | "rust" => Some("rust"),
+        "swift" => Some("swift"),
+        "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => Some("javascript"),
+        "py" | "python" => Some("python"),
+        _ => match Path::new(path).extension().and_then(|s| s.to_str()) {
+            Some("rs") => Some("rust"),
+            Some("swift") => Some("swift"),
+            Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs") => Some("javascript"),
+            Some("py" | "pyi") => Some("python"),
+            _ => None,
+        },
+    }
 }
 
 fn safe_project_path(project_root: &Path, relative: &str) -> Option<std::path::PathBuf> {
@@ -287,14 +389,24 @@ fn collect_file_reads(class: &str, file: &str, source: &str, reads: &mut Vec<Sou
                 &mut pending_call,
                 reads,
             ),
-            "swift" => push_captures(
-                &SWIFT_ENV_READ,
-                line,
-                file,
-                line_number,
-                |_| Some("ProcessInfo.environment[]".to_string()),
-                reads,
-            ),
+            "swift" => {
+                push_captures(
+                    &SWIFT_ENV_READ,
+                    line,
+                    file,
+                    line_number,
+                    |_| Some("ProcessInfo.environment[]".to_string()),
+                    reads,
+                );
+                push_captures(
+                    &SWIFT_INFO_PLIST_READ_RE,
+                    line,
+                    file,
+                    line_number,
+                    |_| Some("Bundle.infoDictionary[]".to_string()),
+                    reads,
+                );
+            }
             "javascript" => {
                 push_captures(
                     &JS_ENV_DOT_READ,
@@ -333,6 +445,128 @@ fn collect_file_reads(class: &str, file: &str, source: &str, reads: &mut Vec<Sou
             }
             _ => {}
         }
+    }
+    if class == "python" {
+        collect_pydantic_base_settings(file, source, reads);
+    }
+}
+
+/// Extract environment fields from Python Pydantic `BaseSettings` classes.
+fn collect_pydantic_base_settings(file: &str, source: &str, reads: &mut Vec<SourceEnvRead>) {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let Some(cls_caps) = PY_BASESETTINGS_CLASS_RE.captures(lines[idx]) else {
+            idx += 1;
+            continue;
+        };
+        let class_indent = cls_caps
+            .name("indent")
+            .map(|m| m.as_str().len())
+            .unwrap_or(0);
+        idx += 1;
+
+        // First scan the class body to pick up `env_prefix` (either `SettingsConfigDict`
+        // or nested `class Config:`) before resolving fields.
+        let body_start = idx;
+        let mut body_end = idx;
+        let mut env_prefix = String::new();
+        while body_end < lines.len() {
+            let line = lines[body_end];
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                let indent = line.len() - line.trim_start().len();
+                if indent <= class_indent {
+                    break;
+                }
+                if let Some(p_caps) = PY_ENV_PREFIX_RE.captures(line)
+                    && let Some(pm) = p_caps.name("prefix")
+                {
+                    env_prefix = pm.as_str().to_ascii_uppercase();
+                }
+            }
+            body_end += 1;
+        }
+
+        let mut field_indent: Option<usize> = None;
+        for (offset, line) in lines[body_start..body_end].iter().enumerate() {
+            let line_no = (body_start + offset + 1) as u32;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("def ") {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if trimmed.starts_with("class Config") || trimmed.starts_with("model_config") {
+                continue;
+            }
+            if let Some(fi) = field_indent
+                && indent != fi
+            {
+                continue;
+            }
+            if let Some(f_caps) = PY_FIELD_DEF_RE.captures(line)
+                && let (Some(ind_m), Some(field_m), Some(rest_m)) = (
+                    f_caps.name("indent"),
+                    f_caps.name("field"),
+                    f_caps.name("rest"),
+                )
+            {
+                let field_name = field_m.as_str();
+                if field_name.starts_with('_') || field_name == "model_config" {
+                    continue;
+                }
+                let rest = rest_m.as_str();
+                if rest.contains("ClassVar") {
+                    continue;
+                }
+                if field_indent.is_none() {
+                    field_indent = Some(ind_m.as_str().len());
+                }
+
+                let mut emitted_explicit = false;
+                for ac in PY_ALIAS_ENV_RE.captures_iter(rest) {
+                    if let Some(nm) = ac.name("name") {
+                        reads.push(SourceEnvRead {
+                            name: nm.as_str().to_ascii_uppercase(),
+                            file: file.to_string(),
+                            line: line_no,
+                            access_kind: "pydantic_base_settings".to_string(),
+                        });
+                        emitted_explicit = true;
+                    }
+                }
+                for acc in PY_ALIAS_CHOICES_RE.captures_iter(rest) {
+                    if let Some(body) = acc.name("body") {
+                        for q in PY_QUOTED_ENV_RE.captures_iter(body.as_str()) {
+                            if let Some(nm) = q.name("name") {
+                                reads.push(SourceEnvRead {
+                                    name: nm.as_str().to_string(),
+                                    file: file.to_string(),
+                                    line: line_no,
+                                    access_kind: "pydantic_base_settings".to_string(),
+                                });
+                                emitted_explicit = true;
+                            }
+                        }
+                    }
+                }
+                if !emitted_explicit {
+                    let upper = field_name.to_ascii_uppercase();
+                    let full_key = if env_prefix.is_empty() || upper.starts_with(&env_prefix) {
+                        upper
+                    } else {
+                        format!("{env_prefix}{upper}")
+                    };
+                    reads.push(SourceEnvRead {
+                        name: full_key,
+                        file: file.to_string(),
+                        line: line_no,
+                        access_kind: "pydantic_base_settings".to_string(),
+                    });
+                }
+            }
+        }
+        idx = body_end;
     }
 }
 
@@ -387,7 +621,7 @@ fn collect_rust_line(
         });
     }
 
-    // Tier 1 — the env API itself.
+    // Tier 1 — the env API itself & compile-time `env!()` / `option_env!()`.
     push_captures(
         &RUST_ENV_READ,
         line,
@@ -396,6 +630,17 @@ fn collect_rust_line(
         |captures| {
             let kind = captures.name("kind")?.as_str();
             Some(format!("std::env::{kind}"))
+        },
+        reads,
+    );
+    push_captures(
+        &RUST_COMPILE_ENV_RE,
+        line,
+        file,
+        line_number,
+        |captures| {
+            let kind = captures.name("kind")?.as_str();
+            Some(format!("{kind}!()"))
         },
         reads,
     );
@@ -423,6 +668,10 @@ fn collect_rust_line(
         && let Some(kind) = captures.name("kind")
     {
         *pending_call = Some((format!("std::env::{}", kind.as_str()), line_number));
+    } else if let Some(captures) = RUST_COMPILE_ENV_OPEN.captures(line)
+        && let Some(kind) = captures.name("kind")
+    {
+        *pending_call = Some((format!("{}!()", kind.as_str()), line_number));
     } else if let Some(captures) = RUST_ENV_WRAPPER_OPEN.captures(line)
         && let Some(call) = captures.name("call")
     {

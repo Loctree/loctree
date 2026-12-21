@@ -13,7 +13,7 @@ use super::super::{DispatchResult, GlobalOptions};
 use crate::cli::command::PrismOptions;
 use crate::pack::{
     AuthoritySlice, ContextOptions, ContextPack, RiskCacheScope, StructuralImport,
-    compose_context_pack as compose_dense_context_pack,
+    compose_context_pack_from_snapshot, load_context_snapshot,
 };
 
 const PRISM_SCHEMA_VERSION: &str = "loctree.prism.v1.1";
@@ -58,7 +58,7 @@ pub struct PrismTaskSummary {
     /// pairwise Jaccard distance. Marked `pub` so external callers (the
     /// MCP-facing `run_prism` exposure and the schema-regression test in
     /// `tests/prism_schema_golden.rs`) can construct a summary without
-    /// going through `compose_dense_context_pack`. Skipped from JSON
+    /// going through `compose_context_pack_with_global`. Skipped from JSON
     /// serialization — it is not part of the `loctree.prism.v1.1` contract.
     #[serde(skip_serializing)]
     pub file_set: BTreeSet<String>,
@@ -76,7 +76,7 @@ pub struct PrismOverlap {
 }
 
 pub fn handle_prism_command(opts: &PrismOptions, global: &GlobalOptions) -> DispatchResult {
-    let report = match run_prism(opts) {
+    let report = match run_prism_with_global(opts, global) {
         Ok(report) => report,
         Err(err) => {
             eprintln!("[loct][prism] {err}");
@@ -110,6 +110,13 @@ pub fn handle_prism_command(opts: &PrismOptions, global: &GlobalOptions) -> Disp
 /// channels without dragging extra dependencies. Schema is the canonical
 /// `loctree.prism.v1.1` shape pinned by `prism_schema_golden`.
 pub fn run_prism(opts: &PrismOptions) -> Result<PrismReport, String> {
+    run_prism_with_global(opts, &GlobalOptions::default())
+}
+
+fn run_prism_with_global(
+    opts: &PrismOptions,
+    global: &GlobalOptions,
+) -> Result<PrismReport, String> {
     if opts.tasks.len() < 2 {
         return Err("prism requires at least two task framings to compare".to_string());
     }
@@ -117,20 +124,27 @@ pub fn run_prism(opts: &PrismOptions) -> Result<PrismReport, String> {
     let project_root = opts.project.clone().unwrap_or_else(|| PathBuf::from("."));
     let project_root = project_root.canonicalize().unwrap_or(project_root);
 
+    let context_opts_for = |task: Option<&String>| ContextOptions {
+        task: task.cloned(),
+        with_aicx: opts.with_aicx && !opts.no_aicx,
+        no_aicx: opts.no_aicx,
+        project: Some(project_root.clone()),
+        aicx_project_override: opts.aicx_project_override.clone(),
+        json: true,
+        full: true,
+        ..Default::default()
+    };
+
+    // One snapshot load for the whole run: every task framing composes its
+    // pack from the same in-memory snapshot instead of re-hydrating (and
+    // re-freshness-checking) `snapshot.db` once per task.
+    let snapshot = load_context_snapshot(&context_opts_for(None), global)
+        .map_err(|err| format!("failed to load snapshot for prism: {err}"))?;
+
     let mut packs = Vec::with_capacity(opts.tasks.len());
     for task in &opts.tasks {
-        let context_opts = ContextOptions {
-            task: Some(task.clone()),
-            with_aicx: opts.with_aicx && !opts.no_aicx,
-            no_aicx: opts.no_aicx,
-            project: Some(project_root.clone()),
-            aicx_project_override: opts.aicx_project_override.clone(),
-            json: true,
-            full: true,
-            ..Default::default()
-        };
-
-        match compose_dense_context_pack(&context_opts, &project_root) {
+        let context_opts = context_opts_for(Some(task));
+        match compose_context_pack_from_snapshot(&context_opts, &project_root, &snapshot) {
             Ok(pack) => packs.push((task.clone(), pack)),
             Err(err) => {
                 return Err(format!("failed to compose context for '{task}': {err}"));

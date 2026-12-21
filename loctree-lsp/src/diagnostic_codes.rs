@@ -10,6 +10,9 @@ pub enum DiagnosticCode {
     DeadExport,
     CircularImport,
     TwinExport,
+    TauriBrokenHandler,
+    LegbShadowedImport,
+    UniffiNoSwiftConsumer,
 }
 
 impl DiagnosticCode {
@@ -18,6 +21,9 @@ impl DiagnosticCode {
             Self::DeadExport => "dead-export",
             Self::CircularImport => "circular-import",
             Self::TwinExport => "twin-export",
+            Self::TauriBrokenHandler => "tauri-broken-handler",
+            Self::LegbShadowedImport => "py/legb-shadowed-import",
+            Self::UniffiNoSwiftConsumer => "uniffi-no-swift-consumer",
         }
     }
 }
@@ -27,6 +33,9 @@ pub const ALL_EMITTED_CODES: &[&str] = &[
     DiagnosticCode::DeadExport.as_str(),
     DiagnosticCode::CircularImport.as_str(),
     DiagnosticCode::TwinExport.as_str(),
+    DiagnosticCode::TauriBrokenHandler.as_str(),
+    DiagnosticCode::LegbShadowedImport.as_str(),
+    DiagnosticCode::UniffiNoSwiftConsumer.as_str(),
 ];
 
 /// Codes from the production registry that the atlas-card consumer accepts.
@@ -60,6 +69,9 @@ pub fn atlas_card_for_diagnostic_code(code: &str) -> Option<&'static str> {
         // Twin family: structural-map shows duplicate exports.
         "twin" | "twin-export" | "exact-twin" | "exact_twin" | "same-language-twin" => {
             Some("01-structural-map.md")
+        }
+        "tauri-broken-handler" | "py/legb-shadowed-import" | "uniffi-no-swift-consumer" => {
+            Some("02-runtime-map.md")
         }
         _ => None,
     }

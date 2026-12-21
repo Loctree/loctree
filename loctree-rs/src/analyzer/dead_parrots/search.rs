@@ -93,7 +93,7 @@ pub fn search_symbol(symbol: &str, analyses: &[FileAnalysis]) -> SymbolSearchRes
         for m in &analysis.matches {
             if matches_text(&m.context) {
                 let ctx_lower = m.context.to_lowercase();
-                let is_def = ctx_lower.contains("export ")
+                let mut is_def = ctx_lower.contains("export ")
                     || ctx_lower.contains("pub ")
                     || ctx_lower.contains("function ")
                     || ctx_lower.contains("class ")
@@ -101,6 +101,36 @@ pub fn search_symbol(symbol: &str, analyses: &[FileAnalysis]) -> SymbolSearchRes
                     || ctx_lower.contains("let ")
                     || ctx_lower.contains("var ")
                     || ctx_lower.starts_with("fn ");
+                // `Status::Ready` and `Ready { ... }` are uses. A line that
+                // itself opens with a declaration (`let foo = bar()`) stays
+                // a definition of that declaration.
+                let trimmed = ctx_lower.trim_start();
+                let opens_declaration = [
+                    "struct ",
+                    "pub struct ",
+                    "enum ",
+                    "pub enum ",
+                    "fn ",
+                    "pub fn ",
+                    "function ",
+                    "class ",
+                    "impl ",
+                    "export ",
+                    "pub ",
+                    "const ",
+                    "let ",
+                    "var ",
+                ]
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix));
+                if is_def
+                    && !opens_declaration
+                    && (m.context.contains("::")
+                        || m.context.contains(" {")
+                        || m.context.contains('('))
+                {
+                    is_def = false;
+                }
                 matches.push(SymbolMatch {
                     line: m.line,
                     context: m.context.clone(),

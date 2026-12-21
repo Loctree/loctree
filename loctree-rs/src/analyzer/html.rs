@@ -19,13 +19,14 @@ fn load_atlas_info(source_root: &Path) -> Option<ContextAtlasInfo> {
         return None;
     }
     let source_root = source_root.canonicalize().ok()?;
-    let atlas_dir = source_root
-        .join(".loctree/context-atlas")
+    // Same directory as `atlas_dir_for_project`: the checkout cache, not the
+    // worktree. Calling the CLI resolver from this module cycles through
+    // dispatch. An in-tree `.loctree/context-atlas` (including a symlink out
+    // of the repo) is stale and is not consulted.
+    let atlas_dir = crate::snapshot_db::checkout_dir(&source_root)
+        .join("context-atlas")
         .canonicalize()
         .ok()?;
-    if !atlas_dir.starts_with(&source_root) {
-        return None;
-    }
     let manifest_json = resolve_atlas_path(&atlas_dir, Path::new("manifest.json"))?;
     let content = fs::read_to_string(&manifest_json).ok()?;
     let value: serde_json::Value = serde_json::from_str(&content).ok()?;
@@ -465,6 +466,7 @@ mod tests {
             loctree_version: None,
             missing_handlers: Vec::new(),
             unregistered_handlers: Vec::new(),
+            registered_without_handler: Vec::new(),
             unused_handlers: Vec::new(),
             command_counts: (0, 0),
             command_bridges: Vec::new(),
@@ -478,7 +480,6 @@ mod tests {
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: Vec::new(),
             dead_exports: Vec::new(),
             dist: None,
             twins_data: None,
@@ -490,7 +491,8 @@ mod tests {
     }
 
     fn write_test_atlas(root: &std::path::Path, canary: &str) -> std::path::PathBuf {
-        let atlas = root.join(".loctree/context-atlas");
+        let root = root.canonicalize().expect("canonical root");
+        let atlas = crate::snapshot_db::checkout_dir(&root).join("context-atlas");
         fs::create_dir_all(&atlas).expect("create atlas");
         let atlas = atlas.canonicalize().expect("canonical atlas");
         fs::write(atlas.join("00-core-map.md"), format!("# {canary}\nbody\n")).expect("write card");
@@ -516,7 +518,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_relocated_report_uses_source_not_foreign_output_ancestor() {
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let source = tempdir().expect("source");
         let foreign = tempdir().expect("foreign output");
         let source_atlas = write_test_atlas(source.path(), "SOURCE_A_CANARY");
@@ -539,7 +543,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_absent_source_never_borrows_output_ancestor() {
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let source = tempdir().expect("source");
         let foreign = tempdir().expect("foreign output");
         write_test_atlas(foreign.path(), "FOREIGN_ONLY_CANARY");
@@ -552,7 +558,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_multiroot_sections_keep_independent_source_identity() {
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let first = tempdir().expect("first");
         let second = tempdir().expect("second");
         let absent = tempdir().expect("absent");
@@ -581,7 +589,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_rejects_mismatched_or_invalid_manifest_identity() {
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let source = tempdir().expect("source");
         let other = tempdir().expect("other source");
         let atlas = write_test_atlas(source.path(), "WRONG_IDENTITY_CANARY");
@@ -607,7 +617,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_json_presentation_payload_cannot_supply_filesystem_authority() {
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let source = tempdir().expect("source");
         let output_dir = tempdir().expect("output");
         let mut section = atlas_test_section(source.path());
@@ -635,7 +647,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_display_paths_cannot_redirect_admitted_source() {
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let source = tempdir().expect("source");
         let foreign = tempdir().expect("foreign");
         let atlas = write_test_atlas(source.path(), "ADMITTED_SOURCE_CANARY");
@@ -669,9 +683,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn atlas_symlink_escapes_and_unavailable_paths_have_no_body_or_copy_payload() {
         use std::os::unix::fs::symlink;
 
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let source = tempdir().expect("source");
         let foreign = tempdir().expect("foreign");
         let atlas = write_test_atlas(source.path(), "LOCAL_CARD");
@@ -715,7 +731,9 @@ mod tests {
         symlink(foreign_atlas.join("manifest.json"), &manifest).expect("manifest json link");
         assert!(super::load_atlas_info(source.path()).is_none());
 
-        // Nor can the entire source-local Atlas directory point outside the source.
+        // An in-tree symlink of `.loctree/context-atlas` is not the atlas.
+        // The loader reads the checkout cache only, so the link cannot import
+        // a foreign tree.
         let no_atlas = tempdir().expect("source without atlas");
         fs::create_dir(no_atlas.path().join(".loctree")).expect("local loctree");
         symlink(
@@ -765,6 +783,7 @@ mod tests {
             loctree_version: None,
             missing_handlers: Vec::new(),
             unregistered_handlers: Vec::new(),
+            registered_without_handler: Vec::new(),
             unused_handlers: Vec::new(),
             command_counts: (0, 0),
             command_bridges: Vec::new(),
@@ -782,7 +801,6 @@ mod tests {
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: Vec::new(),
             dead_exports: Vec::new(),
             dist: Some(DistResult {
                 src_dir: "src".into(),
@@ -812,6 +830,7 @@ mod tests {
                 chunks: Vec::new(),
                 candidate_counts: std::collections::BTreeMap::new(),
                 candidates: Vec::new(),
+                ..Default::default()
             }),
             twins_data: None,
             coverage_gaps: Vec::new(),
@@ -858,6 +877,7 @@ mod tests {
             loctree_version: None,
             missing_handlers: Vec::new(),
             unregistered_handlers: Vec::new(),
+            registered_without_handler: Vec::new(),
             unused_handlers: Vec::new(),
             command_counts: (0, 0),
             command_bridges: Vec::new(),
@@ -871,7 +891,6 @@ mod tests {
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: Vec::new(),
             dead_exports: Vec::new(),
             dist: None,
             twins_data: None,
@@ -896,14 +915,16 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_card_lines_come_from_the_file_not_the_manifest() {
         // The manifest freezes `lines` at materialization time; cards can be
         // regenerated afterwards by other flows. The card file is the truth
         // the report must render — and its body must be embedded so the
         // static page can open the card without filesystem access.
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let tmp = tempfile::tempdir().unwrap();
-        let loctree_dir = tmp.path().join(".loctree");
-        let atlas_dir = loctree_dir.join("context-atlas");
+        let atlas_dir = crate::snapshot_db::checkout_dir(&tmp.path().canonicalize().unwrap())
+            .join("context-atlas");
         std::fs::create_dir_all(&atlas_dir).unwrap();
         std::fs::write(
             atlas_dir.join("00-core-map.md"),
@@ -947,10 +968,12 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn atlas_card_paths_escaping_the_atlas_dir_are_never_embedded() {
+        let (_atlas_cache, _atlas_cache_guard) = crate::snapshot::test_env::isolated_cache();
         let tmp = tempfile::tempdir().unwrap();
-        let loctree_dir = tmp.path().join(".loctree");
-        let atlas_dir = loctree_dir.join("context-atlas");
+        let atlas_dir = crate::snapshot_db::checkout_dir(&tmp.path().canonicalize().unwrap())
+            .join("context-atlas");
         std::fs::create_dir_all(&atlas_dir).unwrap();
 
         // A secret OUTSIDE the atlas dir that a poisoned manifest points at,
@@ -1029,6 +1052,7 @@ mod tests {
             loctree_version: None,
             missing_handlers: Vec::new(),
             unregistered_handlers: Vec::new(),
+            registered_without_handler: Vec::new(),
             unused_handlers: Vec::new(),
             command_counts: (0, 0),
             command_bridges: Vec::new(),
@@ -1042,7 +1066,6 @@ mod tests {
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: Vec::new(),
             dead_exports: Vec::new(),
             dist: None,
             twins_data: None,
@@ -1118,6 +1141,7 @@ mod tests {
                 },
             ],
             unregistered_handlers: Vec::new(),
+            registered_without_handler: Vec::new(),
             unused_handlers: Vec::new(),
             command_counts: (2, 0),
             command_bridges: Vec::new(),
@@ -1131,7 +1155,6 @@ mod tests {
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: Vec::new(),
             dead_exports: Vec::new(),
             dist: None,
             twins_data: None,
@@ -1192,6 +1215,7 @@ mod tests {
             loctree_version: None,
             missing_handlers: Vec::new(),
             unregistered_handlers: Vec::new(),
+            registered_without_handler: Vec::new(),
             unused_handlers: Vec::new(),
             command_counts: (0, 0),
             command_bridges: Vec::new(),
@@ -1205,7 +1229,6 @@ mod tests {
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: Vec::new(),
             dead_exports: Vec::new(),
             dist: None,
             twins_data: None,
@@ -1278,6 +1301,7 @@ mod tests {
                 },
             ],
             unregistered_handlers: Vec::new(),
+            registered_without_handler: Vec::new(),
             unused_handlers: Vec::new(),
             command_counts: (2, 0),
             command_bridges: Vec::new(),
@@ -1291,7 +1315,6 @@ mod tests {
             priority_tasks: Vec::new(),
             hub_files: Vec::new(),
             hotspots: Vec::new(),
-            crowds: Vec::new(),
             dead_exports: Vec::new(),
             dist: None,
             twins_data: None,

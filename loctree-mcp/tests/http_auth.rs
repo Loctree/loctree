@@ -21,6 +21,10 @@ const LISTEN_PREFIX: &str = "loctree-mcp http listening on ";
 struct TestServer {
     child: Child,
     addr: SocketAddr,
+    // The snapshot store refuses a cache inside the scanned checkout, so each
+    // server gets its own cache dir beside the project. Field drop runs after
+    // `Drop::drop` kills the child, so the dir outlives the process using it.
+    _cache: TempDir,
 }
 
 impl Drop for TestServer {
@@ -315,12 +319,14 @@ fn start_server(
     store_path: &Path,
     env: &[(&str, &str)],
 ) -> TestServer {
+    let cache = TempDir::new().expect("cache dir");
     let mut command = Command::new(env!("CARGO_BIN_EXE_loctree-mcp"));
     command
+        .current_dir(project)
         .args(["--transport", "http", "--log-level", "error"])
         .args(extra_args)
         .args(["--token-store", &store_path.display().to_string()])
-        .env("LOCT_CACHE_DIR", project.join(".loctree-cache"))
+        .env("LOCT_CACHE_DIR", cache.path())
         // Fixtures live in TMPDIR, outside any git checkout; the scan guard
         // (loctree snapshot.rs) documents this env var as its test-side counterpart.
         .env("LOCT_ALLOW_NON_GIT_ROOT", "1")
@@ -336,7 +342,11 @@ fn start_server(
 
     let mut child = command.spawn().expect("spawn loctree-mcp");
     let addr = read_announced_addr(&mut child);
-    TestServer { child, addr }
+    TestServer {
+        child,
+        addr,
+        _cache: cache,
+    }
 }
 
 /// Read the address the server announces once it has bound its socket. Bounded

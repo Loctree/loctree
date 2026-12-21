@@ -20,7 +20,8 @@ use crate::aicx::redact::redact_secrets;
 use crate::context_render::current_iso_timestamp;
 use crate::pack::{
     ActionSlice, AuthorityLabel, AuthoritySlice, ContextPack, HighFanInFile, HotspotFile,
-    MemorySkipReason, RiskCacheScope, RuntimeDispatchEdge, RuntimeFrameworkHint, RuntimeSlice,
+    MemorySkipReason, RiskCacheScope, RuntimeDispatchEdge, RuntimeEnvContract,
+    RuntimeFrameworkHint, RuntimeSlice,
 };
 
 pub const CONTEXT_ATLAS_PROTOCOL: &str = "loctree.context_atlas.v1";
@@ -237,8 +238,225 @@ fn atlas_domain_owners() -> BTreeMap<String, String> {
     .collect()
 }
 
+/// Canonical Context Atlas directory for `project_root`.
+///
+/// The atlas lives in the checkout cache (`checkout_dir(root)/context-atlas`),
+/// not in the worktree. MCP and LSP call this one-argument function; an
+/// explicit directory is a separate argument to [`materialize_context_atlas`].
 pub fn atlas_dir_for_project(project_root: &Path) -> PathBuf {
+    crate::snapshot_db::checkout_dir(project_root).join(CONTEXT_ATLAS_DIR)
+}
+
+/// Pre-0.16 in-tree location. Left in place when present; never deleted here.
+pub fn legacy_in_tree_atlas_dir(project_root: &Path) -> PathBuf {
     project_root.join(ATLAS_REPO_DIR).join(CONTEXT_ATLAS_DIR)
+}
+
+/// One-line notice when a legacy in-tree atlas directory still exists beside
+/// the central cache atlas.
+///
+/// Names the ACTIVE `atlas_dir`, the one `loct context` and MCP read. When
+/// both directories carry a modification time and the in-tree copy is the
+/// newer one, it is not stale evidence of anything and no notice is emitted;
+/// an unreadable mtime keeps the notice (fail visible, not silent). Shared by
+/// `loct context` and `loct doctor`.
+pub fn legacy_atlas_staleness_line(project_root: &Path) -> Option<String> {
+    let legacy = legacy_in_tree_atlas_dir(project_root);
+    if !legacy.is_dir() {
+        return None;
+    }
+    let active = atlas_dir_for_project(project_root);
+    let modified = |dir: &Path| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok();
+    if let (Some(legacy_time), Some(active_time)) = (modified(&legacy), modified(&active))
+        && legacy_time > active_time
+    {
+        return None;
+    }
+    Some(format!(
+        "stale in-tree context atlas at {} (left in place; active atlas_dir: {}; clean with `loct doctor --fix --yes` or `loct context --clean-legacy-atlas`)",
+        legacy.display(),
+        active.display()
+    ))
+}
+
+/// Result of safely cleaning Loctree-generated files from a stale in-tree
+/// `.loctree/context-atlas` directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyAtlasCleanReport {
+    pub legacy_dir: PathBuf,
+    pub removed_files: Vec<PathBuf>,
+    pub removed_dirs: Vec<PathBuf>,
+    pub preserved_files: Vec<PathBuf>,
+    pub skipped_reason: Option<String>,
+}
+
+const KNOWN_LOCTREE_ATLAS_FILES: &[&str] = &[
+    "manifest.md",
+    "manifest.json",
+    "manifest.full.json",
+    ".atlas.lock",
+    "00-core-map.md",
+    "00-core-map.full.json",
+    "01-structural-map.md",
+    "01-structural-map.full.json",
+    "02-runtime-map.md",
+    "02-runtime-map.full.json",
+    "03-intent-map.md",
+    "03-intent-map.full.json",
+    "03-memory-trail.md",
+    "03-memory-trail.full.json",
+    "04-verification-gates.md",
+    "04-verification-gates.full.json",
+    "05-risk-register.md",
+    "05-risk-register.full.json",
+];
+
+fn collect_manifest_card_filenames(dir: &Path) -> BTreeSet<String> {
+    let mut allowed: BTreeSet<String> = KNOWN_LOCTREE_ATLAS_FILES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let manifest_path = dir.join("manifest.json");
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return allowed;
+    };
+    let Ok(manifest) = serde_json::from_str::<ContextAtlasManifest>(&raw) else {
+        return allowed;
+    };
+    if manifest.protocol != CONTEXT_ATLAS_PROTOCOL {
+        return allowed;
+    }
+    for card in &manifest.cards {
+        if let Some(name) = Path::new(&card.path).file_name().and_then(|n| n.to_str()) {
+            allowed.insert(name.to_string());
+        }
+        if let Some(full) = card.full_path.as_deref()
+            && let Some(name) = Path::new(full).file_name().and_then(|n| n.to_str())
+        {
+            allowed.insert(name.to_string());
+        }
+    }
+    allowed
+}
+
+fn clean_atlas_leaf_dir(
+    boundary_root: &Path,
+    dir: &Path,
+    report: &mut LegacyAtlasCleanReport,
+) -> io::Result<bool> {
+    let allowed = collect_manifest_card_filenames(dir);
+    let mut all_removed = true;
+    for entry_res in crate::fs_utils::read_dir_within(boundary_root, dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            report.preserved_files.push(path);
+            all_removed = false;
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if allowed.contains(name_str.as_ref()) {
+            fs::remove_file(&path)?;
+            report.removed_files.push(path);
+        } else {
+            report.preserved_files.push(path);
+            all_removed = false;
+        }
+    }
+    Ok(all_removed)
+}
+
+/// Safely remove only stale Loctree-generated files inside
+/// `<project_root>/.loctree/context-atlas`.
+///
+/// Safety guarantees:
+/// - Never follows or deletes symlinks.
+/// - Refuses cleanup if the in-tree atlas is newer than the active cache atlas.
+/// - Deletes only verified Loctree Context Atlas files (manifests, lockfile,
+///   numbered cards, `.full.json` siblings, and `runs/<id>/` copies thereof).
+/// - Preserves any non-Loctree/user files and leaves non-empty directories intact.
+pub fn clean_legacy_in_tree_atlas(project_root: &Path) -> io::Result<LegacyAtlasCleanReport> {
+    let legacy = legacy_in_tree_atlas_dir(project_root);
+    let mut report = LegacyAtlasCleanReport {
+        legacy_dir: legacy.clone(),
+        ..Default::default()
+    };
+
+    let meta = match fs::symlink_metadata(&legacy) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        report.skipped_reason = Some("legacy path is not a regular directory".to_string());
+        return Ok(report);
+    }
+
+    if legacy_atlas_staleness_line(project_root).is_none() {
+        report.skipped_reason =
+            Some("in-tree context atlas is newer than active cache atlas".to_string());
+        return Ok(report);
+    }
+
+    let allowed_root = collect_manifest_card_filenames(&legacy);
+    let mut can_remove_root = true;
+
+    for entry_res in crate::fs_utils::read_dir_within(project_root, &legacy)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        if entry_meta.file_type().is_symlink() {
+            report.preserved_files.push(path);
+            can_remove_root = false;
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if entry_meta.is_dir() && name_str == CONTEXT_ATLAS_RUNS_DIR {
+            let mut can_remove_runs = true;
+            for run_entry_res in crate::fs_utils::read_dir_within(project_root, &path)? {
+                let run_entry = run_entry_res?;
+                let run_path = run_entry.path();
+                let run_meta = fs::symlink_metadata(&run_path)?;
+                if run_meta.file_type().is_symlink() || !run_meta.is_dir() {
+                    report.preserved_files.push(run_path);
+                    can_remove_runs = false;
+                    continue;
+                }
+                if clean_atlas_leaf_dir(project_root, &run_path, &mut report)? {
+                    fs::remove_dir(&run_path)?;
+                    report.removed_dirs.push(run_path);
+                } else {
+                    can_remove_runs = false;
+                }
+            }
+            if can_remove_runs {
+                fs::remove_dir(&path)?;
+                report.removed_dirs.push(path);
+            } else {
+                can_remove_root = false;
+            }
+        } else if entry_meta.is_dir() {
+            report.preserved_files.push(path);
+            can_remove_root = false;
+        } else if allowed_root.contains(name_str.as_ref()) {
+            fs::remove_file(&path)?;
+            report.removed_files.push(path);
+        } else {
+            report.preserved_files.push(path);
+            can_remove_root = false;
+        }
+    }
+
+    if can_remove_root {
+        let checked = SanitizedPath::within(project_root, &legacy)?;
+        fs::remove_dir(checked.as_path())?;
+        report.removed_dirs.push(legacy);
+    }
+
+    Ok(report)
 }
 
 pub fn materialize_context_atlas(
@@ -696,7 +914,7 @@ fn format_system_time_rfc3339(mtime: SystemTime) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-/// Apply task-atlas retention to `<project>/.loctree/context-atlas/runs`.
+/// Apply task-atlas retention to `<checkout>/context-atlas/runs`.
 ///
 /// `keep_last == 0` removes every `task-*` directory. Any other value keeps
 /// that many newest task runs. `project` and `scope-*` directories stay, and
@@ -976,7 +1194,15 @@ fn acquire_atlas_mirror_lock(atlas_root: &Path) -> io::Result<AtlasMirrorLock> {
         .create(true)
         .truncate(false)
         .open(&lock_path)?;
-    FileExt::lock_exclusive(&file)?;
+    // Band 3 budget: writers wait at most 30s (or `LOCT_LOCK_TIMEOUT_MS`).
+    // A timeout is returned, not swallowed; `Drop` still unlocks a held file.
+    crate::snapshot::lock_file_bounded(
+        &file,
+        &lock_path,
+        false,
+        crate::snapshot::LockRole::Writer,
+    )?;
+    crate::snapshot::record_lock_owner(&file);
     Ok(AtlasMirrorLock { file })
 }
 
@@ -1720,7 +1946,9 @@ fn render_runtime_card(pack: &ContextPack) -> CardBody {
 
     md.push_str("\n## Env Contracts\n\n");
     let mut env_seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut test_env_lines: Vec<String> = Vec::new();
     for contract in &runtime.env_contracts {
+        let test_only = env_contract_is_test_only(contract);
         for file in &contract.used_in_files {
             if !env_seen.insert((contract.name.as_str(), file.as_str())) {
                 continue;
@@ -1730,14 +1958,21 @@ fn render_runtime_card(pack: &ContextPack) -> CardBody {
             } else {
                 "requiredness unproven"
             };
-            md.push_str(&format!(
-                "env:{} · {} · {}\n",
-                contract.name, file, requirement
-            ));
+            let line = format!("env:{} · {} · {}\n", contract.name, file, requirement);
+            if test_only {
+                test_env_lines.push(line);
+            } else {
+                md.push_str(&line);
+            }
         }
     }
-    if env_seen.is_empty() {
-        if let Some(coverage) = &runtime.inventory_coverage {
+    let production_env = env_seen.len() > test_env_lines.len();
+    if !production_env {
+        if !test_env_lines.is_empty() {
+            md.push_str(
+                "no production env contracts in scope; test-only names are under Test environment\n",
+            );
+        } else if let Some(coverage) = &runtime.inventory_coverage {
             md.push_str(&format!(
                 "no named env reads in inventoried classes after scanning {} files; omission outside those classes does not prove zero\n",
                 coverage.source_files_scanned
@@ -1755,6 +1990,15 @@ fn render_runtime_card(pack: &ContextPack) -> CardBody {
             "inventory owner classes: {}\n",
             coverage.owner_classes.join(", ")
         ));
+    }
+    if !test_env_lines.is_empty() {
+        md.push_str("\n## Test environment\n\n");
+        md.push_str(
+            "Env vars referenced only from `tests/**` or other test-classified files. They are not production runtime contracts.\n",
+        );
+        for line in &test_env_lines {
+            md.push_str(line);
+        }
     }
 
     md.push_str("\n## Framework Hints\n\n");
@@ -1841,6 +2085,16 @@ fn render_runtime_card(pack: &ContextPack) -> CardBody {
         json!(runtime_payload),
         runtime_coverage_receipt(runtime),
     )
+}
+
+/// Every recorded file is a test path. An empty file list stays in production:
+/// the contract was not proven to be test-only.
+fn env_contract_is_test_only(contract: &RuntimeEnvContract) -> bool {
+    !contract.used_in_files.is_empty()
+        && contract
+            .used_in_files
+            .iter()
+            .all(|file| crate::analyzer::classify::is_test_file(file))
 }
 
 fn is_runtime_owner_hint(kind: &str) -> bool {
@@ -2672,6 +2926,55 @@ mod tests {
                 .to_string()
                 .contains("must-not-render")
         );
+        assert!(!card.markdown.contains("## Test environment"));
+    }
+
+    #[test]
+    fn runtime_card_splits_test_only_env_from_production_contracts() {
+        let mut pack = ContextPack::empty(ProjectIdentity::default());
+        pack.runtime.env_contracts.push(RuntimeEnvContract {
+            name: "PROD_NAME".to_string(),
+            used_in_files: vec!["src/main.rs".to_string()],
+            required_for: Vec::new(),
+            occurrences: Vec::new(),
+            required: true,
+            authority: AuthorityLabel::RepoVerified,
+        });
+        pack.runtime.env_contracts.push(RuntimeEnvContract {
+            name: "TEST_ONLY_NAME".to_string(),
+            used_in_files: vec!["tests/test_app.rs".to_string()],
+            required_for: Vec::new(),
+            occurrences: Vec::new(),
+            required: false,
+            authority: AuthorityLabel::RepoVerified,
+        });
+        pack.runtime.env_contracts.push(RuntimeEnvContract {
+            name: "MIXED_NAME".to_string(),
+            used_in_files: vec!["src/lib.rs".to_string(), "tests/test_app.rs".to_string()],
+            required_for: Vec::new(),
+            occurrences: Vec::new(),
+            required: false,
+            authority: AuthorityLabel::RepoVerified,
+        });
+
+        let card = render_runtime_card(&pack);
+        let production = card
+            .markdown
+            .split("## Test environment")
+            .next()
+            .expect("production section");
+        let test_section = card
+            .markdown
+            .split("## Test environment")
+            .nth(1)
+            .expect("test environment section");
+        assert!(production.contains("env:PROD_NAME · src/main.rs · required"));
+        assert!(production.contains("env:MIXED_NAME · src/lib.rs"));
+        assert!(production.contains("env:MIXED_NAME · tests/test_app.rs"));
+        assert!(!production.contains("TEST_ONLY_NAME"));
+        assert!(test_section.contains("env:TEST_ONLY_NAME · tests/test_app.rs"));
+        assert!(!test_section.contains("PROD_NAME"));
+        assert!(!test_section.contains("MIXED_NAME"));
     }
 
     fn fact_head(rest: &str) -> &str {
@@ -2866,7 +3169,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn sequential_scopes_retain_independent_atlases_and_catalog_identities() {
+        let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
         fn scoped_pack(
             root: &Path,
             selector: &str,
@@ -2974,7 +3279,9 @@ mod tests {
     /// Five distinct task identities collapse to the three newest. `project`
     /// and `scope-*` stay addressable, and the catalog names no removed run.
     #[test]
+    #[serial_test::serial]
     fn task_atlases_keep_last_three_newest_and_catalog_matches_dirs() {
+        let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
         fn task_pack(root: &Path, text: &str) -> ContextPack {
             let mut pack = ContextPack::empty(ProjectIdentity {
                 canonical_root: Some(root.display().to_string()),
@@ -4177,6 +4484,11 @@ mod tests {
         );
     }
 
+    fn bind_isolated_cache(cache: &Path) {
+        crate::test_env::set_var("LOCT_CACHE_DIR", cache);
+        crate::test_env::set_var(crate::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1");
+    }
+
     fn pack_with_corpus_file(root: &Path) -> ContextPack {
         let mut pack = ContextPack::empty(ProjectIdentity {
             canonical_root: Some(root.display().to_string()),
@@ -4343,7 +4655,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn w4_02_mirror_writes_are_atomic() {
+        let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
         let tmp = TempDir::new().expect("temp dir");
         let dest = tmp.path().join("card.md");
         write_atlas_file_atomic(&dest, b"# hello\ncomplete\n").expect("atomic write");
@@ -4368,9 +4682,15 @@ mod tests {
 
         let root = tmp.path().join("shared-project");
         fs::create_dir_all(&root).expect("project root");
+        // `test_env` overrides are thread-local. Worker threads do not see
+        // the isolated `LOCT_CACHE_DIR` unless the closure inherits it, and
+        // would otherwise write the shared mirror into the operator cache.
+        let cache_path = _cache.path().to_path_buf();
         std::thread::scope(|scope| {
             let root_a = root.clone();
+            let cache_a = cache_path.clone();
             scope.spawn(move || {
+                bind_isolated_cache(&cache_a);
                 let mut pack = pack_with_corpus_file(&root_a);
                 pack.scope = Some(ScopeReport {
                     selectors: vec!["path:src/a".to_string()],
@@ -4385,7 +4705,9 @@ mod tests {
                 materialize_context_atlas(&pack, &root_a, None).expect("thread a");
             });
             let root_b = root.clone();
+            let cache_b = cache_path.clone();
             scope.spawn(move || {
+                bind_isolated_cache(&cache_b);
                 let mut pack = pack_with_corpus_file(&root_b);
                 pack.scope = Some(ScopeReport {
                     selectors: vec!["path:src/b".to_string()],

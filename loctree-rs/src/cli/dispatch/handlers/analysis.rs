@@ -13,6 +13,7 @@ use super::super::{
 };
 use super::deprecation::warn_deprecated;
 use crate::analysis_reports::is_test_file_path;
+use crate::output_budget::more_tail;
 use crate::progress::Spinner;
 
 /// Handle the follow command - unified wrapper over the existing analysis scopes.
@@ -493,11 +494,14 @@ pub fn handle_dead_command(opts: &DeadOptions, global: &GlobalOptions) -> Dispat
     DispatchResult::Exit(0)
 }
 
-/// Handle the pipelines command - pipeline summary (events/commands/risks)
+/// Handle the pipelines command - pipeline summary (events/commands/risks/sealed)
 pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions) -> DispatchResult {
-    use crate::analyzer::pipelines::build_pipeline_summary;
+    use crate::analyzer::pipelines::{
+        CommandMaps, build_pipeline_summary_with_roots, load_configured_peer_roots,
+    };
     use crate::analyzer::root_scan::scan_results_from_snapshot;
-    use std::path::Path;
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
 
     let spinner = if !global.quiet && !global.json {
         Some(Spinner::new("Building pipeline summary..."))
@@ -505,13 +509,24 @@ pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions)
         None
     };
 
-    let root = opts
-        .roots
-        .first()
-        .map(|p| p.as_path())
-        .unwrap_or(Path::new("."));
+    let mut roots: Vec<PathBuf> = if opts.roots.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        opts.roots.clone()
+    };
+    let primary_root = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
+    for peer in load_configured_peer_roots(&primary_root) {
+        if !roots.iter().any(|r| r == &peer) {
+            roots.push(peer);
+        }
+    }
 
-    let snapshot = match load_or_create_snapshot(root, global) {
+    let snapshot = if roots.len() > 1 {
+        load_or_create_snapshot_for_roots(&roots, global)
+    } else {
+        load_or_create_snapshot(&primary_root, global)
+    };
+    let snapshot = match snapshot {
         Ok(s) => s,
         Err(e) => {
             if let Some(s) = spinner {
@@ -523,17 +538,25 @@ pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions)
         }
     };
 
+    let summary_roots: Vec<PathBuf> = if snapshot.metadata.roots.is_empty() {
+        roots.clone()
+    } else {
+        snapshot.metadata.roots.iter().map(PathBuf::from).collect()
+    };
     let scan_results = scan_results_from_snapshot(&snapshot);
     let focus = None;
     let exclude = None;
-    let pipeline_summary = build_pipeline_summary(
+    let pipeline_summary = build_pipeline_summary_with_roots(
         &scan_results.global_analyses,
+        &summary_roots,
         &focus,
         &exclude,
-        &scan_results.global_fe_commands,
-        &scan_results.global_be_commands,
-        &scan_results.global_fe_payloads,
-        &scan_results.global_be_payloads,
+        CommandMaps {
+            fe_commands: &scan_results.global_fe_commands,
+            be_commands: &scan_results.global_be_commands,
+            fe_payloads: &scan_results.global_fe_payloads,
+            be_payloads: &scan_results.global_be_payloads,
+        },
     );
 
     if let Some(s) = spinner {
@@ -549,6 +572,7 @@ pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions)
             }
         }
     } else {
+        let mut text = String::new();
         let events = &pipeline_summary["events"];
         let stats = &events["stats"];
         let ghost = stats["ghostCount"].as_u64().unwrap_or(0);
@@ -571,19 +595,33 @@ pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions)
         let channels = channel_stats["channels"].as_u64().unwrap_or(0);
         let channels_unresolved = channel_stats["unresolved"].as_u64().unwrap_or(0);
 
-        println!("Pipeline Summary:");
-        println!(
+        let verdicts = &pipeline_summary["verdictSummary"];
+        let v_closed = verdicts["closed"].as_u64().unwrap_or(0);
+        let v_open = verdicts["open"].as_u64().unwrap_or(0);
+        let v_ext = verdicts["externalBoundary"].as_u64().unwrap_or(0);
+        let v_dyn = verdicts["dynamic"].as_u64().unwrap_or(0);
+
+        let _ = writeln!(text, "Pipeline Summary:");
+        let _ = writeln!(
+            text,
+            "  Verdicts: {} CLOSED, {} OPEN, {} EXTERNAL_BOUNDARY, {} DYNAMIC",
+            v_closed, v_open, v_ext, v_dyn
+        );
+        let _ = writeln!(
+            text,
             "  Events: {} emitted, {} listened, {} matched",
             emitted, listened, matched
         );
-        println!("  Ghost emits: {}", ghost);
-        println!("  Orphan listeners: {}", orphan);
-        println!(
+        let _ = writeln!(text, "  Ghost emits: {}", ghost);
+        let _ = writeln!(text, "  Orphan listeners: {}", orphan);
+        let _ = writeln!(
+            text,
             "  Commands: {} total ({} FE calls, {} handlers)",
             total_cmds, calls, handlers
         );
         if channels > 0 || channels_unresolved > 0 {
-            println!(
+            let _ = writeln!(
+                text,
                 "  Rust channels: {} ({} with both sides observed, {} send-only, {} recv-only, {} created-only, {} unresolved endpoints; lexical observations, runtime unproven) — `loct pipelines --json` → channels",
                 channels,
                 channel_stats["observedBoth"].as_u64().unwrap_or(0),
@@ -593,7 +631,96 @@ pub fn handle_pipelines_command(opts: &PipelinesOptions, global: &GlobalOptions)
                 channels_unresolved
             );
         }
-        println!("  Risks: {}", risks);
+        let _ = writeln!(text, "  Risks: {}", risks);
+
+        if let Some(sealed) = pipeline_summary["sealedPipelines"].as_array() {
+            let open_items: Vec<&serde_json::Value> = sealed
+                .iter()
+                .filter(|p| p["verdict"].as_str() == Some("OPEN"))
+                .collect();
+            if !open_items.is_empty() {
+                let _ = writeln!(text, "\nOpen Pipelines ({}):", open_items.len());
+                for p in open_items.iter().take(25) {
+                    let name = p["name"].as_str().unwrap_or("(unknown)");
+                    if let Some(bh) = p.get("broken_hop").and_then(|v| v.as_object()) {
+                        let file = bh.get("file").and_then(|v| v.as_str()).unwrap_or("?");
+                        let line = bh.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let reason = bh.get("reason").and_then(|v| v.as_str()).unwrap_or("open");
+                        let detail = bh.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                        let _ = writeln!(
+                            text,
+                            "  [OPEN] {} -> {}:{} ({}: {})",
+                            name, file, line, reason, detail
+                        );
+                    } else {
+                        let _ = writeln!(text, "  [OPEN] {}", name);
+                    }
+                }
+                if let Some(tail) = more_tail(
+                    open_items.len().saturating_sub(25),
+                    "open pipelines",
+                    "pass --json",
+                ) {
+                    let _ = writeln!(text, "  {tail}");
+                }
+            }
+
+            let boundary_items: Vec<&serde_json::Value> = sealed
+                .iter()
+                .filter(|p| p["verdict"].as_str() == Some("EXTERNAL_BOUNDARY"))
+                .collect();
+            if !boundary_items.is_empty() {
+                let _ = writeln!(text, "\nExternal Boundaries ({}):", boundary_items.len());
+                for p in boundary_items.iter().take(15) {
+                    let name = p["name"].as_str().unwrap_or("(unknown)");
+                    let detail = p["external_service"]
+                        .as_str()
+                        .or_else(|| p["broken_hop"]["detail"].as_str())
+                        .unwrap_or("declared service");
+                    let _ = writeln!(text, "  [EXTERNAL_BOUNDARY] {} — {}", name, detail);
+                }
+                if let Some(tail) = more_tail(
+                    boundary_items.len().saturating_sub(15),
+                    "external boundaries",
+                    "pass --json",
+                ) {
+                    let _ = writeln!(text, "  {tail}");
+                }
+            }
+        }
+
+        if let Some(convs) = pipeline_summary["convergences"].as_array()
+            && !convs.is_empty()
+        {
+            let _ = writeln!(text, "\nConvergent Targets ({}):", convs.len());
+            for c in convs.iter().take(15) {
+                let target_sym = c["target_symbol"].as_str().unwrap_or("?");
+                let target_file = c["target_file"].as_str().unwrap_or("");
+                let count = c["entries"].as_array().map(|a| a.len()).unwrap_or(0);
+                if target_file.is_empty() {
+                    let _ = writeln!(text, "  {} <- {} entrypoint(s)", target_sym, count);
+                } else {
+                    let _ = writeln!(
+                        text,
+                        "  {} ({}) <- {} entrypoint(s)",
+                        target_sym, target_file, count
+                    );
+                }
+            }
+        }
+
+        if let Some(drifts) = pipeline_summary["paramSyntaxDrifts"].as_array()
+            && !drifts.is_empty()
+        {
+            let _ = writeln!(text, "\nParam Syntax Drifts ({}):", drifts.len());
+            for d in drifts.iter().take(10) {
+                let path = d["canonical_path"].as_str().unwrap_or("?");
+                let detail = d["detail"].as_str().unwrap_or("");
+                let _ = writeln!(text, "  [info] param_syntax_drift {} ({})", path, detail);
+            }
+        }
+
+        print!("{}", crate::output_budget::cap(&text));
     }
 
     DispatchResult::Exit(0)
@@ -717,7 +844,9 @@ pub fn handle_manifests_command(opts: &ManifestsOptions, global: &GlobalOptions)
         s.finish_success("Manifest summaries ready");
     }
 
-    let manifests = &snapshot.metadata.manifest_summary;
+    let mut manifests = snapshot.metadata.manifest_summary.clone();
+    let nested = nested_cargo_manifests(&snapshot, &manifests);
+    manifests.extend(nested);
 
     if global.json {
         match serde_json::to_string_pretty(&manifests) {
@@ -734,7 +863,7 @@ pub fn handle_manifests_command(opts: &ManifestsOptions, global: &GlobalOptions)
         println!("[loct][manifests] No manifest summaries found");
     } else {
         println!("Manifest summaries:");
-        for manifest in manifests {
+        for manifest in &manifests {
             println!("  Root: {}", manifest.root);
             if let Some(pkg) = &manifest.package_json {
                 println!(
@@ -763,6 +892,47 @@ pub fn handle_manifests_command(opts: &ManifestsOptions, global: &GlobalOptions)
     }
 
     DispatchResult::Exit(0)
+}
+
+/// Cargo manifests below the scan roots that the per-root summary does not
+/// cover: workspace members, crates under a virtual workspace and standalone
+/// nested crates. Derived at query time from the indexed `Cargo.toml` files,
+/// so the persisted snapshot metadata (entrypoint drift, dead-code runtime
+/// roots) is unchanged.
+fn nested_cargo_manifests(
+    snapshot: &crate::snapshot::Snapshot,
+    known: &[crate::snapshot::ManifestSummary],
+) -> Vec<crate::snapshot::ManifestSummary> {
+    let Some(root) = snapshot
+        .metadata
+        .roots
+        .first()
+        .map(std::path::PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    let known_roots: std::collections::HashSet<String> = known
+        .iter()
+        .map(|summary| summary.root.trim_end_matches('/').to_string())
+        .collect();
+    let mut dirs = std::collections::BTreeSet::new();
+    for file in &snapshot.files {
+        let path = file.path.replace('\\', "/");
+        let Some(dir) = path.strip_suffix("Cargo.toml") else {
+            continue;
+        };
+        // Whole file name only (`fooCargo.toml` is not a manifest) and the
+        // root manifest is already summarised.
+        if !dir.ends_with('/') {
+            continue;
+        }
+        dirs.insert(root.join(dir.trim_end_matches('/')));
+    }
+    dirs.into_iter()
+        .filter(|dir| !known_roots.contains(dir.display().to_string().trim_end_matches('/')))
+        .map(|dir| crate::analyzer::manifests::summarize_manifests(&dir))
+        .filter(|summary| summary.cargo_toml.is_some())
+        .collect()
 }
 
 /// Handle the cycles command - detect circular imports
@@ -1109,6 +1279,8 @@ frontend invoke('{}').",
 
 /// Handle the commands command - show Tauri command bridges
 pub fn handle_commands_command(opts: &CommandsOptions, global: &GlobalOptions) -> DispatchResult {
+    use crate::analyzer::pipelines::{InvokeArgValidation, validate_invoke_args};
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
     // Show spinner unless in quiet/json mode
@@ -1137,8 +1309,87 @@ pub fn handle_commands_command(opts: &CommandsOptions, global: &GlobalOptions) -
         }
     };
 
-    // Filter command bridges based on options
-    let mut bridges: Vec<_> = snapshot.command_bridges.clone();
+    let tauri_present = crate::analyzer::for_ai::has_tauri_stack(&snapshot.files);
+    let is_code_repo = snapshot.files.iter().any(|f| {
+        matches!(
+            f.language.as_str(),
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "swift" | "rs" | "rust" | "py" | "python"
+        )
+    });
+
+    // Collect unconfirmed_import call sites (Level 2 anti-FP gate, e.g. standalone `.mjs` scripts)
+    let mut unconfirmed_calls: HashSet<(String, usize)> = HashSet::new();
+    let mut confirmed_calls_by_loc: HashMap<(&str, usize), Vec<&crate::types::CommandRef>> =
+        HashMap::new();
+    let mut handlers_by_loc: HashMap<(&str, usize), &crate::types::CommandRef> = HashMap::new();
+
+    for file in &snapshot.files {
+        for call in &file.command_calls {
+            if call.unconfirmed_import {
+                unconfirmed_calls.insert((file.path.clone(), call.line));
+            } else {
+                confirmed_calls_by_loc
+                    .entry((file.path.as_str(), call.line))
+                    .or_default()
+                    .push(call);
+            }
+        }
+        for handler in &file.command_handlers {
+            handlers_by_loc.insert((file.path.as_str(), handler.line), handler);
+        }
+    }
+
+    // Filter command bridges through Level 1 & Level 2 anti-FP gates
+    let mut bridges: Vec<_> = if !tauri_present && is_code_repo {
+        Vec::new()
+    } else {
+        snapshot
+            .command_bridges
+            .iter()
+            .cloned()
+            .filter_map(|mut b| {
+                b.frontend_calls.retain(|(file, line)| {
+                    confirmed_calls_by_loc.contains_key(&(file.as_str(), *line))
+                        || !unconfirmed_calls.contains(&(file.clone(), *line))
+                });
+                b.is_called = !b.frontend_calls.is_empty();
+                if !b.has_handler && !b.is_called {
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect()
+    };
+
+    // Validate invoke() payload argument keys against #[tauri::command] parameter signatures
+    let mut arg_anomalies: HashMap<String, Vec<InvokeArgValidation>> = HashMap::new();
+    for bridge in &bridges {
+        if !bridge.has_handler || !bridge.is_called {
+            continue;
+        }
+        let Some((ref handler_file, handler_line)) = bridge.backend_handler else {
+            continue;
+        };
+        let Some(&handler_ref) = handlers_by_loc.get(&(handler_file.as_str(), handler_line)) else {
+            continue;
+        };
+        for (call_file, call_line) in &bridge.frontend_calls {
+            let Some(calls) = confirmed_calls_by_loc.get(&(call_file.as_str(), *call_line)) else {
+                continue;
+            };
+            for call_ref in calls {
+                if let Err(Some(validation)) =
+                    validate_invoke_args(call_file, call_ref, handler_file, handler_ref)
+                {
+                    arg_anomalies
+                        .entry(bridge.name.clone())
+                        .or_default()
+                        .push(validation);
+                }
+            }
+        }
+    }
 
     // Apply name filter
     if let Some(ref filter) = opts.name_filter {
@@ -1153,6 +1404,18 @@ pub fn handle_commands_command(opts: &CommandsOptions, global: &GlobalOptions) -
     // Apply unused-only filter
     if opts.unused_only {
         bridges.retain(|b| b.has_handler && !b.is_called);
+    }
+
+    // Healthy bridges are the boring majority (60 KB of them on a mid-sized
+    // app). The human view lists anomalies only and counts the rest; `--all`
+    // restores the full roster, and `--json` always carries it.
+    let matched_ok = bridges
+        .iter()
+        .filter(|b| command_bridge_status(b) == "OK" && !arg_anomalies.contains_key(&b.name))
+        .count();
+    let anomalies_only = !global.json && !opts.all;
+    if anomalies_only {
+        bridges.retain(|b| command_bridge_status(b) != "OK" || arg_anomalies.contains_key(&b.name));
     }
 
     // Apply limit if specified
@@ -1184,72 +1447,139 @@ pub fn handle_commands_command(opts: &CommandsOptions, global: &GlobalOptions) -
         }
     } else {
         // Human-readable output
+        let mut text = String::new();
         if bridges.is_empty() {
-            println!("No command bridges found matching criteria");
+            text.push_str("No command bridge anomalies found matching criteria\n");
         } else {
-            println!("Tauri Command Bridges ({} total):\n", bridges.len());
+            let label = if anomalies_only { "anomalies" } else { "total" };
+            text.push_str(&format!(
+                "Tauri Command Bridges ({} {}):\n\n",
+                bridges.len(),
+                label
+            ));
 
             for bridge in &bridges {
-                let status = if !bridge.has_handler && bridge.is_called {
-                    "MISSING"
-                } else if bridge.has_handler && !bridge.is_called {
-                    "UNUSED"
-                } else if bridge.has_handler && bridge.is_called {
-                    "OK"
-                } else {
-                    "?"
-                };
-
-                println!("  [{}] {}", status, bridge.name);
-
-                if !bridge.frontend_calls.is_empty() {
-                    println!("    Frontend calls ({}):", bridge.frontend_calls.len());
-                    for (file, line) in bridge.frontend_calls.iter().take(3) {
-                        println!("      {}:{}", file, line);
-                    }
-                    if bridge.frontend_calls.len() > 3 {
-                        println!("      ... and {} more", bridge.frontend_calls.len() - 3);
-                    }
-                }
-
-                if let Some((ref backend_file, backend_line)) = bridge.backend_handler {
-                    println!("    Backend: {}:{}", backend_file, backend_line);
-                }
-
-                if !bridge.has_handler && bridge.is_called {
-                    println!(
-                        "    [!] Why: Frontend calls invoke('{}') but no #[tauri::command] found in Rust.",
-                        bridge.name
-                    );
-                    println!(
-                        "    Impact: This command will fail at runtime with 'command not found' error."
-                    );
-                    if let Some((file, line)) = bridge.frontend_calls.first() {
-                        println!("    First callsite: {}:{}", file, line);
-                    }
-                    println!(
-                        "    Suggested fix: Add handler to src-tauri/src/commands/ and register in invoke_handler![]"
-                    );
-                    println!(
-                        "    Stub: #[tauri::command] pub async fn {}(...) -> Result<(), String> {{ todo!() }}",
-                        bridge.name
-                    );
-                } else if bridge.has_handler && !bridge.is_called {
-                    println!(
-                        "    [i] Why: #[tauri::command] defined but no invoke('{}') calls found in frontend.",
-                        bridge.name
-                    );
-                    println!(
-                        "    Consider: If intentionally unused, remove handler. If needed, add frontend call."
-                    );
-                }
-
-                println!();
+                write_command_bridge_text(
+                    &mut text,
+                    bridge,
+                    arg_anomalies
+                        .get(&bridge.name)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                );
             }
         }
+        if anomalies_only {
+            text.push_str(&format!(
+                "Matched OK: {matched_ok} (healthy bridges hidden; pass --all to list them)\n"
+            ));
+        }
+        if let Some(tail) = more_tail(
+            total_before_limit.saturating_sub(bridges.len()),
+            "bridges",
+            "pass --all or --limit <N>",
+        ) {
+            text.push_str(&tail);
+            text.push('\n');
+        }
+        print!("{}", crate::output_budget::cap(&text));
     }
 
     DispatchResult::Exit(0)
+}
+
+/// `MISSING` / `UNUSED` / `OK` / `?` (neither side present: a name mismatch).
+fn command_bridge_status(bridge: &crate::snapshot::CommandBridge) -> &'static str {
+    if !bridge.has_handler && bridge.is_called {
+        "MISSING"
+    } else if bridge.has_handler && !bridge.is_called {
+        "UNUSED"
+    } else if bridge.has_handler && bridge.is_called {
+        "OK"
+    } else {
+        "?"
+    }
+}
+
+fn write_command_bridge_text(
+    out: &mut String,
+    bridge: &crate::snapshot::CommandBridge,
+    arg_mismatches: &[crate::analyzer::pipelines::InvokeArgValidation],
+) {
+    use std::fmt::Write as _;
+
+    let status = if !arg_mismatches.is_empty() && command_bridge_status(bridge) == "OK" {
+        "ARG_MISMATCH"
+    } else {
+        command_bridge_status(bridge)
+    };
+    let _ = writeln!(out, "  [{}] {}", status, bridge.name);
+
+    for mismatch in arg_mismatches {
+        let _ = writeln!(
+            out,
+            "    [!] Arg contract mismatch at {}:{} vs {}:{}: {}",
+            mismatch.call_file,
+            mismatch.call_line,
+            mismatch.handler_file,
+            mismatch.handler_line,
+            mismatch.detail
+        );
+    }
+
+    if !bridge.frontend_calls.is_empty() {
+        let _ = writeln!(out, "    Frontend calls ({}):", bridge.frontend_calls.len());
+        for (file, line) in bridge.frontend_calls.iter().take(3) {
+            let _ = writeln!(out, "      {}:{}", file, line);
+        }
+        if bridge.frontend_calls.len() > 3 {
+            let _ = writeln!(
+                out,
+                "      ... and {} more",
+                bridge.frontend_calls.len() - 3
+            );
+        }
+    }
+
+    if let Some((ref backend_file, backend_line)) = bridge.backend_handler {
+        let _ = writeln!(out, "    Backend: {}:{}", backend_file, backend_line);
+    }
+
+    if !bridge.has_handler && bridge.is_called {
+        let _ = writeln!(
+            out,
+            "    [!] Why: Frontend calls invoke('{}') but no #[tauri::command] found in Rust.",
+            bridge.name
+        );
+        let _ = writeln!(
+            out,
+            "    Impact: This command will fail at runtime with 'command not found' error."
+        );
+        if let Some((file, line)) = bridge.frontend_calls.first() {
+            let _ = writeln!(out, "    First callsite: {}:{}", file, line);
+        }
+        let _ = writeln!(
+            out,
+            "    Suggested fix: Add handler to src-tauri/src/commands/ and register in invoke_handler![]"
+        );
+        let _ = writeln!(
+            out,
+            "    Stub: #[tauri::command] pub async fn {}(...) -> Result<(), String> {{ todo!() }}",
+            bridge.name
+        );
+    } else if bridge.has_handler && !bridge.is_called {
+        let _ = writeln!(
+            out,
+            "    [i] Why: #[tauri::command] defined but no invoke('{}') calls found in frontend.",
+            bridge.name
+        );
+        let _ = writeln!(
+            out,
+            "    Consider: If intentionally unused, remove handler. If needed, add frontend call."
+        );
+    }
+
+    out.push('\n');
 }
 
 /// Handle the events command - analyze event flow
@@ -1294,6 +1624,19 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
             &snapshot.files,
         )
     };
+
+    // Level 1 Tauri anti-FP gate: non-Tauri source repos (e.g. ClipDo) must
+    // not surface generic `.emit()` / logger / Swift tokens as Tauri IPC ghosts.
+    let tauri_present = crate::analyzer::for_ai::has_tauri_stack(&snapshot.files);
+    let is_code_repo = snapshot.files.iter().any(|f| {
+        matches!(
+            f.language.as_str(),
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "swift" | "rs" | "rust" | "py" | "python"
+        )
+    });
+    if !tauri_present && is_code_repo {
+        snapshot.event_bridges.clear();
+    }
 
     let mut symbol_events = collect_symbol_runtime_events(&snapshot);
     let channel_summary = summarize_channels(&snapshot);
@@ -1722,9 +2065,11 @@ fn print_symbol_runtime_events(events: &[SymbolRuntimeEvent]) {
     }
 }
 
-/// Handle the routes command - list backend/web routes (FastAPI/Flask)
+/// Handle the routes command - list backend/web routes (FastAPI/Flask/Hummingbird/Vapor/Node)
 pub fn handle_routes_command(opts: &RoutesOptions, global: &GlobalOptions) -> DispatchResult {
-    use std::path::Path;
+    use crate::analyzer::pipelines::collect_unified_routes;
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
 
     let spinner = if !global.quiet && !global.json {
         Some(Spinner::new("Detecting backend routes..."))
@@ -1732,13 +2077,19 @@ pub fn handle_routes_command(opts: &RoutesOptions, global: &GlobalOptions) -> Di
         None
     };
 
-    let root = opts
-        .roots
-        .first()
-        .map(|p| p.as_path())
-        .unwrap_or(Path::new("."));
+    let roots: Vec<PathBuf> = if opts.roots.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        opts.roots.clone()
+    };
+    let primary_root = roots.first().map(|p| p.as_path()).unwrap_or(Path::new("."));
 
-    let snapshot = match load_or_create_snapshot(root, global) {
+    let snapshot = if roots.len() > 1 {
+        load_or_create_snapshot_for_roots(&roots, global)
+    } else {
+        load_or_create_snapshot(primary_root, global)
+    };
+    let snapshot = match snapshot {
         Ok(s) => s,
         Err(e) => {
             if let Some(s) = spinner {
@@ -1750,38 +2101,68 @@ pub fn handle_routes_command(opts: &RoutesOptions, global: &GlobalOptions) -> Di
         }
     };
 
+    let disk_roots: Vec<PathBuf> = if snapshot.metadata.roots.is_empty() {
+        roots.clone()
+    } else {
+        snapshot.metadata.roots.iter().map(PathBuf::from).collect()
+    };
+    let read_disk = |rel: &str| -> Option<String> {
+        let raw = PathBuf::from(rel);
+        if raw.is_absolute() && raw.exists() {
+            return std::fs::read_to_string(raw).ok();
+        }
+        disk_roots
+            .iter()
+            .map(|r| r.join(rel))
+            .find(|p| p.exists())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+    };
+
+    let (all_routes, drifts) = collect_unified_routes(&snapshot.files, &read_disk);
+    let include_tests = opts.include_tests
+        || global.include_ignored
+        || std::env::var_os("LOCT_INCLUDE_TESTS").is_some();
+
     let framework_filter = opts.framework.as_ref().map(|f| f.to_lowercase());
     let path_filter = opts.path_filter.as_ref().map(|p| p.to_lowercase());
 
+    let mut hidden_test_count = 0usize;
     let mut routes: Vec<serde_json::Value> = Vec::new();
 
-    for file in &snapshot.files {
-        for r in &file.routes {
-            if let Some(ff) = &framework_filter
-                && r.framework.to_lowercase() != *ff
-            {
+    for r in all_routes {
+        if let Some(ff) = &framework_filter
+            && r.framework.to_lowercase() != *ff
+        {
+            continue;
+        }
+        if let Some(pf) = &path_filter {
+            let path_match =
+                r.path.to_lowercase().contains(pf) || r.normalized_path.to_lowercase().contains(pf);
+            if !path_match && !r.file.to_lowercase().contains(pf) {
                 continue;
             }
-            if let Some(pf) = &path_filter {
-                let path_match = r
-                    .path
-                    .as_ref()
-                    .map(|p| p.to_lowercase().contains(pf))
-                    .unwrap_or(false);
-                if !path_match && !file.path.to_lowercase().contains(pf) {
-                    continue;
-                }
-            }
-
-            routes.push(serde_json::json!({
-                "framework": r.framework,
-                "method": r.method,
-                "path": r.path,
-                "handler": r.name,
-                "file": file.path,
-                "line": r.line,
-            }));
         }
+        if r.is_test && !include_tests {
+            hidden_test_count += 1;
+            continue;
+        }
+
+        let auth_str = serde_json::to_value(r.auth)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        routes.push(serde_json::json!({
+            "framework": r.framework,
+            "method": r.method,
+            "path": r.path,
+            "normalized_path": r.normalized_path,
+            "handler": r.handler,
+            "file": r.file,
+            "line": r.line,
+            "auth": auth_str,
+            "is_test": r.is_test,
+        }));
     }
 
     routes.sort_by(|a, b| {
@@ -1789,7 +2170,11 @@ pub fn handle_routes_command(opts: &RoutesOptions, global: &GlobalOptions) -> Di
         let bf = b.get("framework").and_then(|v| v.as_str()).unwrap_or("");
         let ap = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let bp = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        af.cmp(bf).then_with(|| ap.cmp(bp))
+        let al = a.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+        let bl = b.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+        af.cmp(bf)
+            .then_with(|| ap.cmp(bp))
+            .then_with(|| al.cmp(&bl))
     });
 
     if let Some(s) = spinner {
@@ -1799,13 +2184,27 @@ pub fn handle_routes_command(opts: &RoutesOptions, global: &GlobalOptions) -> Di
     if global.json {
         let output = serde_json::json!({
             "routes": routes,
-            "summary": { "count": routes.len() }
+            "param_syntax_drifts": drifts,
+            "summary": {
+                "count": routes.len(),
+                "hidden_test_routes": hidden_test_count,
+                "include_tests": include_tests,
+                "param_syntax_drifts": drifts.len(),
+            }
         });
         println!("{}", serde_json::to_string_pretty(&output).unwrap());
     } else if routes.is_empty() {
-        println!("No routes detected.");
+        if hidden_test_count > 0 {
+            println!(
+                "No production routes detected ({} [test] route(s) hidden; pass --include-ignored or LOCT_INCLUDE_TESTS=1).",
+                hidden_test_count
+            );
+        } else {
+            println!("No routes detected.");
+        }
     } else {
-        println!("Detected routes ({}):", routes.len());
+        let mut text = String::new();
+        let _ = writeln!(text, "Detected routes ({}):", routes.len());
         for r in &routes {
             let framework = r.get("framework").and_then(|v| v.as_str()).unwrap_or("-");
             let method = r.get("method").and_then(|v| v.as_str()).unwrap_or("-");
@@ -1819,12 +2218,48 @@ pub fn handle_routes_command(opts: &RoutesOptions, global: &GlobalOptions) -> Di
                 .get("handler")
                 .and_then(|v| v.as_str())
                 .unwrap_or("(anon)");
-            println!(
-                "  [{}] {} {} -> {}:{} ({})",
-                framework, method, path, file, line, handler
+            let auth = r.get("auth").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let is_test = r.get("is_test").and_then(|v| v.as_bool()).unwrap_or(false);
+            let auth_tag = if auth != "unknown" {
+                format!(" [{auth}]")
+            } else {
+                String::new()
+            };
+            let test_tag = if is_test { " [test]" } else { "" };
+            let _ = writeln!(
+                text,
+                "  [{}] {} {}{}{} -> {}:{} ({})",
+                framework, method, path, auth_tag, test_tag, file, line, handler
             );
         }
-        println!("\nTip: use --framework fastapi or --path <substr> to filter.");
+        if hidden_test_count > 0 {
+            let _ = writeln!(
+                text,
+                "\n  ({} [test] route(s) excluded from prod output; pass --include-ignored or LOCT_INCLUDE_TESTS=1 to inspect)",
+                hidden_test_count
+            );
+        }
+        if !drifts.is_empty() {
+            let _ = writeln!(text, "\nParam Syntax Drifts ({}):", drifts.len());
+            for d in drifts.iter().take(15) {
+                let _ = writeln!(
+                    text,
+                    "  [info] param_syntax_drift {} (router {} at {}:{} vs manifest {} at {}:{})",
+                    d.normalized_path,
+                    d.router_path,
+                    d.router_file,
+                    d.router_line,
+                    d.manifest_path,
+                    d.manifest_file,
+                    d.manifest_line
+                );
+            }
+        }
+        let _ = writeln!(
+            text,
+            "\nTip: use --framework <name> or --path <substr> to filter."
+        );
+        print!("{}", crate::output_budget::cap(&text));
     }
 
     DispatchResult::Exit(0)
@@ -1860,6 +2295,7 @@ pub fn handle_focus_command(opts: &FocusOptions, global: &GlobalOptions) -> Disp
     let config = FocusConfig {
         include_consumers: opts.consumers,
         max_depth: opts.depth.unwrap_or(2),
+        include_locals: opts.include_locals,
     };
 
     let target = if opts.target == "."
@@ -2208,24 +2644,44 @@ pub fn handle_layoutmap_command(opts: &LayoutmapOptions, global: &GlobalOptions)
         s.finish_success(&format!("Found {} layout findings", findings.len()));
     }
 
+    // Tailwind apps keep layout in utility classes, which this raw-CSS scan
+    // does not read. Say so instead of reporting a misleading all-zero summary.
+    let tailwind = crate::layoutmap::detect_tailwind(root);
+
     // Output
     if global.json {
+        // stdout stays a bare findings array (wire contract); the scope
+        // disclosure goes to stderr so scripts can still pipe stdout.
         println!(
             "{}",
             serde_json::to_string_pretty(&findings).unwrap_or_default()
         );
+        if tailwind && !global.quiet {
+            eprintln!(
+                "[loct][layoutmap] {}",
+                crate::layoutmap::TAILWIND_SCOPE_NOTE
+            );
+        }
     } else {
-        print_layoutmap_human(&findings, opts);
+        print_layoutmap_human(&findings, opts, tailwind);
     }
 
     DispatchResult::Exit(0)
 }
 
-fn print_layoutmap_human(findings: &[crate::layoutmap::LayoutFinding], opts: &LayoutmapOptions) {
-    use crate::layoutmap::LayoutFinding;
+fn print_layoutmap_human(
+    findings: &[crate::layoutmap::LayoutFinding],
+    opts: &LayoutmapOptions,
+    tailwind: bool,
+) {
+    use crate::layoutmap::{LayoutFinding, TAILWIND_SCOPE_NOTE};
 
     if findings.is_empty() {
-        println!("\nNo CSS layout findings detected.\n");
+        println!("\nNo CSS layout findings detected.");
+        if tailwind {
+            println!("{}", TAILWIND_SCOPE_NOTE);
+        }
+        println!();
         return;
     }
 
@@ -2339,6 +2795,9 @@ fn print_layoutmap_human(findings: &[crate::layoutmap::LayoutFinding], opts: &La
         grid.len(),
         flex.len()
     );
+    if tailwind {
+        println!("{}", TAILWIND_SCOPE_NOTE);
+    }
 }
 /// Handle the zombie command - find all zombie code
 pub fn handle_zombie_command(opts: &ZombieOptions, global: &GlobalOptions) -> DispatchResult {
@@ -2421,10 +2880,7 @@ pub fn handle_zombie_command(opts: &ZombieOptions, global: &GlobalOptions) -> Di
                 return false;
             }
             // Skip tests unless --include-tests
-            if !opts.include_tests && is_test_file_path(path.as_str()) {
-                return false;
-            }
-            true
+            opts.include_tests || !is_test_file_path(path.as_str())
         })
         .map(|(path, _)| {
             let loc = snapshot
@@ -2449,28 +2905,13 @@ pub fn handle_zombie_command(opts: &ZombieOptions, global: &GlobalOptions) -> Di
     );
     let registry = build_symbol_registry(&snapshot.files, opts.include_tests);
 
-    // Shadow exports: twins where at least one location has 0 imports but not all
-    let mut shadow_exports: Vec<(String, usize, usize)> = Vec::new(); // (symbol, total_locations, dead_locations)
-
-    for twin in &twins {
-        let mut total_locations = 0;
-        let mut dead_count = 0;
-
-        for loc in &twin.locations {
-            total_locations += 1;
-            let key = (loc.file_path.clone(), twin.name.clone());
-            if let Some(entry) = registry.get(&key)
-                && entry.import_count == 0
-            {
-                dead_count += 1;
-            }
-        }
-
-        // Shadow if: multiple locations, at least one dead, not all dead
-        if total_locations >= 2 && dead_count > 0 && dead_count < total_locations {
-            shadow_exports.push((twin.name.clone(), total_locations, dead_count));
-        }
-    }
+    // Shadow exports: twins where at least one location is dead but not all
+    let shadow_exports = crate::analyzer::twins::collect_shadow_exports(
+        &snapshot.files,
+        &twins,
+        &registry,
+        Some(root),
+    );
 
     // Calculate total LOC for orphan files
     let orphan_loc: usize = orphan_files.iter().map(|(_, loc)| loc).sum();
@@ -2917,11 +3358,8 @@ pub fn handle_audit_command(opts: &AuditOptions, global: &GlobalOptions) -> Disp
     use crate::colors::Painter;
     let p = Painter::new(global.color);
 
-    let high_confidence = findings
-        .dead_exports
-        .iter()
-        .filter(|d| d.confidence == "high")
-        .count();
+    let (high_confidence, _low_confidence) =
+        crate::analyzer::audit_report::dead_confidence_split(&findings);
     let high_risk_cycles = findings
         .cycles
         .iter()
@@ -2956,37 +3394,12 @@ pub fn handle_audit_command(opts: &AuditOptions, global: &GlobalOptions) -> Disp
             return DispatchResult::Exit(1);
         }
 
-        // Print colored summary to terminal
-        let scored_twins = findings
-            .twins
-            .iter()
-            .filter(|twin| {
-                matches!(
-                    twin.class,
-                    crate::analyzer::twins::TwinClass::Exact
-                        | crate::analyzer::twins::TwinClass::ShapeSimilar
-                )
-            })
-            .count();
-        let name_collisions = findings.twins.len().saturating_sub(scored_twins);
-        let total_issues = findings
-            .cycles
-            .iter()
-            .filter(|cycle| {
-                matches!(
-                    cycle.compilability,
-                    CycleCompilability::Breaking | CycleCompilability::Structural
-                )
-            })
-            .count()
-            + findings
-                .dead_exports
-                .iter()
-                .filter(|dead| dead.confidence == "high" && !dead.entrypoint)
-                .count()
-            + scored_twins
-            + findings.orphan_files.len()
-            + findings.shadow_exports.len();
+        // Print colored summary to terminal. Counts come from the same
+        // `audit_breakdown` the markdown report quotes, so the two cannot drift.
+        let breakdown = crate::analyzer::audit_report::audit_breakdown(&findings);
+        let scored_twins = breakdown.twins;
+        let name_collisions = breakdown.name_collisions;
+        let total_issues = breakdown.actionable();
 
         println!("\n{}\n", p.header("Audit Summary"));
         let health = crate::analyzer::audit_report::audit_health(&findings);
@@ -3009,11 +3422,18 @@ pub fn handle_audit_command(opts: &AuditOptions, global: &GlobalOptions) -> Disp
                 p.error(&high_risk_cycles.to_string())
             );
         }
-        if high_confidence > 0 {
+        // Both confidence tiers, always: a low-confidence tail hidden behind a
+        // "high only" count is what made `audit` and `findings` look contradictory.
+        if !findings.dead_exports.is_empty() {
+            let tag = if high_confidence > 0 {
+                p.warn("[~]")
+            } else {
+                p.dim("[~]")
+            };
             println!(
-                "  {} {} high-confidence dead exports",
-                p.warn("[~]"),
-                p.warn(&high_confidence.to_string())
+                "  {} {}",
+                tag,
+                crate::analyzer::audit_report::dead_exports_line(&findings)
             );
         }
         if scored_twins > 0 {
@@ -3030,6 +3450,12 @@ pub fn handle_audit_command(opts: &AuditOptions, global: &GlobalOptions) -> Disp
                 p.dim(&name_collisions.to_string())
             );
         }
+
+        println!(
+            "  {}",
+            p.dim(&crate::analyzer::audit_report::health_scope_line())
+        );
+        println!("  Actionable: {}", breakdown.describe());
 
         println!(
             "\n{} {}\n",

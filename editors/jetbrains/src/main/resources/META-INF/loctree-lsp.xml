@@ -120,5 +120,17 @@
         <action id="loctree.ignoreCycle"
                 class="io.loct.intellij.actions.LspIgnoreCycleAction"
                 text="Ignore Cycle"/>
+        <action id="loctree.downloadRepair"
+                class="io.loct.intellij.actions.LoctreeDownloadRepairAction"
+                text="Download/Repair Loctree Runtime"/>
+        <action id="loctree.chooseBinary"
+                class="io.loct.intellij.actions.LoctreeChooseBinaryAction"
+                text="Choose Loctree Binary…"/>
+        <action id="loctree.restartLsp"
+                class="io.loct.intellij.actions.LoctreeRestartLspAction"
+                text="Restart Loctree"/>
+        <action id="loctree.openLog"
+                class="io.loct.intellij.actions.LoctreeOpenLogAction"
+                text="Open Loctree Log"/>
     </actions>
 </idea-plugin>

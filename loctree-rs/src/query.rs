@@ -107,16 +107,60 @@ fn query_target_is_file(snapshot: &Snapshot, target: &str) -> bool {
     has_file_extension(target) || analyzed_basename(target) || names_snapshot_file(snapshot, target)
 }
 
+fn nearest_file_candidates(snapshot: &Snapshot, target: &str) -> Vec<String> {
+    let raw = target.rsplit(['/', '\\']).next().unwrap_or(target);
+    let stem = raw
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, String)> = snapshot
+        .files
+        .iter()
+        .map(|file| {
+            let name = file.path.rsplit(['/', '\\']).next().unwrap_or(&file.path);
+            let file_stem = name
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .unwrap_or(name)
+                .to_ascii_lowercase();
+            let mut dist = strsim::levenshtein(&stem, &file_stem);
+            if file_stem.contains(&stem) || stem.contains(&file_stem) {
+                dist = dist.saturating_sub(1);
+            }
+            (dist, file.path.clone())
+        })
+        .filter(|(dist, _)| *dist <= 3)
+        .collect();
+    scored.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    scored.dedup_by(|left, right| left.1 == right.1);
+    scored.truncate(5);
+    scored.into_iter().map(|(_, path)| path).collect()
+}
+
 fn names_snapshot_file(snapshot: &Snapshot, target: &str) -> bool {
     let target_norm = normalize_path(target);
     if target_norm.is_empty() {
         return false;
     }
     let suffix = format!("/{target_norm}");
-    snapshot.files.iter().any(|file| {
+    let file_hit = snapshot.files.iter().any(|file| {
         let path = normalize_path(&file.path);
         path == target_norm || path.ends_with(&suffix)
-    })
+    });
+    if file_hit {
+        return true;
+    }
+    // Graph edges name files even when a fixture omits `FileAnalysis` rows.
+    // A file-shaped query the snapshot already imports or re-exports is not
+    // a miss; only a target absent from both files and edges is.
+    snapshot
+        .edges
+        .iter()
+        .any(|edge| paths_match(&edge.to, target) || paths_match(&edge.from, target))
 }
 
 fn component_path_candidates(snapshot: &Snapshot, symbol: &str) -> Vec<String> {
@@ -260,6 +304,15 @@ pub struct QueryResult {
     /// Indexed file universe used to answer this query.
     #[serde(default)]
     pub universe: IndexedUniverse,
+
+    /// Set when a file-shaped target matches no snapshot file.
+    /// Symbol queries with zero importers stay a successful empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+
+    /// Nearest snapshot paths for a file target that matched nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
 }
 
 impl QueryResult {
@@ -280,6 +333,8 @@ impl QueryResult {
                 FileScope::default(),
                 snapshot.files.len(),
             ),
+            error: None,
+            candidates: Vec::new(),
         }
     }
 
@@ -540,6 +595,16 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
     // verified against real usages of THAT symbol, not mere edge existence.
     let symbol_name: Option<&str> = is_symbol.then_some(target);
 
+    // A file-shaped target that names nothing in the snapshot is an error.
+    // A symbol with zero importers stays an empty success.
+    if !is_symbol && !names_snapshot_file(snapshot, target) {
+        let candidates = nearest_file_candidates(snapshot, target);
+        let mut result = QueryResult::complete("who-imports", target, Vec::new(), snapshot);
+        result.error = Some(format!("no snapshot file matches '{target}'"));
+        result.candidates = candidates;
+        return result;
+    }
+
     // Collect starting files to check
     let mut to_check: Vec<String> = if is_symbol {
         // Resolve symbol to file paths first
@@ -667,7 +732,69 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
 ///
 /// This is an exact resolver. Fuzzy suggestions belong to `find`, not to
 /// source-location commands that downstream tools use as anchors.
+/// `A|B` is a multi-OR of exact names. `Type::method` stays one qualified query.
 pub fn query_where_symbol(snapshot: &Snapshot, symbol: &str) -> QueryResult {
+    query_where_symbol_with(snapshot, symbol, MemberWalk::Snapshot)
+}
+
+/// How `where-symbol` looks for struct fields, constants and enum variants,
+/// which are not always export rows. That walk reads source files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberWalk<'a> {
+    /// Index only. Never reads a source file.
+    Skip,
+    /// Read candidate files under the snapshot's first root.
+    Snapshot,
+    /// Read candidate files under this root (a caller-supplied checkout).
+    Root(&'a str),
+}
+
+/// [`query_where_symbol`] without the member walk: only what the snapshot's
+/// own index (exports, local symbols, impl methods, symbol graph, module
+/// declarations) already knows. It never reads a source file, so it is the
+/// cheap first probe; callers fall back to [`query_where_symbol`] when it
+/// finds nothing and struct fields / constants / enum variants may still match.
+pub fn query_where_symbol_indexed(snapshot: &Snapshot, symbol: &str) -> QueryResult {
+    query_where_symbol_with(snapshot, symbol, MemberWalk::Skip)
+}
+
+/// [`query_where_symbol`] with an explicit member-walk policy.
+pub fn query_where_symbol_with(
+    snapshot: &Snapshot,
+    symbol: &str,
+    walk: MemberWalk<'_>,
+) -> QueryResult {
+    let symbol = symbol.trim();
+    if symbol.contains('|') && !symbol.contains("::") {
+        let terms: Vec<&str> = symbol
+            .split('|')
+            .map(str::trim)
+            .filter(|term| !term.is_empty())
+            .collect();
+        if terms.len() > 1 {
+            let mut results = Vec::new();
+            for term in terms {
+                results.extend(query_where_symbol_exact(snapshot, term, walk).results);
+            }
+            results.sort_by(|left, right| {
+                left.file
+                    .cmp(&right.file)
+                    .then_with(|| left.line.cmp(&right.line))
+            });
+            results.dedup_by(|left, right| left.file == right.file && left.line == right.line);
+            return QueryResult::complete("where-symbol", symbol, results, snapshot);
+        }
+    }
+    let mut result = query_where_symbol_exact(snapshot, symbol, walk);
+    result.target = symbol.to_string();
+    result
+}
+
+fn query_where_symbol_exact(
+    snapshot: &Snapshot,
+    symbol: &str,
+    walk: MemberWalk<'_>,
+) -> QueryResult {
     let mut results = Vec::new();
     let symbol = symbol.trim();
     let (qualified_type, method_name) = parse_rust_method_query(symbol);
@@ -767,6 +894,13 @@ pub fn query_where_symbol(snapshot: &Snapshot, symbol: &str) -> QueryResult {
         }
     }
 
+    // Struct fields, constants, and enum variants are not export rows.
+    // Read candidate files and ask the shared tree-sitter executor. A miss
+    // or a grammar that rejects the pattern stays silent.
+    if qualified_type.is_none() && walk != MemberWalk::Skip {
+        append_member_definitions(snapshot, symbol, walk, &mut results);
+    }
+
     // One physical definition may be indexed as an export, local symbol and
     // impl method. Public location truth is file+line, not the number of index
     // surfaces that happened to observe it. Prefer the richer qualified impl
@@ -799,6 +933,101 @@ pub fn query_where_symbol(snapshot: &Snapshot, symbol: &str) -> QueryResult {
     }
 
     QueryResult::complete("where-symbol", symbol, results, snapshot)
+}
+
+/// Struct fields, constants, and enum variants are not always export rows.
+/// Group candidate files by language and ask the shared tree-sitter executor.
+/// A grammar that rejects the pattern, or a file that is not on disk, is a skip.
+fn append_member_definitions(
+    snapshot: &Snapshot,
+    symbol: &str,
+    walk: MemberWalk<'_>,
+    results: &mut Vec<QueryMatch>,
+) {
+    if symbol.is_empty() || symbol.contains("::") || symbol.contains('|') {
+        return;
+    }
+    let root = match walk {
+        MemberWalk::Skip => return,
+        MemberWalk::Root(root) => root,
+        MemberWalk::Snapshot => match snapshot.metadata.roots.first() {
+            Some(root) => root.as_str(),
+            None => return,
+        },
+    };
+    let root_path = std::path::Path::new(root);
+    let mut by_lang: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for file in &snapshot.files {
+        let Some(lang) = crate::ast_query::language_for_path(&file.path, &file.language) else {
+            continue;
+        };
+        if crate::ast_query::member_patterns(lang, symbol).is_none() {
+            continue;
+        }
+        let Ok(bytes) = crate::fs_utils::read_within(root_path, &root_path.join(&file.path)) else {
+            continue;
+        };
+        if !bytes_contain_ident(&bytes, symbol) {
+            continue;
+        }
+        by_lang
+            .entry(lang.to_string())
+            .or_default()
+            .push(file.path.clone());
+    }
+    for (lang, files) in by_lang {
+        let Some(pattern) = crate::ast_query::member_patterns(&lang, symbol) else {
+            continue;
+        };
+        let request = crate::ast_query::AstQueryRequest {
+            root: root_path,
+            query: &pattern,
+            lang: Some(&lang),
+            files: &files,
+            limit: None,
+            live: None,
+        };
+        let Ok(report) = crate::ast_query::execute_ast_query(snapshot, &request) else {
+            continue;
+        };
+        for hit in report.matches {
+            if results
+                .iter()
+                .any(|existing| existing.file == hit.file && existing.line == Some(hit.line))
+            {
+                continue;
+            }
+            results.push(QueryMatch {
+                file: hit.file,
+                line: Some(hit.line),
+                context: Some(format!("member {symbol}")),
+            });
+        }
+    }
+}
+
+/// Whole-token scan. Non-identifier symbols fall back to a raw byte window.
+fn bytes_contain_ident(bytes: &[u8], symbol: &str) -> bool {
+    let needle = symbol.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let whole = needle.iter().copied().all(ident);
+    let mut index = 0;
+    while index + needle.len() <= bytes.len() {
+        if &bytes[index..index + needle.len()] == needle {
+            let left_ok = !whole || index == 0 || !ident(bytes[index - 1]);
+            let right = index + needle.len();
+            let right_ok = !whole || right == bytes.len() || !ident(bytes[right]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 // ============================================================================
@@ -1305,6 +1534,81 @@ mod tests {
         assert_eq!(result.kind, "who-imports");
         assert_eq!(result.target, "src/utils.ts");
         assert!(!result.results.is_empty());
+        assert!(result.error.is_none());
+    }
+
+    #[test]
+    fn where_symbol_or_returns_both_exact_names() {
+        let snapshot = mock_snapshot();
+        let result = query_where_symbol(&snapshot, "helper|PostAuthBootstrapOverlay");
+        assert_eq!(result.target, "helper|PostAuthBootstrapOverlay");
+        assert!(result.error.is_none());
+        assert!(
+            result
+                .results
+                .iter()
+                .any(|hit| hit.file == "src/utils.ts" && hit.line == Some(10)),
+            "{:?}",
+            result.results
+        );
+        assert!(
+            result
+                .results
+                .iter()
+                .any(|hit| hit.file == "src/app.ts" && hit.line == Some(42)),
+            "{:?}",
+            result.results
+        );
+    }
+
+    #[test]
+    fn who_imports_missing_file_names_candidates() {
+        let snapshot = mock_snapshot();
+        let missing = query_who_imports(&snapshot, "src/utilz.ts");
+        let error = missing.error.unwrap_or_default();
+        assert!(
+            error.contains("utilz.ts"),
+            "missing file must name the target: {error}"
+        );
+        assert!(
+            missing
+                .candidates
+                .iter()
+                .any(|path| path.ends_with("utils.ts")),
+            "nearest file should be utils.ts, got {:?}",
+            missing.candidates
+        );
+        assert!(missing.results.is_empty());
+
+        let absent_symbol = query_who_imports(&snapshot, "NotASymbol");
+        assert!(absent_symbol.error.is_none());
+        assert!(absent_symbol.results.is_empty());
+    }
+
+    #[test]
+    fn where_symbol_finds_rust_struct_field_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).expect("src dir");
+        std::fs::write(
+            src.join("model.rs"),
+            "struct Patient {\n    pub cache_key: String,\n}\n",
+        )
+        .expect("write model");
+        let mut snapshot = Snapshot::new(vec![dir.path().to_string_lossy().into_owned()]);
+        let mut file = FileAnalysis::new("src/model.rs".into());
+        file.language = "rust".to_string();
+        snapshot.files.push(file);
+
+        let result = query_where_symbol(&snapshot, "cache_key");
+        assert!(
+            result
+                .results
+                .iter()
+                .any(|hit| hit.file == "src/model.rs" && hit.line == Some(2)),
+            "field definition must come from the tree-sitter fallback: {:?}",
+            result.results
+        );
     }
 
     /// Swift multi-file module regression (private contributor feedback (not exported) 2026-07-25,

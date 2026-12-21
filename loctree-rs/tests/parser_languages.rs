@@ -4,7 +4,7 @@
 //! `Snapshot::find_loctree_root` doesn't walk up into the parent loctree
 //! repository's own snapshot. This mirrors `e2e_cli.rs::creates_snapshot`.
 //! The scan writes into a per-fixture `LOCT_CACHE_DIR` TempDir and the
-//! snapshot is deserialized straight from that cache, so no test touches
+//! snapshot is exported back out of that cache, so no test touches
 //! the operator-global cache (`~/Library/Caches/loctree`).
 
 use assert_cmd::Command;
@@ -26,23 +26,23 @@ fn loct() -> Command {
     cmd
 }
 
-/// Find the `snapshot.json` a scan just wrote under an isolated cache dir.
-fn snapshot_json_in_cache(cache: &Path) -> Option<PathBuf> {
-    fn walk(dir: &Path) -> Option<PathBuf> {
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let path = entry.path();
-            if path.file_name().is_some_and(|n| n == "snapshot.json") {
-                return Some(path);
-            }
-            if path.is_dir()
-                && let Some(found) = walk(&path)
-            {
-                return Some(found);
-            }
-        }
-        None
-    }
-    walk(&cache.join("projects"))
+/// Deserialize the snapshot a scan just wrote, through the canonical
+/// consumer contract: `loct snapshot export` (DB-first — no snapshot.json
+/// is published by default).
+fn export_snapshot(root: &Path, cache: &Path) -> Snapshot {
+    let out_dir = TempDir::new().expect("export dir");
+    let out = out_dir.path().join("export.json");
+    loct()
+        .current_dir(root)
+        .env("LOCT_CACHE_DIR", cache)
+        .arg("snapshot")
+        .arg("export")
+        .arg(&out)
+        .assert()
+        .success();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&out).expect("read export")).expect("export JSON");
+    serde_json::from_value(envelope["snapshot"].clone()).expect("snapshot payload")
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -80,10 +80,7 @@ fn scan_fixture_in_tempdir(fixture_name: &str) -> (TempDir, Snapshot) {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let snapshot_path =
-        snapshot_json_in_cache(cache.path()).expect("snapshot.json in isolated cache after scan");
-    let content = std::fs::read_to_string(&snapshot_path).expect("read snapshot.json");
-    let snapshot: Snapshot = serde_json::from_str(&content).expect("deserialize snapshot");
+    let snapshot = export_snapshot(temp.path(), cache.path());
     (temp, snapshot)
 }
 

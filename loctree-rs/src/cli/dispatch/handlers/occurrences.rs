@@ -21,9 +21,93 @@ use crate::analyzer::occurrences::{
     scan_files_with, scan_files_with_regex_opts,
 };
 use crate::analyzer::search::{FuzzySuggestion, literal_fuzzy_suggestions};
+use crate::output_budget::{INLINE_LIST_MAX, NEXT_COMMANDS_MAX, inline_top, more_tail};
 use crate::snapshot::Snapshot;
 
 mod find_context;
+
+/// Retain literal hits by repeatable file and language filters.
+///
+/// Empty `files` and `langs` with `no_file_context == false` is a pure no-op:
+/// the parser seam (`--file`, `--lang`, `--no-file-context`) is not registered
+/// yet, and recounting an unfiltered result would rewrite `suggested_next`.
+/// When a filter is active, counters and file context are rebuilt from the
+/// kept hits. `--no-file-context` clears `file_context` after that rebuild.
+pub fn apply_occurrence_filters(
+    results: &mut OccurrenceResults,
+    files: &[String],
+    langs: &[String],
+    no_file_context: bool,
+) {
+    if files.is_empty() && langs.is_empty() && !no_file_context {
+        return;
+    }
+    if !files.is_empty() || !langs.is_empty() {
+        results.occurrences.retain(|hit| {
+            occurrence_file_matches(&hit.file, files) && occurrence_lang_matches(&hit.file, langs)
+        });
+        results.sync_hit_rollups();
+    }
+    if no_file_context {
+        results.file_context.clear();
+    }
+}
+
+fn normalize_occ_path(path: &str) -> String {
+    let slash = path.replace('\\', "/");
+    let mut trimmed = slash.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed.to_string()
+}
+
+fn occurrence_file_matches(path: &str, filters: &[String]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let path = normalize_occ_path(path);
+    filters.iter().any(|filter| {
+        let filter = normalize_occ_path(filter);
+        path == filter || path.ends_with(&format!("/{filter}"))
+    })
+}
+
+fn occurrence_lang_matches(path: &str, langs: &[String]) -> bool {
+    if langs.is_empty() {
+        return true;
+    }
+    let path = normalize_occ_path(path);
+    let Some(ext) = path
+        .rsplit('/')
+        .next()
+        .unwrap_or(path.as_str())
+        .rsplit_once('.')
+    else {
+        return false;
+    };
+    let ext = ext.1.to_ascii_lowercase();
+    langs.iter().any(|lang| {
+        occurrence_lang_extensions(lang.trim())
+            .iter()
+            .any(|candidate| *candidate == ext)
+    })
+}
+
+fn occurrence_lang_extensions(lang: &str) -> &'static [&'static str] {
+    match lang.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => &["rs"],
+        "typescript" | "ts" | "tsx" => &["ts", "tsx"],
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" => &["js", "jsx", "mjs", "cjs"],
+        "python" | "py" => &["py"],
+        "swift" => &["swift"],
+        "css" | "scss" | "sass" | "less" => &["css", "scss", "sass", "less"],
+        "c" | "h" => &["c", "h"],
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" => &["cpp", "cc", "cxx", "hpp", "hh"],
+        "objc" | "m" | "mm" => &["m", "mm"],
+        _ => &[],
+    }
+}
 
 /// Handle the `occurrences` command directly (does not go through ParsedArgs).
 pub fn handle_occurrences_command(
@@ -97,6 +181,9 @@ pub fn handle_occurrences_command(
             .dedup_by(|a, b| a.symbol == b.symbol && a.file == b.file);
     }
     results.declare_snapshot_universe(&snapshot, FileScope::default());
+    // Repeatable --file / --lang / --no-file-context are a parser seam.
+    // Empty slices keep this a no-op until options.rs grows the flags.
+    apply_occurrence_filters(&mut results, &[], &[], false);
     shape_report(
         &mut results,
         ReportOptions {
@@ -231,6 +318,7 @@ fn handle_occurrences_regex(
     if opts.exclude_tests {
         results.exclude_test_hits(&snapshot);
     }
+    apply_occurrence_filters(&mut results, &[], &[], false);
     shape_report(
         &mut results,
         ReportOptions {
@@ -311,12 +399,7 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect::<Vec<_>>();
-    let file_scope = opts.file.as_deref().map(|requested| {
-        FileScopeResolution::resolve(
-            requested,
-            snapshot.files.iter().map(|file| file.path.as_str()),
-        )
-    });
+    let file_scope = resolve_find_file_scope(opts.file.as_deref(), &snapshot, &contents);
     let scan_scope = file_scope
         .as_ref()
         .map(FileScopeResolution::scan_scope)
@@ -357,7 +440,13 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
             .near_matches
             .dedup_by(|a, b| a.symbol == b.symbol && a.file == b.file);
     }
-    literal_matches.declare_snapshot_universe(&snapshot, scan_scope);
+    declare_find_snapshot_universe(
+        &mut literal_matches,
+        &snapshot,
+        file_scope.as_ref(),
+        scan_scope,
+        &overlay.text_universe_paths,
+    );
     let file_scope_resolved = file_scope.as_ref().is_none_or(|scope| scope.resolved);
     let file_scoped = file_scope.as_ref().is_some_and(|scope| scope.resolved);
     literal_matches.file_scope = file_scope;
@@ -388,8 +477,17 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
 
     // SECONDARY (strictly separate): fuzzy name-similarity hints, labeled
     // `source: "fuzzy"`. Never merged into `literal_matches`.
-    let fuzzy_files =
+    // When a file/path scope is active, keep fuzzy suggestions inside that
+    // scope so `loct find <sym> <path>` never dumps unrelated repo-wide matches.
+    let mut fuzzy_files =
         crate::analyzer::occurrences::search_files(&snapshot.files, opts.exclude_tests);
+    if let Some(scope) = literal_matches.file_scope.as_ref() {
+        let allowed: std::collections::HashSet<&str> =
+            scope.matched_paths.iter().map(String::as_str).collect();
+        fuzzy_files
+            .to_mut()
+            .retain(|file| allowed.contains(file.path.as_str()));
+    }
     let fuzzy_suggestions = if patterns.len() == 1 {
         literal_fuzzy_suggestions(patterns[0].as_str(), &fuzzy_files)
     } else {
@@ -592,12 +690,7 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect::<Vec<_>>();
-    let file_scope = opts.file.as_deref().map(|requested| {
-        FileScopeResolution::resolve(
-            requested,
-            snapshot.files.iter().map(|file| file.path.as_str()),
-        )
-    });
+    let file_scope = resolve_find_file_scope(opts.file.as_deref(), &snapshot, &contents);
     let scan_scope = file_scope
         .as_ref()
         .map(FileScopeResolution::scan_scope)
@@ -649,7 +742,13 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
     }
     // No enrich_with_snapshot: a regex pattern is not a symbol name, so symbol
     // resolution against it would be meaningless. Matches stay raw-text truth.
-    matches.declare_snapshot_universe(&snapshot, scan_scope);
+    declare_find_snapshot_universe(
+        &mut matches,
+        &snapshot,
+        file_scope.as_ref(),
+        scan_scope,
+        &overlay.text_universe_paths,
+    );
     if opts.exclude_tests {
         matches.exclude_test_hits(&snapshot);
     }
@@ -1173,9 +1272,19 @@ fn literal_find_patterns(opts: &FindOptions) -> Vec<String> {
 /// bytes from the exact same file set — the contract that keeps their literal
 /// results identical.
 fn read_snapshot_contents(snapshot: &Snapshot, base: &Path) -> Vec<(String, String)> {
+    let snapshot_root = snapshot
+        .metadata
+        .roots
+        .first()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir());
     let mut contents: Vec<(String, String)> = Vec::new();
     for file in &snapshot.files {
-        let resolved = resolve_path(base, &file.path);
+        let resolved = snapshot_root
+            .as_deref()
+            .map(|root| resolve_path(root, &file.path))
+            .filter(|path| path.exists())
+            .unwrap_or_else(|| resolve_path(base, &file.path));
         if let Ok(text) = std::fs::read_to_string(&resolved) {
             contents.push((file.path.clone(), text));
         }
@@ -1191,6 +1300,54 @@ struct UntrackedOverlay {
     /// N4 (round-2): first [`UNTRACKED_SAMPLE_CAP`] untracked paths - the
     /// list was already enumerated for the count, so naming it is free.
     sample: Vec<String>,
+    /// Tracked non-AST config/infra paths loaded into this literal scan.
+    text_universe_paths: HashSet<String>,
+}
+
+fn resolve_find_file_scope(
+    requested: Option<&str>,
+    snapshot: &Snapshot,
+    contents: &[(String, String)],
+) -> Option<FileScopeResolution> {
+    requested.map(|selector| {
+        FileScopeResolution::resolve(
+            selector,
+            snapshot
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .chain(contents.iter().map(|(path, _)| path.as_str())),
+        )
+    })
+}
+
+fn declare_find_snapshot_universe(
+    results: &mut OccurrenceResults,
+    snapshot: &Snapshot,
+    file_scope: Option<&FileScopeResolution>,
+    scan_scope: FileScope<'_>,
+    text_universe_paths: &HashSet<String>,
+) {
+    let pre_scanned = results
+        .scope
+        .as_ref()
+        .map_or(0, |stats| stats.files_scanned);
+    results.declare_snapshot_universe(snapshot, scan_scope);
+    if !file_scope.is_some_and(|scope| scope.resolved) {
+        return;
+    }
+    let text_matches = text_universe_paths
+        .iter()
+        .filter(|path| scan_scope.matches(path))
+        .count();
+    if text_matches == 0 {
+        return;
+    }
+    results.universe.indexed_files += text_matches;
+    results.universe.scanned_files = pre_scanned.min(results.universe.indexed_files);
+    results.universe.scan_complete =
+        results.universe.scanned_files == results.universe.indexed_files;
+    results.refresh_coverage_line();
 }
 
 fn apply_untracked_overlay(results: &mut OccurrenceResults, overlay: UntrackedOverlay) {
@@ -1217,7 +1374,58 @@ fn read_literal_contents(
     include_untracked: bool,
 ) -> (Vec<(String, String)>, UntrackedOverlay) {
     let mut contents = read_snapshot_contents(snapshot, base);
-    let Some(paths) = crate::snapshot::git_untracked_source_paths(base) else {
+    let snapshot_root = snapshot
+        .metadata
+        .roots
+        .first()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir());
+    let base_canon = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let subdir_prefix = snapshot_root.as_deref().and_then(|root| {
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if base_canon == root_canon {
+            return None;
+        }
+        base_canon.strip_prefix(&root_canon).ok().and_then(|rel| {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            let trimmed = norm.trim_matches('/');
+            (!trimmed.is_empty()).then(|| format!("{trimmed}/"))
+        })
+    });
+    let text_root = if subdir_prefix.is_some() {
+        snapshot_root.as_deref().unwrap_or(base)
+    } else {
+        base
+    };
+    let in_subdir = |rel: &str| -> bool {
+        let Some(ref prefix) = subdir_prefix else {
+            return true;
+        };
+        rel.starts_with(prefix) || rel == prefix.trim_end_matches('/')
+    };
+    // Tracked non-AST config/infra files (`*.conf`, `Caddyfile*`, `*.plist`,
+    // ...) are part of the literal universe even though no analyzer indexes
+    // them: `find --literal`, `occurrences` and `find --regex` all read through
+    // this seam, so one append keeps their file sets identical.
+    let snapshot_paths: HashSet<String> = snapshot
+        .files
+        .iter()
+        .map(|file| {
+            file.path
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string()
+        })
+        .collect();
+    let text_files: Vec<(String, String)> =
+        crate::text_universe::read_text_universe(text_root, &snapshot_paths)
+            .into_iter()
+            .filter(|(rel, _)| in_subdir(rel))
+            .collect();
+    let text_universe_paths: HashSet<String> =
+        text_files.iter().map(|(rel, _)| rel.clone()).collect();
+    contents.extend(text_files);
+    let Some(paths) = crate::snapshot::git_untracked_source_paths(text_root) else {
         return (
             contents,
             UntrackedOverlay {
@@ -1226,6 +1434,7 @@ fn read_literal_contents(
                 scanned: 0,
                 known: false,
                 sample: Vec::new(),
+                text_universe_paths,
             },
         );
     };
@@ -1243,7 +1452,7 @@ fn read_literal_contents(
         .into_iter()
         .filter(|path| {
             let normalized = path.replace('\\', "/").trim_start_matches("./").to_string();
-            !indexed.contains(&normalized)
+            in_subdir(&normalized) && !indexed.contains(&normalized)
         })
         .collect();
     let count = extra.len();
@@ -1253,7 +1462,7 @@ fn read_literal_contents(
     let mut scanned = 0;
     if include_untracked {
         for path in &extra {
-            let resolved = resolve_path(base, path);
+            let resolved = resolve_path(text_root, path);
             if let Ok(text) = std::fs::read_to_string(&resolved) {
                 contents.push((path.clone(), text));
                 scanned += 1;
@@ -1268,6 +1477,7 @@ fn read_literal_contents(
             scanned,
             known: true,
             sample,
+            text_universe_paths,
         },
     )
 }
@@ -1673,8 +1883,18 @@ fn print_suggested_next(results: &OccurrenceResults) {
         return;
     }
     println!("  suggested next:");
-    for suggestion in &results.suggested_next {
+    for suggestion in results.suggested_next.iter().take(NEXT_COMMANDS_MAX) {
         println!("    {} - {}", suggestion.command, suggestion.reason);
+    }
+    if let Some(tail) = more_tail(
+        results
+            .suggested_next
+            .len()
+            .saturating_sub(NEXT_COMMANDS_MAX),
+        "suggestions",
+        "pass --json for all of them",
+    ) {
+        println!("    {tail}");
     }
 }
 
@@ -1749,10 +1969,16 @@ fn print_file_context(results: &OccurrenceResults) {
             ctx.scope_classification.as_str()
         );
         if !ctx.imported_by.is_empty() {
-            line.push_str(&format!("  consumers: {}", ctx.imported_by.join(", ")));
+            line.push_str(&format!(
+                "  consumers: {}",
+                inline_top(&ctx.imported_by, INLINE_LIST_MAX)
+            ));
         }
         if !ctx.imports.is_empty() {
-            line.push_str(&format!("  deps: {}", ctx.imports.join(", ")));
+            line.push_str(&format!(
+                "  deps: {}",
+                inline_top(&ctx.imports, INLINE_LIST_MAX)
+            ));
         }
         if ctx.truncated {
             line.push_str("  (…truncated)");
@@ -1811,6 +2037,58 @@ mod tests {
     }
 
     #[test]
+    fn apply_occurrence_filters_keeps_file_and_language_and_drops_context() {
+        use crate::analyzer::occurrences::{FileContext, ScopeClassification, scan_files};
+
+        let mut results = scan_files(
+            [
+                ("src/a.rs", "let cache_key = 1;\n"),
+                ("src/b.ts", "const cache_key = 1;\n"),
+                ("src/c.py", "cache_key = 1\n"),
+            ],
+            "cache_key",
+        );
+        assert_eq!(results.total, 3);
+        results.file_context = results
+            .occurrences
+            .iter()
+            .map(|hit| FileContext {
+                file: hit.file.clone(),
+                scope_classification: ScopeClassification::Production,
+                hits: 1,
+                imported_by: Vec::new(),
+                imports: Vec::new(),
+                truncated: false,
+            })
+            .collect();
+
+        let mut untouched = results.clone();
+        super::apply_occurrence_filters(&mut untouched, &[], &[], false);
+        assert_eq!(untouched.total, 3);
+        assert_eq!(untouched.file_context.len(), 3);
+
+        let mut by_file = results.clone();
+        super::apply_occurrence_filters(&mut by_file, &["b.ts".to_string()], &[], false);
+        assert_eq!(by_file.total, 1);
+        assert!(
+            by_file
+                .occurrences
+                .iter()
+                .all(|hit| hit.file.ends_with("b.ts"))
+        );
+        assert_eq!(by_file.file_context.len(), 1);
+
+        let mut by_lang = results.clone();
+        super::apply_occurrence_filters(&mut by_lang, &[], &["typescript".to_string()], false);
+        assert_eq!(by_lang.total, 1);
+        assert!(by_lang.occurrences[0].file.ends_with(".ts"));
+
+        super::apply_occurrence_filters(&mut results, &[], &[], true);
+        assert_eq!(results.total, 3);
+        assert!(results.file_context.is_empty());
+    }
+
+    #[test]
     fn more_cols_suffix_reports_full_count_even_when_columns_are_elided() {
         assert_eq!(more_cols_suffix(&[]), "");
         assert_eq!(more_cols_suffix(&[12]), " (+1 more at cols 12)");
@@ -1833,7 +2111,7 @@ mod tests {
         // Pattern-shaped queries (the dangerous false-clean case) must flag true.
         for pattern in [
             r"100\.[0-9]+\.[0-9]+",
-            r"/home/[^/]+/",
+            r"/Users/[^/]+/",
             "foo|bar",
             "key.*path",
             "a+b",

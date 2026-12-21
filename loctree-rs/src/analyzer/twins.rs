@@ -384,15 +384,17 @@ pub fn find_dead_parrots(
     }
 }
 
-/// Print twins results in human-readable format
-pub fn print_twins_human(result: &TwinsResult) {
+/// Format twins results in human-readable format.
+pub fn format_twins_human(result: &TwinsResult) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
     if result.dead_parrots.is_empty() {
-        println!("No dead parrots found - all exports are imported!");
-        return;
+        let _ = writeln!(out, "No dead parrots found - all exports are imported!");
+        return out;
     }
 
-    println!("DEAD PARROTS ({} found)", result.dead_parrots.len());
-    println!();
+    let _ = writeln!(out, "DEAD PARROTS ({} found)", result.dead_parrots.len());
+    let _ = writeln!(out);
 
     // Group by file for cleaner output
     let mut by_file: HashMap<String, Vec<&SymbolEntry>> = HashMap::new();
@@ -408,20 +410,27 @@ pub fn print_twins_human(result: &TwinsResult) {
 
     for file in files {
         let entries = &by_file[file];
-        println!("  {}", file);
+        let _ = writeln!(out, "  {}", file);
         for entry in entries {
-            println!(
+            let _ = writeln!(
+                out,
                 "    ├─ {} ({}:{}) - {} imports",
                 entry.name, entry.kind, entry.line, entry.import_count
             );
         }
-        println!();
+        let _ = writeln!(out);
     }
 
-    println!("Summary:");
-    println!("  Total symbols: {}", result.total_symbols);
-    println!("  Dead parrots: {}", result.dead_parrots.len());
-    println!("  Files analyzed: {}", result.total_files);
+    let _ = writeln!(out, "Summary:");
+    let _ = writeln!(out, "  Total symbols: {}", result.total_symbols);
+    let _ = writeln!(out, "  Dead parrots: {}", result.dead_parrots.len());
+    let _ = writeln!(out, "  Files analyzed: {}", result.total_files);
+    out
+}
+
+/// Print twins results in human-readable format
+pub fn print_twins_human(result: &TwinsResult) {
+    print!("{}", format_twins_human(result));
 }
 
 /// Print twins results in JSON format
@@ -482,6 +491,7 @@ pub enum TwinClassification {
     Duplicate,
     Namesake,
     Mirror,
+    PlatformVariant,
 }
 
 /// Shape-evidence class for a twin group (W2-b: classification instead of
@@ -716,21 +726,67 @@ pub struct ExactTwin {
     pub exclude_from_score: bool,
 }
 
+/// Module-aggregation files: `index.*`, Rust `mod.rs`/`lib.rs`, Python
+/// `__init__.py(i)`. They forward a symbol defined elsewhere, so a twin group
+/// must never crown one as "the" definition. Path-only on purpose: this is the
+/// single predicate the detector and the pager share, so the canonical pick
+/// survives re-sorting for a page without needing the original analyses.
+pub fn is_barrel_file_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    matches!(
+        file_name,
+        "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "index.mjs"
+            | "index.cjs"
+            | "index.d.ts"
+            | "mod.rs"
+            | "lib.rs"
+            | "__init__.py"
+            | "__init__.pyi"
+    )
+}
+
+/// Total order behind the canonical pick: barrel files last, then most
+/// imports, shortest path, alphabetical path, line, kind. Barrels sort last
+/// even when consumers import *through* them, which is exactly what inflates
+/// their `import_count` above the defining file.
+fn canonical_twin_order(a: &TwinLocation, b: &TwinLocation) -> std::cmp::Ordering {
+    is_barrel_file_path(&a.file_path)
+        .cmp(&is_barrel_file_path(&b.file_path))
+        .then(b.import_count.cmp(&a.import_count))
+        .then(a.file_path.len().cmp(&b.file_path.len()))
+        .then(a.file_path.cmp(&b.file_path))
+        .then(a.line.cmp(&b.line))
+        .then(a.kind.cmp(&b.kind))
+}
+
+/// Index of the canonical (defining) location in `locations`.
+///
+/// The ONE selector behind `is_canonical` for `loct findings`, `loct audit`,
+/// `loct twins` and the MCP pager: a barrel re-export file never outranks the
+/// file that defines the symbol, however many consumers import through it.
+/// `None` only for an empty slice.
+pub fn choose_canonical_twin_index(locations: &[TwinLocation]) -> Option<usize> {
+    locations
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| canonical_twin_order(a, b))
+        .map(|(index, _)| index)
+}
+
 /// Page order: EXACT and SHAPE_SIMILAR, then NAME_COLLISION and IDIOM.
 /// Within a class, longer location lists stay first, then names break ties.
-/// Locations use the detector's canonical preference (imports, shortest path,
-/// alphabetical tie). Pin that preference before paging, including cold scans
-/// whose file traversal order may differ from the sorted persisted snapshot.
+/// Locations use the shared canonical preference (defining file before barrel,
+/// then imports, shortest path, alphabetical tie). Pin that preference before
+/// paging, including cold scans whose file traversal order may differ from the
+/// sorted persisted snapshot.
 pub fn order_twins_for_page(twins: &mut [ExactTwin]) {
     for twin in twins.iter_mut() {
-        twin.locations.sort_by(|a, b| {
-            b.import_count
-                .cmp(&a.import_count)
-                .then(a.file_path.len().cmp(&b.file_path.len()))
-                .then(a.file_path.cmp(&b.file_path))
-                .then(a.line.cmp(&b.line))
-                .then(a.kind.cmp(&b.kind))
-        });
+        twin.locations.sort_by(canonical_twin_order);
         for (index, location) in twin.locations.iter_mut().enumerate() {
             location.is_canonical = index == 0;
         }
@@ -741,6 +797,270 @@ pub fn order_twins_for_page(twins: &mut [ExactTwin]) {
             .then(b.locations.len().cmp(&a.locations.len()))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+fn resolve_reexport_target_key(reexporter_path: &str, re: &crate::types::ReexportEntry) -> String {
+    if let Some(resolved) = &re.resolved {
+        return super::root_scan::normalize_module_id(resolved).as_key();
+    }
+    if re.source.starts_with('.') {
+        let base_dir = std::path::Path::new(reexporter_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        let mut parts: Vec<String> = base_dir
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        for part in re.source.replace('\\', "/").split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other.to_string()),
+            }
+        }
+        return super::root_scan::normalize_module_id(&parts.join("/")).as_key();
+    }
+    super::root_scan::normalize_module_id(&re.source).as_key()
+}
+
+fn workspace_package_name_for_file(
+    root: &std::path::Path,
+    rel_file: &str,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let normalized = rel_file.replace('\\', "/");
+    let mut dir = std::path::Path::new(normalized.trim_start_matches("./"))
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    loop {
+        let key = dir.to_string_lossy().to_string();
+        if let Some(cached) = cache.get(&key) {
+            if cached.is_some() {
+                return cached.clone();
+            }
+        } else {
+            let manifest = if dir.as_os_str().is_empty() {
+                root.join("package.json")
+            } else {
+                root.join(dir).join("package.json")
+            };
+            let found = std::fs::read_to_string(&manifest)
+                .ok()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+                .and_then(|json| {
+                    json.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .filter(|name| !name.is_empty());
+            cache.insert(key, found.clone());
+            if found.is_some() {
+                return found;
+            }
+        }
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        dir = dir.parent().unwrap_or_else(|| std::path::Path::new(""));
+    }
+}
+
+struct ReexportUsageIndex<'a> {
+    analyses: &'a [FileAnalysis],
+    registry: &'a HashMap<(String, String), SymbolEntry>,
+    root: Option<&'a std::path::Path>,
+    direct_imports: std::collections::HashSet<(String, String)>,
+    bare_imports: std::collections::HashSet<(String, String)>,
+    reexported_by: HashMap<String, Vec<(&'a FileAnalysis, &'a crate::types::ReexportEntry)>>,
+    pkg_name_cache: HashMap<String, Option<String>>,
+}
+
+impl<'a> ReexportUsageIndex<'a> {
+    fn build(
+        analyses: &'a [FileAnalysis],
+        registry: &'a HashMap<(String, String), SymbolEntry>,
+        root: Option<&'a std::path::Path>,
+    ) -> Self {
+        use super::root_scan::normalize_module_id;
+        use std::collections::HashSet;
+
+        let mut direct_imports = HashSet::new();
+        let mut bare_imports = HashSet::new();
+        let mut reexported_by: HashMap<String, Vec<(&FileAnalysis, &crate::types::ReexportEntry)>> =
+            HashMap::new();
+
+        for analysis in analyses {
+            for imp in &analysis.imports {
+                let target_norm = if let Some(target) = &imp.resolved_path {
+                    normalize_module_id(target).as_key()
+                } else {
+                    normalize_module_id(&imp.source).as_key()
+                };
+                for sym in &imp.symbols {
+                    let sym_name = if sym.is_default {
+                        "default".to_string()
+                    } else {
+                        sym.name.clone()
+                    };
+                    direct_imports.insert((target_norm.clone(), sym_name.clone()));
+                    if imp.is_bare && imp.resolved_path.is_none() {
+                        bare_imports.insert((imp.source.clone(), sym_name));
+                    }
+                }
+            }
+            for re in &analysis.reexports {
+                let target_key = resolve_reexport_target_key(&analysis.path, re);
+                reexported_by
+                    .entry(target_key)
+                    .or_default()
+                    .push((analysis, re));
+            }
+        }
+
+        let _ = analyses;
+        Self {
+            analyses,
+            registry,
+            root,
+            direct_imports,
+            bare_imports,
+            reexported_by,
+            pkg_name_cache: HashMap::new(),
+        }
+    }
+
+    fn is_reexporter_consumed(&mut self, reexporter_path: &str, exported_symbol: &str) -> bool {
+        if self
+            .registry
+            .get(&(reexporter_path.to_string(), exported_symbol.to_string()))
+            .is_some_and(|entry| entry.import_count > 0)
+        {
+            return true;
+        }
+        let norm = super::root_scan::normalize_module_id(reexporter_path).as_key();
+        if self
+            .direct_imports
+            .contains(&(norm.clone(), exported_symbol.to_string()))
+            || self.direct_imports.contains(&(norm, "*".to_string()))
+        {
+            return true;
+        }
+        if is_barrel_file_path(reexporter_path)
+            && let Some(root) = self.root
+            && let Some(pkg) =
+                workspace_package_name_for_file(root, reexporter_path, &mut self.pkg_name_cache)
+        {
+            return self
+                .bare_imports
+                .contains(&(pkg.clone(), exported_symbol.to_string()))
+                || self.bare_imports.contains(&(pkg, "*".to_string()));
+        }
+        false
+    }
+
+    fn is_location_live_via_reexports(&mut self, file_path: &str, symbol: &str) -> bool {
+        use std::collections::{HashSet, VecDeque};
+
+        let _ = self.analyses;
+        let start_norm = super::root_scan::normalize_module_id(file_path).as_key();
+        if self
+            .direct_imports
+            .contains(&(start_norm.clone(), "*".to_string()))
+        {
+            return true;
+        }
+
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        let mut queue: VecDeque<(String, String)> = VecDeque::new();
+        visited.insert((start_norm.clone(), symbol.to_string()));
+        queue.push_back((start_norm, symbol.to_string()));
+
+        while let Some((target_norm, cur_symbol)) = queue.pop_front() {
+            let Some(edges) = self.reexported_by.get(&target_norm).cloned() else {
+                continue;
+            };
+            for (reexporter, re) in edges {
+                let mut forwarded: Vec<&str> = Vec::new();
+                match &re.kind {
+                    crate::types::ReexportKind::Star => {
+                        forwarded.push(cur_symbol.as_str());
+                    }
+                    crate::types::ReexportKind::Named(names) => {
+                        for (original, exported) in names {
+                            if original == &cur_symbol {
+                                forwarded.push(exported.as_str());
+                            }
+                        }
+                    }
+                }
+                let next_norm = super::root_scan::normalize_module_id(&reexporter.path).as_key();
+                for exported_name in forwarded {
+                    if self.is_reexporter_consumed(&reexporter.path, exported_name) {
+                        return true;
+                    }
+                    let state = (next_norm.clone(), exported_name.to_string());
+                    if visited.insert(state.clone()) {
+                        queue.push_back(state);
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Detect shadow exports: twins where some non-barrel defining locations are
+/// unused while at least one defining location is live.
+///
+/// Barrel files (`index.ts`, `mod.rs`, ...) forward a symbol rather than acting
+/// as a duplicate definition: a defining file whose export is forwarded through
+/// a consumed re-export chain (including workspace package barrels) is live,
+/// not half-dead.
+pub fn collect_shadow_exports(
+    analyses: &[FileAnalysis],
+    twins: &[ExactTwin],
+    registry: &HashMap<(String, String), SymbolEntry>,
+    root: Option<&std::path::Path>,
+) -> Vec<(String, usize, usize)> {
+    let mut index = ReexportUsageIndex::build(analyses, registry, root);
+    let mut shadow_exports = Vec::new();
+
+    for twin in twins {
+        let barrel_definition_consumed = twin
+            .locations
+            .iter()
+            .any(|loc| is_barrel_file_path(&loc.file_path) && loc.import_count > 0);
+        let mut total_locations = 0;
+        let mut dead_locations = 0;
+
+        for loc in &twin.locations {
+            if is_barrel_file_path(&loc.file_path) {
+                continue;
+            }
+            total_locations += 1;
+            let key = (loc.file_path.clone(), twin.name.clone());
+            let Some(entry) = registry.get(&key) else {
+                continue;
+            };
+            let live = entry.import_count > 0
+                || barrel_definition_consumed
+                || index.is_location_live_via_reexports(&loc.file_path, &twin.name);
+            if !live {
+                dead_locations += 1;
+            }
+        }
+
+        if total_locations >= 2 && dead_locations > 0 && dead_locations < total_locations {
+            shadow_exports.push((twin.name.clone(), total_locations, dead_locations));
+        }
+    }
+
+    shadow_exports
 }
 
 /// Drop groups outside `classes`. An empty filter keeps every group.
@@ -843,6 +1163,21 @@ pub struct TwinSources {
     contents: HashMap<String, Option<String>>,
 }
 
+/// True when `root` is a strict descendant of the snapshot's single recorded
+/// root (canonical comparison; unresolvable paths are never "inside").
+fn request_is_inside_snapshot_root(
+    snapshot: &crate::snapshot::Snapshot,
+    root: &std::path::Path,
+) -> bool {
+    let [owner] = snapshot.metadata.roots.as_slice() else {
+        return false;
+    };
+    let (Ok(owner), Ok(root)) = (std::fs::canonicalize(owner), std::fs::canonicalize(root)) else {
+        return false;
+    };
+    root != owner && root.starts_with(&owner)
+}
+
 impl TwinSources {
     pub fn for_root(root: &std::path::Path) -> Self {
         Self {
@@ -876,8 +1211,14 @@ impl TwinSources {
 
     /// A request root may rebase a single-root snapshot, but cannot erase
     /// multiple source owners recorded by a multi-root scan.
+    ///
+    /// A request root that is a subdirectory of the snapshot's own root names a
+    /// read-only scope (`loct twins apps/App` answered from the full-checkout
+    /// snapshot, see `Snapshot::scoped_to_subdir`). File paths stay relative to
+    /// the snapshot root, so sources must keep resolving against that root and
+    /// not against the subdirectory.
     pub fn for_request(snapshot: &crate::snapshot::Snapshot, root: &std::path::Path) -> Self {
-        if snapshot.metadata.roots.len() > 1 {
+        if snapshot.metadata.roots.len() > 1 || request_is_inside_snapshot_root(snapshot, root) {
             Self::for_snapshot(snapshot)
         } else {
             Self::for_root(root)
@@ -1249,6 +1590,9 @@ fn compute_signature_fingerprint(
 /// The thresholds match the existing `high_similarity_groups` cutoff used in
 /// `print_exact_twins_json` (>= 0.8 → real duplicate).
 pub fn twin_action(twin: &ExactTwin) -> &'static str {
+    if twin.classification == TwinClassification::PlatformVariant {
+        return "platform-specific implementations selected by disjoint cfg predicates";
+    }
     if twin.classification == TwinClassification::Mirror {
         return "verify the mirror contract is current; do not consolidate";
     }
@@ -1419,6 +1763,304 @@ pub fn detect_exact_twins_with_frameworks(
     )
 }
 
+/// Platform predicate of a `#[cfg(...)]` attribute, kept structural so that
+/// pairwise disjointness can be proven for `all`/`any`/`not` combinations
+/// (Band 2 Cut 2.3, ported from claude `f17d083d`). Negation keeps the exact
+/// `target_os` value it negates: `not(target_os = "tvos")` stays compatible
+/// with `target_os = "watchos"`. Non-platform atoms (`feature = "…"`, `test`,
+/// …) become `Unknown`; they can never prove disjointness and negating one
+/// proves nothing, so predicates without a disjointness proof keep the twin
+/// in its previous classification.
+#[derive(Clone, Debug)]
+enum PlatformCfg {
+    Family(&'static str),
+    Os(String),
+    Not(Box<PlatformCfg>),
+    Any(Vec<PlatformCfg>),
+    All(Vec<PlatformCfg>),
+    Unknown,
+}
+
+impl PlatformCfg {
+    fn family(&self) -> Option<&str> {
+        match self {
+            Self::Family(family) => Some(family),
+            Self::Os(os) => match os.as_str() {
+                "windows" => Some("windows"),
+                "linux" | "macos" | "ios" | "tvos" | "watchos" | "visionos" | "android"
+                | "freebsd" | "openbsd" | "netbsd" | "dragonfly" | "illumos" | "solaris"
+                | "aix" | "haiku" => Some("unix"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Conservative subset proof: every target admitted by `self` is also
+    /// admitted by `other`. `false` means "no proof", never "not a subset".
+    fn implies(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => false,
+            (Self::Any(items), _) => items.iter().all(|item| item.implies(other)),
+            (_, Self::All(items)) => items.iter().all(|item| self.implies(item)),
+            (Self::All(items), _) => items.iter().any(|item| item.implies(other)),
+            (_, Self::Any(items)) => items.iter().any(|item| self.implies(item)),
+            (_, Self::Not(negated)) => self.disjoint(negated),
+            (Self::Not(_), _) => false,
+            (Self::Os(a), Self::Os(b)) => a == b,
+            (Self::Os(_), Self::Family(family)) => self.family() == Some(family),
+            (Self::Family(a), Self::Family(b)) => a == b,
+            (Self::Family(_), Self::Os(_)) => false,
+        }
+    }
+
+    /// Conservative emptiness proof for the intersection; `false` means
+    /// "cannot prove disjoint", which keeps the previous classification.
+    fn disjoint(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => false,
+            (Self::Any(items), _) => items.iter().all(|item| item.disjoint(other)),
+            (_, Self::Any(items)) => items.iter().all(|item| self.disjoint(item)),
+            (Self::All(items), _) => items.iter().any(|item| item.disjoint(other)),
+            (_, Self::All(items)) => items.iter().any(|item| self.disjoint(item)),
+            (Self::Not(negated), _) => other.implies(negated),
+            (_, Self::Not(negated)) => self.implies(negated),
+            (Self::Os(a), Self::Os(b)) => a != b,
+            _ => self
+                .family()
+                .zip(other.family())
+                .is_some_and(|(a, b)| a != b),
+        }
+    }
+}
+
+/// Tiny recursive-descent parser for the inside of `#[cfg(...)]`
+/// (ported from claude `f17d083d`, emitting [`PlatformCfg`]).
+struct CfgParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CfgParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        if self.src.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ident(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.src.len()
+            && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        std::str::from_utf8(&self.src[start..self.pos]).ok()
+    }
+
+    fn string(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        if self.src.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        let start = self.pos + 1;
+        let end = start + self.src[start..].iter().position(|b| *b == b'"')?;
+        self.pos = end + 1;
+        std::str::from_utf8(&self.src[start..end]).ok()
+    }
+
+    fn predicate(&mut self) -> Option<PlatformCfg> {
+        let name = self.ident()?;
+        if self.eat(b'(') {
+            let mut args = Vec::new();
+            loop {
+                if self.eat(b')') {
+                    break;
+                }
+                args.push(self.predicate()?);
+                if !self.eat(b',') {
+                    if !self.eat(b')') {
+                        return None;
+                    }
+                    break;
+                }
+            }
+            return Some(match name {
+                "not" if args.len() == 1 => match args.remove(0) {
+                    // Negating what we do not model proves nothing.
+                    PlatformCfg::Unknown => PlatformCfg::Unknown,
+                    negated => PlatformCfg::Not(Box::new(negated)),
+                },
+                "all" => PlatformCfg::All(args),
+                "any" => PlatformCfg::Any(args),
+                _ => PlatformCfg::Unknown,
+            });
+        }
+        if self.eat(b'=') {
+            let value = self.string()?;
+            return Some(match name {
+                "target_os" => PlatformCfg::Os(value.into()),
+                "target_family" => match value {
+                    "unix" => PlatformCfg::Family("unix"),
+                    "windows" => PlatformCfg::Family("windows"),
+                    "wasm" => PlatformCfg::Family("wasm"),
+                    _ => PlatformCfg::Unknown,
+                },
+                _ => PlatformCfg::Unknown,
+            });
+        }
+        Some(match name {
+            "unix" => PlatformCfg::Family("unix"),
+            "windows" => PlatformCfg::Family("windows"),
+            _ => PlatformCfg::Unknown,
+        })
+    }
+}
+
+/// Platform predicate of one `cfg(...)` body; `None` when unparsable.
+fn parse_cfg_predicate(body: &str) -> Option<PlatformCfg> {
+    let mut parser = CfgParser::new(body);
+    let cfg = parser.predicate()?;
+    parser.skip_ws();
+    (parser.pos == parser.src.len()).then_some(cfg)
+}
+
+type PlatformModules = HashMap<std::path::PathBuf, Option<(String, PlatformCfg)>>;
+
+fn platform_modules(analyses: &[FileAnalysis], sources: &mut TwinSources) -> PlatformModules {
+    use std::path::Path;
+
+    let mut modules = PlatformModules::new();
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .expect("bundled Rust grammar");
+    for file in analyses.iter().filter(|file| {
+        file.path.ends_with(".rs") && file.imports.iter().any(|import| import.is_mod_declaration)
+    }) {
+        let Some(source) = sources.read(&file.path) else {
+            continue;
+        };
+        let Some(tree) = parser.parse(source, None) else {
+            continue;
+        };
+        let parent = Path::new(&file.path);
+        let dir = parent.parent().unwrap_or_else(|| Path::new(""));
+        let stem = parent.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let module_dir = if matches!(stem, "main" | "lib" | "mod") {
+            dir.to_owned()
+        } else {
+            dir.join(stem)
+        };
+
+        // Only direct, external siblings share this parent. Inline mod, macro
+        // tokens and commented-out declarations must not enter this index.
+        let mut cursor = tree.root_node().walk();
+        for item in tree.root_node().named_children(&mut cursor) {
+            if item.kind() != "mod_item" || item.child_by_field_name("body").is_some() {
+                continue;
+            }
+            let Some(name) = item.child_by_field_name("name") else {
+                continue;
+            };
+            let name = &source[name.byte_range()];
+            let mut cfg = None;
+            let mut explicit_path = None;
+            let mut attr = item.prev_named_sibling();
+            while let Some(node) = attr {
+                attr = node.prev_named_sibling();
+                if matches!(node.kind(), "line_comment" | "block_comment") {
+                    continue;
+                }
+                if node.kind() != "attribute_item" {
+                    break;
+                }
+                let Some(attribute) = node.named_child(0) else {
+                    continue;
+                };
+                let attr_text = source[attribute.byte_range()].trim();
+                if let Some(body) = attr_text
+                    .strip_prefix("cfg")
+                    .map(str::trim_start)
+                    .and_then(|rest| rest.strip_prefix('('))
+                    .and_then(|rest| rest.trim_end().strip_suffix(')'))
+                {
+                    // Several `#[cfg(...)]` attributes on one item conjoin.
+                    let parsed = parse_cfg_predicate(body).unwrap_or(PlatformCfg::Unknown);
+                    cfg = Some(match cfg.take() {
+                        Some(prior) => PlatformCfg::All(vec![prior, parsed]),
+                        None => parsed,
+                    });
+                }
+                if attribute
+                    .named_child(0)
+                    .is_some_and(|key| &source[key.byte_range()] == "path")
+                    && let Some(value) = attribute.child_by_field_name("value")
+                {
+                    explicit_path = source[value.byte_range()]
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .map(|v| dir.join(v));
+                }
+            }
+
+            let paths = match explicit_path {
+                Some(path) => vec![path],
+                None => vec![
+                    module_dir.join(format!("{name}.rs")),
+                    module_dir.join(name).join("mod.rs"),
+                ],
+            };
+            for path in paths {
+                modules
+                    .entry(path)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert_with(|| cfg.clone().map(|cfg| (file.path.clone(), cfg)));
+            }
+        }
+    }
+    modules
+}
+
+fn disjoint_siblings(locations: &[TwinLocation], modules: &PlatformModules) -> bool {
+    let mut prior = Vec::new();
+    for location in locations {
+        let Some(Some((parent, cfg))) = modules.get(std::path::Path::new(&location.file_path))
+        else {
+            return false;
+        };
+        if prior
+            .iter()
+            .any(|&(p, other)| parent != p || !cfg.disjoint(other))
+        {
+            return false;
+        }
+        prior.push((parent, cfg));
+    }
+    prior.len() >= 2
+}
+
 /// Root-aware twin pipeline; the rootless API retains AST evidence only and
 /// qualifies unavailable source instead of reading the caller's directory.
 pub fn detect_exact_twins_with_sources(
@@ -1465,6 +2107,7 @@ pub fn detect_exact_twins_with_sources(
     // Filter to only symbols exported from multiple files
     let mut twins: Vec<ExactTwin> = Vec::new();
 
+    let mut platforms = None;
     for (name, locations_raw) in symbol_map {
         // Skip generic method names (new, from, clone, etc.)
         if is_generic_method(&name) {
@@ -1562,27 +2205,11 @@ pub fn detect_exact_twins_with_sources(
             continue;
         }
 
-        // Determine canonical location:
-        // 1. Most imports
-        // 2. If tie, shortest path (likely more central)
-        // 3. If still tie, first alphabetically (deterministic)
-        if !locations.is_empty() {
-            let max_imports = locations.iter().map(|l| l.import_count).max().unwrap_or(0);
-
-            let mut canonicals: Vec<&mut TwinLocation> = locations
-                .iter_mut()
-                .filter(|l| l.import_count == max_imports)
-                .collect();
-
-            // If multiple have max imports, pick shortest path
-            if canonicals.len() > 1 {
-                canonicals.sort_by_key(|l| l.file_path.len());
-            }
-
-            // Mark first as canonical
-            if let Some(canonical) = canonicals.first_mut() {
-                canonical.is_canonical = true;
-            }
+        // Determine canonical location with the shared selector: defining
+        // file before barrel re-export surface, then most imports, shortest
+        // path, alphabetical (deterministic).
+        if let Some(index) = choose_canonical_twin_index(&locations) {
+            locations[index].is_canonical = true;
         }
 
         let mut kinds: Vec<_> = locations.iter().map(|l| &l.kind).collect();
@@ -1625,7 +2252,15 @@ pub fn detect_exact_twins_with_sources(
         // Legacy classification stays in the contract; derive it consistently
         // with the shape-evidence class: only shape-backed twins are
         // "duplicate", everything without evidence is "namesake".
-        let classification = if is_mirror {
+        let platform_variant = !source_unknown
+            && locations.iter().all(|l| l.file_path.ends_with(".rs"))
+            && disjoint_siblings(
+                &locations,
+                platforms.get_or_insert_with(|| platform_modules(analyses, sources)),
+            );
+        let classification = if platform_variant {
+            TwinClassification::PlatformVariant
+        } else if is_mirror {
             TwinClassification::Mirror
         } else if different_kinds {
             TwinClassification::Namesake
@@ -1646,7 +2281,8 @@ pub fn detect_exact_twins_with_sources(
             class,
             shape_match,
             single_module_target,
-            exclude_from_score: (!shape_match && single_module_target)
+            exclude_from_score: platform_variant
+                || (!shape_match && single_module_target)
                 || (source_unknown && matches!(class, TwinClass::Exact | TwinClass::ShapeSimilar)),
         });
     }
@@ -1657,11 +2293,13 @@ pub fn detect_exact_twins_with_sources(
     twins
 }
 
-/// Print exact twins in human-readable format
-pub fn print_exact_twins_human(twins: &[ExactTwin]) {
+/// Format exact twins results in human-readable format.
+pub fn format_exact_twins_human(twins: &[ExactTwin]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
     if twins.is_empty() {
-        println!("No exact twins found - all symbol names are unique!");
-        return;
+        let _ = writeln!(out, "No exact twins found - all symbol names are unique!");
+        return out;
     }
 
     // Classify by recommendation, not just language. Namesakes and mirrors can
@@ -1675,50 +2313,61 @@ pub fn print_exact_twins_human(twins: &[ExactTwin]) {
         .filter(|twin| twin.classification != TwinClassification::Duplicate)
         .collect();
 
-    println!("EXACT TWINS ({} found)", twins.len());
-    println!();
+    let _ = writeln!(out, "EXACT TWINS ({} found)", twins.len());
+    let _ = writeln!(out);
 
     if !duplicates.is_empty() {
-        println!(
+        let _ = writeln!(
+            out,
             "  [!] DUPLICATES ({} groups) - likely need consolidation:",
             duplicates.len()
         );
-        println!();
+        let _ = writeln!(out);
         for twin in &duplicates {
-            print_twin_details(twin);
+            write_twin_details(&mut out, twin);
         }
     }
 
     if !non_duplicates.is_empty() {
-        println!(
-            "  [i] NAMESAKES / MIRRORS ({} groups) - do not consolidate blindly:",
+        let _ = writeln!(
+            out,
+            "  [i] NAMESAKES / MIRRORS / PLATFORM VARIANTS ({} groups) - do not consolidate blindly:",
             non_duplicates.len()
         );
-        println!();
+        let _ = writeln!(out);
         for twin in &non_duplicates {
-            print_twin_details(twin);
+            write_twin_details(&mut out, twin);
         }
     }
 
-    println!("Summary:");
-    println!("  Duplicate groups: {} (actionable)", duplicates.len());
-    println!(
-        "  Namesake / mirror groups: {} (verify or rename)",
+    let _ = writeln!(out, "Summary:");
+    let _ = writeln!(out, "  Duplicate groups: {} (actionable)", duplicates.len());
+    let _ = writeln!(
+        out,
+        "  Namesake / mirror / platform variant groups: {} (verify or rename)",
         non_duplicates.len()
     );
     let total_dups: usize = twins.iter().map(|t| t.locations.len()).sum();
-    println!("  Total duplicate definitions: {}", total_dups);
+    let _ = writeln!(out, "  Total duplicate definitions: {}", total_dups);
+    out
 }
 
-/// Helper to print individual twin details
-fn print_twin_details(twin: &ExactTwin) {
-    println!("  Symbol: {}", twin.name);
-    println!("    Classification: {:?}", twin.classification);
-    println!("    Class: {}", twin.class.as_str());
-    println!("    Action: {}", twin_action(twin));
+/// Print exact twins in human-readable format
+pub fn print_exact_twins_human(twins: &[ExactTwin]) {
+    print!("{}", format_exact_twins_human(twins));
+}
+
+/// Helper to format individual twin details
+fn write_twin_details(out: &mut String, twin: &ExactTwin) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "  Symbol: {}", twin.name);
+    let _ = writeln!(out, "    Classification: {:?}", twin.classification);
+    let _ = writeln!(out, "    Class: {}", twin.class.as_str());
+    let _ = writeln!(out, "    Action: {}", twin_action(twin));
     for loc in &twin.locations {
         let canonical_marker = if loc.is_canonical { " CANONICAL" } else { "" };
-        println!(
+        let _ = writeln!(
+            out,
             "    ├─ {}:{} ({}) - {} imports{}",
             loc.file_path, loc.line, loc.kind, loc.import_count, canonical_marker
         );
@@ -1729,13 +2378,17 @@ fn print_twin_details(twin: &ExactTwin) {
         .iter()
         .filter(|l| l.import_count == 0)
         .count();
-    if zero_import_count > 0 && zero_import_count < twin.locations.len() {
-        println!(
+    if twin.classification == TwinClassification::Duplicate
+        && zero_import_count > 0
+        && zero_import_count < twin.locations.len()
+    {
+        let _ = writeln!(
+            out,
             "    └─ [TIP] {} location(s) have 0 imports - candidates for removal or consolidation",
             zero_import_count
         );
     }
-    println!();
+    let _ = writeln!(out);
 }
 
 /// Print exact twins in JSON format
@@ -2735,6 +3388,52 @@ mod source_evidence_tests {
     }
 
     #[test]
+    fn only_mutually_exclusive_sibling_modules_are_platform_variants() {
+        for (left, right, variant) in [
+            ("unix", "windows", true),
+            ("target_os = \"linux\"", "target_os = \"macos\"", true),
+            ("unix", "target_os = \"macos\"", false),
+            ("unix", "feature = \"windows\"", false),
+            ("unix", "", false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let attr = |pred: &str| {
+                if pred.is_empty() {
+                    String::new()
+                } else {
+                    format!("#[cfg({pred})]")
+                }
+            };
+            std::fs::write(
+                root.path().join("lib.rs"),
+                format!("{}\nmod a;\n{}\nmod b;", attr(left), attr(right)),
+            )
+            .unwrap();
+            for child in ["a.rs", "b.rs"] {
+                std::fs::write(root.path().join(child), "pub fn shared() {}").unwrap();
+            }
+            let mut parent = FileAnalysis::new("lib.rs".into());
+            let mut decl =
+                crate::types::ImportEntry::new("mod::a".into(), crate::types::ImportKind::Static);
+            decl.is_mod_declaration = true;
+            parent.imports.push(decl);
+            let files = [parent, file("a.rs"), file("b.rs")];
+            let twins = detect_exact_twins_with_sources(
+                &files,
+                false,
+                None,
+                &mut TwinSources::for_root(root.path()),
+            );
+            assert_eq!(twins.len(), 1);
+            assert_eq!(
+                twins[0].classification == TwinClassification::PlatformVariant,
+                variant
+            );
+            assert_eq!(omit_from_duplicate_groups(&twins[0]), variant);
+        }
+    }
+
+    #[test]
     fn missing_owned_source_retains_sensor_with_verification_action() {
         let root = tempfile::tempdir().expect("root");
         let files = [file("a.rs"), file("b.rs")];
@@ -2833,5 +3532,98 @@ mod source_evidence_tests {
         );
         assert_eq!(twins.len(), 1);
         assert!(twins[0].exclude_from_score);
+    }
+
+    // Band 2 Cut 2.3 atoms ported from claude f17d083d: complex cfg
+    // predicates (all/any/not) and #[path]-routed platform variants.
+
+    #[test]
+    fn cfg_predicates_parse_to_platform_sets() {
+        let cfg = |s: &str| parse_cfg_predicate(s).expect("parsable");
+        let disjoint = |a: &str, b: &str| cfg(a).disjoint(&cfg(b));
+        assert!(disjoint("unix", "windows"));
+        assert!(disjoint("not(windows)", "windows"));
+        assert!(disjoint(r#"target_os = "linux""#, r#"target_os = "macos""#));
+        assert!(disjoint(r#"all(unix, feature = "x")"#, "windows"));
+        assert!(disjoint(
+            r#"any(target_os = "macos", target_os = "ios")"#,
+            r#"target_os = "linux""#
+        ));
+        assert!(!disjoint("unix", r#"target_os = "linux""#));
+        assert!(disjoint(
+            r#"not(target_os = "macos")"#,
+            r#"target_os = "macos""#
+        ));
+        // Negation keeps the exact target_os value: watchos is admitted by
+        // not(target_os = "tvos"), so there is no disjointness proof even
+        // though both map to the unix family.
+        assert!(!disjoint(
+            r#"not(target_os = "tvos")"#,
+            r#"target_os = "watchos""#
+        ));
+        // Negating a non-platform predicate proves nothing.
+        assert!(!disjoint(r#"not(feature = "x")"#, r#"feature = "x""#));
+        assert!(!disjoint("test", "windows"));
+        assert!(!disjoint(r#"not(all(unix, feature = "x"))"#, "unix"));
+    }
+
+    #[test]
+    fn path_attribute_and_not_predicate_are_followed() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(
+            root.path().join("lib.rs"),
+            "#[cfg(windows)]\n#[path = \"imp_win.rs\"]\nmod imp;\n\
+             #[cfg(not(windows))]\n#[path = \"imp_posix.rs\"]\nmod imp;\n",
+        )
+        .expect("write parent");
+        for child in ["imp_win.rs", "imp_posix.rs"] {
+            std::fs::write(root.path().join(child), "pub fn shared() {}\n").expect("write child");
+        }
+        let mut parent = FileAnalysis::new("lib.rs".into());
+        let mut decl =
+            crate::types::ImportEntry::new("mod::imp".into(), crate::types::ImportKind::Static);
+        decl.is_mod_declaration = true;
+        parent.imports.push(decl);
+        let files = [parent, file("imp_win.rs"), file("imp_posix.rs")];
+        let twins = detect_exact_twins_with_sources(
+            &files,
+            false,
+            None,
+            &mut TwinSources::for_root(root.path()),
+        );
+        assert_eq!(twins.len(), 1);
+        assert_eq!(twins[0].classification, TwinClassification::PlatformVariant);
+        assert!(omit_from_duplicate_groups(&twins[0]));
+        assert!(twin_action(&twins[0]).contains("disjoint cfg"));
+    }
+
+    #[test]
+    fn overlapping_not_predicates_keep_their_classification() {
+        // not(target_os = "tvos") overlaps target_os = "watchos": no proof,
+        // no platform_variant.
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(
+            root.path().join("lib.rs"),
+            "#[cfg(not(target_os = \"tvos\"))]\nmod a;\n\
+             #[cfg(target_os = \"watchos\")]\nmod b;\n",
+        )
+        .expect("write parent");
+        for child in ["a.rs", "b.rs"] {
+            std::fs::write(root.path().join(child), "pub fn shared() {}\n").expect("write child");
+        }
+        let mut parent = FileAnalysis::new("lib.rs".into());
+        let mut decl =
+            crate::types::ImportEntry::new("mod::a".into(), crate::types::ImportKind::Static);
+        decl.is_mod_declaration = true;
+        parent.imports.push(decl);
+        let files = [parent, file("a.rs"), file("b.rs")];
+        let twins = detect_exact_twins_with_sources(
+            &files,
+            false,
+            None,
+            &mut TwinSources::for_root(root.path()),
+        );
+        assert_eq!(twins.len(), 1);
+        assert_ne!(twins[0].classification, TwinClassification::PlatformVariant);
     }
 }

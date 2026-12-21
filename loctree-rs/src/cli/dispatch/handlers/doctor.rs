@@ -3,6 +3,7 @@
 #[cfg(test)]
 use crate::test_env as env;
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -13,8 +14,12 @@ use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
 use crate::cli::command::{DoctorOptions, GlobalOptions};
 use crate::snapshot::{
-    Snapshot, SnapshotMetadata, cache_base_dir, is_git_dirty, normalize_roots_for_scope_compare,
-    project_cache_dir, resolve_snapshot_root,
+    Snapshot, SnapshotMetadata, cache_base_dir, is_git_dirty, legacy_json_publish_enabled,
+    metadata_commit_is_stale, normalize_roots_for_scope_compare, project_cache_dir,
+    resolve_snapshot_root,
+};
+use crate::snapshot_db::{
+    CHECKOUTS_DIR, CheckoutStore, SNAPSHOT_DB_FILE, StoreInspection, StoreStatus,
 };
 
 use super::super::DispatchResult;
@@ -52,6 +57,11 @@ pub struct DoctorReport {
     /// class H). `None` for modes that walk nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enumeration: Option<EnumerationInfo>,
+    /// One-line advisories that do not change a scope verdict, e.g. a stale
+    /// in-tree `.loctree/context-atlas` beside a newer central cache (additive,
+    /// omitted when empty, so schema `"1.2"` readers are unaffected).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What the doctor actually walked, and whether it finished. A truncated
@@ -77,6 +87,11 @@ pub struct CacheEntry {
     pub cache_size_bytes: Option<u64>,
     pub scope_state: Option<ScopeState>,
     pub fix_command: Option<String>,
+    /// Per-checkout SQLite store summary (`snapshot_db::CheckoutStore::status`),
+    /// filled when the entry is validated against a project root. Additive
+    /// and omitted when absent, so schema `"1.2"` readers are unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_store: Option<StoreStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,10 +164,32 @@ pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
                 // enumeration that peaked at 20.8 GiB RSS; global inspection
                 // now requires the explicit `--list` opt-in.
                 eprintln!("{hint}");
-                println!(
-                    "No loctree project detected here; nothing was walked. \
-                     Global cache inspection requires opt-in: `loct doctor --list`."
-                );
+                let notice = "No loctree project detected here; nothing was walked. \
+                     Global cache inspection requires opt-in: `loct doctor --list`.";
+                // `--json` keeps stdout machine-parseable: the prose goes to
+                // stderr and stdout carries a valid, empty report whose
+                // `warnings` say why nothing was walked.
+                if opts.json || global.json {
+                    eprintln!("{notice}");
+                    let report = DoctorReport {
+                        schema_version: "1.2".to_string(),
+                        generated_at: now_iso8601(),
+                        entries: Vec::new(),
+                        enumeration: None,
+                        warnings: vec![notice.to_string()],
+                    };
+                    return match serde_json::to_string_pretty(&report) {
+                        Ok(json) => {
+                            println!("{json}");
+                            DispatchResult::Exit(0)
+                        }
+                        Err(err) => {
+                            eprintln!("[loct][doctor] failed to serialize report: {err}");
+                            DispatchResult::Exit(1)
+                        }
+                    };
+                }
+                println!("{notice}");
                 return DispatchResult::Exit(0);
             }
         }
@@ -160,10 +197,16 @@ pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
         opts
     };
 
-    // --fix needs scope_state populated to know what to purge. Force --scope
-    // on so the operator can pass `--fix` without remembering the implied flag.
+    // --fix and explicit `--project` (without --list/--cache) need scope_state
+    // populated so doctor always performs the same project-local checks in text
+    // and `--json` modes (handles `loct doctor --project "$PWD" --json`).
     let effective_storage;
-    let opts_for_report: &DoctorOptions = if opts_with_default.fix && !opts_with_default.scope {
+    let opts_for_report: &DoctorOptions = if (opts_with_default.fix
+        || (opts_with_default.project.is_some()
+            && !opts_with_default.list
+            && !opts_with_default.cache))
+        && !opts_with_default.scope
+    {
         effective_storage = DoctorOptions {
             scope: true,
             ..opts_with_default.clone()
@@ -201,6 +244,8 @@ pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
         }
     }
 
+    report.warnings = stale_atlas_warnings(&report, opts_for_report);
+
     if opts_with_default.json || global.json {
         match serde_json::to_string_pretty(&report) {
             Ok(json) => println!("{json}"),
@@ -211,8 +256,58 @@ pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
         }
     } else {
         render_human(&report);
+        for warning in &report.warnings {
+            println!("warning: {warning}");
+        }
+    }
+    // Exit honesty: a corrupt store is a failed check in text AND json form.
+    // The global `--list` inventory stays informational.
+    if !opts_for_report.list && has_hard_store_corruption(&report) {
+        return DispatchResult::Exit(1);
     }
     DispatchResult::Exit(0)
+}
+
+/// True when any validated entry reports a corrupt or unreadable store.
+fn has_hard_store_corruption(report: &DoctorReport) -> bool {
+    report
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.scope_state, Some(ScopeState::Corrupt(_))))
+}
+
+/// A pre-0.16 in-tree `.loctree/context-atlas` that still sits next to the
+/// central cache atlas. Names the active `atlas_dir` so the operator knows
+/// which copy `loct context` actually reads. Project-local modes only: the
+/// global `--list` inventory does not stat every cached project.
+fn stale_atlas_roots(report: &DoctorReport, opts: &DoctorOptions) -> Vec<String> {
+    if opts.list {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut roots = Vec::new();
+    for entry in &report.entries {
+        let Some(root) = entry.canonical_root.as_deref() else {
+            continue;
+        };
+        if !seen.insert(root.to_string()) {
+            continue;
+        }
+        if super::context::atlas::legacy_atlas_staleness_line(std::path::Path::new(root)).is_some()
+        {
+            roots.push(root.to_string());
+        }
+    }
+    roots
+}
+
+fn stale_atlas_warnings(report: &DoctorReport, opts: &DoctorOptions) -> Vec<String> {
+    stale_atlas_roots(report, opts)
+        .into_iter()
+        .filter_map(|root| {
+            super::context::atlas::legacy_atlas_staleness_line(std::path::Path::new(&root))
+        })
+        .collect()
 }
 
 fn uses_legacy_doctor(opts: &DoctorOptions, global: &GlobalOptions) -> bool {
@@ -232,13 +327,15 @@ fn uses_legacy_doctor(opts: &DoctorOptions, global: &GlobalOptions) -> bool {
 /// `--fix`, `--project`, `--json`. Anything else (positional roots,
 /// `--include-tests`, `--apply-suppressions`) is handled by the legacy
 /// doctor path above and never reaches this function in default mode.
-fn needs_default_mode(opts: &DoctorOptions, global: &GlobalOptions) -> bool {
+fn needs_default_mode(opts: &DoctorOptions, _global: &GlobalOptions) -> bool {
+    // `--json` / global `--json` choose the output FORMAT, not the scope. A
+    // bare `loct doctor --json` must run the same per-project checks as bare
+    // `loct doctor`; treating json as an explicit mode produced `entries: []`
+    // while the text form reported an issue for the same checkout.
     !opts.cache
         && !opts.scope
         && !opts.list
         && !opts.fix
-        && !opts.json
-        && !global.json
         && opts.project.is_none()
         && opts.roots.is_empty()
 }
@@ -324,8 +421,9 @@ fn build_report(opts: &DoctorOptions) -> Result<DoctorReport> {
     // equality against `entry.file_name()` of locally-iterated cache dirs.
     let target_id: Option<String> = resolved_project.as_deref().map(project_id_for);
 
-    let (mut entries, enumeration) = if opts.list || opts.cache || opts.scope {
-        let (entries, stats) = enumerate_cache_entries(target_id.as_deref())?;
+    let (mut entries, corrupt_reasons, enumeration) = if opts.list || opts.cache || opts.scope {
+        let (entries, corrupt_reasons, stats) =
+            enumerate_cache_entries_detailed(target_id.as_deref())?;
         let scope = if target_id.is_some() {
             "project-local"
         } else {
@@ -333,6 +431,7 @@ fn build_report(opts: &DoctorOptions) -> Result<DoctorReport> {
         };
         (
             entries,
+            corrupt_reasons,
             Some(EnumerationInfo {
                 scope: scope.to_string(),
                 complete: stats.complete(),
@@ -340,11 +439,15 @@ fn build_report(opts: &DoctorOptions) -> Result<DoctorReport> {
             }),
         )
     } else {
-        (Vec::new(), None)
+        (Vec::new(), HashMap::new(), None)
     };
 
     if opts.scope {
-        annotate_scope(&mut entries, resolved_project.as_deref());
+        annotate_scope_with_diagnostics(
+            &mut entries,
+            resolved_project.as_deref(),
+            &corrupt_reasons,
+        );
     }
 
     Ok(DoctorReport {
@@ -352,6 +455,7 @@ fn build_report(opts: &DoctorOptions) -> Result<DoctorReport> {
         generated_at: now_iso8601(),
         entries,
         enumeration,
+        warnings: Vec::new(),
     })
 }
 
@@ -363,14 +467,32 @@ fn build_report(opts: &DoctorOptions) -> Result<DoctorReport> {
 /// If `requested_root` is `Some` but no entry was enumerated for that root
 /// (the cache is empty for that project), a synthetic `NotFound` entry is
 /// appended so the operator sees the gap rather than a silent empty list.
+#[cfg(test)]
 fn annotate_scope(entries: &mut Vec<CacheEntry>, requested_root: Option<&Path>) {
+    annotate_scope_with_diagnostics(entries, requested_root, &HashMap::new());
+}
+
+fn annotate_scope_with_diagnostics(
+    entries: &mut Vec<CacheEntry>,
+    requested_root: Option<&Path>,
+    corrupt_reasons: &HashMap<String, String>,
+) {
     for entry in entries.iter_mut() {
         let canonical_path = entry.canonical_root.as_deref().map(PathBuf::from);
         let asked_root: Option<&Path> = requested_root.or(canonical_path.as_deref());
-        let state = validate_scope(entry, asked_root);
+        let corrupt_reason = corrupt_reasons.get(&entry.project_id).map(String::as_str);
+        let state = validate_scope_with_reason(entry, asked_root, corrupt_reason);
+        if entry.canonical_root.is_none()
+            && matches!(state, ScopeState::NotFound)
+            && let Some(root) = asked_root
+        {
+            entry.canonical_root = Some(root.display().to_string());
+        }
         let project_root = asked_root.unwrap_or(Path::new("."));
         entry.fix_command = fix_command_for(&state, project_root);
         entry.scope_state = Some(state);
+        // Meta rows + git HEAD only; never hydrates the store's payloads.
+        entry.checkout_store = asked_root.and_then(|root| CheckoutStore::status(root).ok());
     }
 
     if entries.is_empty()
@@ -384,7 +506,8 @@ fn annotate_scope(entries: &mut Vec<CacheEntry>, requested_root: Option<&Path>) 
             last_scan_mtime: None,
             cache_size_bytes: None,
             scope_state: Some(ScopeState::NotFound),
-            fix_command: Some(format!("loct scan --project {}", project_root.display())),
+            fix_command: Some(format!("loct scan {}", project_root.display())),
+            checkout_store: CheckoutStore::status(project_root).ok(),
         });
     }
 }
@@ -409,19 +532,44 @@ fn validate_scope(entry: &CacheEntry, requested_root: Option<&Path>) -> ScopeSta
         .map(Path::to_path_buf)
         .unwrap_or_else(|| canonical_root.clone());
 
-    let snapshot = match Snapshot::load(&asked_root) {
-        Ok(snapshot) => snapshot,
+    load_and_validate_scope(&asked_root)
+}
+
+fn validate_scope_with_reason(
+    entry: &CacheEntry,
+    requested_root: Option<&Path>,
+    corrupt_reason: Option<&str>,
+) -> ScopeState {
+    if let Some(reason) = corrupt_reason {
+        return ScopeState::Corrupt(reason.to_string());
+    }
+    if entry.canonical_root.is_none()
+        && let Some(asked_root) = requested_root
+    {
+        return load_and_validate_scope(asked_root);
+    }
+    validate_scope(entry, requested_root)
+}
+
+fn load_and_validate_scope(asked_root: &Path) -> ScopeState {
+    // Metadata only: a multi-hundred-MiB payload is never hydrated to
+    // answer a scope question.
+    let metadata = match Snapshot::load_metadata(asked_root) {
+        Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ScopeState::NotFound,
         Err(err) => return ScopeState::Corrupt(format!("load failed: {err}")),
     };
+    validate_loaded_metadata(&metadata, asked_root)
+}
 
-    let snapshot_root = resolve_snapshot_root(std::slice::from_ref(&asked_root));
-    let requested =
-        normalize_roots_for_scope_compare(std::iter::once(asked_root.as_path()), &snapshot_root);
-    let actual = normalize_roots_for_scope_compare(
-        snapshot.metadata.roots.iter().map(Path::new),
-        &snapshot_root,
-    );
+fn validate_loaded_metadata(metadata: &SnapshotMetadata, asked_root: &Path) -> ScopeState {
+    if first_root(metadata).is_none() {
+        return ScopeState::Corrupt("no canonical_root in cached snapshot".into());
+    }
+    let snapshot_root = resolve_snapshot_root(&[asked_root.to_path_buf()]);
+    let requested = normalize_roots_for_scope_compare(std::iter::once(asked_root), &snapshot_root);
+    let actual =
+        normalize_roots_for_scope_compare(metadata.roots.iter().map(Path::new), &snapshot_root);
 
     if requested != actual {
         return ScopeState::ScopeMismatch {
@@ -430,7 +578,7 @@ fn validate_scope(entry: &CacheEntry, requested_root: Option<&Path>) -> ScopeSta
         };
     }
 
-    if snapshot.is_commit_stale(&snapshot_root) {
+    if metadata_commit_is_stale(metadata, &snapshot_root) {
         return ScopeState::StaleCommit;
     }
     if matches!(is_git_dirty(&snapshot_root), Some(true)) {
@@ -445,12 +593,14 @@ fn fix_command_for(state: &ScopeState, project_root: &Path) -> Option<String> {
     let display = project_root.display();
     match state {
         ScopeState::Fresh => None,
+        // `loct scan` takes the project as a positional path (it has no
+        // `--project` flag); `--fresh` is a global flag.
         ScopeState::StaleCommit | ScopeState::DirtyWorktree => {
-            Some(format!("loct scan --fresh --project {display}"))
+            Some(format!("loct scan --fresh {display}"))
         }
         ScopeState::ScopeMismatch { .. } => Some(format!("loct doctor --fix --project {display}")),
         ScopeState::Corrupt(_) => Some(format!("manual: investigate {display}")),
-        ScopeState::NotFound => Some(format!("loct scan --project {display}")),
+        ScopeState::NotFound => Some(format!("loct scan {display}")),
     }
 }
 
@@ -506,9 +656,12 @@ fn run_fix(report: &DoctorReport, opts: &DoctorOptions) -> std::result::Result<(
         .iter()
         .filter(|entry| matches!(entry.scope_state, Some(ScopeState::ScopeMismatch { .. })))
         .collect();
+    let stale_roots = stale_atlas_roots(report, opts);
 
-    if mismatches.is_empty() {
-        eprintln!("[loct][doctor] no scope-mismatched cache entries to fix.");
+    if mismatches.is_empty() && stale_roots.is_empty() {
+        eprintln!(
+            "[loct][doctor] no scope-mismatched cache entries or stale in-tree atlases to fix."
+        );
         return Ok(());
     }
 
@@ -521,22 +674,34 @@ fn run_fix(report: &DoctorReport, opts: &DoctorOptions) -> std::result::Result<(
     }
 
     if opts.yes {
-        eprintln!(
-            "[loct][doctor] about to purge {} scope-mismatched cache entr{}:",
-            mismatches.len(),
-            if mismatches.len() == 1 { "y" } else { "ies" }
-        );
-        for entry in &mismatches {
+        if !mismatches.is_empty() {
             eprintln!(
-                "  {} ({})",
-                entry.project_id,
-                entry.canonical_root.as_deref().unwrap_or("?")
+                "[loct][doctor] about to purge {} scope-mismatched cache entr{}:",
+                mismatches.len(),
+                if mismatches.len() == 1 { "y" } else { "ies" }
             );
+            for entry in &mismatches {
+                eprintln!(
+                    "  {} ({})",
+                    entry.project_id,
+                    entry.canonical_root.as_deref().unwrap_or("?")
+                );
+            }
+            eprintln!("(--yes given; proceeding without per-entry prompt.)");
+            for entry in &mismatches {
+                purge_flat_fallback(entry).map_err(FixError::from)?;
+                eprintln!("  purged {}", entry.project_id);
+            }
         }
-        eprintln!("(--yes given; proceeding without per-entry prompt.)");
-        for entry in &mismatches {
-            purge_flat_fallback(entry).map_err(FixError::from)?;
-            eprintln!("  purged {}", entry.project_id);
+        for root in &stale_roots {
+            let clean = super::context::atlas::clean_legacy_in_tree_atlas(Path::new(root))
+                .map_err(|err| FixError::Other(anyhow::Error::from(err)))?;
+            eprintln!(
+                "[loct][doctor] cleaned stale in-tree context atlas at {} ({} file(s) removed, {} non-loctree item(s) preserved)",
+                clean.legacy_dir.display(),
+                clean.removed_files.len(),
+                clean.preserved_files.len()
+            );
         }
         return Ok(());
     }
@@ -555,6 +720,28 @@ fn run_fix(report: &DoctorReport, opts: &DoctorOptions) -> std::result::Result<(
         if input.trim().eq_ignore_ascii_case("y") {
             purge_flat_fallback(entry).map_err(FixError::from)?;
             eprintln!("  purged.");
+        } else {
+            eprintln!("  skipped.");
+        }
+    }
+    for root in &stale_roots {
+        eprint!(
+            "[loct][doctor] clean stale Loctree files from {}/.loctree/context-atlas? [y/N]: ",
+            root
+        );
+        std::io::stderr().flush().ok();
+        let mut input = String::new();
+        std::io::stdin()
+            .read_line(&mut input)
+            .map_err(|err| FixError::Other(anyhow::Error::from(err)))?;
+        if input.trim().eq_ignore_ascii_case("y") {
+            let clean = super::context::atlas::clean_legacy_in_tree_atlas(Path::new(root))
+                .map_err(|err| FixError::Other(anyhow::Error::from(err)))?;
+            eprintln!(
+                "  cleaned {} file(s), preserved {} non-loctree item(s).",
+                clean.removed_files.len(),
+                clean.preserved_files.len()
+            );
         } else {
             eprintln!("  skipped.");
         }
@@ -604,143 +791,285 @@ fn size_walk_incomplete_note(project_id: &str) -> String {
     )
 }
 
-fn enumerate_cache_entries(target_id: Option<&str>) -> Result<(Vec<CacheEntry>, EnumerationStats)> {
-    let base = cache_base_dir();
-    let projects_dir = base.join("projects");
-    let mut stats = EnumerationStats::default();
-    if !projects_dir.exists() {
-        return Ok((Vec::new(), stats));
+#[derive(Default)]
+struct BucketDirs {
+    project_dir: Option<PathBuf>,
+    checkout_dir: Option<PathBuf>,
+}
+
+enum LegacyMetadataOutcome {
+    Absent,
+    Healthy {
+        metadata: Box<SnapshotMetadata>,
+        mtime: SystemTime,
+    },
+    Corrupt {
+        mtime: SystemTime,
+        reason: String,
+    },
+}
+
+fn collect_dir_buckets(
+    dir: &Path,
+    target_id: Option<&str>,
+    buckets: &mut BTreeMap<String, BucketDirs>,
+    is_checkout: bool,
+) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
     }
-
-    let budget = EnumerationBudget::start(CACHE_ENUM_TIME_CEILING);
-    let mut entries = Vec::new();
-    let mut skipped_time_ceiling: usize = 0;
-    let projects = fs::read_dir(&projects_dir)
-        .with_context(|| format!("read cache projects directory {}", projects_dir.display()))?;
-
-    for project_entry in projects {
-        let project_entry = project_entry.with_context(|| {
-            format!("read cache project entry under {}", projects_dir.display())
-        })?;
-        let file_type = project_entry.file_type().with_context(|| {
-            format!(
-                "read file type for cache entry {}",
-                project_entry.path().display()
-            )
+    let entries =
+        // Only the fixed projects and checkouts children of the local CLI cache root reach this listing.
+        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        fs::read_dir(dir).with_context(|| format!("read cache directory {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read cache entry under {}", dir.display()))?;
+        let file_type = entry.file_type().with_context(|| {
+            format!("read file type for cache entry {}", entry.path().display())
         })?;
         if !file_type.is_dir() {
             continue;
         }
-
-        let project_id = project_entry.file_name().to_string_lossy().to_string();
+        let project_id = entry.file_name().to_string_lossy().to_string();
         if let Some(wanted) = target_id
             && project_id != wanted
         {
             continue;
         }
+        let slot = buckets.entry(project_id).or_default();
+        if is_checkout {
+            slot.checkout_dir = Some(entry.path());
+        } else {
+            slot.project_dir = Some(entry.path());
+        }
+    }
+    Ok(())
+}
 
+fn read_legacy_project_metadata(
+    project_id: &str,
+    project_dir: &Path,
+    stats: &mut EnumerationStats,
+) -> Result<LegacyMetadataOutcome> {
+    let mut candidates: Vec<(PathBuf, SystemTime)> = Vec::new();
+
+    // Conventional snapshot locations we check first.
+    for fixed_path in [
+        project_dir.join("latest").join("snapshot.json"),
+        project_dir.join("snapshot.json"),
+    ] {
+        if let Ok(metadata) = fs::metadata(&fixed_path)
+            && metadata.is_file()
+            && let Ok(modified) = metadata.modified()
+        {
+            candidates.push((fixed_path, modified));
+        }
+    }
+
+    // Fall back to per-scan `<branch>@<commit>/snapshot.json` subdirs.
+    if candidates.is_empty() {
+        // This directory comes from a directory entry under the local cache, not a request path.
+        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        let children = fs::read_dir(project_dir).with_context(|| {
+            format!(
+                "read cache project {project_id} directory {}",
+                project_dir.display()
+            )
+        })?;
+        for child in children {
+            let child = child.with_context(|| {
+                format!(
+                    "read cache project {project_id} entry under {}",
+                    project_dir.display()
+                )
+            })?;
+            let child_type = child.file_type().with_context(|| {
+                format!(
+                    "read file type for cache project {project_id} entry {}",
+                    child.path().display()
+                )
+            })?;
+            if !child_type.is_dir() {
+                continue;
+            }
+            let candidate_path = child.path().join("snapshot.json");
+            if let Ok(metadata) = fs::metadata(&candidate_path)
+                && metadata.is_file()
+                && let Ok(modified) = metadata.modified()
+            {
+                candidates.push((candidate_path, modified));
+            }
+        }
+    }
+
+    // Pick the most recent snapshot (mtime, tie-break on path).
+    candidates.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    let Some((path, mtime)) = candidates.last().cloned() else {
+        return Ok(LegacyMetadataOutcome::Absent);
+    };
+
+    // The published view carries the served metadata in a few KiB;
+    // prefer it so large payloads are not skipped by the parse ceiling.
+    if let SnapshotMetadataRead::Parsed(metadata) = read_snapshot_metadata_bounded(
+        &path.with_file_name("snapshot.view.json"),
+        MAX_SNAPSHOT_METADATA_PARSE_BYTES,
+    ) {
+        return Ok(LegacyMetadataOutcome::Healthy { metadata, mtime });
+    }
+
+    match read_snapshot_metadata_bounded(&path, MAX_SNAPSHOT_METADATA_PARSE_BYTES) {
+        SnapshotMetadataRead::Parsed(metadata) => {
+            Ok(LegacyMetadataOutcome::Healthy { metadata, mtime })
+        }
+        SnapshotMetadataRead::OversizeSkipped { size_bytes } => {
+            let reason = format!(
+                "snapshot metadata skipped: {} is {size_bytes} bytes, above the {MAX_SNAPSHOT_METADATA_PARSE_BYTES}-byte parse ceiling",
+                path.display()
+            );
+            stats.note(format!(
+                "snapshot metadata for {project_id} skipped: {reason}"
+            ));
+            Ok(LegacyMetadataOutcome::Corrupt { mtime, reason })
+        }
+        SnapshotMetadataRead::Unreadable => {
+            let reason = format!(
+                "snapshot metadata unreadable or unparseable: {}",
+                path.display()
+            );
+            stats.note(format!(
+                "snapshot metadata for {project_id} unreadable: {reason}"
+            ));
+            Ok(LegacyMetadataOutcome::Corrupt { mtime, reason })
+        }
+    }
+}
+
+#[cfg(test)]
+fn enumerate_cache_entries(target_id: Option<&str>) -> Result<(Vec<CacheEntry>, EnumerationStats)> {
+    let (entries, _corrupt, stats) = enumerate_cache_entries_detailed(target_id)?;
+    Ok((entries, stats))
+}
+
+fn enumerate_cache_entries_detailed(
+    target_id: Option<&str>,
+) -> Result<(Vec<CacheEntry>, HashMap<String, String>, EnumerationStats)> {
+    let base = cache_base_dir();
+    let projects_dir = base.join("projects");
+    let checkouts_dir = base.join(CHECKOUTS_DIR);
+    let mut stats = EnumerationStats::default();
+    if !projects_dir.exists() && !checkouts_dir.exists() {
+        return Ok((Vec::new(), HashMap::new(), stats));
+    }
+
+    let budget = EnumerationBudget::start(CACHE_ENUM_TIME_CEILING);
+    let mut buckets: BTreeMap<String, BucketDirs> = BTreeMap::new();
+    collect_dir_buckets(&projects_dir, target_id, &mut buckets, false)?;
+    collect_dir_buckets(&checkouts_dir, target_id, &mut buckets, true)?;
+
+    let prefer_legacy = legacy_json_publish_enabled();
+    let mut entries = Vec::new();
+    let mut corrupt_reasons = HashMap::new();
+    let mut skipped_time_ceiling: usize = 0;
+
+    for (project_id, dirs) in buckets {
         if budget.exceeded() {
             skipped_time_ceiling += 1;
             continue;
         }
 
-        // From here on every path is derived from the iterator's own
-        // `DirEntry::path()` — i.e. a local-call source. No function
-        // parameter touches filesystem APIs.
-        let project_dir = project_entry.path();
-        let mut candidates: Vec<(PathBuf, SystemTime)> = Vec::new();
-
-        // Conventional snapshot locations we check first.
-        for fixed_path in [
-            project_dir.join("latest").join("snapshot.json"),
-            project_dir.join("snapshot.json"),
-        ] {
-            if let Ok(metadata) = fs::metadata(&fixed_path)
-                && metadata.is_file()
-                && let Ok(modified) = metadata.modified()
-            {
-                candidates.push((fixed_path, modified));
+        let (db_inspection, db_mtime) = match &dirs.checkout_dir {
+            Some(checkout_dir) => {
+                let db_path = checkout_dir.join(SNAPSHOT_DB_FILE);
+                let inspection = CheckoutStore::inspect_at(&db_path);
+                let mtime = fs::metadata(&db_path).and_then(|m| m.modified()).ok();
+                (inspection, mtime)
             }
-        }
-
-        // Fall back to per-scan `<branch>@<commit>/snapshot.json` subdirs.
-        if candidates.is_empty() {
-            let children = fs::read_dir(&project_dir).with_context(|| {
-                format!(
-                    "read cache project {project_id} directory {}",
-                    project_dir.display()
-                )
-            })?;
-            for child in children {
-                let child = child.with_context(|| {
-                    format!(
-                        "read cache project {project_id} entry under {}",
-                        project_dir.display()
-                    )
-                })?;
-                let child_type = child.file_type().with_context(|| {
-                    format!(
-                        "read file type for cache project {project_id} entry {}",
-                        child.path().display()
-                    )
-                })?;
-                if !child_type.is_dir() {
-                    continue;
-                }
-                let candidate_path = child.path().join("snapshot.json");
-                if let Ok(metadata) = fs::metadata(&candidate_path)
-                    && metadata.is_file()
-                    && let Ok(modified) = metadata.modified()
-                {
-                    candidates.push((candidate_path, modified));
-                }
-            }
-        }
-
-        // Pick the most recent snapshot (mtime, tie-break on path).
-        candidates.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
-
-        // Bounded metadata read — `path` here is a local-call-derived
-        // PathBuf (via `DirEntry::path()` + `Path::join`), not a parameter.
-        let metadata = match candidates.last() {
-            Some((path, _)) => {
-                match read_snapshot_metadata_bounded(path, MAX_SNAPSHOT_METADATA_PARSE_BYTES) {
-                    SnapshotMetadataRead::Parsed(metadata) => Some(*metadata),
-                    SnapshotMetadataRead::OversizeSkipped { size_bytes } => {
-                        stats.note(format!(
-                            "snapshot metadata for {project_id} skipped: {} is {size_bytes} bytes, \
-                             above the {MAX_SNAPSHOT_METADATA_PARSE_BYTES}-byte parse ceiling",
-                            path.display()
-                        ));
-                        None
-                    }
-                    SnapshotMetadataRead::Unreadable => {
-                        stats.note(format!(
-                            "snapshot metadata for {project_id} unreadable or unparseable: {}",
-                            path.display()
-                        ));
-                        None
-                    }
-                }
-            }
-            None => None,
+            None => (StoreInspection::Absent, None),
         };
 
-        let size_sample =
-            bounded_dir_size(&project_dir, MAX_WALK_ENTRIES_PER_BUCKET, Some(&budget));
-        if size_sample.truncated {
+        let legacy_outcome = match &dirs.project_dir {
+            Some(project_dir) => {
+                read_legacy_project_metadata(&project_id, project_dir, &mut stats)?
+            }
+            None => LegacyMetadataOutcome::Absent,
+        };
+
+        let (metadata, mtime, mut corrupt_reason) = if prefer_legacy {
+            match legacy_outcome {
+                LegacyMetadataOutcome::Healthy { metadata, mtime } => {
+                    (Some(*metadata), Some(mtime), None)
+                }
+                LegacyMetadataOutcome::Corrupt { mtime, reason } => {
+                    (None, Some(mtime), Some(reason))
+                }
+                LegacyMetadataOutcome::Absent => match db_inspection {
+                    StoreInspection::Healthy { metadata } => (Some(*metadata), db_mtime, None),
+                    StoreInspection::Corrupt(reason) => {
+                        stats.note(format!(
+                            "snapshot store for {project_id} corrupt or unreadable: {reason}"
+                        ));
+                        (None, db_mtime, Some(reason))
+                    }
+                    StoreInspection::Absent => (None, None, None),
+                },
+            }
+        } else {
+            match db_inspection {
+                StoreInspection::Healthy { metadata } => (Some(*metadata), db_mtime, None),
+                StoreInspection::Corrupt(reason) => {
+                    stats.note(format!(
+                        "snapshot store for {project_id} corrupt or unreadable: {reason}"
+                    ));
+                    (None, db_mtime, Some(reason))
+                }
+                StoreInspection::Absent => match legacy_outcome {
+                    LegacyMetadataOutcome::Healthy { metadata, mtime } => {
+                        (Some(*metadata), Some(mtime), None)
+                    }
+                    LegacyMetadataOutcome::Corrupt { mtime, reason } => {
+                        (None, Some(mtime), Some(reason))
+                    }
+                    LegacyMetadataOutcome::Absent => (None, None, None),
+                },
+            }
+        };
+
+        let canonical_root = metadata.as_ref().and_then(first_root);
+        if metadata.is_some() && canonical_root.is_none() && corrupt_reason.is_none() {
+            stats.note(format!(
+                "snapshot metadata for {project_id} has no canonical_root"
+            ));
+            corrupt_reason = Some("no canonical_root in cached snapshot".to_string());
+        }
+
+        let mut total_bytes: u64 = 0;
+        let mut size_truncated = false;
+        for dir in [dirs.checkout_dir.as_deref(), dirs.project_dir.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let sample = bounded_dir_size(dir, MAX_WALK_ENTRIES_PER_BUCKET, Some(&budget));
+            total_bytes = total_bytes.saturating_add(sample.bytes);
+            size_truncated |= sample.truncated;
+        }
+        if size_truncated {
             stats.note_truncation(size_walk_incomplete_note(&project_id));
         }
 
+        if let Some(reason) = corrupt_reason {
+            corrupt_reasons.insert(project_id.clone(), reason);
+        }
+
         entries.push(CacheEntry {
-            project_id: project_id.clone(),
-            canonical_root: metadata.as_ref().and_then(first_root),
+            project_id,
+            canonical_root,
             last_scan_branch: metadata.as_ref().and_then(|meta| meta.git_branch.clone()),
             last_scan_commit: metadata.as_ref().and_then(|meta| meta.git_commit.clone()),
-            last_scan_mtime: candidates.last().map(|(_, ts)| format_system_time(*ts)),
-            cache_size_bytes: Some(size_sample.bytes),
+            last_scan_mtime: mtime.map(format_system_time),
+            cache_size_bytes: Some(total_bytes),
             scope_state: None,
             fix_command: None,
+            checkout_store: None,
         });
     }
 
@@ -752,8 +1081,7 @@ fn enumerate_cache_entries(target_id: Option<&str>) -> Result<(Vec<CacheEntry>, 
         ));
     }
 
-    entries.sort_by(|left, right| left.project_id.cmp(&right.project_id));
-    Ok((entries, stats))
+    Ok((entries, corrupt_reasons, stats))
 }
 
 fn first_root(metadata: &SnapshotMetadata) -> Option<String> {
@@ -892,9 +1220,7 @@ fn scope_hint(state: Option<&ScopeState>) -> Option<String> {
         ScopeState::Corrupt(reason) => Some(format!(
             "corrupt cache — manual investigation needed ({reason})"
         )),
-        ScopeState::NotFound => {
-            Some("not-found — run `loct scan --project <root>` to populate".to_string())
-        }
+        ScopeState::NotFound => Some("not-found — run `loct scan <root>` to populate".to_string()),
         ScopeState::Fresh => None,
     }
 }
@@ -1054,6 +1380,7 @@ mod tests {
             cache_size_bytes: None,
             scope_state: None,
             fix_command: None,
+            checkout_store: None,
         }
     }
 
@@ -1179,6 +1506,7 @@ mod tests {
             cache_size_bytes: None,
             scope_state: None,
             fix_command: None,
+            checkout_store: None,
         };
 
         let state = validate_scope(&entry, None);
@@ -1317,6 +1645,7 @@ mod tests {
             cache_size_bytes: Some(1024),
             scope_state: Some(state),
             fix_command: None,
+            checkout_store: None,
         }
     }
 
@@ -1330,29 +1659,32 @@ mod tests {
                 complete: false,
                 notes: vec!["size walk truncated".to_string()],
             }),
+            warnings: Vec::new(),
             entries: vec![
                 CacheEntry {
                     project_id: "abc123def4567890".to_string(),
-                    canonical_root: Some("/home/foo/bar".to_string()),
+                    canonical_root: Some("/Users/foo/bar".to_string()),
                     last_scan_branch: Some("develop".to_string()),
                     last_scan_commit: Some("9d563ff".to_string()),
                     last_scan_mtime: Some("2026-04-25T11:00:00Z".to_string()),
                     cache_size_bytes: Some(1_024),
                     scope_state: Some(ScopeState::Fresh),
                     fix_command: None,
+                    checkout_store: None,
                 },
                 CacheEntry {
                     project_id: "ffff111122223333".to_string(),
-                    canonical_root: Some("/home/foo/baz".to_string()),
+                    canonical_root: Some("/Users/foo/baz".to_string()),
                     last_scan_branch: None,
                     last_scan_commit: None,
                     last_scan_mtime: None,
                     cache_size_bytes: Some(5_000_000_001),
                     scope_state: Some(ScopeState::ScopeMismatch {
-                        expected: vec!["/home/foo/baz".to_string()],
-                        actual: vec!["/home/foo/baz/sub".to_string()],
+                        expected: vec!["/Users/foo/baz".to_string()],
+                        actual: vec!["/Users/foo/baz/sub".to_string()],
                     }),
-                    fix_command: Some("loct doctor --fix --project /home/foo/baz".to_string()),
+                    fix_command: Some("loct doctor --fix --project /Users/foo/baz".to_string()),
+                    checkout_store: None,
                 },
             ],
         };
@@ -1370,14 +1702,14 @@ mod tests {
         assert_eq!(back.entries[0].scope_state, Some(ScopeState::Fresh));
         match &back.entries[1].scope_state {
             Some(ScopeState::ScopeMismatch { expected, actual }) => {
-                assert_eq!(expected, &vec!["/home/foo/baz".to_string()]);
-                assert_eq!(actual, &vec!["/home/foo/baz/sub".to_string()]);
+                assert_eq!(expected, &vec!["/Users/foo/baz".to_string()]);
+                assert_eq!(actual, &vec!["/Users/foo/baz/sub".to_string()]);
             }
             other => panic!("expected ScopeMismatch, got {other:?}"),
         }
         assert_eq!(
             back.entries[1].fix_command.as_deref(),
-            Some("loct doctor --fix --project /home/foo/baz")
+            Some("loct doctor --fix --project /Users/foo/baz")
         );
     }
 
@@ -1387,15 +1719,17 @@ mod tests {
             schema_version: "1.2".to_string(),
             generated_at: "2026-04-25T12:00:00Z".to_string(),
             enumeration: None,
+            warnings: Vec::new(),
             entries: vec![CacheEntry {
                 project_id: "abc123def4567890".to_string(),
-                canonical_root: Some("/home/foo/bar".to_string()),
+                canonical_root: Some("/Users/foo/bar".to_string()),
                 last_scan_branch: None,
                 last_scan_commit: None,
                 last_scan_mtime: None,
                 cache_size_bytes: Some(CACHE_WARNING_THRESHOLD_BYTES),
                 scope_state: None,
                 fix_command: None,
+                checkout_store: None,
             }],
         };
 
@@ -1427,6 +1761,7 @@ mod tests {
             schema_version: "1.0".to_string(),
             generated_at: "now".to_string(),
             enumeration: None,
+            warnings: Vec::new(),
             entries: vec![entry_with_state(
                 &project_id,
                 &canonical_root,
@@ -1470,6 +1805,7 @@ mod tests {
             schema_version: "1.0".to_string(),
             generated_at: "now".to_string(),
             enumeration: None,
+            warnings: Vec::new(),
             entries: vec![entry_with_state(
                 &project_id,
                 &canonical_root,
@@ -1518,6 +1854,7 @@ mod tests {
             schema_version: "1.0".to_string(),
             generated_at: "now".to_string(),
             enumeration: None,
+            warnings: Vec::new(),
             entries: vec![entry_with_state(
                 &project_id,
                 &canonical_root,
@@ -1567,6 +1904,7 @@ mod tests {
             schema_version: "1.0".to_string(),
             generated_at: "now".to_string(),
             enumeration: None,
+            warnings: Vec::new(),
             entries: Vec::new(),
         };
         let opts = DoctorOptions {
@@ -1651,17 +1989,21 @@ mod tests {
     }
 
     #[test]
-    fn needs_default_mode_respects_global_json() {
-        let opts = DoctorOptions::default();
-        let global = GlobalOptions {
+    fn needs_default_mode_ignores_json_output_format() {
+        let global_json = GlobalOptions {
             json: true,
             ..GlobalOptions::default()
         };
         assert!(
-            !needs_default_mode(&opts, &global),
-            "global --json is a machine-mode invocation; keep the historical empty list rather than \
-             implicitly switching modes"
+            needs_default_mode(&DoctorOptions::default(), &global_json),
+            "global --json picks the output format, not a scope: bare `doctor --json` must run \
+             the same default checks as bare `doctor`"
         );
+        let local_json = DoctorOptions {
+            json: true,
+            ..DoctorOptions::default()
+        };
+        assert!(needs_default_mode(&local_json, &GlobalOptions::default()));
     }
 
     #[test]
@@ -1723,5 +2065,261 @@ mod tests {
                 root.display()
             ),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // DB-first snapshot.db diagnostics regression tests
+    // ------------------------------------------------------------------
+
+    #[test]
+    #[serial]
+    fn db_first_healthy_snapshot_with_projects_reuse_fence_passes_doctor() {
+        let cache = TempDir::new().expect("create temp cache");
+        let _guard = EnvVarGuard::set_path(CACHE_ENV, cache.path());
+
+        let project = TempDir::new().expect("create temp project");
+        let canonical_root = project
+            .path()
+            .canonicalize()
+            .expect("canonicalize project root");
+        let mut snapshot = Snapshot::new(vec![canonical_root.display().to_string()]);
+        snapshot.metadata.git_branch = Some("main".to_string());
+        snapshot.metadata.git_commit = Some("abc1234".to_string());
+        crate::snapshot_db::write_snapshot(&canonical_root, &snapshot, None, None, None)
+            .expect("write snapshot.db");
+
+        // Reproduce the live failure trigger: projects/<id>/<scan>/snapshot.reuse-fence
+        // exists without snapshot.json alongside checkouts/<id>/snapshot.db.
+        let project_id = project_id_for(&canonical_root);
+        let fence_dir = cache
+            .path()
+            .join("projects")
+            .join(&project_id)
+            .join("main@abc1234");
+        fs::create_dir_all(&fence_dir).expect("create projects scan dir");
+        fs::write(fence_dir.join("snapshot.reuse-fence"), b"fence").expect("write reuse fence");
+
+        let report = build_report(&DoctorOptions {
+            cache: true,
+            scope: true,
+            project: Some(canonical_root.clone()),
+            ..DoctorOptions::default()
+        })
+        .expect("build doctor report");
+
+        assert_eq!(report.entries.len(), 1);
+        let entry = &report.entries[0];
+        assert_eq!(
+            entry.canonical_root.as_deref(),
+            Some(canonical_root.to_string_lossy().as_ref())
+        );
+        assert_eq!(entry.last_scan_branch.as_deref(), Some("main"));
+        assert_eq!(entry.last_scan_commit.as_deref(), Some("abc1234"));
+        assert!(entry.last_scan_mtime.is_some());
+        assert!(entry.cache_size_bytes.unwrap_or(0) > 0);
+        assert_eq!(entry.scope_state, Some(ScopeState::Fresh));
+        assert!(entry.fix_command.is_none());
+        assert!(
+            entry
+                .checkout_store
+                .as_ref()
+                .is_some_and(|status| status.exists && !status.stale),
+            "expected healthy checkout_store status, got {:?}",
+            entry.checkout_store
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn db_first_only_snapshot_without_projects_dir_passes_doctor() {
+        let cache = TempDir::new().expect("create temp cache");
+        let _guard = EnvVarGuard::set_path(CACHE_ENV, cache.path());
+
+        let project = TempDir::new().expect("create temp project");
+        let canonical_root = project
+            .path()
+            .canonicalize()
+            .expect("canonicalize project root");
+        let snapshot = Snapshot::new(vec![canonical_root.display().to_string()]);
+        crate::snapshot_db::write_snapshot(&canonical_root, &snapshot, None, None, None)
+            .expect("write snapshot.db");
+
+        assert!(
+            !cache.path().join("projects").exists(),
+            "test precondition: no projects/ dir"
+        );
+
+        let report = build_report(&DoctorOptions {
+            cache: true,
+            scope: true,
+            project: Some(canonical_root.clone()),
+            ..DoctorOptions::default()
+        })
+        .expect("build doctor report");
+
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].scope_state, Some(ScopeState::Fresh));
+        assert_eq!(
+            report.entries[0].canonical_root.as_deref(),
+            Some(canonical_root.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn db_first_corrupt_and_missing_metadata_caught_honestly() {
+        // Case 1: garbage bytes in snapshot.db
+        {
+            let cache = TempDir::new().expect("create temp cache");
+            let _guard = EnvVarGuard::set_path(CACHE_ENV, cache.path());
+            let project = TempDir::new().expect("create temp project");
+            let canonical_root = project.path().canonicalize().expect("canonicalize");
+            let db_dir = crate::snapshot_db::checkout_dir(&canonical_root);
+            fs::create_dir_all(&db_dir).expect("create checkout dir");
+            fs::write(db_dir.join(SNAPSHOT_DB_FILE), b"not a sqlite db")
+                .expect("write corrupt snapshot.db");
+
+            let report = build_report(&DoctorOptions {
+                cache: true,
+                scope: true,
+                project: Some(canonical_root),
+                ..DoctorOptions::default()
+            })
+            .expect("build report");
+            assert_eq!(report.entries.len(), 1);
+            assert!(
+                matches!(report.entries[0].scope_state, Some(ScopeState::Corrupt(_))),
+                "garbage snapshot.db must report Corrupt, got {:?}",
+                report.entries[0].scope_state
+            );
+        }
+
+        // Case 2: 0-byte uninitialized snapshot.db (user_version == 0)
+        {
+            let cache = TempDir::new().expect("create temp cache");
+            let _guard = EnvVarGuard::set_path(CACHE_ENV, cache.path());
+            let project = TempDir::new().expect("create temp project");
+            let canonical_root = project.path().canonicalize().expect("canonicalize");
+            let db_dir = crate::snapshot_db::checkout_dir(&canonical_root);
+            fs::create_dir_all(&db_dir).expect("create checkout dir");
+            fs::write(db_dir.join(SNAPSHOT_DB_FILE), b"").expect("write empty snapshot.db");
+
+            let report = build_report(&DoctorOptions {
+                cache: true,
+                scope: true,
+                project: Some(canonical_root),
+                ..DoctorOptions::default()
+            })
+            .expect("build report");
+            assert_eq!(report.entries.len(), 1);
+            assert!(
+                matches!(report.entries[0].scope_state, Some(ScopeState::Corrupt(_))),
+                "empty snapshot.db must report Corrupt, got {:?}",
+                report.entries[0].scope_state
+            );
+        }
+
+        // Case 3: committed DB missing metadata section
+        {
+            let cache = TempDir::new().expect("create temp cache");
+            let _guard = EnvVarGuard::set_path(CACHE_ENV, cache.path());
+            let project = TempDir::new().expect("create temp project");
+            let canonical_root = project.path().canonicalize().expect("canonicalize");
+            let snapshot = Snapshot::new(vec![canonical_root.display().to_string()]);
+            crate::snapshot_db::write_snapshot(&canonical_root, &snapshot, None, None, None)
+                .expect("write snapshot.db");
+            let db_path = crate::snapshot_db::checkout_dir(&canonical_root).join(SNAPSHOT_DB_FILE);
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute("DELETE FROM sections WHERE name = 'metadata'", [])
+                .expect("delete metadata row");
+            drop(conn);
+
+            let report = build_report(&DoctorOptions {
+                cache: true,
+                scope: true,
+                project: Some(canonical_root),
+                ..DoctorOptions::default()
+            })
+            .expect("build report");
+            assert_eq!(report.entries.len(), 1);
+            assert!(
+                matches!(report.entries[0].scope_state, Some(ScopeState::Corrupt(_))),
+                "missing metadata section must report Corrupt, got {:?}",
+                report.entries[0].scope_state
+            );
+        }
+
+        // Case 4: valid DB metadata with empty roots (no canonical_root)
+        {
+            let cache = TempDir::new().expect("create temp cache");
+            let _guard = EnvVarGuard::set_path(CACHE_ENV, cache.path());
+            let project = TempDir::new().expect("create temp project");
+            let canonical_root = project.path().canonicalize().expect("canonicalize");
+            let snapshot = Snapshot::new(Vec::new());
+            crate::snapshot_db::write_snapshot(&canonical_root, &snapshot, None, None, None)
+                .expect("write snapshot.db with empty roots");
+
+            let report = build_report(&DoctorOptions {
+                cache: true,
+                scope: true,
+                project: Some(canonical_root),
+                ..DoctorOptions::default()
+            })
+            .expect("build report");
+            assert_eq!(report.entries.len(), 1);
+            match &report.entries[0].scope_state {
+                Some(ScopeState::Corrupt(reason)) => {
+                    assert!(
+                        reason.contains("no canonical_root"),
+                        "expected missing canonical_root reason, got: {reason}"
+                    );
+                }
+                other => panic!("expected Corrupt for empty roots, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn legacy_json_fallback_works_when_db_store_absent() {
+        let cache = TempDir::new().expect("create temp cache");
+        let _guard = EnvVarGuard::set_path(CACHE_ENV, cache.path());
+
+        let project = TempDir::new().expect("create temp project");
+        let canonical_root = project
+            .path()
+            .canonicalize()
+            .expect("canonicalize project root");
+        let project_id = project_id_for(&canonical_root);
+        let legacy_path = cache
+            .path()
+            .join("projects")
+            .join(&project_id)
+            .join("snapshot.json");
+        fs::create_dir_all(legacy_path.parent().expect("legacy snapshot parent"))
+            .expect("create legacy dir");
+        let written = write_snapshot_at(
+            &canonical_root,
+            vec![canonical_root.display().to_string()],
+            None,
+        );
+        fs::copy(&written, &legacy_path).expect("copy legacy snapshot into cache");
+        // Remove project-local .loctree/snapshot.json so only the cached JSON remains.
+        fs::remove_dir_all(canonical_root.join(".loctree")).expect("remove local .loctree");
+
+        let report = build_report(&DoctorOptions {
+            cache: true,
+            scope: true,
+            project: Some(canonical_root.clone()),
+            ..DoctorOptions::default()
+        })
+        .expect("build report");
+
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].scope_state, Some(ScopeState::Fresh));
+        assert_eq!(
+            report.entries[0].canonical_root.as_deref(),
+            Some(canonical_root.to_string_lossy().as_ref())
+        );
     }
 }

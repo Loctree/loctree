@@ -18,14 +18,17 @@ Do not mix literal proof with discovery candidates.
 | Where is it defined or re-exported? | `mode: where-symbol` | `loct find Name --where-symbol` |
 | Who imports this file? | `mode: who-imports` | `loct find path/file --who-imports` |
 | Broad AST / param / fuzzy discovery | `mode: discover` (or `symbols`) | `loct find --discover Terms` |
-| Domain keyword cluster (`files+crowd+dead`) | `mode: tagmap` or `crowd` | `loct tagmap Kw` / `loct crowd Kw` |
+| Domain keyword cluster (`files+facts+dead`) | `mode: tagmap` | `loct tagmap Kw` |
 | Raw regex over indexed files | `mode: regex` | `loct find 'Pat' --regex --file Path` |
 
 Plain CLI `find` is exact identifier-boundary literal search; `--literal` is an
 explicit alias. Use `--paths-only`, `--compact`, `-c`/`--count-only`,
 `--group-by-file`, `--all`, or `--limit/--offset` as needed (`whole_token`,
 `no_generated`, `count_only`, `group_by_file`, `with_aicx`, `aicx_project` on MCP).
-Default searches return complete result sets unless `limit` / `--limit` is passed.
+CLI `loct find` (literal mode) paginates by default (`limit=50`, emitting
+`truncated=true` and `page.next_offset` in `--json`); pass `--all` for full
+results, `--limit N --offset M` to page, or `-c`/`--paths-only`. MCP `find`
+returns complete result sets by default unless `limit` is passed.
 See [references/flags.md](references/flags.md).
 
 ### Multi-literal OR (anti-grep — one engine on every surface)
