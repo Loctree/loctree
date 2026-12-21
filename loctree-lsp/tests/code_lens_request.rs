@@ -88,16 +88,21 @@ async fn emits_lens_for_exporter_with_one_importer() {
     state.load(root).await.expect("load snapshot");
 
     let lenses = code_lens_for_file(&state, "src/util.rs").await;
-    assert_eq!(lenses.len(), 1, "expected one lens");
-    let lens = &lenses[0];
+    assert_eq!(lenses.len(), 2, "file header plus the export");
+    assert_eq!(lenses[0].range.start.line, 0);
+    let lens = lenses
+        .iter()
+        .find(|lens| lens.range.start.line == 11)
+        .expect("export lens");
 
     // Plan 03 contract: line is zero-based (export.line was 12 → 11).
-    assert_eq!(lens.range.start.line, 11);
     assert_eq!(lens.range.end.line, 11);
 
-    // v1 contract: title-carrier command (closure decision — see code_lens.rs).
+    // File-level blast radius. M stays unresolved until codeLens/resolve.
     let cmd = lens.command.as_ref().expect("title carrier present");
-    assert_eq!(cmd.title, "1 importer");
+    assert!(cmd.title.contains("1 direct importer"), "{}", cmd.title);
+    assert!(cmd.title.contains("transitive"), "{}", cmd.title);
+    assert!(cmd.title.contains("0 tests"), "{}", cmd.title);
     assert_eq!(cmd.command, "");
     assert!(cmd.arguments.is_none());
 
@@ -158,16 +163,20 @@ async fn emits_lenses_for_each_top_level_export() {
     state.load(root).await.expect("load snapshot");
 
     let lenses = code_lens_for_file(&state, "src/api.rs").await;
-    assert_eq!(lenses.len(), 3, "one lens per export");
+    assert_eq!(lenses.len(), 4, "file header plus one lens per export");
 
-    // Lenses are emitted in snapshot-export order. Match by position.
+    // a.rs, b.rs, and c.rs are three distinct importers of the file.
+    // Every lens repeats that file-level count; symbol counts are not N.
     let titles: Vec<String> = lenses
         .iter()
         .map(|l| l.command.as_ref().unwrap().title.clone())
         .collect();
-    assert!(titles.contains(&"2 importers".to_string()));
-    assert!(titles.contains(&"1 importer".to_string()));
-    assert!(titles.contains(&"unused (0 importers)".to_string()));
+    assert!(
+        titles
+            .iter()
+            .all(|title| title.contains("3 direct importers"))
+    );
+    assert!(titles.iter().all(|title| title.contains("0 tests")));
 
     cleanup_cache(root);
 }
@@ -231,7 +240,12 @@ async fn export_without_line_is_skipped() {
     state.load(root).await.expect("load snapshot");
 
     let lenses = code_lens_for_file(&state, "src/anon.rs").await;
-    assert!(lenses.is_empty());
+    assert_eq!(
+        lenses.len(),
+        1,
+        "file header stays; an export without a line is not pinned"
+    );
+    assert_eq!(lenses[0].range.start.line, 0);
 
     cleanup_cache(root);
 }

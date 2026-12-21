@@ -27,6 +27,55 @@ pub struct TsExtractor;
 /// TSX grammar so JSX-bearing files parse cleanly.
 pub struct TsxExtractor;
 
+/// A concrete class method declaration, separate from module exports.
+pub struct ClassMethodDefinition {
+    pub name: String,
+    pub line: usize,
+}
+
+/// Locate named non-constructor class methods through the grammar, regardless
+/// of how many lines the parameters or return type occupy.
+pub fn class_method_definitions(tree: &LoctreeTree) -> Vec<ClassMethodDefinition> {
+    const METHOD_QUERY: &str = r#"
+        (class_body
+          (method_definition
+            name: (property_identifier) @name
+            body: (statement_block)) @method)
+    "#;
+    static TS: OnceLock<Query> = OnceLock::new();
+    static TSX: OnceLock<Query> = OnceLock::new();
+    let query = match tree.lang {
+        "typescript" => TS.get_or_init(|| {
+            compile(
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                METHOD_QUERY,
+            )
+        }),
+        "tsx" => {
+            TSX.get_or_init(|| compile(tree_sitter_typescript::LANGUAGE_TSX.into(), METHOD_QUERY))
+        }
+        _ => return Vec::new(),
+    };
+
+    let name_index = query.capture_index_for_name("name").expect("name capture");
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.tree.root_node(), tree.source.as_slice());
+    let mut definitions = Vec::new();
+    while let Some(found) = matches.next() {
+        let Some(name_node) = found.nodes_for_capture_index(name_index).next() else {
+            continue;
+        };
+        let name = node_text(&name_node, &tree.source);
+        if !name.is_empty() && name != "constructor" {
+            definitions.push(ClassMethodDefinition {
+                name: name.to_owned(),
+                line: name_node.start_position().row + 1,
+            });
+        }
+    }
+    definitions
+}
+
 impl LangParser for TsExtractor {
     fn language(&self) -> Language {
         tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()

@@ -16,16 +16,21 @@ mod dynamic;
 mod exports;
 mod helpers;
 mod imports;
+mod legb;
+pub use legb::{LegbFinding, legb_findings, legb_findings_in_workspace};
 mod metadata;
 mod stdlib;
 mod usages;
 
 // Re-export the public API
+pub(crate) use decorators::{extract_api_router_prefixes, extract_include_router_mounts};
 pub(crate) use stdlib::python_stdlib_set;
 
 // Private imports from submodules
 use concurrency::detect_py_race_indicators;
-use decorators::{collect_python_routes, extract_decorator_type_usages, is_framework_decorator};
+use decorators::{
+    collect_python_call_sites, extract_decorator_type_usages, is_framework_decorator,
+};
 use dynamic::{detect_dynamic_exec_templates, detect_sys_modules_injection};
 use exports::{extract_getattr_lazy_reexports, parse_all_list, read_all_from_resolved};
 use helpers::{is_valid_python_identifier, parse_module_const_target};
@@ -739,6 +744,7 @@ pub(crate) fn analyze_py_file(
     stdlib: &HashSet<String>,
 ) -> FileAnalysis {
     let mut analysis = FileAnalysis::new(relative);
+    let explicit_exports = parse_all_list(content);
     let mut local_symbols: Vec<LocalSymbol> = Vec::new();
     let mut type_check_stack: Vec<usize> = Vec::new();
     let mut pending_callback_decorator = false;
@@ -996,7 +1002,9 @@ pub(crate) fn analyze_py_file(
                 // line-based scanner cannot otherwise distinguish.
                 let valid_name = is_valid_python_identifier(name);
 
-                if valid_name {
+                let exported = indent == 0
+                    && (!name.starts_with('_') || explicit_exports.iter().any(|n| n == name));
+                if valid_name && !exported {
                     local_symbols.push(LocalSymbol {
                         name: name.to_string(),
                         kind: "class".to_string(),
@@ -1006,7 +1014,7 @@ pub(crate) fn analyze_py_file(
                     });
                 }
 
-                if valid_name && indent == 0 && !name.starts_with('_') {
+                if valid_name && exported {
                     analysis.exports.push(ExportSymbol::new(
                         name.to_string(),
                         "class",
@@ -1054,7 +1062,9 @@ pub(crate) fn analyze_py_file(
 
                 let valid_name = is_valid_python_identifier(name);
 
-                if valid_name {
+                let exported = indent == 0
+                    && (!name.starts_with('_') || explicit_exports.iter().any(|n| n == name));
+                if valid_name && !exported {
                     local_symbols.push(LocalSymbol {
                         name: name.to_string(),
                         kind: "function".to_string(),
@@ -1064,7 +1074,7 @@ pub(crate) fn analyze_py_file(
                     });
                 }
 
-                if valid_name && indent == 0 && !name.starts_with('_') {
+                if valid_name && exported {
                     let params = parse_python_params(params_text);
                     analysis.exports.push(ExportSymbol::with_params(
                         name.to_string(),
@@ -1117,7 +1127,7 @@ pub(crate) fn analyze_py_file(
         }
     }
 
-    analysis.routes = collect_python_routes(content);
+    collect_python_call_sites(content, root, &mut analysis);
     for route in &analysis.routes {
         if let Some(name) = &route.name {
             analysis.local_uses.push(name.clone());
@@ -1140,7 +1150,7 @@ pub(crate) fn analyze_py_file(
     // where `__all__ = ["Foo"]` duplicates `class Foo:`.
     let existing_export_names: std::collections::HashSet<String> =
         analysis.exports.iter().map(|e| e.name.clone()).collect();
-    for name in parse_all_list(content) {
+    for name in explicit_exports {
         if !existing_export_names.contains(&name) {
             analysis
                 .exports
@@ -1228,7 +1238,7 @@ pub(crate) fn analyze_py_file(
         let export_names: HashSet<String> =
             analysis.exports.iter().map(|e| e.name.clone()).collect();
         for symbol in &mut local_symbols {
-            symbol.is_exported = export_names.contains(&symbol.name);
+            symbol.is_exported = symbol.kind == "const" && export_names.contains(&symbol.name);
         }
         analysis.local_symbols = local_symbols;
     }
@@ -1263,7 +1273,7 @@ pub(crate) fn analyze_py_file(
                 }
                 let transport_kind: Option<&'static str> = match route.framework.as_str() {
                     "fastapi" | "starlette" | "litestar" => Some("asgi_target"),
-                    "flask" => Some("wsgi_target"),
+                    "flask" | "stdlib_http" => Some("wsgi_target"),
                     _ => None,
                 };
                 if let Some(kind) = transport_kind {
@@ -1516,17 +1526,129 @@ import sys
             python_stdlib_set(),
         );
 
-        assert!(
-            analysis.local_symbols.iter().any(|s| s.name == "Foo"),
-            "Foo should be in local_symbols"
-        );
-        assert!(
-            analysis.local_symbols.iter().any(|s| s.name == "helper"),
-            "helper should be in local_symbols"
-        );
+        for name in ["Foo", "helper"] {
+            assert!(analysis.exports.iter().any(|s| s.name == name));
+            assert!(!analysis.local_symbols.iter().any(|s| s.name == name));
+        }
+        assert!(analysis.local_symbols.iter().any(|s| s.name == "method"));
         assert!(
             analysis.symbol_usages.iter().any(|u| u.name == "Foo"),
             "Foo should appear in symbol_usages"
+        );
+    }
+
+    #[test]
+    fn resolves_literal_loaders_and_fastapi_callback_only_at_call_sites() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("plugin.py"), "").unwrap();
+        let source = r#"
+async def lifetime(app): pass
+async def unused(app): pass
+app = FastAPI(
+    title="example",
+    lifespan=lifetime,
+)
+other = Factory(lifespan=ordinary_reference)
+spec = importlib.util.spec_from_file_location("plugin", "plugin.py")
+runpy.run_path(path_name="plugin.py")
+runpy.run_path(variable)
+# runpy.run_path("bogus.py")
+"#;
+        let analysis = analyze_py_file(
+            source,
+            &root.join("app.py"),
+            root,
+            None,
+            "app.py".into(),
+            &[],
+            python_stdlib_set(),
+        );
+        assert_eq!(
+            analysis
+                .imports
+                .iter()
+                .filter(|e| matches!(e.kind, ImportKind::Dynamic)
+                    && e.resolved_path.as_deref() == Some("plugin.py"))
+                .count(),
+            2
+        );
+        assert!(analysis.local_uses.iter().any(|u| u == "lifetime"));
+        assert!(!analysis.local_uses.iter().any(|u| u == "unused"));
+        let mut call_sites = FileAnalysis::new("app.py".into());
+        collect_python_call_sites(source, root, &mut call_sites);
+        assert_eq!(call_sites.local_uses, ["lifetime"]);
+        assert!(!analysis.dynamic_imports.iter().any(|p| p == "bogus.py"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_loaders_resolve_beside_file_then_launch_directory_and_confine_symlinks() {
+        let project = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let root = project.path();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(root.join("plugin.py"), "").unwrap();
+        std::fs::write(nested.join("plugin.py"), "").unwrap();
+        std::fs::write(root.join("shared.py"), "").unwrap();
+        std::fs::write(outside.path().join("escape.py"), "").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("escape.py"), root.join("link.py")).unwrap();
+        let source =
+            "runpy.run_path('plugin.py')\nrunpy.run_path('link.py')\nrunpy.run_path('shared.py')\n";
+        let result = analyze_py_file(
+            source,
+            &nested.join("app.py"),
+            root,
+            None,
+            "nested/app.py".into(),
+            &[],
+            python_stdlib_set(),
+        );
+        let target = |path: &str| {
+            result
+                .imports
+                .iter()
+                .find(|i| i.source == path)
+                .unwrap()
+                .resolved_path
+                .as_deref()
+        };
+        // Beside the calling file first (claude 193747fb), then the scan
+        // root as the launch directory; escapes stay confined.
+        assert_eq!(target("plugin.py"), Some("nested/plugin.py"));
+        assert_eq!(target("shared.py"), Some("shared.py"));
+        assert_eq!(target("link.py"), None);
+    }
+
+    #[test]
+    fn starlette_lifespan_and_dotted_values_are_credited() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let source = r#"
+async def lifetime(app): pass
+async def unused(app): pass
+app = Starlette(routes=[], lifespan=lifetime)
+api = fastapi.FastAPI(lifespan=hooks.lifespan_ctx)
+"#;
+        let analysis = analyze_py_file(
+            source,
+            &root.join("app.py"),
+            root,
+            None,
+            "app.py".into(),
+            &[],
+            python_stdlib_set(),
+        );
+        assert!(analysis.local_uses.iter().any(|u| u == "lifetime"));
+        assert!(!analysis.local_uses.iter().any(|u| u == "unused"));
+        // A dotted callable credits both the base object and the full path.
+        assert!(analysis.local_uses.iter().any(|u| u == "hooks"));
+        assert!(
+            analysis
+                .local_uses
+                .iter()
+                .any(|u| u == "hooks.lifespan_ctx")
         );
     }
 

@@ -221,6 +221,62 @@ impl Suppressions {
     pub fn len(&self) -> usize {
         self.items.len()
     }
+
+    /// Return suppressions present in `self` that were not in `base` (by `(type, symbol, file)`).
+    pub fn diff_against(&self, base: &Suppressions) -> Vec<Suppression> {
+        let base_keys: HashSet<(&SuppressionType, &str, Option<&str>)> = base
+            .items
+            .iter()
+            .map(|s| (&s.suppression_type, s.symbol.as_str(), s.file.as_deref()))
+            .collect();
+        self.items
+            .iter()
+            .filter(|s| {
+                !base_keys.contains(&(&s.suppression_type, s.symbol.as_str(), s.file.as_deref()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Count `(prod, test)` suppression entries based on their file path.
+    pub fn prod_vs_test_counts(&self) -> (usize, usize) {
+        let mut prod = 0usize;
+        let mut test = 0usize;
+        for item in &self.items {
+            if item.is_test_scope() {
+                test += 1;
+            } else {
+                prod += 1;
+            }
+        }
+        (prod, test)
+    }
+
+    /// Return all suppressions missing a non-empty justification `reason`.
+    pub fn missing_reason_items(&self) -> Vec<&Suppression> {
+        self.items
+            .iter()
+            .filter(|item| item.is_missing_reason())
+            .collect()
+    }
+}
+
+impl Suppression {
+    /// True when no justification `reason` was recorded.
+    pub fn is_missing_reason(&self) -> bool {
+        self.reason
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    }
+
+    /// True when the suppression targets a test file.
+    pub fn is_test_scope(&self) -> bool {
+        self.file
+            .as_deref()
+            .is_some_and(crate::analyzer::classify::is_test_file)
+    }
 }
 
 /// Stable cycle identity: sorted unique member paths, joined by ` -> `.

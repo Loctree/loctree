@@ -4,10 +4,10 @@
 
 use super::{
     ActionPlanPanel, AiInsightsPanel, AiSummaryPanel, AnalysisSummary, AtlasView, AuditPanel,
-    CascadesList, ContextAtlasPanel, Coverage, Crowds, Cycles, DeadCode, DistPanel,
-    DuplicateExportsTable, DynamicImportsTable, GraphContainer, HealthScoreGauge, Hotspots,
-    HubFilesPanel, Pipelines, QuickCommandsPanel, RefactorPlan, SearchPanel, TabContent,
-    TauriCommandCoverage, ToolsView, TreeView, Twins,
+    CascadesList, ContextAtlasPanel, Coverage, Cycles, DeadCode, DistPanel, DuplicateExportsTable,
+    DynamicImportsTable, GraphContainer, HealthScoreGauge, Hotspots, HubFilesPanel, Pipelines,
+    QuickCommandsPanel, RefactorPlan, SearchPanel, TabContent, TauriCommandCoverage, ToolsView,
+    TreeView, Twins,
 };
 use crate::types::ReportSection;
 use leptos::prelude::*;
@@ -53,7 +53,6 @@ pub fn ReportSectionView(section: ReportSection, active: bool, view_id: String) 
     let root_id_commands = root_id_value.clone();
     let root_id_pipelines = root_id_value.clone();
     let open_base_pipelines = section.open_base.clone();
-    let root_id_crowds = root_id_value.clone();
     let root_id_hotspots = root_id_value.clone();
     let root_id_cycles = root_id_value.clone();
     let root_id_dead = root_id_value.clone();
@@ -293,14 +292,6 @@ pub fn ReportSectionView(section: ReportSection, active: bool, view_id: String) 
                     <div class="content-container">
                         <Pipelines bridges=section.command_bridges.clone() open_base=open_base_pipelines />
                     </div>
-                </TabContent>
-
-                <TabContent
-                    root_id=root_id_crowds
-                    tab_name="crowds"
-                    active=false
-                >
-                    <Crowds crowds=section.crowds.clone() />
                 </TabContent>
 
                 <TabContent

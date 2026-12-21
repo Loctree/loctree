@@ -82,6 +82,7 @@ pub struct ParsedArgs {
     pub full_scan: bool,
     pub slice_target: Option<String>,
     pub slice_consumers: bool,
+    pub slice_include_locals: bool,
     /// Force rescan before slicing (for uncommitted files)
     pub slice_rescan: bool,
     /// Shared snapshot policy carried through the legacy slice entrypoint.
@@ -109,6 +110,7 @@ pub struct ParsedArgs {
     pub search_exported_only: bool,
     /// Language filter for search
     pub search_lang: Option<String>,
+    pub search_file: Option<String>,
     pub search_exclude_tests: bool,
     pub search_preset: Option<crate::analyzer::cursor_surface::FindPreset>,
     /// Limit search results
@@ -217,6 +219,7 @@ impl Default for ParsedArgs {
             full_scan: false,
             slice_target: None,
             slice_consumers: true,
+            slice_include_locals: false,
             slice_rescan: false,
             slice_acquire_options: Default::default(),
             include_untracked: false,
@@ -232,6 +235,7 @@ impl Default for ParsedArgs {
             auto_outputs: false,
             search_exported_only: false,
             search_lang: None,
+            search_file: None,
             search_exclude_tests: false,
             search_preset: None,
             search_limit: None,
@@ -385,6 +389,23 @@ pub fn preset_ignore_symbols(name: &str) -> Option<HashSet<String>> {
         ),
         _ => None,
     }
+}
+
+/// Single-valued paths must not swallow the next option or overwrite
+/// a previous destination, including one supplied positionally.
+pub(crate) fn set_path_once(
+    slot: &mut Option<PathBuf>,
+    flag: &str,
+    value: Option<&String>,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("Duplicate path for {flag}. Supply only one path."));
+    }
+    let path = value
+        .filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
+        .ok_or_else(|| format!("{flag} requires a path. Use ./-name for a leading dash."))?;
+    *slot = Some(PathBuf::from(path));
+    Ok(())
 }
 
 pub fn parse_args() -> Result<ParsedArgs, String> {
@@ -552,18 +573,15 @@ pub fn parse_args() -> Result<ParsedArgs, String> {
                 if let Some(next) = args.get(i + 1)
                     && !next.starts_with('-')
                 {
-                    parsed.json_output_path = Some(PathBuf::from(next));
+                    set_path_once(&mut parsed.json_output_path, arg, Some(next))?;
                     i += 2;
                     continue;
                 }
                 i += 1;
             }
             "--json-out" | "--json-output" => {
-                let next = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--json-out requires a file path".to_string())?;
                 parsed.output = OutputMode::Json;
-                parsed.json_output_path = Some(PathBuf::from(next));
+                set_path_once(&mut parsed.json_output_path, arg, args.get(i + 1))?;
                 i += 2;
             }
             "--jsonl" => {
@@ -571,10 +589,7 @@ pub fn parse_args() -> Result<ParsedArgs, String> {
                 i += 1;
             }
             "--html-report" | "--report" => {
-                let next = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--html-report requires a file path".to_string())?;
-                parsed.report_path = Some(PathBuf::from(next));
+                set_path_once(&mut parsed.report_path, arg, args.get(i + 1))?;
                 i += 2;
             }
             "--serve" | "--serve-keepalive" | "--serve-wait" => {

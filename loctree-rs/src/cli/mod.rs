@@ -82,6 +82,9 @@ pub use command::{
     HelpOptions,
     InfoOptions,
     LintOptions,
+    OnboardMode,
+    OnboardOptions,
+    OnboardScope,
     // Parsing result
     ParsedCommand,
     ReportOptions,

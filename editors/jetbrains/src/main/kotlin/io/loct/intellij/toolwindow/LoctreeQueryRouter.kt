@@ -78,6 +78,18 @@ internal object LoctreeQueryRouter {
             next["offset"] = nextOffset
             return request.copy(params = next)
         }
+
+        // `loctree/astQuery` pages with limit/offset and reports `truncated`
+        // instead of a cursor. Advance by the matches actually returned.
+        if (request.method == "loctree/astQuery" && obj.boolOrNull("truncated") == true) {
+            val returned = obj.get("matches")?.takeIf { it.isJsonArray }?.asJsonArray?.size() ?: 0
+            if (returned > 0) {
+                val offset = (request.params["offset"] as? Number)?.toInt() ?: 0
+                val next = request.params.toMutableMap()
+                next["offset"] = offset + returned
+                return request.copy(params = next)
+            }
+        }
         return null
     }
 
@@ -139,6 +151,7 @@ internal object LoctreeQueryRouter {
                 "language" to "auto",
                 "query" to query,
                 "limit" to 100,
+                "offset" to 0,
             )
         }
 }
@@ -154,6 +167,9 @@ private fun JsonObject.stringOrNull(key: String): String? =
 
 private fun JsonObject.intOrNull(key: String): Int? =
     get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asInt
+
+private fun JsonObject.boolOrNull(key: String): Boolean? =
+    get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean
 
 /**
  * Depth-first search for the first non-blank string stored under [key]

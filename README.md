@@ -1,4 +1,4 @@
-# Loctree Engine 0.15.3
+# Loctree Engine 0.17.3
 
 This repository is the public home of the Loctree engine — the full bundle in one workspace: the `loctree` CLI crate, the `loctree-ast` crate, the `loctree-mcp` server, the `loctree-lsp` server and the `report-leptos` renderer in `reports/`. All five crates use local path dependencies, so this source snapshot builds standalone without waiting for crates.io publication. Issues and pull requests are welcome here.
 

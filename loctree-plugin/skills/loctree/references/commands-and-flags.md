@@ -1,16 +1,19 @@
-# Loctree Commands & Lossless Defaults Reference
+# Loctree Commands, Pagination & Defaults Reference
 
-## Lossless vs Opt-In Bounds (`0.15.1+`)
+## Pagination & Lossless Defaults (`0.17.0+`)
 
-By default, Loctree returns the complete result set without silent default truncation:
+Silent default truncation has been removed across analyzers and MCP handlers; where CLI paging applies, truncation and cursors are explicit:
 
-- `loct context` — emits full markdown pill sections and full target/test/memory lists; opt-in caps via `LOCT_CONTEXT_LIKELY_TESTS_LIMIT` and `LOCT_CONTEXT_MEMORY_LIMIT`.
+- `loct context` — emits full markdown pill sections and full target/test/memory lists; opt-in caps via `LOCT_CONTEXT_LIKELY_TESTS_LIMIT` and `LOCT_CONTEXT_MEMORY_LIMIT`. MCP `context` supports `format="markdown"` + `section` cursor for whole-section delivery.
 - `loct body <SYMBOL|FILE:START-END>` / MCP `body` — emits complete source by default; opt-in caps via `--max-lines N` / `line_cap` and `--max-chars N`. Lines `>= 1 MiB` require `--max-chars` or `--no-limit`.
-- `loct find <QUERY>` / MCP `find` — `where-symbol`, `find --file`, `literal`, `regex`, `tagmap`, `crowd`, and `symbols`/`discover` return full results unless `--limit` / `limit` is explicitly set.
+- `loct find <QUERY>` (CLI literal mode) — paginates by default (`limit=50`, emitting `truncated: true` and `page.next_offset` in `--json`); pass `--all` for full results, `--limit N --offset M` to page, or `-c` / `--paths-only` for compact rollups.
+- MCP `find` — emits complete result sets by default (`where-symbol`, `who-imports`, `literal`, `regex`, `tagmap`, `ast`, and `symbols`/`discover`) unless `limit` is explicitly set, and spills oversized payloads intact to `<loctree-cache>/checkouts/<hash>/mcp-payloads/*.full.json`.
 - `loct query where-symbol <SYMBOL>` — all definitions by default; pass `--limit N` to cap.
-- `loct crowd [PATTERN]` — lossless export-overlap clustering, unlimited crowds by default unless `--limit N` is passed; Swift & private test files excluded by default (`--include-tests` to include).
+- `loct tagmap <KW>` — domain keyword cluster search (`files + facts + dead`); `loct crowd` and MCP `mode="crowd"` were removed in `0.17.0` (replaced by `loct twins`).
 - `loct env-truth` — full `orphan_reads` and `orphan_decl_names` lists by default.
 - `loct twins` / `loct follow` / MCP `follow` — all eligible findings unless `--limit N` / `limit` is set; paged `twins` reports omitted dead parrots honestly when `--limit` truncates the page.
+- `loct cache list|stats|clean|prune` — manage the DB-first SQLite dependency graph store (`snapshots.db` in global cache).
+- `loct onboard [--web] [--scope user|project]` — interactive setup and client onboarding.
 
 ## Anti-Pipe Literal Recipes
 

@@ -25,15 +25,16 @@ pub use global::GlobalOptions;
 pub use help::LOCT_USAGE;
 pub use options::{
     AnchorsOptions, AtlasOptions, AuditOptions, AutoOptions, BodyOptions, CacheAction,
-    CacheOptions, CommandsOptions, CoverageOptions, CrowdOptions, CyclesOptions, DeadOptions,
-    DiffOptions, DistOptions, DoctorOptions, EnvTruthOptions, EventsOptions, FindOptions,
-    FindingsOptions, FocusOptions, FollowOptions, HealthOptions, HelpOptions, HistoryOptions,
-    HotspotsOptions, ImpactCommandOptions, InfoOptions, InsightsOptions, InventoryOptions,
-    JqQueryOptions, LayoutmapOptions, LintOptions, ManifestsOptions, OccurrencesOptions,
-    PipelinesOptions, PlanOptions, PrismOptions, PruneOldArtifactsOptions, QueryKind, QueryOptions,
-    RepoViewOptions, ReportOptions, RoutesOptions, ScanOptions, SliceOptions, SnapshotPathOptions,
-    SniffOptions, SuppressOptions, SuppressionsOptions, TagmapOptions, TraceOptions, TreeOptions,
-    TwinsOptions, WatchMode, WatchOptions, ZombieOptions,
+    CacheOptions, CommandsOptions, CoverageOptions, CyclesOptions, DeadOptions, DiffOptions,
+    DistOptions, DoctorOptions, EnvTruthOptions, EventsOptions, FindOptions, FindingsOptions,
+    FocusOptions, FollowOptions, HealthOptions, HelpOptions, HistoryOptions, HotspotsOptions,
+    ImpactCommandOptions, InfoOptions, InsightsOptions, InventoryOptions, JqQueryOptions,
+    LayoutmapOptions, LintOptions, ManifestsOptions, OccurrencesOptions, OnboardMode,
+    OnboardOptions, OnboardScope, PipelinesOptions, PlanOptions, PrismOptions,
+    PruneOldArtifactsOptions, QueryKind, QueryOptions, RepoViewOptions, ReportOptions,
+    RoutesOptions, ScanOptions, SliceOptions, SnapshotPathOptions, SnapshotTransferAction,
+    SnapshotTransferOptions, SniffOptions, SuppressOptions, SuppressionsOptions, TagmapOptions,
+    TraceOptions, TreeOptions, TwinsOptions, WatchMode, WatchOptions, ZombieOptions,
 };
 pub use parsed::ParsedCommand;
 pub use types::Command;

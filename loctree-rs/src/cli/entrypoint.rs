@@ -27,6 +27,13 @@ pub struct EntryOptions {
 
 /// Run the CLI with the given options. This is the shared main() body.
 pub fn run(opts: &EntryOptions) -> std::io::Result<()> {
+    use crate::analyzer::rust::expand::{EXPAND_MACROS_ENV, with_cli_macro_expansion};
+
+    let enabled = std::env::var_os(EXPAND_MACROS_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
+    with_cli_macro_expansion(enabled, || run_inner(opts))
+}
+
+fn run_inner(opts: &EntryOptions) -> std::io::Result<()> {
     // SAFETY: This is the shared CLI trust boundary for both `loct` and `loctree` binaries.
     // `args()` returns raw process arguments straight from the OS — by definition the
     // entry point of user input. Args are routed to `cli::parse_command` / `parse_args`
@@ -44,8 +51,20 @@ pub fn run(opts: &EntryOptions) -> std::io::Result<()> {
     }
 
     // Try new subcommand parser first
+    let mut global = cli::GlobalOptions::default();
     let mut parsed = match cli::parse_command(&raw_args) {
         Ok(Some(parsed_cmd)) => {
+            if !opts.deprecated
+                && matches!(
+                    cli::dispatch::handlers::onboard::maybe_run_first_run_onboarding(
+                        &raw_args,
+                        &parsed_cmd,
+                    )?,
+                    cli::dispatch::handlers::onboard::FirstRunAction::Handled
+                )
+            {
+                return Ok(());
+            }
             // New syntax detected - dispatch through new system
             match cli::dispatch_command(&parsed_cmd) {
                 DispatchResult::ShowHelp => {
@@ -71,7 +90,10 @@ pub fn run(opts: &EntryOptions) -> std::io::Result<()> {
                 DispatchResult::Exit(code) => {
                     std::process::exit(code);
                 }
-                DispatchResult::Continue(args) => *args,
+                DispatchResult::Continue(args) => {
+                    global = parsed_cmd.global;
+                    *args
+                }
             }
         }
         Ok(None) => {
@@ -209,16 +231,16 @@ pub fn run(opts: &EntryOptions) -> std::io::Result<()> {
             run_for_ai(&root_list, &parsed)?;
         }
         Mode::Findings => {
-            run_findings(&root_list, &parsed, false)?;
+            run_findings(&root_list, &parsed, &global, false)?;
         }
         Mode::Summary => {
-            run_findings(&root_list, &parsed, true)?;
+            run_findings(&root_list, &parsed, &global, true)?;
         }
         Mode::Git(ref subcommand) => {
             run_git(subcommand, &parsed)?;
         }
         Mode::Search => {
-            run_search(&root_list, &parsed)?;
+            run_search(&root_list, &parsed, &global)?;
         }
     }
 
@@ -431,6 +453,13 @@ fn run_for_ai(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
         &global_analyses,
     );
 
+    let global_registered_without_handler =
+        crate::analyzer::coverage::compute_registered_without_handler(
+            &global_analyses,
+            &focus_set,
+            &exclude_set,
+        );
+
     let global_unregistered = compute_unregistered_handlers(
         &global_be_commands,
         &registered_impls,
@@ -470,10 +499,9 @@ fn run_for_ai(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
             .first()
             .cloned()
             .unwrap_or_else(|| std::path::PathBuf::from("."));
-        snap.semantic_facts = Some(crate::semantic::compute_semantic_facts(
-            &snap.files,
-            &semantic_root,
-        ));
+        let semantic_facts =
+            crate::semantic::compute_semantic_facts(&mut snap.files, &semantic_root);
+        snap.semantic_facts = Some(semantic_facts);
         snap.finalize_metadata(0);
         snap
     };
@@ -489,6 +517,7 @@ fn run_for_ai(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
                 be_commands: &global_be_commands,
                 missing_handlers: &global_missing,
                 unregistered_handlers: &global_unregistered,
+                registered_without_handler: &global_registered_without_handler,
                 unused_handlers: &global_unused,
                 pipeline_summary: &pipeline_summary,
                 git: Some(&git_ctx),
@@ -551,75 +580,36 @@ fn run_for_ai(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
     Ok(())
 }
 
-/// Output findings.json or summary to stdout
+/// Output findings to stdout.
+///
+/// DB-first structural truth: the snapshot comes from the same freshness
+/// authority as every query command (cached `snapshot.db` when trustworthy),
+/// instead of a cold `scan_roots(cached_analyses: None)` over the whole tree.
+/// Generic JS/TS/Rust syntax & style linting is delegated to `oxlint` / `clippy`
+/// (Decision D2-B).
+///
+/// `--summary` always emits the summary JSON (its documented contract). The
+/// full artifact is JSON only on request (`--json`); a bare `loct findings`
+/// prints the capped human view from `findings_text` instead of a 43-471 KB
+/// document.
 fn run_findings(
     root_list: &[PathBuf],
     parsed: &ParsedArgs,
+    global: &cli::GlobalOptions,
     summary_only: bool,
 ) -> std::io::Result<()> {
     use analyzer::findings::{Findings, FindingsConfig};
-    use analyzer::root_scan::{ScanConfig, scan_roots};
-    use analyzer::runner::default_analyzer_exts;
-    use analyzer::scan::{opt_globset, python_stdlib};
-    use std::collections::HashSet;
 
-    let extensions = parsed
-        .extensions
-        .clone()
-        .or_else(|| Some(default_analyzer_exts()));
-
-    let py_stdlib = python_stdlib();
-    let focus_set = opt_globset(&parsed.focus_patterns);
-    let exclude_set = opt_globset(&parsed.exclude_report_patterns);
-
-    let loctree_config = root_list
-        .first()
-        .map(|root| LoctreeConfig::load(root))
-        .unwrap_or_default();
-    let command_detection = analyzer::ast_js::CommandDetectionConfig::new(
-        &loctree_config.tauri.dom_exclusions,
-        &loctree_config.tauri.non_invoke_exclusions,
-        &loctree_config.tauri.invalid_command_names,
-    )
-    .with_event_wrappers(&loctree_config.event_wrappers);
-    let custom_command_macros = loctree_config.tauri.command_macros;
-
-    let scan_results = scan_roots(ScanConfig {
-        roots: root_list,
-        parsed,
-        extensions,
-        focus_set: &focus_set,
-        exclude_set: &exclude_set,
-        ignore_exact: HashSet::new(),
-        ignore_prefixes: Vec::new(),
-        py_stdlib: &py_stdlib,
-        cached_analyses: None,
-        collect_edges: true,
-        custom_command_macros: &custom_command_macros,
-        command_detection,
-    })?;
-
-    let mut snap =
-        snapshot::Snapshot::new(root_list.iter().map(|p| p.display().to_string()).collect());
-    for ctx in &scan_results.contexts {
-        snap.files.extend(ctx.analyses.clone());
-        for (from, to, label) in &ctx.graph_edges {
-            snap.edges.push(snapshot::GraphEdge {
-                from: from.clone(),
-                to: to.clone(),
-                label: label.clone(),
-            });
-        }
-    }
-    let semantic_root = root_list
-        .first()
-        .cloned()
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    snap.semantic_facts = Some(crate::semantic::compute_semantic_facts(
-        &snap.files,
-        &semantic_root,
-    ));
-    snap.finalize_metadata(0);
+    let snap = snapshot::acquire_snapshot(
+        root_list,
+        snapshot::SnapshotReusePolicy::ReuseFence,
+        &snapshot::AcquireOptions {
+            verbose: parsed.verbose && !global.quiet,
+            print_scan_summary: false,
+            ..cli::dispatch::acquire_options_from_global(global)
+        },
+    )?;
+    let scan_results = analyzer::root_scan::scan_results_from_snapshot(&snap);
 
     let config = FindingsConfig {
         high_confidence: parsed.dead_confidence.as_deref() == Some("high"),
@@ -635,18 +625,27 @@ fn run_findings(
         let json = serde_json::to_string_pretty(&summary)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         println!("{}", json);
-    } else {
+    } else if global.json {
         let json = findings
             .to_json()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         println!("{}", json);
+    } else {
+        print!(
+            "{}",
+            analyzer::findings_text::render_findings_text(&findings)
+        );
     }
 
     Ok(())
 }
 
 /// Unified search - aggregates symbol, semantic, and dead code results
-fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()> {
+fn run_search(
+    root_list: &[PathBuf],
+    parsed: &ParsedArgs,
+    global: &cli::GlobalOptions,
+) -> std::io::Result<()> {
     use analyzer::occurrences::IndexedUniverse;
     use analyzer::search::{SearchResults, print_search_results, run_search as do_search};
     use serde_json::{Value, json};
@@ -841,13 +840,24 @@ fn run_search(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
         root_list,
         snapshot::SnapshotReusePolicy::ReuseFence,
         &snapshot::AcquireOptions {
-            verbose: parsed.verbose,
-            ..Default::default()
+            verbose: parsed.verbose && !global.quiet,
+            print_scan_summary: false,
+            ..cli::dispatch::acquire_options_from_global(global)
         },
     )?;
 
-    let search_files =
+    let mut search_files =
         analyzer::occurrences::search_files(&snapshot.files, parsed.search_exclude_tests);
+    if let Some(file_filter) = parsed.search_file.as_deref() {
+        let scope = analyzer::occurrences::FileScopeResolution::resolve(
+            file_filter,
+            search_files.iter().map(|file| file.path.as_str()),
+        );
+        let allowed: HashSet<&str> = scope.matched_paths.iter().map(String::as_str).collect();
+        search_files
+            .to_mut()
+            .retain(|file| allowed.contains(file.path.as_str()));
+    }
     let analyses = search_files.as_ref();
     let memory = parsed.search_with_aicx.then(|| {
         let query = parsed

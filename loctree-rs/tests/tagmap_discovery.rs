@@ -4,7 +4,12 @@ use std::process::Command;
 use tempfile::TempDir;
 
 fn fixture() -> TempDir {
-    let project = TempDir::new().expect("fixture directory");
+    // The project lives in `<tmp>/repo`; the cache in sibling `<tmp>/cache` —
+    // the DB-first store refuses a LOCT_CACHE_DIR inside the checkout.
+    let dir = TempDir::new().expect("fixture directory");
+    fs::create_dir_all(dir.path().join("repo")).expect("repo dir");
+    fs::create_dir_all(dir.path().join("cache")).expect("cache dir");
+    let project = dir;
     for (name, source) in [
         (
             "aaa_context.py",
@@ -19,15 +24,15 @@ fn fixture() -> TempDir {
             include_str!("fixtures/tagmap_discovery/zzz_owner.py"),
         ),
     ] {
-        fs::write(project.path().join(name), source).expect("fixture source");
+        fs::write(project.path().join("repo").join(name), source).expect("fixture source");
     }
     project
 }
 
 fn tagmap(project: &TempDir, keyword: &str, limit: usize) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_loct"))
-        .current_dir(project.path())
-        .env("LOCT_CACHE_DIR", project.path().join(".cache"))
+        .current_dir(project.path().join("repo"))
+        .env("LOCT_CACHE_DIR", project.path().join("cache"))
         .arg("--force-non-git-repository-snapshot")
         .args(["tagmap", keyword, "--limit", &limit.to_string(), "--json"])
         .output()

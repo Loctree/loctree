@@ -404,14 +404,14 @@ if [[ "${1:-}" == "--bash-filter" ]]; then
     fi
   fi
 else
-  PATTERN="$(printf '%s' "$HOOK_INPUT" | jq -r '.tool_input.pattern // empty' 2>/dev/null)"
-  PATH_ARG="$(printf '%s' "$HOOK_INPUT" | jq -r '.tool_input.path // "."' 2>/dev/null)"
+  PATTERN="$(printf '%s' "$HOOK_INPUT" | jq -j '.tool_input.pattern // empty' 2>/dev/null)"
+  PATH_ARG="$(printf '%s' "$HOOK_INPUT" | jq -j '.tool_input.path // "."' 2>/dev/null)"
 fi
 
 # ---------------------------------------------------------------------------
 # Working directory & repo root discovery
 # ---------------------------------------------------------------------------
-SESSION_CWD="$(printf '%s' "$HOOK_INPUT" | jq -r '.session_cwd // .cwd // empty' 2>/dev/null)"
+SESSION_CWD="$(printf '%s' "$HOOK_INPUT" | jq -j '.session_cwd // .cwd // empty' 2>/dev/null)"
 
 # Expand tilde to $HOME (bash doesn't expand ~ in variables)
 # Use string prefix check, not glob pattern (~/*)
@@ -421,13 +421,23 @@ elif [[ "$PATH_ARG" == "~" ]]; then
   PATH_ARG="$HOME"
 fi
 
-# Prefer path if absolute
-if [[ "$PATH_ARG" == /* && -d "$PATH_ARG" ]]; then
-  cd "$PATH_ARG" 2>/dev/null || true
-elif [[ "$PATH_ARG" == /* && -f "$PATH_ARG" ]]; then
-  cd "$(dirname "$PATH_ARG")" 2>/dev/null || true
-elif [[ -n "$SESSION_CWD" && -d "$SESSION_CWD" ]]; then
-  cd "$SESSION_CWD" 2>/dev/null || true
+# Resolve the search target before walking up, even from an outer session.
+if command -v cygpath >/dev/null 2>&1; then
+  PATH_ARG="$(cygpath -u -- "$PATH_ARG" 2>/dev/null)" || exit 0
+fi
+if [[ "$PATH_ARG" != /* ]]; then
+  if [[ -n "$SESSION_CWD" ]]; then
+    cd -- "$SESSION_CWD" 2>/dev/null || exit 0
+  fi
+  [[ "$PATH_ARG" == "." ]] || PATH_ARG="$PWD/$PATH_ARG"
+fi
+if [[ -d "$PATH_ARG" ]]; then
+  cd "$PATH_ARG" 2>/dev/null || exit 0
+elif [[ -f "$PATH_ARG" ]]; then
+  cd "$(dirname "$PATH_ARG")" 2>/dev/null || exit 0
+else
+  # A missing target cannot establish a checkout boundary.
+  exit 0
 fi
 
 REPO_ROOT="$(pwd)"
@@ -437,18 +447,11 @@ while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]] && [[ ! -e "
   REPO_ROOT="$(dirname "$REPO_ROOT")"
 done
 
-if [[ -d "$REPO_ROOT/.loctree" ]]; then
-  cd "$REPO_ROOT" 2>/dev/null || true
+# Grep can run without a snapshot. Anchor it to the checkout either way.
+if [[ -d "$REPO_ROOT/.loctree" || -e "$REPO_ROOT/.git" ]]; then
+  cd "$REPO_ROOT" 2>/dev/null || exit 0
 else
   REPO_ROOT="$(pwd)"
-fi
-
-# ---------------------------------------------------------------------------
-# Validate PATH_ARG now that we're in the correct cwd
-# ---------------------------------------------------------------------------
-if [[ "$PATH_ARG" != "." ]] && [[ ! -e "$PATH_ARG" ]] && [[ ! -d "$PATH_ARG" ]]; then
-  # Path doesn't exist in repo — reset to "."
-  PATH_ARG="."
 fi
 
 # ---------------------------------------------------------------------------

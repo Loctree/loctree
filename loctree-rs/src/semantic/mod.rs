@@ -40,7 +40,36 @@ pub use tauri::TauriSemantics;
 /// helper is safe to call on any `FileAnalysis` slice; analyzers self-filter
 /// by language. For repos with no shell/make files the returned facts are
 /// empty (no idiom tags, no dispatch edges, no env contracts).
-pub fn compute_semantic_facts(files: &[FileAnalysis], workspace_root: &Path) -> SemanticFacts {
+pub fn compute_semantic_facts(files: &mut [FileAnalysis], workspace_root: &Path) -> SemanticFacts {
+    let mut facts = SemanticFacts::default();
+    // Compiler expansion enriches the records themselves, once, before any
+    // aggregation: coverage and every later consumer read the same enriched
+    // `FileAnalysis` rows, not a private copy. The pre-expansion clone exists
+    // only to diff what the compiler added.
+    if crate::analyzer::rust::expand::expansion_requested() {
+        let original = files.to_vec();
+        let receipts = crate::analyzer::rust::expand::enrich_analyses(workspace_root, files);
+        rust::record_compiler_facts(&original, files, &mut facts);
+        if !receipts.is_empty() {
+            use crate::analyzer::rust::expand::ExpansionStatus;
+            let expanded: usize = receipts.iter().map(|r| r.crates_expanded).sum();
+            let hits: usize = receipts.iter().map(|r| r.cache_hits).sum();
+            let failed = receipts
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.status,
+                        ExpansionStatus::Failed | ExpansionStatus::TimedOut
+                    )
+                })
+                .count();
+            eprintln!(
+                "loct: macro expansion lane: {expanded} expanded, {hits} cache hits, {failed} failed of {} crates",
+                receipts.len()
+            );
+        }
+    }
+    let files = &*files;
     let registry = match IdiomRegistry::load_with_overrides(workspace_root) {
         Ok(reg) => reg,
         Err(err) => {
@@ -50,8 +79,6 @@ pub fn compute_semantic_facts(files: &[FileAnalysis], workspace_root: &Path) -> 
             IdiomRegistry::load_defaults().unwrap_or_default()
         }
     };
-
-    let mut facts = SemanticFacts::default();
 
     if let Err(err) = ShellSemantics.analyze(files, &registry, &mut facts) {
         eprintln!("[loctree][warn] semantic: ShellSemantics aborted: {err}");

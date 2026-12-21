@@ -106,6 +106,15 @@ impl ExportPaths {
     }
 
     fn symbols(&self, graph: &mut SymbolGraph) {
+        if let Some(replay) = &mut graph.syntax_replay {
+            for file in &mut replay.projection_files {
+                self.path(file);
+            }
+            for (_, occurrence) in &mut replay.dropped {
+                self.symbol(&mut occurrence.symbol_id.0);
+                self.path(&mut occurrence.file);
+            }
+        }
         for node in &mut graph.symbols {
             self.symbol(&mut node.id.0);
             if let Some(file) = &mut node.file {

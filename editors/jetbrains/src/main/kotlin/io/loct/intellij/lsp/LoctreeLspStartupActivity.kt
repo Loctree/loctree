@@ -66,41 +66,55 @@ class LoctreeLspStartupActivity : ProjectActivity {
      * the per-project global cache. Absent both, an auto-start would scan a
      * random workspace from scratch.
      */
-    private fun hasProjectSignal(basePath: String): Boolean {
+    internal fun hasProjectSignal(
+        basePath: String,
+        cacheOverride: String? = System.getenv(LOCT_CACHE_DIR_ENV)?.trim(),
+    ): Boolean {
         val base = Paths.get(basePath)
         if (Files.isDirectory(base.resolve(LOCTREE_DIR))) {
             return true
         }
-        val cacheDir = projectCacheDir(base) ?: return false
-        return runCatching { Files.exists(cacheDir.resolve(SNAPSHOT_FILE)) }.getOrDefault(false)
+        // DB-first (loctree >= 0.16): the per-checkout SQLite store is the
+        // authoritative publication; probe it before the legacy JSON layout.
+        fun hasSnapshot(bucket: String, file: String): Boolean {
+            val dir = projectBucketDir(base, bucket, cacheOverride) ?: return false
+            return Files.isRegularFile(dir.resolve(file))
+        }
+        return hasSnapshot(CHECKOUTS_DIR, SNAPSHOT_DB_FILE) ||
+            hasSnapshot(PROJECTS_DIR, "snapshot.json")
     }
 
-    /** Mirrors `loctree-rs::snapshot::project_cache_dir`. */
-    private fun projectCacheDir(root: Path): Path? {
+    /**
+     * Mirrors the shared cache layout: `<cache>/<bucket>/<project_id>` where
+     * bucket is `projects` (legacy JSON, `loctree-rs::snapshot::project_cache_dir`)
+     * or `checkouts` (DB-first store, `loctree-rs::snapshot_db::checkout_dir`).
+     */
+    private fun projectBucketDir(root: Path, bucket: String, custom: String?): Path? {
         val canonical = runCatching { root.toRealPath() }.getOrDefault(root)
         val projectId = sha256Hex(canonical.toString()).take(PROJECT_ID_LEN)
 
-        val custom = System.getenv(LOCT_CACHE_DIR_ENV)?.trim()
         if (!custom.isNullOrEmpty()) {
             val customPath = Paths.get(custom)
             return if (!customPath.isAbsolute) {
-                // Relative override lives under the project root (parity with Rust).
-                canonical.resolve(customPath)
+                // Relative override lives under the project root (parity with
+                // Rust). The legacy probe keeps its historical shape; the
+                // checkout store always lives under `<cache>/checkouts/<id>`.
+                if (bucket == PROJECTS_DIR) {
+                    canonical.resolve(customPath)
+                } else {
+                    canonical.resolve(customPath).resolve(bucket).resolve(projectId)
+                }
             } else {
-                customPath.resolve("projects").resolve(projectId)
+                customPath.resolve(bucket).resolve(projectId)
             }
         }
 
         val base = cacheBaseDir() ?: return null
-        return base.resolve("projects").resolve(projectId)
+        return base.resolve(bucket).resolve(projectId)
     }
 
     /** Mirrors `loctree-rs::snapshot::cache_base_dir`. */
     private fun cacheBaseDir(): Path? {
-        val custom = System.getenv(LOCT_CACHE_DIR_ENV)?.trim()
-        if (!custom.isNullOrEmpty()) {
-            return Paths.get(custom)
-        }
         val home = System.getProperty("user.home")?.takeIf { it.isNotBlank() } ?: return null
         val osName = System.getProperty("os.name").orEmpty().lowercase()
         return when {
@@ -131,7 +145,9 @@ class LoctreeLspStartupActivity : ProjectActivity {
 
     companion object {
         private const val LOCTREE_DIR = ".loctree"
-        private const val SNAPSHOT_FILE = "snapshot.json"
+        private const val SNAPSHOT_DB_FILE = "snapshot.db"
+        private const val PROJECTS_DIR = "projects"
+        private const val CHECKOUTS_DIR = "checkouts"
         private const val CACHE_NAME = "loctree"
         private const val LOCT_CACHE_DIR_ENV = "LOCT_CACHE_DIR"
         private const val PROJECT_ID_LEN = 16

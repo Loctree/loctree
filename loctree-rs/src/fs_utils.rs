@@ -884,6 +884,29 @@ pub fn is_allowed_hidden(name: &str) -> bool {
     ) || is_hidden_truth_config_filename(&lower)
 }
 
+/// Directory names the gather walk never descends into unless `--scan-all`.
+///
+/// Besides the classic dependency/VCS dirs this carries the build-artifact
+/// roots that dominate cold scans of mixed Swift/JS/Python repos: SwiftPM
+/// (`.build`, `.swiftpm`), Xcode (`DerivedData`), Next.js (`.next`). Field
+/// incident 2026-12 (`mlx-swift-lm-audio-graph`): an untracked `.build/` with
+/// checked-out dependency sources pushed the first scan past 30 s.
+pub fn is_heavy_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | ".git"
+            | "target"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".build"
+            | ".swiftpm"
+            | "DerivedData"
+            | ".next"
+    )
+}
+
 pub fn explain_ignore_for_path(root: &Path, full_path: &Path) -> Option<String> {
     let comparable_path = full_path
         .canonicalize()
@@ -994,8 +1017,8 @@ pub enum GatherExclusionReason {
     IgnoreRule,
     /// Dotfile/dot-dir not whitelisted by `show_hidden`/allowed-hidden rules.
     Hidden,
-    /// `node_modules`/`.git`/`target`/`.venv`/`venv`/`__pycache__` with
-    /// `scan_all` off.
+    /// `node_modules`/`.git`/`target`/`.venv`/`venv`/`__pycache__`/`.build`/
+    /// `.swiftpm`/`DerivedData`/`.next` with `scan_all` off.
     HeavyDir,
     /// File extension not in the analyzer extension set.
     UnsupportedExtension,
@@ -1030,7 +1053,7 @@ impl GatherExclusionReason {
             Self::Gitignore => "excluded by gitignore rules",
             Self::IgnoreRule => "excluded by .loctignore/--ignore rules",
             Self::Hidden => "hidden dotfile/dot-dir not shown",
-            Self::HeavyDir => "heavy directory skipped (node_modules/.git/target/...)",
+            Self::HeavyDir => "heavy directory skipped (node_modules/target/.build/...)",
             Self::UnsupportedExtension => "extension outside the analyzer set",
             Self::NestedRepo => "nested git checkout boundary",
             Self::SymlinkEscape => "symlink target escapes the scan root",
@@ -1237,14 +1260,7 @@ fn gather_files_inner(
             let name_str = name.to_string_lossy();
 
             // Skip common heavy directories unless --scan-all is set
-            if !options.scan_all
-                && (name_str == "node_modules"
-                    || name_str == ".git"
-                    || name_str == "target"
-                    || name_str == ".venv"
-                    || name_str == "venv"
-                    || name_str == "__pycache__")
-            {
+            if !options.scan_all && is_heavy_dir_name(&name_str) {
                 diagnostics.record(GatherExclusionReason::HeavyDir, &entry.path(), scan_root);
                 return false;
             }

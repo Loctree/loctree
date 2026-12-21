@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::analyzer::search::literal_fuzzy_suggestions;
-use crate::query::{ModuleDeclaration, module_declarations, query_where_symbol};
+use crate::query::{MemberWalk, ModuleDeclaration, module_declarations, query_where_symbol_with};
 use crate::snapshot::Snapshot;
 
 /// A source line this large requires an explicit output choice. This is an
@@ -337,6 +337,123 @@ fn assignment_collection_rhs(line: &str) -> Option<(usize, &'static str)> {
     None
 }
 
+/// Advance through a `/* ... */` comment.
+///
+/// `idx` points at `/` when `resume` is false, or at the first unread
+/// character of a comment that opened on an earlier line. The returned index
+/// is past `*/` when the comment closes on this line; otherwise it is
+/// `chars.len()` and the comment stays open.
+fn advance_block_comment(chars: &[char], idx: usize, resume: bool) -> (usize, bool) {
+    let mut j = if resume { idx } else { idx.saturating_add(2) };
+    while j + 1 < chars.len() {
+        if chars[j] == '*' && chars[j + 1] == '/' {
+            return (j + 2, false);
+        }
+        j += 1;
+    }
+    (chars.len(), true)
+}
+
+/// Skip a block comment when `python` is false.
+///
+/// Returns the next index to scan. `None` means `idx` is ordinary code.
+/// Python has no `/* */` comments; treating `#` as one would hide real code.
+fn skip_block_comment_at(
+    chars: &[char],
+    idx: usize,
+    in_block: &mut bool,
+    python: bool,
+) -> Option<usize> {
+    if python {
+        return None;
+    }
+    if *in_block {
+        let (next, still) = advance_block_comment(chars, idx, true);
+        *in_block = still;
+        return Some(next);
+    }
+    if chars.get(idx) == Some(&'/') && chars.get(idx + 1) == Some(&'*') {
+        let (next, still) = advance_block_comment(chars, idx, false);
+        *in_block = still;
+        return Some(next);
+    }
+    None
+}
+
+/// A TypeScript `<` opens a generic when it hugs a name, or when the previous
+/// code character is `=`, `(`, or `,` (`const f = <T>`, `fn(<T>`, `a, <T>`).
+/// Rust always tracks angles. A spaced `n < 10` stays a comparison.
+fn opens_generic_angle(rust: bool, chars: &[char], idx: usize, prev_sig: Option<char>) -> bool {
+    if rust {
+        return true;
+    }
+    if idx
+        .checked_sub(1)
+        .and_then(|prev| chars.get(prev))
+        .is_some_and(|prev| prev.is_alphanumeric() || matches!(prev, '_' | '$'))
+    {
+        return true;
+    }
+    matches!(prev_sig, Some('=' | '(' | ','))
+}
+
+/// True when `idx` is immediately after `word`, ignoring whitespace.
+fn preceded_by_word(chars: &[char], idx: usize, word: &str) -> bool {
+    let mut end = idx;
+    while end > 0 && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    for ch in word.chars().rev() {
+        if start == 0 || chars[start - 1] != ch {
+            return false;
+        }
+        start -= 1;
+    }
+    start == 0 || !(chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_')
+}
+
+fn is_py_block_opener(stripped: &str) -> bool {
+    stripped.starts_with("def ")
+        || stripped.starts_with("async def ")
+        || stripped.starts_with("class ")
+}
+
+/// The `def`/`class` a decorator stack belongs to, or `start_idx` when it
+/// already is that opener. `None` when the line is neither.
+fn python_def_index(lines: &[&str], start_idx: usize) -> Option<usize> {
+    let stripped = lines.get(start_idx)?.trim_start();
+    if is_py_block_opener(stripped) {
+        return Some(start_idx);
+    }
+    if !stripped.starts_with('@') {
+        return None;
+    }
+    let end = (start_idx + 32).min(lines.len());
+    let mut index = start_idx + 1;
+    while index < end {
+        let candidate = lines[index].trim_start();
+        if candidate.is_empty() || candidate.starts_with('#') || candidate.starts_with('@') {
+            index += 1;
+            continue;
+        }
+        if is_py_block_opener(candidate) {
+            return Some(index);
+        }
+        return None;
+    }
+    None
+}
+
+/// Walk up over a contiguous `@decorator` stack sitting on `def_idx`.
+fn decorator_source_start(lines: &[&str], def_idx: usize) -> usize {
+    let mut start = def_idx;
+    while start > 0 && lines[start - 1].trim_start().starts_with('@') {
+        start -= 1;
+    }
+    start
+}
+
 /// Bracket-balanced scan over `(`/`[`/`{` (and their closers), starting at
 /// `start_idx` from byte offset `first_byte_offset` on that line. Returns the
 /// 0-based line index where the outermost bracket closes, or `None` if it never
@@ -349,9 +466,11 @@ fn extract_bracket_balanced(
     language: &str,
 ) -> Option<usize> {
     let rust_quotes = language == "rs";
+    let python = is_python_family(language);
     let mut depth: i32 = 0;
     let mut started = false;
     let mut in_string: Option<char> = None;
+    let mut in_block = false;
     for (i, line) in lines.iter().enumerate().skip(start_idx) {
         let chars: Vec<char> = line.chars().collect();
         let mut escaped = false;
@@ -362,6 +481,7 @@ fn extract_bracket_balanced(
         };
         while idx < chars.len() {
             let ch = chars[idx];
+            // Strings win over `/* */`: a comment marker inside quotes is text.
             if let Some(q) = in_string {
                 if escaped {
                     escaped = false;
@@ -371,6 +491,10 @@ fn extract_bracket_balanced(
                     in_string = None;
                 }
                 idx += 1;
+                continue;
+            }
+            if let Some(next) = skip_block_comment_at(&chars, idx, &mut in_block, python) {
+                idx = next;
                 continue;
             }
             match ch {
@@ -425,10 +549,7 @@ fn is_python_family(language: &str) -> bool {
 fn python_block_extent(lines: &[&str], start_idx: usize) -> Option<usize> {
     let start_line = lines[start_idx];
     let stripped = start_line.trim_start();
-    let is_block_opener = stripped.starts_with("def ")
-        || stripped.starts_with("async def ")
-        || stripped.starts_with("class ");
-    if !is_block_opener {
+    if !is_py_block_opener(stripped) {
         return None;
     }
     let def_indent = start_line.len() - stripped.len();
@@ -464,6 +585,7 @@ fn line_is_complete_statement(line: &str, language: &str) -> bool {
     let chars: Vec<char> = line.chars().collect();
     let mut depth: i32 = 0;
     let mut in_string: Option<char> = None;
+    let mut in_block = false;
     let mut escaped = false;
     let mut last_code: Option<char> = None;
     let mut idx = 0;
@@ -478,6 +600,10 @@ fn line_is_complete_statement(line: &str, language: &str) -> bool {
                 in_string = None;
             }
             idx += 1;
+            continue;
+        }
+        if let Some(next) = skip_block_comment_at(&chars, idx, &mut in_block, python) {
+            idx = next;
             continue;
         }
         match ch {
@@ -576,6 +702,10 @@ fn find_depth0_body_brace(
     let mut bracket_depth: i32 = 0;
     let mut prev_sig: Option<char> = None;
     let mut in_string: Option<char> = None;
+    // A `/* { */` in a signature must not open the body. The comment can
+    // span lines, so the flag lives outside the per-line loop. Python has
+    // no block comments.
+    let mut in_block = false;
     for (offset, line) in lines[start_idx..end].iter().enumerate() {
         let chars: Vec<char> = line.chars().collect();
         let mut escaped = false;
@@ -591,6 +721,10 @@ fn find_depth0_body_brace(
                     in_string = None;
                 }
                 idx += 1;
+                continue;
+            }
+            if let Some(next) = skip_block_comment_at(&chars, idx, &mut in_block, python) {
+                idx = next;
                 continue;
             }
             match ch {
@@ -614,19 +748,14 @@ fn find_depth0_body_brace(
                         paren_depth -= 1;
                     }
                 }
-                // In TS a generic `<` hugs its name (`pickFirst<`, `Promise<`);
-                // a spaced `n < 10` is a comparison and must not open a
-                // bracket nothing will close.
+                // In TS a generic `<` hugs its name (`pickFirst<`, `Promise<`)
+                // or follows `=`, `(`, or `,` (`const f = <T>`, `fn(<T>`).
+                // A spaced `n < 10` is a comparison and must not open a
+                // bracket nothing will close. Rust always tracks angles.
                 '<' if tracks_angles
                     && paren_depth == 0
                     && type_brace == 0
-                    && (rust_quotes
-                        || idx
-                            .checked_sub(1)
-                            .and_then(|prev| chars.get(prev))
-                            .is_some_and(|prev| {
-                                prev.is_alphanumeric() || matches!(prev, '_' | '$')
-                            })) =>
+                    && opens_generic_angle(rust_quotes, &chars, idx, prev_sig) =>
                 {
                     angle_depth += 1;
                 }
@@ -654,7 +783,10 @@ fn find_depth0_body_brace(
                     let opens_type = if rust_quotes {
                         angle_depth > 0 || bracket_depth > 0
                     } else {
-                        (typescript && angle_depth > 0)
+                        (typescript
+                            && (angle_depth > 0
+                                || preceded_by_word(&chars, idx, "extends")
+                                || preceded_by_word(&chars, idx, "implements")))
                             || matches!(
                                 prev_sig,
                                 Some(':' | '|' | '&' | '<' | '=' | '(' | '[' | ',')
@@ -725,9 +857,11 @@ fn resolve_extent(lines: &[&str], start_idx: usize, language: &str) -> (usize, &
         // Brace-balanced scan from the opening brace itself. Starting at
         // column 0 would close a same-line parameter object before the body.
         let rust_quotes = language == "rs";
+        let python = is_python_family(language);
         let mut depth: i32 = 0;
         let mut found_end = open_idx;
         let mut in_string: Option<char> = None;
+        let mut in_block = false;
         let mut closed = false;
         'scan: for (i, line) in lines.iter().enumerate().skip(open_idx) {
             let chars: Vec<char> = line.chars().collect();
@@ -738,6 +872,8 @@ fn resolve_extent(lines: &[&str], start_idx: usize, language: &str) -> (usize, &
                 if let Some(q) = in_string {
                     // Inside a string/char literal: consume escapes so that
                     // `'\\'` and `"\""` close where they actually close.
+                    // Braces inside the literal, including template literals,
+                    // are text and do not change depth.
                     if escaped {
                         escaped = false;
                     } else if ch == '\\' {
@@ -746,6 +882,10 @@ fn resolve_extent(lines: &[&str], start_idx: usize, language: &str) -> (usize, &
                         in_string = None;
                     }
                     idx += 1;
+                    continue;
+                }
+                if let Some(next) = skip_block_comment_at(&chars, idx, &mut in_block, python) {
+                    idx = next;
                     continue;
                 }
                 match ch {
@@ -769,7 +909,7 @@ fn resolve_extent(lines: &[&str], start_idx: usize, language: &str) -> (usize, &
                     '/' if chars.get(idx + 1) == Some(&'/') => break,
                     // Python-family `#` comments: an unmatched `{` in a
                     // comment must not derail dict-const brace balancing.
-                    '#' if is_python_family(language) => break,
+                    '#' if python => break,
                     '{' => depth += 1,
                     '}' => {
                         depth -= 1;
@@ -799,6 +939,9 @@ fn resolve_extent(lines: &[&str], start_idx: usize, language: &str) -> (usize, &
 /// A bounded extraction result: the returned range, its source text, and the
 /// extent strategy that proved (or failed to prove) the body's end.
 struct ExtractedBody {
+    /// 1-based start line actually returned. Python decorator stacks walk
+    /// upward from the `def`/`class`, so this can be above `start_idx`.
+    start_line: usize,
     /// 1-based inclusive end line actually returned (post-cap).
     end_line: usize,
     source: String,
@@ -812,7 +955,8 @@ struct ExtractedBody {
 
 /// Extract a bounded body starting at `start_idx` (0-based) from `lines`.
 ///
-/// Extent strategies, in order: Python `def`/`class` indentation block,
+/// Extent strategies, in order: Python `def`/`class` indentation block
+/// (including a contiguous `@decorator` stack above the opener),
 /// assignment-opened `(`/`[` collection balancing, complete single-line
 /// statement, brace balancing, and finally a fixed window when nothing can be
 /// proven. Always returns at most `line_cap` lines.
@@ -826,17 +970,28 @@ fn extract_body(
     line_cap: usize,
     language: &str,
 ) -> ExtractedBody {
-    let (end_idx, extent) = resolve_extent(lines, start_idx, language);
+    // A Python decorator is part of the definition. Resolve the indent block
+    // from the `def`/`class`, then include the contiguous `@` stack above it.
+    let (anchor_idx, source_start) = if is_python_family(language) {
+        match python_def_index(lines, start_idx) {
+            Some(def_idx) => (def_idx, decorator_source_start(lines, def_idx)),
+            None => (start_idx, start_idx),
+        }
+    } else {
+        (start_idx, start_idx)
+    };
+    let (end_idx, extent) = resolve_extent(lines, anchor_idx, language);
     let closed = extent != EXTENT_WINDOW;
 
-    let total_lines = end_idx - start_idx + 1;
-    let capped_end_idx = start_idx
+    let total_lines = end_idx.saturating_sub(source_start) + 1;
+    let capped_end_idx = source_start
         .saturating_add(line_cap.saturating_sub(1))
         .min(end_idx);
     let truncated = capped_end_idx < end_idx || !closed;
 
-    let source = lines[start_idx..=capped_end_idx].join("\n");
+    let source = lines[source_start..=capped_end_idx].join("\n");
     ExtractedBody {
+        start_line: source_start + 1,
         end_line: capped_end_idx + 1,
         source,
         truncated,
@@ -863,11 +1018,17 @@ pub(crate) fn read_source(snapshot: &Snapshot, file: &str) -> Option<String> {
 }
 
 fn source_path(snapshot: &Snapshot, file: &str) -> Option<std::path::PathBuf> {
+    source_path_in(&snapshot.metadata.roots, file)
+}
+
+/// [`source_path`] over an explicit root list, so a caller-supplied checkout
+/// can be searched first without cloning the snapshot to carry it.
+fn source_path_in(roots: &[String], file: &str) -> Option<std::path::PathBuf> {
     let path = std::path::Path::new(file);
     if path.is_absolute() {
         return path.canonicalize().ok();
     }
-    for root in &snapshot.metadata.roots {
+    for root in roots {
         if let Ok(source) = crate::fs_utils::SanitizedPath::within(
             std::path::Path::new(root),
             &std::path::Path::new(root).join(path),
@@ -877,11 +1038,22 @@ fn source_path(snapshot: &Snapshot, file: &str) -> Option<std::path::PathBuf> {
     }
     // A missing file in an authoritative root must never fall back to a
     // coincidentally named file in the server's own checkout.
-    if snapshot.metadata.roots.is_empty() {
+    if roots.is_empty() {
         path.canonicalize().ok()
     } else {
         None
     }
+}
+
+/// True when `file` is the filter path or ends with `/<filter>` (so
+/// `crate/src/a.rs` matches `src/a.rs` but `crate/miscsrc/a.rs` does not).
+/// Shared by the `path::symbol` qualifier, `--file`, and the candidate
+/// pre-filter, so all three agree on what a file filter means.
+fn file_matches_filter(file: &str, filter: &str) -> bool {
+    let filter_norm = filter.replace('\\', "/");
+    let clean = filter_norm.strip_prefix('/').unwrap_or(&filter_norm);
+    let file_norm = file.replace('\\', "/");
+    file_norm == clean || file_norm.ends_with(&format!("/{clean}"))
 }
 
 /// Split a file-qualified symbol like `src/a.rs::helper` into `(Some("src/a.rs"), "helper")`.
@@ -939,28 +1111,75 @@ pub(crate) fn proven_body_end_line(
 }
 
 pub fn query_symbol_body(snapshot: &Snapshot, symbol: &str, line_cap: Option<usize>) -> BodyResult {
+    query_symbol_body_impl(snapshot, None, symbol, line_cap, None)
+}
+
+/// Single body engine behind [`query_symbol_body`] and [`query_symbol_body_in`].
+///
+/// `root` is searched before the snapshot's own roots and is carried as a
+/// borrowed value: the snapshot itself is never cloned (a 6k-file snapshot
+/// clone cost seconds per `loct body`). `file_filter` (the CLI `--file` flag)
+/// is applied to candidates BEFORE any source read or re-parse, together with
+/// a `path::symbol` qualifier.
+fn query_symbol_body_impl(
+    snapshot: &Snapshot,
+    root: Option<&std::path::Path>,
+    symbol: &str,
+    line_cap: Option<usize>,
+    file_filter: Option<&str>,
+) -> BodyResult {
     let (file_qualifier, target_symbol) = split_file_qualified_symbol(symbol, snapshot);
+    let file_filter = file_filter.filter(|filter| !filter.is_empty());
     let line_cap = line_cap.map(|cap| cap.max(1));
     let cap = line_cap.unwrap_or(usize::MAX);
-    let indexed = query_where_symbol(snapshot, target_symbol);
+
+    // Roots in lookup order: the caller-supplied checkout first, then the
+    // snapshot's own. Mirrors what prepending to a cloned snapshot used to do.
+    let mut roots: Vec<String> = snapshot.metadata.roots.clone();
+    if let Some(root) = root {
+        let root_text = root.to_string_lossy().into_owned();
+        if !roots.iter().any(|existing| existing == &root_text) {
+            roots.insert(0, root_text);
+        }
+    }
+
+    // Probe the index first. The member walk (struct fields, constants, enum
+    // variants) reads every snapshot file whose grammar has a member pattern,
+    // so it only runs when the index itself resolved nothing.
+    let probe = query_where_symbol_with(snapshot, target_symbol, MemberWalk::Skip);
+    let member_walk = if probe.results.is_empty() {
+        roots
+            .first()
+            .map_or(MemberWalk::Snapshot, |root| MemberWalk::Root(root.as_str()))
+    } else {
+        MemberWalk::Skip
+    };
+    let indexed = if member_walk == MemberWalk::Skip {
+        probe
+    } else {
+        query_where_symbol_with(snapshot, target_symbol, member_walk)
+    };
     // The snapshot locates candidate files, not live line numbers. Reuse the
     // scanner on each candidate's current bytes before extracting a body.
     // This protects cached MCP/LSP snapshots and edits racing CLI acquisition.
-    let mut current = Snapshot::new(snapshot.metadata.roots.clone());
+    let mut current = Snapshot::new(roots.clone());
     let mut sources = std::collections::HashMap::new();
     for candidate in &indexed.results {
         if sources.contains_key(&candidate.file) {
             continue;
         }
-        let Some(path) = source_path(snapshot, &candidate.file) else {
+        if file_qualifier.is_some_and(|needle| !file_matches_filter(&candidate.file, needle))
+            || file_filter.is_some_and(|needle| !file_matches_filter(&candidate.file, needle))
+        {
+            continue;
+        }
+        let Some(path) = source_path_in(&roots, &candidate.file) else {
             continue;
         };
-        let Some(content) = read_source(snapshot, &candidate.file) else {
+        let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let root = snapshot
-            .metadata
-            .roots
+        let root = roots
             .iter()
             .map(std::path::PathBuf::from)
             .filter_map(|root| root.canonicalize().ok())
@@ -998,7 +1217,7 @@ pub fn query_symbol_body(snapshot: &Snapshot, symbol: &str, line_cap: Option<usi
         current.files.push(analysis);
         sources.insert(candidate.file.clone(), content);
     }
-    let where_result = query_where_symbol(&current, target_symbol);
+    let where_result = query_where_symbol_with(&current, target_symbol, member_walk);
     let declarations = module_declarations(snapshot, target_symbol);
     let current_declarations = module_declarations(&current, target_symbol);
     let declaration_sites: std::collections::HashSet<(&str, Option<usize>)> = current_declarations
@@ -1010,14 +1229,10 @@ pub fn query_symbol_body(snapshot: &Snapshot, symbol: &str, line_cap: Option<usi
     let mut seen: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
 
     for m in &where_result.results {
-        if let Some(file_needle) = file_qualifier {
-            let needle_norm = file_needle.replace('\\', "/");
-            let clean_needle = needle_norm.strip_prefix('/').unwrap_or(&needle_norm);
-            let suffix = format!("/{clean_needle}");
-            let file_norm = m.file.replace('\\', "/");
-            if file_norm != clean_needle && !file_norm.ends_with(&suffix) {
-                continue;
-            }
+        if let Some(file_needle) = file_qualifier
+            && !file_matches_filter(&m.file, file_needle)
+        {
+            continue;
         }
         // `pub mod health_score;` is a complete one-line statement, so the
         // extractor would happily return it as a "body". That answers a
@@ -1051,7 +1266,7 @@ pub fn query_symbol_body(snapshot: &Snapshot, symbol: &str, line_cap: Option<usi
         bodies.push(SymbolBody {
             symbol: symbol.to_string(),
             file: m.file.clone(),
-            start_line: line,
+            start_line: extracted.start_line,
             end_line: extracted.end_line,
             language,
             source: extracted.source,
@@ -1085,6 +1300,34 @@ pub fn query_symbol_body(snapshot: &Snapshot, symbol: &str, line_cap: Option<usi
         bodies,
         module_redirect,
     }
+}
+
+/// Like [`query_symbol_body`], but relative snapshot paths resolve against
+/// `root` even when that directory is not the process cwd and is absent from
+/// the snapshot's own roots.
+///
+/// The three-argument function stays the stable entry for LSP and MCP. This
+/// wrapper only prepends `root` and delegates.
+pub fn query_symbol_body_in(
+    root: &std::path::Path,
+    snapshot: &Snapshot,
+    symbol: &str,
+    line_cap: Option<usize>,
+) -> BodyResult {
+    query_symbol_body_impl(snapshot, Some(root), symbol, line_cap, None)
+}
+
+/// [`query_symbol_body_in`] with the CLI `--file` filter applied to candidate
+/// files before they are read or re-parsed. The returned bodies are already
+/// filtered; no second `filtered_to_file` pass is needed.
+pub fn query_symbol_body_in_file(
+    root: &std::path::Path,
+    snapshot: &Snapshot,
+    symbol: &str,
+    line_cap: Option<usize>,
+    file_filter: Option<&str>,
+) -> BodyResult {
+    query_symbol_body_impl(snapshot, Some(root), symbol, line_cap, file_filter)
 }
 
 /// Assemble the module redirect for `symbol`, or `None` when the name is not a
@@ -1153,6 +1396,7 @@ fn build_module_redirect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::query_where_symbol;
 
     #[test]
     fn return_type_object_is_not_the_function_body() {
@@ -1514,6 +1758,89 @@ pub fn neighbor() { let other = 1; other }
         let b = extract_body(&lines, 0, 200, "rs");
         assert_eq!(b.end_line, 4);
         assert!(!b.source.contains("fn next"));
+    }
+
+    #[test]
+    fn block_comment_braces_in_a_signature_are_not_the_body() {
+        let inside = "fn foo(\n    /* { */\n    x: i32,\n) -> i32 {\n    x\n}\nfn next() {}\n";
+        let lines: Vec<&str> = inside.lines().collect();
+        let b = extract_body(&lines, 0, 200, "rs");
+        assert_eq!(b.extent, EXTENT_BRACE);
+        assert!(b.source.contains(") -> i32 {\n    x\n}"), "{}", b.source);
+        assert!(!b.source.contains("fn next"), "{}", b.source);
+
+        let outside = "fn foo() /* { */ -> i32 {\n    let marker = 1;\n}\nfn next() {}\n";
+        let lines: Vec<&str> = outside.lines().collect();
+        let b = extract_body(&lines, 0, 200, "rs");
+        assert!(b.source.contains("marker"), "{}", b.source);
+        assert!(!b.source.contains("fn next"), "{}", b.source);
+
+        let spanning =
+            "fn foo() /* {\n    hidden { }\n*/ -> i32 {\n    let marker = 1;\n}\nfn next() {}\n";
+        let lines: Vec<&str> = spanning.lines().collect();
+        let b = extract_body(&lines, 0, 200, "rs");
+        assert!(b.source.contains("marker"), "{}", b.source);
+        assert!(!b.source.contains("fn next"), "{}", b.source);
+
+        let quoted = "fn f() {\n    let s = \"/* { */\";\n    let x = 1;\n}\nfn next() {}\n";
+        let lines: Vec<&str> = quoted.lines().collect();
+        let b = extract_body(&lines, 0, 200, "rs");
+        assert!(b.source.contains("let x = 1"), "{}", b.source);
+        assert!(!b.source.contains("fn next"), "{}", b.source);
+    }
+
+    #[test]
+    fn typescript_generic_constraint_object_is_not_the_arrow_body() {
+        let src = "const f = <T extends {}>(x: T) => {\n  return x;\n};\nconst next = 1;\n";
+        let lines: Vec<&str> = src.lines().collect();
+        let b = extract_body(&lines, 0, 200, "ts");
+        assert_eq!(b.extent, EXTENT_BRACE);
+        assert!(b.source.contains("return x"), "{}", b.source);
+        assert!(!b.source.contains("const next"), "{}", b.source);
+    }
+
+    #[test]
+    fn js_default_param_object_is_not_the_function_body() {
+        let src = "function create(options = {}) {\n  return options;\n}\nfunction next() { return 1; }\n";
+        let lines: Vec<&str> = src.lines().collect();
+        let b = extract_body(&lines, 0, 200, "js");
+        assert_eq!(b.extent, EXTENT_BRACE);
+        assert!(b.source.contains("return options"), "{}", b.source);
+        assert!(!b.source.contains("function next"), "{}", b.source);
+    }
+
+    #[test]
+    fn braces_inside_template_literals_do_not_close_the_body() {
+        let src = "function f() {\n  const s = `brace } still {`;\n  const t = \"brace } still\";\n  return s;\n}\nconst after = 1;\n";
+        let lines: Vec<&str> = src.lines().collect();
+        let b = extract_body(&lines, 0, 200, "js");
+        assert_eq!(b.extent, EXTENT_BRACE);
+        assert!(b.source.contains("return s"), "{}", b.source);
+        assert!(!b.source.contains("const after"), "{}", b.source);
+    }
+
+    #[test]
+    fn python_decorator_stack_is_part_of_the_def_body() {
+        let src = "@contextmanager\ndef session():\n    yield 1\n\ndef other():\n    return 0\n";
+        let lines: Vec<&str> = src.lines().collect();
+        let from_def = extract_body(&lines, 1, 200, "py");
+        assert_eq!(from_def.start_line, 1);
+        assert_eq!(from_def.extent, EXTENT_INDENT);
+        assert!(
+            from_def.source.starts_with("@contextmanager"),
+            "{}",
+            from_def.source
+        );
+        assert!(from_def.source.contains("yield 1"), "{}", from_def.source);
+        assert!(
+            !from_def.source.contains("def other"),
+            "{}",
+            from_def.source
+        );
+
+        let from_decorator = extract_body(&lines, 0, 200, "py");
+        assert_eq!(from_decorator.source, from_def.source);
+        assert_eq!(from_decorator.start_line, from_def.start_line);
     }
 
     #[test]
@@ -1990,6 +2317,39 @@ pub fn neighbor() { let other = 1; other }
         assert_eq!(result.bodies.len(), 1);
         assert!(result.bodies[0].source.contains("pub fn start(&self)"));
         assert!(result.bodies[0].source.contains("println!"));
+    }
+
+    #[test]
+    fn query_symbol_body_in_resolves_against_the_explicit_root() {
+        let project = tempfile::tempdir().expect("project");
+        let src = project.path().join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        std::fs::write(
+            src.join("item.rs"),
+            "pub fn marker_body() {\n    let value = 1;\n}\n",
+        )
+        .expect("write item");
+        let wrong = tempfile::tempdir().expect("wrong root");
+        let mut snapshot = Snapshot::new(vec![wrong.path().to_string_lossy().into_owned()]);
+        let mut file = crate::types::FileAnalysis::new("src/item.rs".into());
+        file.exports.push(crate::types::ExportSymbol::new(
+            "marker_body".into(),
+            "function",
+            "named",
+            Some(1),
+        ));
+        snapshot.files.push(file);
+
+        let missed = query_symbol_body(&snapshot, "marker_body", None);
+        assert!(
+            missed.bodies.is_empty(),
+            "a snapshot rooted elsewhere must not read the file: {missed:?}"
+        );
+
+        let found = query_symbol_body_in(project.path(), &snapshot, "marker_body", None);
+        assert_eq!(found.bodies.len(), 1, "{found:?}");
+        assert!(found.bodies[0].source.contains("let value = 1"));
+        assert_eq!(found.bodies[0].start_line, 1);
     }
 
     #[test]

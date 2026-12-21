@@ -23,6 +23,7 @@ use crate::pack::AuthorityLabel;
 use crate::semantic::SemanticFacts;
 use crate::snapshot::Snapshot;
 
+pub(crate) mod cross_process;
 mod discovery;
 mod docker_compose;
 mod dockerfile;
@@ -33,6 +34,7 @@ mod io_helpers;
 mod k8s;
 mod npm_script;
 mod precedence;
+pub(crate) mod shell_build;
 mod sops_marker;
 pub(crate) mod source_reads;
 mod types;
@@ -40,8 +42,8 @@ mod warnings;
 
 pub use precedence::EnvTruthConfig;
 pub use types::{
-    ENV_TRUTH_SCHEMA_VERSION, EnvDeclaration, EnvReadSite, EnvSource, EnvSourceKind,
-    EnvTruthReport, EnvTruthSummary, EnvWarning, FailOnKind, OrphanRead, ScanRoot,
+    CrossProcessEnvFlow, ENV_TRUTH_SCHEMA_VERSION, EnvDeclaration, EnvReadSite, EnvSource,
+    EnvSourceKind, EnvTruthReport, EnvTruthSummary, EnvWarning, FailOnKind, OrphanRead, ScanRoot,
     SourceReadCoverage, TemplateDrift, ValuePresence,
 };
 pub use warnings::DEFAULT_STALE_THRESHOLD_DAYS;
@@ -83,6 +85,10 @@ impl Default for ComputeConfig {
 /// "scanner didn't run yet").
 pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) -> EnvTruthReport {
     let mut table = precedence::default_table();
+    table.entry(EnvSourceKind::ServicesYaml).or_insert(48);
+    table.entry(EnvSourceKind::CrossProcessWrite).or_insert(42);
+    table.entry(EnvSourceKind::Makefile).or_insert(18);
+    table.entry(EnvSourceKind::InfoPlist).or_insert(14);
     if let Some(cfg) = &config.precedence_override {
         precedence::apply_override(&mut table, cfg, config.quiet);
     }
@@ -146,6 +152,7 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         );
         push_pairs(&mut bucket, pairs);
     }
+    let mut compose_host_reads: Vec<(String, EnvReadSite)> = Vec::new();
     for path in &candidates.docker_compose {
         let (pairs, refs) = docker_compose::parse_compose_file(
             path,
@@ -154,6 +161,7 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         );
         push_pairs(&mut bucket, pairs);
         env_file_chain.extend(refs);
+        compose_host_reads.extend(docker_compose::parse_compose_host_reads(path, &scan_root));
     }
     // Resolve env_file: chain references — parse those dotenv files at the
     // DockerComposeEnvFile rank so they don't merge with regular dotenvs.
@@ -227,6 +235,19 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         push_pairs(&mut bucket, pairs);
     }
 
+    // Cross-process parent->child writes (`Command::env`, `Process.environment`,
+    // `spawn`, `subprocess`, `services.yaml`) and shell/build-time sources
+    // (`scripts/*.sh`, `Makefile`, `Info.plist`).
+    let cross_proc =
+        cross_process::collect_cross_process_env(&config.roots, &config.restricted_paths);
+    push_pairs(
+        &mut bucket,
+        cross_process::writes_to_sources(&cross_proc, &table),
+    );
+
+    let shell_build = shell_build::collect_shell_build_env(&config.roots, &config.restricted_paths);
+    push_pairs(&mut bucket, shell_build.declarations);
+
     // Drop synthetic markers (`__env_file__`, `__sops__`, `__env_from__`)
     // — they exist to keep the orchestrator wiring honest but should not
     // appear in the user-facing report.
@@ -238,6 +259,15 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
     // the same workflow file count as legitimate reads.
     for (name, sites) in workflow_shell_reads {
         read_index.entry(name).or_default().extend(sites);
+    }
+    for (name, site) in compose_host_reads {
+        read_index.entry(name).or_default().push(site);
+    }
+    for (name, site) in cross_proc.host_reads.clone() {
+        read_index.entry(name).or_default().push(site);
+    }
+    for (name, site) in shell_build.reads {
+        read_index.entry(name).or_default().push(site);
     }
 
     // Named reads straight from source files. `semantic_facts.env_contracts`
@@ -270,7 +300,7 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
             .collect();
         SourceReadCoverage {
             classes: inventory.classes.clone(),
-            files_scanned: inventory.files_scanned,
+            files_scanned: inventory.files_scanned + shell_build.files_scanned,
             read_sites: inventory.reads.len(),
             names: names.len(),
         }
@@ -283,7 +313,9 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         .and_then(|s| s.semantic_facts.as_ref())
         .map(|f| !f.env_contracts.is_empty())
         .unwrap_or(false)
-        || source_inventory.is_some();
+        || source_inventory.is_some()
+        || shell_build.files_scanned > 0
+        || !cross_proc.writes.is_empty();
 
     // Assemble declarations (sorted by name for stable output).
     let mut declarations: Vec<EnvDeclaration> = Vec::new();
@@ -315,6 +347,9 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         warnings::compute_warnings(&mut decl, has_env_contracts, config.stale_threshold_days);
         declarations.push(decl);
     }
+
+    let cross_process_flows =
+        cross_process::evaluate_cross_process_flows(&cross_proc, &mut declarations);
 
     // Build top-level orphan_reads (mirror of OrphanCodeReference).
     // Runtime-provided names (OS env, shell/CI builtins) are exempt —
@@ -418,6 +453,7 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         orphan_reads,
         template_drift,
         source_reads: source_read_coverage,
+        cross_process_flows,
         summary,
     }
 }
@@ -429,14 +465,19 @@ fn push_pairs(bucket: &mut HashMap<String, Vec<EnvSource>>, pairs: Vec<(String, 
 }
 
 fn is_synthetic(name: &str) -> bool {
-    name.starts_with("__") && name.ends_with("__")
+    (name.starts_with("__") && name.ends_with("__")) || is_synthetic_env_placeholder(name)
+}
+
+fn is_synthetic_env_placeholder(name: &str) -> bool {
+    name == "<dynamic>" || (name.starts_with('<') && name.ends_with('>'))
 }
 
 fn build_read_index(facts: Option<&SemanticFacts>) -> HashMap<String, Vec<EnvReadSite>> {
     let mut out: HashMap<String, Vec<EnvReadSite>> = HashMap::new();
     let Some(facts) = facts else { return out };
     for contract in &facts.env_contracts {
-        if is_makefile_assignment_contract(contract) {
+        if is_makefile_assignment_contract(contract) || is_synthetic_env_placeholder(&contract.name)
+        {
             continue;
         }
         let mut sites = Vec::new();
@@ -468,6 +509,8 @@ fn warning_kind(w: &EnvWarning) -> &'static str {
         EnvWarning::OrphanDeclaration { .. } => "orphan_declaration",
         EnvWarning::SealedSecretSuspectedStale { .. } => "sealed_secret_suspected_stale",
         EnvWarning::EncryptedDecodeBlocked { .. } => "encrypted_decode_blocked",
+        EnvWarning::WrittenByParentNeverRead { .. } => "written_by_parent_never_read",
+        EnvWarning::ReadByChildNeverPassed { .. } => "read_by_child_never_passed",
     }
 }
 
@@ -492,6 +535,10 @@ fn kind_to_key(kind: EnvSourceKind) -> &'static str {
         GitHubActionsSecret => "github_actions_secret",
         NpmScript => "npm_script",
         TauriConf => "tauri_conf",
+        Makefile => "makefile",
+        InfoPlist => "info_plist",
+        CrossProcessWrite => "cross_process_write",
+        ServicesYaml => "services_yaml",
     }
 }
 
@@ -500,6 +547,10 @@ fn now_rfc3339() -> String {
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
+
+const DEFAULT_ENV_TRUTH_LIMIT: usize = 30;
+const ENV_TRUTH_SOFT_BYTES: usize = 31_744;
+const ENV_TRUTH_HARD_BYTES: usize = 32_767;
 
 /// Rendering knobs for [`render_markdown`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -510,13 +561,14 @@ pub struct RenderOptions {
     /// hash reads like a value at a glance and is only useful when
     /// comparing sources by eye.
     pub show_hashes: bool,
+    /// Optional per-section entry limit (`--limit`).
+    pub limit: Option<usize>,
 }
 
 /// Render an [`EnvTruthReport`] as Markdown. Operator runbook-friendly:
 /// h1 / h2 hierarchy, tables, precedence chain shown high-to-low.
 ///
-/// Default view shows conflicts, template drift, and all orphan code
-/// references. `opts.all` restores the full per-declaration dump.
+/// Default view stays `< 32 KB` with `+N more`; `--all` renders the full dump.
 pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String {
     let mut md = String::new();
     md.push_str("# loct env-truth report\n\n");
@@ -553,10 +605,23 @@ pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String 
     render_template_drift(report, &mut md);
 
     if !report.orphan_reads.is_empty() {
+        let cap = if opts.all {
+            report.orphan_reads.len()
+        } else {
+            opts.limit.unwrap_or(DEFAULT_ENV_TRUTH_LIMIT)
+        };
         md.push_str("\n## Orphan code references (read but never declared)\n\n");
-        for o in &report.orphan_reads {
-            let sites: Vec<&str> = o.read_sites.iter().map(|r| r.file.as_str()).collect();
+        for o in report.orphan_reads.iter().take(cap) {
+            let mut sites: Vec<&str> = o.read_sites.iter().map(|r| r.file.as_str()).collect();
+            sites.sort_unstable();
+            sites.dedup();
             md.push_str(&format!("- `{}` — read in: {}\n", o.name, sites.join(", ")));
+        }
+        if report.orphan_reads.len() > cap {
+            md.push_str(&format!(
+                "- ... (+{} more orphan reads; pass --all or --limit <N>)\n",
+                report.orphan_reads.len() - cap
+            ));
         }
     }
 
@@ -568,13 +633,13 @@ pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String 
         }
         md.push('\n');
         md.push_str("> See `docs/env-truth-precedence.md` for the doctrine. Override via `.loctree/config.toml [env_truth] precedence = ...`.\n");
+        md
     } else {
         md.push_str(
             "\n> Top-problems view. Run `loct env-truth --all` for the full declaration dump, `--hashes` for value hashes.\n",
         );
+        crate::output_budget::cap_to(&md, ENV_TRUTH_SOFT_BYTES, ENV_TRUTH_HARD_BYTES)
     }
-
-    md
 }
 
 /// State the read-scan surface explicitly.
@@ -614,6 +679,8 @@ fn is_top_problem_warning(w: &EnvWarning) -> bool {
         EnvWarning::MultiSourceValueMismatch { .. }
             | EnvWarning::StaleOverridesFresh { .. }
             | EnvWarning::SealedSecretSuspectedStale { .. }
+            | EnvWarning::WrittenByParentNeverRead { .. }
+            | EnvWarning::ReadByChildNeverPassed { .. }
     )
 }
 
@@ -623,13 +690,20 @@ fn render_top_problems(report: &EnvTruthReport, opts: &RenderOptions, md: &mut S
         .iter()
         .filter(|d| d.precedence_warnings.iter().any(is_top_problem_warning))
         .collect();
+    let cap = opts.limit.unwrap_or(DEFAULT_ENV_TRUTH_LIMIT);
 
     md.push_str("\n## Top problems\n\n");
     if problem_decls.is_empty() {
-        md.push_str("_No multi-source conflicts or stale-precedence issues found._\n");
+        md.push_str("_No multi-source conflicts, cross-process mismatches, or stale-precedence issues found._\n");
     }
-    for decl in &problem_decls {
+    for decl in problem_decls.iter().take(cap) {
         render_declaration(decl, opts, md);
+    }
+    if problem_decls.len() > cap {
+        md.push_str(&format!(
+            "... (+{} more problem declarations; pass --all or --limit <N>)\n\n",
+            problem_decls.len() - cap
+        ));
     }
 
     // Orphan declarations: compact name list, not one heading per var.
@@ -788,6 +862,36 @@ fn render_warning(w: &EnvWarning) -> String {
         ),
         EnvWarning::EncryptedDecodeBlocked { source } => {
             format!("encrypted-decode-blocked: `{}` (intentional)", source)
+        }
+        EnvWarning::WrittenByParentNeverRead {
+            write_sites,
+            near_matches,
+        } => {
+            let near = if near_matches.is_empty() {
+                String::new()
+            } else {
+                format!(" (near-name child reads: {})", near_matches.join(", "))
+            };
+            format!(
+                "written-by-parent, never-read-by-child: written in [{}]{}",
+                write_sites.join(", "),
+                near
+            )
+        }
+        EnvWarning::ReadByChildNeverPassed {
+            read_sites,
+            near_matches,
+        } => {
+            let near = if near_matches.is_empty() {
+                String::new()
+            } else {
+                format!(" (near-name parent writes: {})", near_matches.join(", "))
+            };
+            format!(
+                "read-by-child, never-passed-by-parent: read in [{}]{}",
+                read_sites.join(", "),
+                near
+            )
         }
     }
 }

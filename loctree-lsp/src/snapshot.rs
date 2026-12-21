@@ -1,6 +1,8 @@
 //! Snapshot loading and watching for loctree LSP
 //!
-//! Loads `.loctree/snapshot.json` and watches for changes.
+//! Loads the project snapshot through the library authority (`Snapshot::load`:
+//! the per-checkout SQLite store, with legacy snapshot.json as a deprecated
+//! fallback) and watches for changes.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
@@ -27,6 +29,9 @@ pub struct LoadedSnapshot {
     pub snapshot: Snapshot,
     /// Workspace root directory (for staleness checks and .loctignore resolution)
     pub workspace_root: PathBuf,
+    /// Zero for legacy JSON. Cached titles live only as long as this graph.
+    pub generation: u64,
+    pub blast_titles: dashmap::DashMap<String, String>,
 }
 
 impl SnapshotState {
@@ -61,9 +66,9 @@ impl SnapshotState {
         F: FnOnce() -> usize,
     {
         let root = workspace_root.to_path_buf();
-        let snapshot = tokio::task::spawn_blocking({
+        let (snapshot, generation) = tokio::task::spawn_blocking({
             let root = root.clone();
-            move || Snapshot::load(&root)
+            move || Snapshot::load_with_generation(&root)
         })
         .await
         .map_err(|e| SnapshotError::ReadError(root.clone(), format!("task join error: {}", e)))?
@@ -78,6 +83,8 @@ impl SnapshotState {
         let loaded = LoadedSnapshot {
             snapshot,
             workspace_root: root,
+            generation: generation.unwrap_or_default(),
+            blast_titles: Default::default(),
         };
 
         {
@@ -636,11 +643,13 @@ mod tests {
         snapshot.save(root).expect("save snapshot");
     }
 
-    /// Clean up the global cache directory for a temp project root.
-    /// Prevents test data from accumulating in `~/.cache/loctree/projects/`.
+    /// Clean up the global cache directories for a temp project root.
+    /// Prevents test data from accumulating in `~/.cache/loctree/projects/`
+    /// and (DB-first) `~/.cache/loctree/checkouts/`.
     fn cleanup_cache(root: &Path) {
         let cache_dir = project_cache_dir(root);
         let _ = std::fs::remove_dir_all(cache_dir);
+        let _ = std::fs::remove_dir_all(loctree::snapshot_db::checkout_dir(root));
     }
 
     #[tokio::test]
@@ -680,7 +689,9 @@ mod tests {
         }];
         snapshot.metadata.analysis_generation.clear();
         write_snapshot(root, &snapshot);
-        let path = Snapshot::snapshot_path(root);
+        // DB-first: the publication is the per-checkout store, not snapshot.json.
+        let path =
+            loctree::snapshot_db::checkout_dir(root).join(loctree::snapshot_db::SNAPSHOT_DB_FILE);
         let before = std::fs::read(&path).expect("snapshot bytes");
         let state = SnapshotState::new();
         let error = state

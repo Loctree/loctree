@@ -105,6 +105,7 @@ class BinaryResolverTest {
             pathEnv = "",
             userHome = tempDir.newFolder("fallback-empty-home").toString(),
             pluginVersion = "test-download-only-fallback",
+            systemBinaries = emptyList(),
         ).resolve()
 
         assertEquals(ResolutionSource.PATH_FALLBACK, resolved.source)
@@ -132,6 +133,7 @@ class BinaryResolverTest {
             pathEnv = "",
             userHome = tempDir.newFolder("win-arm-empty-home").toString(),
             pluginVersion = "test-unsupported-windows-arm",
+            systemBinaries = emptyList(),
         ).resolve()
 
         assertEquals(ResolutionSource.PATH_FALLBACK, resolved.source)
@@ -156,6 +158,7 @@ class BinaryResolverTest {
             pathEnv = "",
             userHome = tempDir.newFolder("warn-empty-home").toString(),
             pluginVersion = "test-auto-download-disabled",
+            systemBinaries = emptyList(),
         ).resolve()
 
         assertEquals(ResolutionSource.PATH_FALLBACK, resolved.source)

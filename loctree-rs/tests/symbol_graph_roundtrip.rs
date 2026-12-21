@@ -171,6 +171,7 @@ fn sample_graph() -> SymbolGraph {
         .collect();
 
     SymbolGraph {
+        syntax_replay: None,
         schema_version: SYMBOL_GRAPH_SCHEMA_VERSION.to_string(),
         engines: vec![SymbolEngineRun {
             engine: SymbolProvenance::TreeSitter,

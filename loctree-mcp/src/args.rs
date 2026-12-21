@@ -119,6 +119,31 @@ pub(crate) struct Args {
     )]
     pub(crate) snapshot_cache_capacity: usize,
 
+    /// Deprecated compatibility flag. MCP always refuses macro expansion.
+    #[arg(long, hide = true)]
+    pub(crate) allow_expand_macros: bool,
+
+    /// Extra `Origin` values accepted by HTTP and `/mcp/ws`, comma-separated.
+    ///
+    /// Loopback origins are always accepted. A missing `Origin` is accepted so
+    /// non-browser clients keep working. Any other origin is refused.
+    #[arg(long, value_delimiter = ',', value_name = "ORIGIN")]
+    pub(crate) origin_allowlist: Vec<String>,
+
+    // Relay URL policy: this site rejects or documents the plaintext scheme; only a loopback test peer may use it.
+    // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+    /// Outbound cloud-relay URL. `wss://` in production; `ws://` only for a
+    /// loopback test peer. Ignored when the `cloud-relay` feature is not linked.
+    #[arg(long, value_name = "URL")]
+    pub(crate) relay_url: Option<String>,
+
+    /// Environment variable that holds the relay bearer token.
+    ///
+    /// The token value is never a CLI argument. `secrets.env` is the fallback
+    /// when the variable is empty.
+    #[arg(long, default_value = "LOCTREE_RELAY_TOKEN", value_name = "ENV")]
+    pub(crate) relay_token_env: String,
+
     /// Stop an HTTP server when its supervising process closes stdin.
     ///
     /// `loct watch --http` uses a private pipe for this contract. It makes

@@ -68,10 +68,18 @@ class LoctreeStatusBarWidget(private val project: Project) :
             LoctreeStatus.RUNNING -> LoctreeBundle.message("statusbar.running")
             LoctreeStatus.HEALTHY -> LoctreeBundle.message("statusbar.healthy")
             LoctreeStatus.ERROR -> LoctreeBundle.message("statusbar.error")
+            LoctreeStatus.READY -> LoctreeBundle.message("statusbar.ready")
+            LoctreeStatus.INDEXING -> LoctreeBundle.message("statusbar.indexing")
+            LoctreeStatus.STALE -> LoctreeBundle.message("statusbar.stale")
+            LoctreeStatus.SERVER_NOT_FOUND -> LoctreeBundle.message("statusbar.serverNotFound")
+            LoctreeStatus.CHECKSUM_FAILED -> LoctreeBundle.message("statusbar.checksumFailed")
+            LoctreeStatus.CRASHED -> LoctreeBundle.message("statusbar.crashed")
+            LoctreeStatus.TOO_OLD -> LoctreeBundle.message("statusbar.tooOld")
         }
         val runtime = service.runtime
         val provenance = runtime?.let {
-            "\nBinary: ${it.command}\nIdentity: ${it.identity}\nSource: ${it.source}" +
+            "\nBinary: ${it.command}\nIdentity: ${it.identity}\nSource: ${it.source}\nRule: ${it.rule}" +
+                (if (it.outdated) "\nOutdated: yes" else "") +
                 (it.warning?.let { warning -> "\nWarning: $warning" } ?: "")
         }.orEmpty()
         return "${LoctreeBundle.message("statusbar.tooltip")}: $statusText$provenance"

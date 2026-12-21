@@ -35,9 +35,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::analyzer::classify::is_test_file;
+use crate::analyzer::occurrences::occurrences_in_line;
 use crate::fs_utils::{
     GitIgnoreChecker, build_ignore_matchers, is_allowed_hidden, load_loctreeignore, should_ignore,
 };
+use crate::impact::{ImpactOptions, analyze_impact};
+use crate::snapshot::Snapshot;
 use crate::types::Options;
 
 /// Kind of silencer detected at a source-side call site.
@@ -157,14 +161,20 @@ impl SilencerKind {
     }
 }
 
+/// Literal occurrence split for a `dead-code` suppression ("forgotten gem").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForgottenGemHits {
+    pub symbol: String,
+    pub code_hits: usize,
+    pub test_hits: usize,
+    pub doc_hits: usize,
+}
+
 /// A single silencer match — one literal occurrence at a specific file/line.
 ///
 /// `rule_id` carries lint specifics where available (e.g. `dead_code`, `SC2086`,
 /// `react-hooks/exhaustive-deps`, `unused_imports`). For directives without a
 /// rule body (`#[ignore]`, bare `// nosemgrep`) this is `None`.
-///
-/// Literal-only — no semantic enrichment. See module-level docs for the tier
-/// boundary.
 #[derive(Debug, Clone, Serialize)]
 pub struct SilencerMatch {
     pub kind: SilencerKind,
@@ -173,6 +183,18 @@ pub struct SilencerMatch {
     pub snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
+    /// True when the suppression lives in a test file, `#[cfg(test)]` block, or `#[test]` fn.
+    #[serde(default)]
+    pub is_test: bool,
+    /// True when no inline `reason = "..."` or adjacent explanatory comment is present.
+    #[serde(default)]
+    pub missing_reason: bool,
+    /// Blast radius (`analyze_impact().total_affected`) for production suppressions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<usize>,
+    /// Literal occurrence split `(code_hits, test_hits, doc_hits)` for `dead-code` items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forgotten_gem: Option<ForgottenGemHits>,
 }
 
 /// Per-kind aggregation used by `--summary` and the MCP tool response.
@@ -189,11 +211,15 @@ pub struct SilencerInventory {
     /// Total unique files touched by any matched silencer.
     pub total_files: usize,
     /// Walk entries skipped because they matched `.gitignore` or `.loctignore`.
-    ///
-    /// Directory prunes count as one entry (the ignored directory itself), not
-    /// every file inside — the point is an honest exclusion receipt, not a
-    /// second walk of vendored trees.
     pub excluded_by_ignore: usize,
+    /// Production-scope silencer count (`!is_test`).
+    pub prod_count: usize,
+    /// Test-scope silencer count (`is_test`).
+    pub test_count: usize,
+    /// Total silencers lacking a justification comment/reason.
+    pub missing_reason_count: usize,
+    /// Production silencers lacking a justification comment/reason.
+    pub prod_missing_reason_count: usize,
 }
 
 impl SilencerInventory {
@@ -201,10 +227,26 @@ impl SilencerInventory {
         let mut counts: HashMap<SilencerKind, usize> = HashMap::new();
         let mut files: HashMap<SilencerKind, HashSet<String>> = HashMap::new();
         let mut all_files: HashSet<String> = HashSet::new();
+        let mut prod_count = 0usize;
+        let mut test_count = 0usize;
+        let mut missing_reason_count = 0usize;
+        let mut prod_missing_reason_count = 0usize;
+
         for m in &matches {
             *counts.entry(m.kind).or_insert(0) += 1;
             files.entry(m.kind).or_default().insert(m.file.clone());
             all_files.insert(m.file.clone());
+            if m.is_test {
+                test_count += 1;
+            } else {
+                prod_count += 1;
+            }
+            if m.missing_reason {
+                missing_reason_count += 1;
+                if !m.is_test {
+                    prod_missing_reason_count += 1;
+                }
+            }
         }
         let counts_out: BTreeMap<String, usize> = counts
             .into_iter()
@@ -223,6 +265,10 @@ impl SilencerInventory {
             total,
             total_files,
             excluded_by_ignore,
+            prod_count,
+            test_count,
+            missing_reason_count,
+            prod_missing_reason_count,
         }
     }
 }
@@ -681,6 +727,26 @@ fn rust_position_in_code(line: &str, start: RustCarry, pos: usize) -> bool {
     rust_scan_line(line, start, pos).1
 }
 
+fn make_match(
+    kind: SilencerKind,
+    file: &str,
+    line: usize,
+    snippet: &str,
+    rule_id: Option<String>,
+) -> SilencerMatch {
+    SilencerMatch {
+        kind,
+        file: file.to_string(),
+        line,
+        snippet: snippet.to_string(),
+        rule_id,
+        is_test: false,
+        missing_reason: false,
+        blast_radius: None,
+        forgotten_gem: None,
+    }
+}
+
 fn scan_file(
     rel_path: &str,
     content: &str,
@@ -689,13 +755,18 @@ fn scan_file(
     out: &mut Vec<SilencerMatch>,
 ) {
     let lines: Vec<&str> = content.lines().collect();
-    // Cross-line lexer state, computed once per Rust file so each line knows
-    // whether it begins inside a multi-line string / block comment.
     let rust_carry: Vec<RustCarry> = if ext == "rs" {
         rust_line_carry_states(&lines)
     } else {
         Vec::new()
     };
+    let rust_test_lines: Vec<bool> = if ext == "rs" {
+        rust_cfg_test_lines(&lines)
+    } else {
+        Vec::new()
+    };
+    let file_is_test = is_test_file(rel_path);
+    let start_len = out.len();
 
     for (idx, line) in lines.iter().enumerate() {
         let line_num = idx + 1;
@@ -718,7 +789,6 @@ fn scan_file(
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "svelte" | "astro"
             | "vue" => {
                 scan_js_ts_line(rel_path, line, line_num, &snippet, filter, out);
-                // nosemgrep can also appear in JS/TS files
                 scan_nosemgrep_line(rel_path, line, line_num, &snippet, filter, out);
             }
             "py" | "pyi" => {
@@ -732,6 +802,174 @@ fn scan_file(
             _ => {}
         }
     }
+
+    for m in &mut out[start_len..] {
+        let idx = m.line.saturating_sub(1);
+        m.is_test = file_is_test || rust_test_lines.get(idx).copied().unwrap_or(false);
+        m.missing_reason = !suppression_has_reason(&lines, idx, m.kind);
+    }
+}
+
+/// Identify lines inside `#[cfg(test)]` blocks or `#[test]` functions in Rust.
+fn rust_cfg_test_lines(lines: &[&str]) -> Vec<bool> {
+    let mut flags = vec![false; lines.len()];
+    let mut pending_test_attr = false;
+    let mut in_test_scope = false;
+    let mut scope_depth: i32 = 0;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[cfg(test)]")
+            || trimmed.starts_with("#[test]")
+            || trimmed.starts_with("#[tokio::test")
+            || trimmed.starts_with("#[async_std::test")
+        {
+            pending_test_attr = true;
+            flags[idx] = true;
+            continue;
+        }
+        if in_test_scope {
+            flags[idx] = true;
+            scope_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if scope_depth <= 0 {
+                in_test_scope = false;
+                scope_depth = 0;
+            }
+            continue;
+        }
+        if pending_test_attr {
+            flags[idx] = true;
+            if trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                continue;
+            }
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
+            if opens > closes {
+                in_test_scope = true;
+                scope_depth = opens - closes;
+            }
+            if !trimmed.ends_with(';') && opens == 0 {
+                // Multi-line function/mod signature before opening brace
+                continue;
+            }
+            pending_test_attr = false;
+        }
+    }
+    flags
+}
+
+/// Check whether a suppression at line `idx` carries an inline reason or an
+/// adjacent explanatory comment within the 2 preceding non-attribute lines.
+fn suppression_has_reason(lines: &[&str], idx: usize, kind: SilencerKind) -> bool {
+    let Some(line) = lines.get(idx) else {
+        return false;
+    };
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("reason =") || lower.contains("reason=") {
+        return true;
+    }
+    if kind == SilencerKind::Ignore && line.contains("#[ignore =") {
+        return true;
+    }
+    // Inline `-- explanation` (eslint / ts-expect-error / shellcheck)
+    if let Some((_, after)) = line.split_once(" -- ")
+        && after.trim().len() >= 3
+    {
+        return true;
+    }
+    // Trailing comment after an attribute/code directive (not just the directive itself)
+    match kind {
+        SilencerKind::Allow
+        | SilencerKind::DeadCode
+        | SilencerKind::Ignore
+        | SilencerKind::Unsafe
+        | SilencerKind::UnsafeEnvVar => {
+            if let Some((_, comment)) = line.split_once("//")
+                && comment.trim().len() >= 3
+            {
+                return true;
+            }
+            if let Some((_, rest)) = line.split_once("/*")
+                && rest.trim_end_matches("*/").trim().len() >= 3
+            {
+                return true;
+            }
+        }
+        SilencerKind::TsIgnore | SilencerKind::TsExpectError | SilencerKind::TsNocheck => {
+            // Look for explanation text after `@ts-ignore` / `@ts-expect-error`
+            for pat in ["@ts-ignore", "@ts-expect-error", "@ts-nocheck"] {
+                if let Some((_, rest)) = line.split_once(pat) {
+                    let cleaned = rest
+                        .trim()
+                        .trim_start_matches(':')
+                        .trim_start_matches('-')
+                        .trim();
+                    if cleaned.len() >= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+        SilencerKind::Noqa
+        | SilencerKind::TypeIgnore
+        | SilencerKind::PylintDisable
+        | SilencerKind::MypyIgnore => {
+            // Secondary `# reason` comment after the directive (e.g. `# type: ignore[arg-type] # legacy sdk`)
+            if let Some(pos) = line.find('#') {
+                let after_first = &line[pos + 1..];
+                if let Some((_, second)) = after_first.split_once('#')
+                    && second.trim().len() >= 3
+                {
+                    return true;
+                }
+            }
+        }
+        SilencerKind::Nosemgrep => {
+            // `// nosemgrep: rule-id -- reason` or trailing `# reason`
+            if let Some(pos) = line.find("nosemgrep") {
+                let rest = &line[pos + "nosemgrep".len()..];
+                if rest.contains("--")
+                    || rest.matches('#').count() >= 1 && !rest.trim_start().starts_with(':')
+                {
+                    return true;
+                }
+            }
+        }
+        SilencerKind::EslintDisable | SilencerKind::Shellcheck => {}
+    }
+
+    // Check 1-2 lines immediately above for an explanatory comment
+    let mut lookback = idx;
+    let mut checked = 0usize;
+    while lookback > 0 && checked < 3 {
+        lookback -= 1;
+        checked += 1;
+        let prev = lines[lookback].trim();
+        if prev.is_empty() {
+            break;
+        }
+        if prev.starts_with("#[") {
+            continue;
+        }
+        if prev.starts_with("//")
+            || prev.starts_with('#')
+            || prev.starts_with("/*")
+            || prev.starts_with('*')
+        {
+            let text = prev
+                .trim_start_matches('/')
+                .trim_start_matches('#')
+                .trim_start_matches('*')
+                .trim();
+            if text.len() >= 4 && !text.starts_with("nosemgrep") && !text.starts_with("eslint") {
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+
+    false
 }
 
 /// Per-line context bundled to keep `scan_rust_line` under clippy's
@@ -796,26 +1034,26 @@ fn scan_rust_line(ctx: LineCtx<'_>, filter: &HashSet<SilencerKind>, out: &mut Ve
                 SilencerKind::Allow
             };
             if want(filter, kind) {
-                out.push(SilencerMatch {
+                out.push(make_match(
                     kind,
-                    file: file.to_string(),
-                    line: line_num,
-                    snippet: snippet.to_string(),
-                    rule_id: Some(format!("{}({})", directive, lint)),
-                });
+                    file,
+                    line_num,
+                    snippet,
+                    Some(format!("{}({})", directive, lint)),
+                ));
             }
         }
     }
 
     // 3. #[ignore] test attribute
     if attr_in_code && RUST_IGNORE_RE.is_match(line) && want(filter, SilencerKind::Ignore) {
-        out.push(SilencerMatch {
-            kind: SilencerKind::Ignore,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: None,
-        });
+        out.push(make_match(
+            SilencerKind::Ignore,
+            file,
+            line_num,
+            snippet,
+            None,
+        ));
     }
 
     // 4. unsafe { ... } — distinguish env-var boilerplate
@@ -862,13 +1100,7 @@ fn scan_rust_line(ctx: LineCtx<'_>, filter: &HashSet<SilencerKind>, out: &mut Ve
             SilencerKind::Unsafe
         };
         if want(filter, kind) {
-            out.push(SilencerMatch {
-                kind,
-                file: file.to_string(),
-                line: line_num,
-                snippet: snippet.to_string(),
-                rule_id: None,
-            });
+            out.push(make_match(kind, file, line_num, snippet, None));
         }
     }
 }
@@ -882,31 +1114,31 @@ fn scan_js_ts_line(
     out: &mut Vec<SilencerMatch>,
 ) {
     if TS_IGNORE_RE.is_match(line) && want(filter, SilencerKind::TsIgnore) {
-        out.push(SilencerMatch {
-            kind: SilencerKind::TsIgnore,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: None,
-        });
+        out.push(make_match(
+            SilencerKind::TsIgnore,
+            file,
+            line_num,
+            snippet,
+            None,
+        ));
     }
     if TS_EXPECT_ERR_RE.is_match(line) && want(filter, SilencerKind::TsExpectError) {
-        out.push(SilencerMatch {
-            kind: SilencerKind::TsExpectError,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: None,
-        });
+        out.push(make_match(
+            SilencerKind::TsExpectError,
+            file,
+            line_num,
+            snippet,
+            None,
+        ));
     }
     if TS_NOCHECK_RE.is_match(line) && want(filter, SilencerKind::TsNocheck) {
-        out.push(SilencerMatch {
-            kind: SilencerKind::TsNocheck,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: None,
-        });
+        out.push(make_match(
+            SilencerKind::TsNocheck,
+            file,
+            line_num,
+            snippet,
+            None,
+        ));
     }
     if want(filter, SilencerKind::EslintDisable)
         && let Some(caps) = ESLINT_DISABLE_RE.captures(line)
@@ -915,13 +1147,13 @@ fn scan_js_ts_line(
             .get(1)
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty());
-        out.push(SilencerMatch {
-            kind: SilencerKind::EslintDisable,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: rule,
-        });
+        out.push(make_match(
+            SilencerKind::EslintDisable,
+            file,
+            line_num,
+            snippet,
+            rule,
+        ));
     }
 }
 
@@ -940,13 +1172,13 @@ fn scan_python_line(
             .get(1)
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty());
-        out.push(SilencerMatch {
-            kind: SilencerKind::Noqa,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: rule,
-        });
+        out.push(make_match(
+            SilencerKind::Noqa,
+            file,
+            line_num,
+            snippet,
+            rule,
+        ));
     }
     if want(filter, SilencerKind::TypeIgnore)
         && let Some(caps) = PY_TYPE_IGNORE_RE.captures(line)
@@ -955,13 +1187,13 @@ fn scan_python_line(
             .get(1)
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty());
-        out.push(SilencerMatch {
-            kind: SilencerKind::TypeIgnore,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: rule,
-        });
+        out.push(make_match(
+            SilencerKind::TypeIgnore,
+            file,
+            line_num,
+            snippet,
+            rule,
+        ));
     }
     if want(filter, SilencerKind::PylintDisable)
         && let Some(caps) = PY_PYLINT_RE.captures(line)
@@ -970,13 +1202,13 @@ fn scan_python_line(
             .get(1)
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty());
-        out.push(SilencerMatch {
-            kind: SilencerKind::PylintDisable,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: rule,
-        });
+        out.push(make_match(
+            SilencerKind::PylintDisable,
+            file,
+            line_num,
+            snippet,
+            rule,
+        ));
     }
     if want(filter, SilencerKind::MypyIgnore)
         && let Some(caps) = PY_MYPY_RE.captures(line)
@@ -988,13 +1220,13 @@ fn scan_python_line(
         // Avoid double-counting `# mypy: ignore` which the type-ignore regex
         // wouldn't catch but also isn't necessarily "mypy directive". We treat
         // any `# mypy: X` as a MypyIgnore match. Distinct from `# type: ignore`.
-        out.push(SilencerMatch {
-            kind: SilencerKind::MypyIgnore,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: body,
-        });
+        out.push(make_match(
+            SilencerKind::MypyIgnore,
+            file,
+            line_num,
+            snippet,
+            body,
+        ));
     }
 }
 
@@ -1013,13 +1245,13 @@ fn scan_shell_line(
             .get(1)
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty());
-        out.push(SilencerMatch {
-            kind: SilencerKind::Shellcheck,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: rule,
-        });
+        out.push(make_match(
+            SilencerKind::Shellcheck,
+            file,
+            line_num,
+            snippet,
+            rule,
+        ));
     }
 }
 
@@ -1058,13 +1290,13 @@ fn scan_nosemgrep_line(
             .get(1)
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty());
-        out.push(SilencerMatch {
-            kind: SilencerKind::Nosemgrep,
-            file: file.to_string(),
-            line: line_num,
-            snippet: snippet.to_string(),
-            rule_id: rule,
-        });
+        out.push(make_match(
+            SilencerKind::Nosemgrep,
+            file,
+            line_num,
+            snippet,
+            rule,
+        ));
     }
 }
 
@@ -1163,6 +1395,373 @@ pub fn resolve_ignore_globs(root: &Path, include_semgrepignore: bool) -> Vec<Str
         return Vec::new();
     }
     load_semgrepignore(root)
+}
+
+// =============================================================================
+// Blast-Radius Ranking, Forgotten Gems, --since Diff & --fail-on PR Gate
+// =============================================================================
+
+static RUST_DECL_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+\S+\s+)?(?:fn|struct|enum|trait|type|const|static|mod)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .unwrap()
+});
+
+/// Result of `loct suppressions --since <git-ref>` containing only newly added
+/// or expanded suppressions introduced relative to `<git-ref>`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SilencerDiffReport {
+    pub since: String,
+    pub added_matches: Vec<SilencerMatch>,
+    pub prod_added: usize,
+    pub test_added: usize,
+    pub missing_reason_added: usize,
+}
+
+/// Enrich production matches with `blast_radius` (from [`analyze_impact`]) and
+/// `dead-code` matches with literal occurrence counts split into
+/// `(code_hits, test_hits, doc_hits)`.
+pub fn enrich_with_impact_and_gems(
+    root: &Path,
+    inv: &mut SilencerInventory,
+    snapshot: Option<&Snapshot>,
+) {
+    // 1. Blast-radius ranking for production suppressions (cached per unique file).
+    if let Some(snap) = snapshot {
+        let mut radius_cache: HashMap<String, usize> = HashMap::new();
+        for m in &mut inv.matches {
+            if m.is_test {
+                continue;
+            }
+            let radius = *radius_cache.entry(m.file.clone()).or_insert_with(|| {
+                analyze_impact(snap, &m.file, &ImpactOptions::default()).total_affected
+            });
+            m.blast_radius = Some(radius);
+        }
+    }
+
+    // 2. Forgotten gems: extract symbol declared below each `dead-code` silencer
+    //    and count literal occurrences split into (code_hits, test_hits, doc_hits)
+    //    in one pass across repo files.
+    let mut gem_targets: Vec<(usize, String)> = Vec::new();
+    let mut file_lines_cache: HashMap<String, Vec<String>> = HashMap::new();
+
+    for (idx, m) in inv.matches.iter().enumerate() {
+        if m.kind != SilencerKind::DeadCode {
+            continue;
+        }
+        let lines = file_lines_cache.entry(m.file.clone()).or_insert_with(|| {
+            std::fs::read_to_string(root.join(&m.file))
+                .map(|s| s.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        });
+        if let Some(sym) = extract_declared_symbol_below(lines, m.line.saturating_sub(1)) {
+            gem_targets.push((idx, sym));
+        }
+    }
+
+    if gem_targets.is_empty() {
+        return;
+    }
+
+    let unique_syms: Vec<String> = {
+        let mut s: Vec<String> = gem_targets.iter().map(|(_, sym)| sym.clone()).collect();
+        s.sort();
+        s.dedup();
+        s
+    };
+
+    let mut counts: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    for sym in &unique_syms {
+        counts.insert(sym.clone(), (0, 0, 0));
+    }
+
+    let gitignore = GitIgnoreChecker::new(root);
+    let mut walker = walkdir::WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(entry) = walker.next() {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path == root {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if entry.file_type().is_dir() {
+            if name == ".git"
+                || name == "target"
+                || name == "node_modules"
+                || (name.starts_with('.') && !is_allowed_hidden(&name))
+            {
+                walker.skip_current_dir();
+                continue;
+            }
+            if gitignore.as_ref().is_some_and(|gi| gi.is_ignored(path)) {
+                walker.skip_current_dir();
+                continue;
+            }
+            continue;
+        }
+        if gitignore.as_ref().is_some_and(|gi| gi.is_ignored(path)) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_doc = matches!(ext.as_str(), "md" | "mdx" | "txt" | "rst" | "adoc")
+            || rel.starts_with("docs/");
+        let is_code = is_supported_ext(&ext)
+            || matches!(ext.as_str(), "swift" | "go" | "c" | "cpp" | "h" | "hpp");
+        if !is_doc && !is_code {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let file_is_test = is_test_file(&rel);
+        for line in content.lines() {
+            for sym in &unique_syms {
+                if !line.contains(sym.as_str()) {
+                    continue;
+                }
+                let hits = occurrences_in_line(line, sym).len();
+                if hits > 0
+                    && let Some(entry_counts) = counts.get_mut(sym)
+                {
+                    if is_doc {
+                        entry_counts.2 += hits;
+                    } else if file_is_test {
+                        entry_counts.1 += hits;
+                    } else {
+                        entry_counts.0 += hits;
+                    }
+                }
+            }
+        }
+    }
+
+    for (match_idx, sym) in gem_targets {
+        if let Some(&(code_hits, test_hits, doc_hits)) = counts.get(&sym) {
+            // Subtract 1 from code/test hits for the declaration itself.
+            let decl_is_test = inv.matches[match_idx].is_test;
+            let adj_code = if !decl_is_test {
+                code_hits.saturating_sub(1)
+            } else {
+                code_hits
+            };
+            let adj_test = if decl_is_test {
+                test_hits.saturating_sub(1)
+            } else {
+                test_hits
+            };
+            inv.matches[match_idx].forgotten_gem = Some(ForgottenGemHits {
+                symbol: sym,
+                code_hits: adj_code,
+                test_hits: adj_test,
+                doc_hits,
+            });
+        }
+    }
+}
+
+fn extract_declared_symbol_below(lines: &[String], attr_idx: usize) -> Option<String> {
+    for line in lines.iter().skip(attr_idx + 1).take(6) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+            continue;
+        }
+        if let Some(caps) = RUST_DECL_IDENT_RE.captures(trimmed)
+            && let Some(name) = caps.get(1)
+        {
+            return Some(name.as_str().to_string());
+        }
+        break;
+    }
+    None
+}
+
+/// Rank production suppressions by blast radius descending (ties by kind/file/line).
+pub fn rank_prod_suppressions(matches: &[SilencerMatch]) -> Vec<&SilencerMatch> {
+    let mut prod: Vec<&SilencerMatch> = matches.iter().filter(|m| !m.is_test).collect();
+    prod.sort_by(|a, b| {
+        b.blast_radius
+            .unwrap_or(0)
+            .cmp(&a.blast_radius.unwrap_or(0))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    prod
+}
+
+/// Compute newly added or expanded suppressions relative to `base_ref` (`git diff --since`).
+pub fn diff_inventory_since(
+    root: &Path,
+    base_ref: &str,
+    filter: &HashSet<SilencerKind>,
+    extra_ignore_globs: &[String],
+    include_ignored: bool,
+) -> Result<SilencerDiffReport, String> {
+    let current = inventory_with_ignore(root, filter, extra_ignore_globs, include_ignored);
+
+    let diff_out = std::process::Command::new("git")
+        .args(["diff", "--name-only", base_ref, "--"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to run git diff against '{base_ref}': {e}"))?;
+    if !diff_out.status.success() {
+        return Err(format!(
+            "git diff --name-only {} failed: {}",
+            base_ref,
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+
+    let mut changed_files: HashSet<String> = String::from_utf8_lossy(&diff_out.stdout)
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if let Ok(untracked) = std::process::Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(root)
+        .output()
+        && untracked.status.success()
+    {
+        for line in String::from_utf8_lossy(&untracked.stdout).lines() {
+            let trimmed = line.trim().replace('\\', "/");
+            if !trimmed.is_empty() {
+                changed_files.insert(trimmed);
+            }
+        }
+    }
+
+    let mut base_counts: HashMap<(String, SilencerKind, Option<String>, String), usize> =
+        HashMap::new();
+    for rel in &changed_files {
+        let spec = format!("{base_ref}:{rel}");
+        let Ok(show) = std::process::Command::new("git")
+            .args(["show", &spec])
+            .current_dir(root)
+            .output()
+        else {
+            continue;
+        };
+        if !show.status.success() {
+            continue;
+        }
+        let ext = Path::new(rel)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !is_supported_ext(&ext) {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&show.stdout);
+        let mut base_matches = Vec::new();
+        scan_file(rel, &content, &ext, filter, &mut base_matches);
+        for bm in base_matches {
+            let key = (bm.file, bm.kind, bm.rule_id, bm.snippet);
+            *base_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut added_matches = Vec::new();
+    for m in current.matches {
+        if !changed_files.contains(&m.file) {
+            continue;
+        }
+        let key = (m.file.clone(), m.kind, m.rule_id.clone(), m.snippet.clone());
+        if let Some(count) = base_counts.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        added_matches.push(m);
+    }
+
+    let prod_added = added_matches.iter().filter(|m| !m.is_test).count();
+    let test_added = added_matches.iter().filter(|m| m.is_test).count();
+    let missing_reason_added = added_matches.iter().filter(|m| m.missing_reason).count();
+
+    Ok(SilencerDiffReport {
+        since: base_ref.to_string(),
+        added_matches,
+        prod_added,
+        test_added,
+        missing_reason_added,
+    })
+}
+
+/// Evaluate `--fail-on` gate rules against a slice of silencer matches.
+/// Returns `Ok(())` when clean, or `Err(reason)` on the first violation.
+pub fn check_fail_on_gate(matches: &[SilencerMatch], fail_on: &[String]) -> Result<(), String> {
+    for raw in fail_on {
+        for token in raw.split(',') {
+            let tok = token.trim().to_ascii_lowercase();
+            if tok.is_empty() {
+                continue;
+            }
+            match tok.as_str() {
+                "any" | "new" => {
+                    if !matches.is_empty() {
+                        return Err(format!(
+                            "--fail-on {tok}: {} suppression(s) detected",
+                            matches.len()
+                        ));
+                    }
+                }
+                "prod" => {
+                    let count = matches.iter().filter(|m| !m.is_test).count();
+                    if count > 0 {
+                        return Err(format!(
+                            "--fail-on prod: {count} production suppression(s) detected"
+                        ));
+                    }
+                }
+                "missing-reason" => {
+                    let count = matches.iter().filter(|m| m.missing_reason).count();
+                    if count > 0 {
+                        return Err(format!(
+                            "--fail-on missing-reason: {count} suppression(s) without reason"
+                        ));
+                    }
+                }
+                "prod-missing-reason" => {
+                    let count = matches
+                        .iter()
+                        .filter(|m| !m.is_test && m.missing_reason)
+                        .count();
+                    if count > 0 {
+                        return Err(format!(
+                            "--fail-on prod-missing-reason: {count} production suppression(s) without reason"
+                        ));
+                    }
+                }
+                other => {
+                    let Some(kind) = SilencerKind::from_filter(other) else {
+                        return Err(format!("unknown --fail-on token '{other}'"));
+                    };
+                    let count = matches.iter().filter(|m| m.kind == kind).count();
+                    if count > 0 {
+                        return Err(format!(
+                            "--fail-on {other}: {count} '{}' suppression(s) detected",
+                            kind.label()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================

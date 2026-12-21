@@ -145,35 +145,50 @@ fn severity_rank(s: RouteTwinSeverity) -> u8 {
     }
 }
 
-/// Print route twins in human-readable format. Skips silently if empty so
+/// Format route twins in human-readable format. Skips silently if empty so
 /// `loct twins` does not spam "No route twins" on every clean repo.
-pub fn print_route_twins_human(twins: &[RouteTwin]) {
+pub fn format_route_twins_human(twins: &[RouteTwin]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
     if twins.is_empty() {
-        return;
+        return out;
     }
 
-    println!("ROUTE TWINS ({} groups)", twins.len());
-    println!();
+    let _ = writeln!(out, "ROUTE TWINS ({} groups)", twins.len());
+    let _ = writeln!(out);
     for twin in twins {
-        println!(
+        let _ = writeln!(
+            out,
             "  [{}] {} {} ({} registrations)",
             severity_label(twin.severity),
             twin.method,
             twin.path,
             twin.count()
         );
-        println!("    framework: {}", twin.framework);
+        let _ = writeln!(out, "    framework: {}", twin.framework);
         for loc in &twin.locations {
             match &loc.handler {
-                Some(h) => println!("    ├─ {}:{} ({})", loc.file, loc.line, h),
-                None => println!("    ├─ {}:{}", loc.file, loc.line),
+                Some(h) => {
+                    let _ = writeln!(out, "    ├─ {}:{} ({})", loc.file, loc.line, h);
+                }
+                None => {
+                    let _ = writeln!(out, "    ├─ {}:{}", loc.file, loc.line);
+                }
             }
         }
-        println!(
+        let _ = writeln!(
+            out,
             "    └─ runtime contract drift risk — patches on one registration won't propagate"
         );
-        println!();
+        let _ = writeln!(out);
     }
+    out
+}
+
+/// Print route twins in human-readable format. Skips silently if empty so
+/// `loct twins` does not spam "No route twins" on every clean repo.
+pub fn print_route_twins_human(twins: &[RouteTwin]) {
+    print!("{}", format_route_twins_human(twins));
 }
 
 fn severity_label(s: RouteTwinSeverity) -> &'static str {

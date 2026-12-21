@@ -1,100 +1,19 @@
-//! Parsers for miscellaneous commands: crowd, tagmap, suppress, dist, layoutmap,
+//! Parsers for miscellaneous commands: tagmap, suppress, dist, layoutmap,
 //! health, audit, doctor, help.
 //!
 //! These commands handle various specialized functionality.
 
 use std::path::PathBuf;
 
+use crate::args::set_path_once;
+
 use super::super::command::{
-    AtlasOptions, AuditOptions, CacheAction, CacheOptions, Command, CrowdOptions, DistOptions,
-    DoctorOptions, EnvTruthOptions, HealthOptions, HelpOptions, InventoryOptions, LayoutmapOptions,
-    PlanOptions, PrismOptions, PruneOldArtifactsOptions, SnapshotPathOptions, SuppressOptions,
+    AtlasOptions, AuditOptions, CacheAction, CacheOptions, Command, DistOptions, DoctorOptions,
+    EnvTruthOptions, HealthOptions, HelpOptions, InventoryOptions, LayoutmapOptions, OnboardMode,
+    OnboardOptions, OnboardScope, PlanOptions, PrismOptions, PruneOldArtifactsOptions,
+    SnapshotPathOptions, SnapshotTransferAction, SnapshotTransferOptions, SuppressOptions,
     TagmapOptions,
 };
-
-/// Parse `loct crowd [pattern] [options]` command - detect functional crowds.
-pub(super) fn parse_crowd_command(args: &[String]) -> Result<Command, String> {
-    // Check for help flag first
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(
-            "loct crowd - Detect functional crowds (similar files clustering)
-
-USAGE:
-    loct crowd [PATTERN] [OPTIONS]
-
-ARGUMENTS:
-    [PATTERN]    Pattern to detect crowd around (e.g., \"message\", \"patient\")
-                 If not specified, auto-detects all crowds
-
-OPTIONS:
-    --auto, -a         Detect all crowds automatically
-    --min-size <N>     Minimum crowd size to report (default: 2)
-    --limit <N>        Maximum crowds to show (default: unlimited)
-    --include-tests    Include test files (excluded by default)
-    --help, -h         Show this help message
-
-EXAMPLES:
-    loct crowd                  # Auto-detect all crowds
-    loct crowd message          # Find files clustering around \"message\"
-    loct crowd --limit 5        # Show top 5 crowds"
-                .to_string(),
-        );
-    }
-
-    let mut opts = CrowdOptions::default();
-    let mut i = 0;
-
-    while i < args.len() {
-        let arg = &args[i];
-        match arg.as_str() {
-            "--auto" | "-a" => {
-                opts.auto_detect = true;
-                i += 1;
-            }
-            "--min-size" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--min-size requires a number".to_string())?;
-                opts.min_size = Some(value.parse().map_err(|_| "--min-size requires a number")?);
-                i += 2;
-            }
-            "--limit" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--limit requires a number".to_string())?;
-                opts.limit = Some(value.parse().map_err(|_| "--limit requires a number")?);
-                i += 2;
-            }
-            "--include-tests" => {
-                opts.include_tests = true;
-                i += 1;
-            }
-            _ if !arg.starts_with('-') => {
-                // Positional argument is the pattern (if not a root path)
-                if opts.pattern.is_none() && !std::path::Path::new(arg).exists() {
-                    opts.pattern = Some(arg.clone());
-                } else {
-                    opts.roots.push(PathBuf::from(arg));
-                }
-                i += 1;
-            }
-            _ => {
-                return Err(format!("Unknown option '{}' for 'crowd' command.", arg));
-            }
-        }
-    }
-
-    // If no pattern and no auto flag, enable auto-detect
-    if opts.pattern.is_none() && !opts.auto_detect {
-        opts.auto_detect = true;
-    }
-
-    if opts.roots.is_empty() {
-        opts.roots.push(PathBuf::from("."));
-    }
-
-    Ok(Command::Crowd(opts))
-}
 
 /// Parse `loct tagmap <keyword> [options]` command - map files by keyword.
 pub(super) fn parse_tagmap_command(args: &[String]) -> Result<Command, String> {
@@ -125,6 +44,11 @@ pub(super) fn parse_tagmap_command(args: &[String]) -> Result<Command, String> {
         match arg.as_str() {
             "--include-tests" => {
                 opts.include_tests = true;
+                i += 1;
+            }
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
                 i += 1;
             }
             "--limit" => {
@@ -176,10 +100,7 @@ pub(super) fn parse_prism_command(args: &[String]) -> Result<Command, String> {
                 i += 2;
             }
             "--project" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--project requires a path".to_string())?;
-                opts.project = Some(PathBuf::from(value));
+                set_path_once(&mut opts.project, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             "--aicx-project" | "--aicx-bucket" => {
@@ -359,10 +280,7 @@ pub(super) fn parse_dist_command(args: &[String]) -> Result<Command, String> {
                 i += 2;
             }
             "--report" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--report requires a file path".to_string())?;
-                opts.report_path = Some(PathBuf::from(value));
+                set_path_once(&mut opts.report_path, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             _ if !arg.starts_with('-') => {
@@ -520,6 +438,11 @@ pub(super) fn parse_audit_command(args: &[String]) -> Result<Command, String> {
                 opts.todos = true;
                 i += 1;
             }
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
+                i += 1;
+            }
             "--limit" => {
                 i += 1;
                 if i < args.len() {
@@ -597,10 +520,7 @@ pub(super) fn parse_doctor_command(args: &[String]) -> Result<Command, String> {
                 i += 1;
             }
             "--project" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--project requires a path".to_string())?;
-                opts.project = Some(PathBuf::from(value));
+                set_path_once(&mut opts.project, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             "--include-tests" => {
@@ -661,6 +581,13 @@ pub(super) fn parse_env_truth_command(args: &[String]) -> Result<Command, String
             "--all" => {
                 opts.all = true;
                 i += 1;
+            }
+            "--limit" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--limit requires a number".to_string())?;
+                opts.limit = Some(value.parse().map_err(|_| "--limit requires a number")?);
+                i += 2;
             }
             "--hashes" | "--show-hashes" => {
                 opts.show_hashes = true;
@@ -783,10 +710,7 @@ pub(super) fn parse_plan_command(args: &[String]) -> Result<Command, String> {
                 i += 1;
             }
             "--output" | "-o" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--output requires a path".to_string())?;
-                opts.output = Some(PathBuf::from(value));
+                set_path_once(&mut opts.output, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             "--no-open" => {
@@ -838,7 +762,7 @@ pub(super) fn parse_plan_command(args: &[String]) -> Result<Command, String> {
     Ok(Command::Plan(opts))
 }
 
-/// Parse `loct cache <list|clean> [options]` command.
+/// Parse `loct cache <list|stats|clean|prune> [options]` command.
 pub(super) fn parse_cache_command(args: &[String]) -> Result<Command, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") || args.is_empty() {
         return Err("loct cache - Manage snapshot cache
@@ -848,6 +772,7 @@ USAGE:
 
 SUBCOMMANDS:
     list                   List the current project's cache bucket (project-local by default)
+    stats                  Show global cache store breakdown (projects, checkouts, blobs)
     clean                  Remove cached snapshots
     prune|gc|clear-stale   Alias for clean, intended for quota/ENOSPC recovery
 
@@ -858,10 +783,12 @@ LIST OPTIONS:
                            omissions are reported as lower bounds)
 
 CLEAN OPTIONS:
-    --all                  Target every project bucket (requires --force to delete)
+    --all                  Target all global cache stores (projects, checkouts, blobs);
+                           may be combined with --older-than or --max-size
     --project <DIR>        Only clean cache for a specific project
     --older-than <DAYS>d   Only remove entries older than N days (e.g., 7d, 30d)
-    --max-size <SIZE>      Cap total cache size; evict oldest buckets first
+    --max-size <SIZE>      Cap total cache size across projects, checkouts, and blobs;
+                           GC orphaned blobs first, then evict oldest entries
                            (e.g., 1GB, 500MB, 250M, or plain bytes); fails
                            closed if inventory, recency, or size is incomplete
     --force, -f            Skip confirmation prompt
@@ -869,11 +796,12 @@ CLEAN OPTIONS:
 EXAMPLES:
     loct cache list                        # Current project's bucket
     loct cache list --all                  # Bounded global inventory (opt-in)
+    loct cache stats                       # Global store breakdown
     loct cache clean --all                 # Preview removal of every bucket
     loct cache clean --all --force         # Remove every bucket
     loct cache clean --project .           # Clean cache for current project
     loct cache clean --older-than 30d      # Remove entries older than 30 days
-    loct cache clean --max-size 1GB        # Evict oldest until total < 1 GB"
+    loct cache prune --max-size 1GB        # Preview pruning checkouts/blobs/projects to <= 1 GB"
             .to_string());
     }
 
@@ -881,7 +809,7 @@ EXAMPLES:
     let sub_args = &args[1..];
 
     match sub {
-        "list" | "ls" => {
+        "list" | "ls" | "stats" => {
             let mut all = false;
             let mut project = None;
             let mut i = 0;
@@ -898,6 +826,9 @@ EXAMPLES:
                     other => return Err(format!("Unknown cache list option: {}", other)),
                 }
                 i += 1;
+            }
+            if sub == "stats" && project.is_none() {
+                all = true;
             }
             Ok(Command::Cache(CacheOptions {
                 action: CacheAction::List { all, project },
@@ -945,14 +876,12 @@ EXAMPLES:
 
             // `--project --all` is one checkout's full prune (snapshot bucket
             // plus every context-atlas task run); the time/size criteria stay
-            // cache-wide only.
+            // cache-wide only. `--all` may be combined with `--older-than`
+            // and/or `--max-size` to scope quota/age pruning across all stores.
             if project.is_some() && (older_than.is_some() || max_size.is_some()) {
                 return Err(
                     "--project cannot be combined with --older-than or --max-size".to_string(),
                 );
-            }
-            if all && (older_than.is_some() || max_size.is_some()) {
-                return Err("--all cannot be combined with --older-than or --max-size".to_string());
             }
             if !all && project.is_none() && older_than.is_none() && max_size.is_none() {
                 return Err(
@@ -972,7 +901,7 @@ EXAMPLES:
             }))
         }
         other => Err(format!(
-            "Unknown cache subcommand '{}'. Use 'list', 'clean', or 'prune'.",
+            "Unknown cache subcommand '{}'. Use 'list', 'stats', 'clean', or 'prune'.",
             other
         )),
     }
@@ -1065,10 +994,7 @@ pub(super) fn parse_snapshot_path_command(args: &[String]) -> Result<Command, St
                 i += 1;
             }
             "--project" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--project requires PATH".to_string())?;
-                opts.project = Some(PathBuf::from(v));
+                set_path_once(&mut opts.project, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             other if !other.starts_with('-') && opts.project.is_none() => {
@@ -1084,6 +1010,85 @@ pub(super) fn parse_snapshot_path_command(args: &[String]) -> Result<Command, St
         }
     }
     Ok(Command::SnapshotPath(opts))
+}
+
+/// Parse `loct snapshot <export|import> [PATH] [OPTIONS]`.
+pub(super) fn parse_snapshot_command(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "Usage:
+    loct snapshot export <OUT.json> [--project PATH] [--json]
+    loct snapshot import <IN.json> [--rebind] [--project PATH] [--json]
+
+Exports the current snapshot as one portable JSON envelope
+(loctree.snapshot.export.v1), or imports one into this checkout's cache.
+Import refuses an envelope taken from another checkout unless --rebind
+rewrites its roots onto this checkout.";
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Err(USAGE.to_string());
+    }
+    let mut opts = SnapshotTransferOptions::default();
+    let Some(action) = args.first() else {
+        return Err(USAGE.to_string());
+    };
+    opts.action = match action.as_str() {
+        "export" => SnapshotTransferAction::Export,
+        "import" => SnapshotTransferAction::Import,
+        other => {
+            return Err(format!(
+                "Unknown snapshot action '{other}' (expected export or import).\n\n{USAGE}"
+            ));
+        }
+    };
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                opts.json = true;
+                i += 1;
+            }
+            "--rebind" => {
+                if opts.action != SnapshotTransferAction::Import {
+                    return Err("--rebind only applies to `loct snapshot import`.".to_string());
+                }
+                opts.rebind = true;
+                i += 1;
+            }
+            "--project" => {
+                set_path_once(&mut opts.project, &args[i], args.get(i + 1))?;
+                i += 2;
+            }
+            "--out" | "--in" => {
+                let expected = match opts.action {
+                    SnapshotTransferAction::Export => "--out",
+                    SnapshotTransferAction::Import => "--in",
+                };
+                if args[i] != expected {
+                    return Err(format!(
+                        "snapshot {action} does not accept {}; use {expected}",
+                        args[i]
+                    ));
+                }
+                set_path_once(&mut opts.path, &args[i], args.get(i + 1))?;
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                set_path_once(&mut opts.path, "snapshot", args.get(i))?;
+                i += 1;
+            }
+            other => {
+                return Err(format!("Unknown option '{other}' for 'snapshot' command."));
+            }
+        }
+    }
+    if opts.path.is_none() {
+        return Err(format!(
+            "`loct snapshot {}` needs a file path.\n\n{USAGE}",
+            match opts.action {
+                SnapshotTransferAction::Export => "export",
+                SnapshotTransferAction::Import => "import",
+            }
+        ));
+    }
+    Ok(Command::SnapshotTransfer(opts))
 }
 
 /// Parse `loct inventory [PROJECT] [OPTIONS]`.
@@ -1132,10 +1137,7 @@ pub(super) fn parse_inventory_command(args: &[String]) -> Result<Command, String
                 i += 2;
             }
             "--project" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--project requires PATH".to_string())?;
-                opts.project = Some(PathBuf::from(v));
+                set_path_once(&mut opts.project, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             other if !other.starts_with('-') && opts.project.is_none() => {
@@ -1175,17 +1177,11 @@ pub(super) fn parse_atlas_command(args: &[String]) -> Result<Command, String> {
                 i += 1;
             }
             "--out" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--out requires DIR".to_string())?;
-                opts.out_dir = Some(PathBuf::from(v));
+                set_path_once(&mut opts.out_dir, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             "--project" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--project requires PATH".to_string())?;
-                opts.project = Some(PathBuf::from(v));
+                set_path_once(&mut opts.project, &args[i], args.get(i + 1))?;
                 i += 2;
             }
             other if !other.starts_with('-') && opts.project.is_none() => {
@@ -1200,6 +1196,132 @@ pub(super) fn parse_atlas_command(args: &[String]) -> Result<Command, String> {
     Ok(Command::Atlas(opts))
 }
 
+fn parse_onboard_mode_value(value: &str) -> Result<OnboardMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "tui" => Ok(OnboardMode::Tui),
+        "http" | "web" => Ok(OnboardMode::Http),
+        other => Err(format!(
+            "Invalid --mode '{other}' for 'onboard' command. Expected: tui or http."
+        )),
+    }
+}
+
+fn parse_onboard_scope_value(value: &str) -> Result<OnboardScope, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "user" | "global" => Ok(OnboardScope::User),
+        "project" | "local" => Ok(OnboardScope::Project),
+        other => Err(format!(
+            "Invalid --scope '{other}' for 'onboard' command. Expected: user or project."
+        )),
+    }
+}
+
+/// Parse `loct onboard [OPTIONS]`.
+pub(super) fn parse_onboard_command(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Err(crate::cli::command::Command::format_command_help("onboard")
+            .unwrap_or("loct onboard")
+            .to_string());
+    }
+
+    let mut opts = OnboardOptions::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--mode" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--mode requires 'tui' or 'http'".to_string())?;
+                opts.mode = parse_onboard_mode_value(value)?;
+                i += 2;
+            }
+            _ if arg.starts_with("--mode=") => {
+                opts.mode = parse_onboard_mode_value(arg.trim_start_matches("--mode="))?;
+                i += 1;
+            }
+            "--web" | "--http" => {
+                opts.mode = OnboardMode::Http;
+                i += 1;
+            }
+            "--scope" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--scope requires 'user' or 'project'".to_string())?;
+                opts.scope = parse_onboard_scope_value(value)?;
+                i += 2;
+            }
+            _ if arg.starts_with("--scope=") => {
+                opts.scope = parse_onboard_scope_value(arg.trim_start_matches("--scope="))?;
+                i += 1;
+            }
+            "--port" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--port requires a numeric port".to_string())?;
+                opts.port = value
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --port '{value}': expected 0..65535"))?;
+                i += 2;
+            }
+            _ if arg.starts_with("--port=") => {
+                let value = arg.trim_start_matches("--port=");
+                opts.port = value
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --port '{value}': expected 0..65535"))?;
+                i += 1;
+            }
+            "--no-open" => {
+                opts.no_open = true;
+                i += 1;
+            }
+            "--non-interactive" => {
+                opts.non_interactive = true;
+                i += 1;
+            }
+            "--install-skill" => {
+                opts.install_skill = true;
+                i += 1;
+            }
+            "--no-install-skill" => {
+                opts.install_skill = false;
+                i += 1;
+            }
+            "--install-mcp" => {
+                opts.install_mcp = true;
+                i += 1;
+            }
+            "--no-install-mcp" => {
+                opts.install_mcp = false;
+                i += 1;
+            }
+            "--install-all" | "--integrations" => {
+                opts.install_skill = true;
+                opts.install_mcp = true;
+                i += 1;
+            }
+            "--reset" => {
+                opts.reset = true;
+                i += 1;
+            }
+            "--project" | "--root" => {
+                set_path_once(&mut opts.project, &args[i], args.get(i + 1))?;
+                i += 2;
+            }
+            other if !other.starts_with('-') && opts.project.is_none() => {
+                opts.project = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                return Err(format!("Unknown option '{}' for 'onboard' command.", other));
+            }
+        }
+    }
+
+    Ok(Command::Onboard(opts))
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -1207,29 +1329,6 @@ pub(super) fn parse_atlas_command(args: &[String]) -> Result<Command, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_crowd_command() {
-        let args = vec!["message".into()];
-        let result = parse_crowd_command(&args).expect("parse crowd command");
-        if let Command::Crowd(opts) = result {
-            assert_eq!(opts.pattern, Some("message".into()));
-        } else {
-            panic!("Expected Crowd command");
-        }
-    }
-
-    #[test]
-    fn test_parse_crowd_auto_detect() {
-        let args = vec!["--auto".into()];
-        let result = parse_crowd_command(&args).expect("parse crowd auto command");
-        if let Command::Crowd(opts) = result {
-            assert!(opts.auto_detect);
-            assert!(opts.pattern.is_none());
-        } else {
-            panic!("Expected Crowd command");
-        }
-    }
 
     #[test]
     fn test_parse_tagmap_command() {
@@ -1374,18 +1473,47 @@ mod tests {
                 "--older-than".into(),
                 "7d".into(),
             ],
-            vec![
-                "clean".into(),
-                "--all".into(),
-                "--max-size".into(),
-                "1GB".into(),
-            ],
         ] {
             assert!(
                 parse_cache_command(&args).is_err(),
                 "unsafe or incompatible clean options must be rejected: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_cache_prune_all_with_filters_and_stats() {
+        for args in [
+            vec![
+                "prune".into(),
+                "--all".into(),
+                "--max-size".into(),
+                "1GB".into(),
+            ],
+            vec![
+                "prune".into(),
+                "--all".into(),
+                "--older-than".into(),
+                "7d".into(),
+                "--force".into(),
+            ],
+        ] {
+            assert!(
+                parse_cache_command(&args).is_ok(),
+                "--all must combine cleanly with --max-size/--older-than: {args:?}"
+            );
+        }
+
+        let stats = parse_cache_command(&["stats".into()]).expect("parse cache stats");
+        assert!(matches!(
+            stats,
+            Command::Cache(CacheOptions {
+                action: CacheAction::List {
+                    all: true,
+                    project: None
+                }
+            })
+        ));
     }
 
     #[test]
@@ -1498,5 +1626,83 @@ mod tests {
         } else {
             panic!("Expected Atlas command");
         }
+    }
+
+    #[test]
+    fn test_parse_onboard_command_defaults_and_flags() {
+        let default_cmd = parse_onboard_command(&[]).expect("parse bare onboard");
+        if let Command::Onboard(opts) = default_cmd {
+            assert_eq!(opts.mode, OnboardMode::Tui);
+            assert_eq!(opts.scope, OnboardScope::User);
+            assert_eq!(opts.port, 0);
+            assert!(!opts.no_open);
+            assert!(!opts.non_interactive);
+            assert!(!opts.reset);
+        } else {
+            panic!("Expected Onboard command");
+        }
+
+        let http_args = vec![
+            "--web".into(),
+            "--scope".into(),
+            "project".into(),
+            "--port".into(),
+            "4123".into(),
+            "--no-open".into(),
+            "--project".into(),
+            "/tmp/repo".into(),
+        ];
+        let http_cmd = parse_onboard_command(&http_args).expect("parse onboard http");
+        if let Command::Onboard(opts) = http_cmd {
+            assert_eq!(opts.mode, OnboardMode::Http);
+            assert_eq!(opts.scope, OnboardScope::Project);
+            assert_eq!(opts.port, 4123);
+            assert!(opts.no_open);
+            assert_eq!(opts.project, Some(PathBuf::from("/tmp/repo")));
+        } else {
+            panic!("Expected Onboard command");
+        }
+
+        let non_interactive_cmd = parse_onboard_command(&[
+            "--non-interactive".into(),
+            "--http".into(),
+            "--install-all".into(),
+        ])
+        .expect("parse onboard --non-interactive --http --install-all");
+        if let Command::Onboard(opts) = non_interactive_cmd {
+            assert_eq!(opts.mode, OnboardMode::Http);
+            assert!(opts.non_interactive);
+            assert!(opts.install_skill);
+            assert!(opts.install_mcp);
+        } else {
+            panic!("Expected Onboard command");
+        }
+
+        let selective_cmd = parse_onboard_command(&[
+            "--non-interactive".into(),
+            "--install-skill".into(),
+            "--install-mcp".into(),
+            "--no-install-mcp".into(),
+        ])
+        .expect("parse selective onboard flags");
+        if let Command::Onboard(opts) = selective_cmd {
+            assert!(opts.install_skill);
+            assert!(!opts.install_mcp);
+        } else {
+            panic!("Expected Onboard command");
+        }
+
+        let reset_cmd = parse_onboard_command(&["--reset".into(), "--mode=http".into()])
+            .expect("parse onboard --reset");
+        if let Command::Onboard(opts) = reset_cmd {
+            assert!(opts.reset);
+            assert_eq!(opts.mode, OnboardMode::Http);
+        } else {
+            panic!("Expected Onboard command");
+        }
+
+        assert!(parse_onboard_command(&["--mode".into(), "bogus".into()]).is_err());
+        assert!(parse_onboard_command(&["--scope".into(), "org".into()]).is_err());
+        assert!(parse_onboard_command(&["--port".into(), "abc".into()]).is_err());
     }
 }

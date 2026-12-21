@@ -147,6 +147,11 @@ fn paths_match(a: &str, b: &str) -> bool {
 
     false
 }
+/// Reason identifier for a Swift member that may be a requirement of a
+/// protocol outside the snapshot with unknown requirements (Band 2 Cut 2.3);
+/// a stable id consumed downstream instead of prose.
+pub const SWIFT_EXTERNAL_WITNESS_REASON: &str = "swift_external_protocol_witness_candidate";
+
 /// Serde default for [`DeadExport::action`]: dead exports are *candidates*,
 /// never verdicts. There is intentionally no "delete" action in the contract.
 fn default_dead_action() -> String {
@@ -305,9 +310,17 @@ fn find_dead_exports_with_sources(
 
     // Snapshot-wide Swift protocol-witness credit (W3-05): protocol `P` in
     // one file, `struct S: P` implementing P's requirements in another.
+    let known_protocols: HashSet<_> = analyses
+        .iter()
+        .filter(|a| a.path.ends_with(".swift"))
+        .flat_map(|a| &a.exports)
+        .filter(|exp| exp.kind == "protocol")
+        .map(|exp| exp.name.as_str())
+        .collect();
     let swift_protocol_witnesses = crate::analyzer::swift::protocol_witness_credits(analyses);
 
     // Skip Go for now to avoid false positives until package-level usage is implemented
+    let unfiltered_analyses = analyses;
     let analyses: Vec<&FileAnalysis> = analyses
         .iter()
         .filter(|a| !a.path.ends_with(".go"))
@@ -586,6 +599,11 @@ fn find_dead_exports_with_sources(
         reachable
     };
 
+    let uniffi = sources
+        .as_deref_mut()
+        .map(|sources| super::swift::uniffi_liveness(unfiltered_analyses, sources))
+        .unwrap_or_default();
+
     // Identify dead exports
     let mut dead_candidates = Vec::new();
 
@@ -595,18 +613,15 @@ fn find_dead_exports_with_sources(
             continue;
         }
 
-        // Skip lib.rs and main.rs - they are crate entry points:
-        // - lib.rs is the crate's public API, called via qualified paths like `crate_name::func()`
-        // - main.rs is the binary entry point, its exports are not meant to be imported
-        // `--workspace-closed` treats lib-crate `pub` as internal, so unreachable
-        // pub in lib.rs is a dead candidate. main.rs stays skipped.
+        // FFI definitions in entrypoints also have an external ABI. Keep an
+        // unconsumed binding visible without admitting ordinary entrypoint API.
         let is_lib_root = analysis.path == "lib.rs" || analysis.path.ends_with("/lib.rs");
         let is_bin_root = analysis.path == "main.rs" || analysis.path.ends_with("/main.rs");
-        if is_bin_root || (is_lib_root && !config.workspace_closed) {
-            continue;
-        }
-
-        if is_rust_const_table(analysis) {
+        let bindings_only = is_bin_root
+            || (is_lib_root && !config.workspace_closed)
+            || is_rust_const_table(analysis);
+        let bindings = uniffi.get(&analysis.path);
+        if bindings_only && bindings.is_none() {
             continue;
         }
 
@@ -636,9 +651,26 @@ fn find_dead_exports_with_sources(
             continue;
         }
 
+        let sdk_candidates: HashSet<_> = analysis
+            .local_symbols
+            .iter()
+            .filter(|sym| {
+                sym.kind == super::swift::SWIFT_SDK_WITNESS
+                    && !known_protocols.contains(sym.context.as_str())
+            })
+            .map(|sym| (sym.name.as_str(), sym.line))
+            .collect();
         let local_uses: HashSet<_> = analysis.local_uses.iter().cloned().collect();
 
         for exp in &analysis.exports {
+            let ffi_live = bindings.and_then(|symbols| {
+                exp.line
+                    .and_then(|line| symbols.get(&(exp.name.clone(), line)))
+                    .copied()
+            });
+            if ffi_live == Some(true) || (ffi_live.is_none() && bindings_only) {
+                continue;
+            }
             let is_rust_file = analysis.path.ends_with(".rs");
             let is_swift_file = analysis.path.ends_with(".swift");
             if is_make_file {
@@ -687,7 +719,7 @@ fn find_dead_exports_with_sources(
                     || exp.name.ends_with("Command")
                     || exp.name.ends_with("Response")
                     || exp.name.ends_with("Request"));
-            if rust_macro_marked || rust_cli_pattern {
+            if ffi_live.is_none() && (rust_macro_marked || rust_cli_pattern) {
                 continue;
             }
 
@@ -929,7 +961,17 @@ fn find_dead_exports_with_sources(
                     .unwrap_or(0);
 
                 // Build human-readable reason with context for user decision
-                let reason = if is_shell_file {
+                let uncertain_witness = sdk_candidates.contains(&(exp.name.as_str(), exp.line));
+                let reason = if uncertain_witness {
+                    format!(
+                        "{}: '{}' may be a requirement of an imported Swift protocol \
+                         whose requirements loctree cannot see; verify against the SDK \
+                         interface before removing.",
+                        SWIFT_EXTERNAL_WITNESS_REASON, exp.name
+                    )
+                } else if ffi_live == Some(false) {
+                    "uniffi_exported_no_swift_consumer_found".to_string()
+                } else if is_shell_file {
                     format!(
                         "Shell function '{}' has no detected shell call sites. \
                          Checked: same-file commands, cross-file shell command words, sourced public API. \
@@ -1014,7 +1056,9 @@ fn find_dead_exports_with_sources(
                     file: analysis.path.clone(),
                     symbol: exp.name.clone(),
                     line: exp.line,
-                    confidence: if is_shell_file {
+                    confidence: if uncertain_witness || ffi_live == Some(false) {
+                        "low".to_string()
+                    } else if is_shell_file {
                         "medium".to_string()
                     } else if high_confidence {
                         "very-high".to_string()
@@ -1926,6 +1970,35 @@ mod tests {
         ExportSymbol, ImportEntry, ImportKind, ImportSymbol, ReexportEntry, ReexportKind,
         SymbolMatch as TypesSymbolMatch,
     };
+
+    #[test]
+    fn uniffi_dead_confidence_is_specific_to_the_exported_declaration() {
+        let root = tempfile::tempdir().unwrap();
+        let rust = "#[uniffi::export]\npub fn live_binding() {}\n#[uniffi::export]\npub fn missing_caller() {}\npub fn unused_local() {}";
+        let swift = "func consume() { liveBinding() }";
+        std::fs::write(root.path().join("bindings.rs"), rust).unwrap();
+        std::fs::write(root.path().join("App.swift"), swift).unwrap();
+        let files = [
+            crate::analyzer::rust::analyze_rust_file(rust, "bindings.rs".into(), &[]),
+            crate::analyzer::swift::analyze_swift_file(swift, "App.swift".into()),
+        ];
+        let mut sources = crate::analyzer::twins::TwinSources::for_root(root.path());
+        let dead = find_dead_exports_with_sources(
+            &files,
+            false,
+            None,
+            DeadFilterConfig::default(),
+            Some(&mut sources),
+        );
+        assert!(dead.iter().all(|d| d.symbol != "live_binding"));
+        assert!(dead.iter().any(|d| d.symbol == "missing_caller"
+            && d.confidence == "low"
+            && d.reason == "uniffi_exported_no_swift_consumer_found"));
+        assert!(
+            dead.iter()
+                .any(|d| d.symbol == "unused_local" && d.confidence == "high")
+        );
+    }
 
     fn mock_file(path: &str) -> FileAnalysis {
         FileAnalysis {

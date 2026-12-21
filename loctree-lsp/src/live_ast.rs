@@ -323,13 +323,11 @@ impl LiveAstStore {
         let parser = self.parsers.for_path(&path)?;
         let lang: &'static str = parser.lang_id();
 
-        // Full reparse path. Reuse the previous tree as an incremental
-        // hint when present so tree-sitter can copy unchanged subtrees;
-        // empty edit list means "reparse from scratch but with the
-        // previous tree as a starting point".
+        // Without input edits the previous tree's ranges are valid only for
+        // identical text. A full replacement must parse against the new bytes.
         let started = Instant::now();
         let tree = match self.documents.get(uri) {
-            Some(prev) if prev.tree.lang == lang => self
+            Some(prev) if prev.tree.lang == lang && prev.content == source => self
                 .parsers
                 .parse_incremental(&prev.tree, source.as_bytes(), &[])
                 .ok()?,
@@ -1058,6 +1056,27 @@ mod tests {
         let cached = store.get(&uri).expect("cached document");
         assert_eq!(cached.tree.lang, "typescript");
         assert_eq!(cached.version, 1);
+    }
+
+    #[test]
+    fn full_update_reparses_changed_source() {
+        let dir = tempdir().expect("tempdir");
+        let uri = uri_for(&dir.path().join("a.ts"));
+        let store = LiveAstStore::new();
+        store
+            .update(
+                &uri,
+                1,
+                "import { b } from './b';\nexport function a() { return b(); }\nexport function unusedName() {}\n",
+            )
+            .expect("open");
+        let saved = "export function a() { return 42; }\n";
+        store.update(&uri, -1, saved).expect("save");
+        let doc = store.get(&uri).expect("saved document");
+        let symbols = extract_live_symbols(&doc.tree);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "a");
+        assert_eq!(doc.tree.tree.root_node().end_byte(), saved.len());
     }
 
     #[test]

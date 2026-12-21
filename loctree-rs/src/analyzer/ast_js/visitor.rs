@@ -10,9 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use oxc_ast::ast::*;
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 
-use crate::types::{FileAnalysis, ParamInfo, SignatureUse, SignatureUseKind, StringLiteral};
+use crate::types::{
+    FileAnalysis, LocalSymbol, ParamInfo, SignatureUse, SignatureUseKind, StringLiteral,
+};
 
 use super::config::CommandDetectionConfig;
 use crate::analyzer::resolvers::{TsPathResolver, resolve_reexport_target};
@@ -95,6 +97,53 @@ impl<'a> JsVisitor<'a> {
             .get(line.saturating_sub(1))
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
+    }
+
+    /// Record a class method as a local symbol (`kind: "method"`).
+    ///
+    /// The definition line is the line of the method NAME token, which is the
+    /// line a human reads as the method start even when the signature is wrapped:
+    ///
+    /// ```ts
+    /// async verifySession(
+    ///   token: string,
+    /// ): Promise<Result<Session, VerifyError>> { ... }
+    /// ```
+    ///
+    /// Skipped on purpose: constructors (noise, not a lookup target), computed
+    /// keys with no static name, and bodiless declarations (TS overload
+    /// signatures, `abstract` / `declare` members) so `body` resolves to the
+    /// implementation and not to a signature-only line.
+    pub(super) fn handle_method_definition(&mut self, method: &MethodDefinition<'_>) {
+        if matches!(method.kind, MethodDefinitionKind::Constructor) || method.value.body.is_none() {
+            return;
+        }
+        let Some(name) = method.key.static_name() else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let line = self.get_line(method.key.span());
+        if line == 0 {
+            return;
+        }
+        if self
+            .analysis
+            .local_symbols
+            .iter()
+            .any(|sym| sym.name == *name && sym.line == Some(line))
+        {
+            return;
+        }
+        let context = self.line_context(line);
+        self.analysis.local_symbols.push(LocalSymbol {
+            name: name.into_owned(),
+            kind: "method".to_string(),
+            line: Some(line),
+            context,
+            is_exported: false,
+        });
     }
 
     /// Record a string literal in the analysis.

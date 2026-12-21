@@ -70,6 +70,171 @@ fn http_tools_list_matches_stdio_contract() {
 }
 
 #[test]
+fn expand_macros_is_refused_on_stdio_without_the_daemon_flag() {
+    let mut server = StdioServer::start();
+    server.initialize();
+    server.initialized();
+    let result = server.request(
+        2,
+        "tools/call",
+        json!({
+            "name": "slice",
+            "arguments": { "expand_macros": true, "file": "src/lib.rs" }
+        }),
+    );
+    let rendered = result.to_string();
+    assert!(
+        rendered.contains("expand_macros is disabled"),
+        "remote and local callers must be refused: {result}"
+    );
+}
+
+#[test]
+fn expand_macros_is_refused_on_every_tool_even_with_the_daemon_flag() {
+    let project = sample_project();
+    let mut server = StdioServer::start_configured(project.path(), |cmd| {
+        cmd.arg("--allow-expand-macros");
+    });
+    server.initialize();
+    server.initialized();
+    for (id, (tool, mut args)) in [
+        ("slice", json!({"file": "src/lib.rs"})),
+        ("body", json!({"symbol": "marker"})),
+        ("focus", json!({"directory": "src"})),
+        ("find", json!({"name": "marker"})),
+        ("context", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        args["expand_macros"] = json!(true);
+        let result = server.request(
+            id as u64 + 2,
+            "tools/call",
+            json!({"name": tool, "arguments": args}),
+        );
+        let text = result.to_string();
+        assert!(text.contains("expand_macros is disabled"), "{tool}: {text}");
+        assert!(!text.contains("--allow-expand-macros"));
+    }
+}
+
+#[test]
+fn inherited_macro_opt_in_does_not_enable_mcp_scans() {
+    let project = sample_project();
+    let mut server = StdioServer::start_configured(project.path(), |cmd| {
+        cmd.env("LOCT_EXPAND_MACROS", "1");
+    });
+    server.initialize();
+    server.initialized();
+    let result = server.request(
+        2,
+        "tools/call",
+        json!({
+            "name": "find",
+            "arguments": {"name": "needle_literal_marker", "mode": "literal", "rescan": true}
+        }),
+    );
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["matches"]["total"], 1, "{body}");
+    // Enrichment creates its external cache before selecting eligible crates.
+    let checkouts = server
+        ._cache_dir
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("cache/checkouts");
+    let buckets: Vec<_> = fs::read_dir(checkouts)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(buckets.iter().any(|p| p.join("snapshot.db").exists()));
+    assert!(buckets.iter().all(|p| !p.join("proc_macro_cache").exists()));
+}
+
+#[test]
+fn unknown_mcp_session_is_http_404_with_reinitialize_guidance() {
+    let server = HttpServer::start();
+    let response = server.post(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/list",
+            "params": {}
+        }),
+        Some("missing-session"),
+    );
+    assert_eq!(response.status, 404, "body: {}", response.body);
+    assert!(
+        response.body.contains("initialize"),
+        "404 must tell the client to initialize again: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("jsonrpc"),
+        "404 body must be JSON-RPC, not a bare status: {}",
+        response.body
+    );
+}
+
+#[test]
+fn http_rejects_project_outside_the_daemon_root() {
+    let server = HttpServer::start().initialize();
+    let ready = server.server.post(
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        Some(&server.server.session_id),
+    );
+    assert_eq!(ready.status, 202, "body: {}", ready.body);
+    let response = server.server.post(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "repo-view",
+                "arguments": { "project": "/etc", "force_no_git": true }
+            }
+        }),
+        Some(&server.server.session_id),
+    );
+    assert_eq!(response.status, 200, "body: {}", response.body);
+    assert!(
+        response.body.contains("outside"),
+        "project=/etc must be confined: {}",
+        response.body
+    );
+}
+
+#[test]
+fn http_rejects_a_non_loopback_origin() {
+    let server = HttpServer::start();
+    let response = server.post_origin("https://evil.example");
+    assert_eq!(response.status, 403, "body: {}", response.body);
+    assert!(
+        response.body.contains("Origin"),
+        "forbidden origin must be named: {}",
+        response.body
+    );
+}
+
+#[test]
+fn http_rejects_a_present_but_blank_or_undecodable_origin() {
+    let server = HttpServer::start();
+    let blank = server.post_origin(" ");
+    assert_eq!(blank.status, 403, "blank Origin body: {}", blank.body);
+    let undecodable = server.post_origin_bytes(b"http://127.0.0.1\xff");
+    assert_eq!(
+        undecodable.status, 403,
+        "undecodable Origin body: {}",
+        undecodable.body
+    );
+}
+
+#[test]
 fn find_literal_roundtrips_through_stdio_server() {
     let project = sample_project();
     let mut server = StdioServer::start();
@@ -479,6 +644,11 @@ fn assert_budgeted_tool_text(tool: &str, text: &str) {
             "{tool} artifact must be a concrete .full.json sibling: {artifact_path}"
         );
         assert!(
+            artifact_path.contains("mcp-payloads")
+                && !artifact_path.contains("mcp-response-payloads"),
+            "{tool} payload must spill outside the repo: {artifact_path}"
+        );
+        assert!(
             fs::metadata(artifact_path).is_ok(),
             "{tool} full payload artifact must exist: {artifact_path}"
         );
@@ -584,8 +754,13 @@ impl StdioServer {
     }
 
     fn start_in(cwd: &std::path::Path) -> Self {
+        Self::start_configured(cwd, |_| {})
+    }
+
+    fn start_configured(cwd: &std::path::Path, configure: impl FnOnce(&mut Command)) -> Self {
         let temp = tempfile::tempdir().ok();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_loctree-mcp"));
+        configure(&mut cmd);
         cmd.args(["--log-level", "error"]).current_dir(cwd);
         if let Some(ref t) = temp {
             cmd.env("LOCT_CACHE_DIR", t.path().join("cache"));
@@ -758,6 +933,33 @@ impl HttpServer {
         stream.read_to_string(&mut raw).expect("read response");
         parse_http_response(&raw)
     }
+
+    fn post_origin(&self, origin: &str) -> HttpResponse {
+        self.post_origin_bytes(origin.as_bytes())
+    }
+
+    fn post_origin_bytes(&self, origin: &[u8]) -> HttpResponse {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"origin","version":"0"}}}"#;
+        let mut stream =
+            TcpStream::connect_timeout(&self.addr, Duration::from_secs(2)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("read timeout");
+        let mut request =
+            format!("POST /mcp HTTP/1.1\r\nHost: {}\r\nOrigin: ", self.addr).into_bytes();
+        request.extend_from_slice(origin);
+        request.extend_from_slice(
+            format!(
+                "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        stream.write_all(&request).expect("write origin probe");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read response");
+        parse_http_response(&raw)
+    }
 }
 
 impl Drop for HttpServer {
@@ -926,4 +1128,130 @@ fn twin_evidence_stdio_child_uses_explicit_project_from_foreign_cwd() {
         // Drop shuts down and waits for this owned stdio child only.
         drop(server);
     }
+}
+
+#[test]
+fn http_sessions_share_snapshot_cache_without_reloading_from_disk() {
+    let project = sample_project();
+    let cache = tempfile::tempdir().expect("cache tempdir");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loctree-mcp"))
+        .args([
+            "--transport",
+            "http",
+            "--bind",
+            "127.0.0.1:0",
+            "--root",
+            &project.path().display().to_string(),
+            "--snapshot-cache-capacity",
+            "4",
+            "--log-level",
+            "info",
+        ])
+        .env("LOCT_CACHE_DIR", cache.path())
+        .env("LOCT_ALLOW_NON_GIT_ROOT", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn loctree-mcp http");
+
+    let addr = read_announced_addr(&mut child);
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+
+    let server = HttpServer {
+        child,
+        addr,
+        session_id: String::new(),
+        _cache_dir: Some(cache),
+    };
+
+    let init_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "cache-test", "version": "0.0.1" }
+        }
+    });
+
+    let mut session_ids = Vec::new();
+    for session_idx in 0..2 {
+        let init_resp = server.post(init_payload.clone(), None);
+        assert_eq!(
+            init_resp.status, 200,
+            "init {session_idx}: {}",
+            init_resp.body
+        );
+        let sid = init_resp
+            .header("mcp-session-id")
+            .expect("mcp-session-id header")
+            .to_string();
+        let notify_resp = server.post(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+            Some(&sid),
+        );
+        assert_eq!(
+            notify_resp.status, 202,
+            "notify {session_idx}: {}",
+            notify_resp.body
+        );
+
+        let call_resp = server.post(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "find",
+                    "arguments": {
+                        "project": project.path().display().to_string(),
+                        "force_no_git": true,
+                        "name": "marker"
+                    }
+                }
+            }),
+            Some(&sid),
+        );
+        assert_eq!(
+            call_resp.status, 200,
+            "find {session_idx}: {}",
+            call_resp.body
+        );
+        let call_json = sse_json(&call_resp.body, 2);
+        let text = call_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        let parsed: Value = serde_json::from_str(text).expect("find json");
+        assert!(
+            parsed["definitions"]
+                .as_array()
+                .is_some_and(|d| !d.is_empty()),
+            "session {session_idx} must return definitions: {text}"
+        );
+        session_ids.push(sid);
+    }
+    assert_ne!(
+        session_ids[0], session_ids[1],
+        "expected two distinct HTTP MCP sessions"
+    );
+
+    drop(server);
+    let stderr_log = stderr_handle.join().expect("join stderr reader");
+    let load_count = stderr_log.matches("Loading snapshot for").count();
+    assert_eq!(
+        load_count, 1,
+        "second HTTP session must hit the shared SnapshotCache instead of reloading from disk; stderr:\n{stderr_log}"
+    );
 }

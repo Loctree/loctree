@@ -55,10 +55,13 @@ fn cli_mcp_and_health_surfaces_use_the_canonical_metric_source() {
     // In-crate surfaces stay compile-time (always shipped with this crate).
     let pack = include_str!("../src/pack.rs");
     let context_scope = include_str!("../src/cli/dispatch/handlers/context/scope.rs");
+    let repo_view = include_str!("../src/repo_view.rs");
 
     assert!(pack.contains("importer_counts_direct(snapshot)"));
     assert!(pack.contains("top_hubs_by_importers_direct(snapshot, limit)"));
     assert!(context_scope.contains("top_hubs_by_importers_direct_filtered"));
+    assert!(repo_view.contains("repository_metrics(snapshot)"));
+    assert!(repo_view.contains("top_hubs_by_importers_direct(snapshot, REPO_VIEW_MAX_TOP_HUBS)"));
 
     // Sibling-crate surfaces are read at runtime: the engine release mirror
     // ships loctree-rs without loctree-lsp/loctree-mcp, and a compile-time
@@ -76,13 +79,14 @@ fn cli_mcp_and_health_surfaces_use_the_canonical_metric_source() {
         assert!(health.contains("top_hubs_by_importers_direct(snapshot"));
     }
     if let Some(mcp) = &mcp {
-        assert!(mcp.contains("repository_metrics(&snapshot)"));
-        assert!(mcp.contains("top_hubs_by_importers_direct(&snapshot, 5)"));
+        assert!(mcp.contains("build_repo_view(&snapshot, &project)"));
+        assert!(mcp.contains("top_hubs_by_importers_direct(&snapshot"));
     }
 
     let mut surfaces = vec![
         ("pack", pack.to_string()),
         ("context_scope", context_scope.to_string()),
+        ("repo_view", repo_view.to_string()),
     ];
     if let Some(health) = health {
         surfaces.push(("health", health));

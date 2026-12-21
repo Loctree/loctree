@@ -31,7 +31,13 @@ fn snapshot_contents(cache: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let path = entry.expect("cache entry").path();
             if path.is_dir() {
                 directories.push(path);
-            } else if path.file_name().is_some_and(|name| name == "snapshot.json") {
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "snapshot.json" || name == "snapshot.db")
+            {
+                // DB-first publication plus the legacy JSON. WAL sidecars
+                // (`-wal`/`-shm`) are reader-materialized scratch and stay out
+                // of the "no refresh happened" byte comparison.
                 snapshots.insert(path.clone(), std::fs::read(path).expect("snapshot bytes"));
             }
         }
@@ -136,12 +142,11 @@ fn missing_warm_slice_does_not_refresh_dirty_snapshot() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let bucket = std::fs::read_dir(cache.path().join("projects"))
+    // DB-first publication: the scan writes `checkouts/<id>/snapshot.db`.
+    let bucket = std::fs::read_dir(cache.path().join("checkouts"))
         .expect("cache entries")
         .filter_map(Result::ok)
-        .flat_map(|entry| std::fs::read_dir(entry.path()).expect("project cache"))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join("snapshot.json"))
+        .map(|entry| entry.path().join("snapshot.db"))
         .find(|path| path.is_file())
         .expect("snapshot");
     let before = std::fs::read(&bucket).expect("before");

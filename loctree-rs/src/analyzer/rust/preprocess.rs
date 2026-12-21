@@ -1087,11 +1087,7 @@ pub(crate) fn strip_string_spans(content: &str) -> String {
                             break;
                         }
                     }
-                    if chars[i] == '\n' {
-                        out.push('\n');
-                    } else {
-                        out.push(' ');
-                    }
+                    push_masked_char(&mut out, chars[i]);
                     i += 1;
                 }
                 continue;
@@ -1108,11 +1104,7 @@ pub(crate) fn strip_string_spans(content: &str) -> String {
                     escaped = false;
                     // A `\` + newline continuation must keep the newline —
                     // the whole pass is line-preserving (audit N03).
-                    if c == '\n' {
-                        out.push('\n');
-                    } else {
-                        out.push(' ');
-                    }
+                    push_masked_char(&mut out, c);
                     i += 1;
                     continue;
                 }
@@ -1127,11 +1119,7 @@ pub(crate) fn strip_string_spans(content: &str) -> String {
                     i += 1;
                     break;
                 }
-                if c == '\n' {
-                    out.push('\n');
-                } else {
-                    out.push(' ');
-                }
+                push_masked_char(&mut out, c);
                 i += 1;
             }
             continue;
@@ -1255,13 +1243,17 @@ fn skip_quote_string_chars(chars: &[char], i: usize) -> Option<usize> {
     None
 }
 
+fn push_masked_char(out: &mut String, c: char) {
+    if c == '\n' {
+        out.push(c);
+    } else {
+        out.push_str(&"    "[..c.len_utf8()]);
+    }
+}
+
 fn push_blanked_preserving_newlines(out: &mut String, slice: &[char]) {
     for &c in slice {
-        if c == '\n' {
-            out.push('\n');
-        } else {
-            out.push(' ');
-        }
+        push_masked_char(out, c);
     }
 }
 
@@ -1367,10 +1359,8 @@ pub(crate) fn strip_quote_macro_bodies(content: &str) -> String {
                                 } else {
                                     out.push(' ');
                                 }
-                            } else if c == '\n' {
-                                out.push('\n');
                             } else {
-                                out.push(' ');
+                                push_masked_char(&mut out, c);
                             }
                             cur += 1;
                         }
@@ -1425,6 +1415,121 @@ pub(super) fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Drop Rust comments that sit outside string and character literals.
+///
+/// A comment is whitespace: it becomes one space so adjacent tokens do not
+/// glue together. Text inside literals is copied unchanged, including
+/// comment-like sequences and raw-string payloads. Lifetimes are not
+/// character literals and are left alone.
+pub(super) fn strip_rust_comments_outside_literals(content: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+            out.push(' ');
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            out.push(' ');
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(end) = rust_literal_end(&chars, i) {
+            for &c in &chars[i..end] {
+                out.push(c);
+            }
+            i = end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Exclusive end of a string, raw string, byte string, or char literal
+/// starting at `start`. `None` for lifetimes and ordinary identifiers.
+fn rust_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    if chars.get(j) == Some(&'b') {
+        j += 1;
+    }
+    if chars.get(j) == Some(&'r') {
+        let mut k = j + 1;
+        let mut hashes = 0usize;
+        while chars.get(k) == Some(&'#') {
+            hashes += 1;
+            k += 1;
+        }
+        if chars.get(k) == Some(&'"') {
+            let mut i = k + 1;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    let mut m = i + 1;
+                    let mut seen = 0usize;
+                    while seen < hashes && chars.get(m) == Some(&'#') {
+                        seen += 1;
+                        m += 1;
+                    }
+                    if seen == hashes {
+                        return Some(m);
+                    }
+                }
+                i += 1;
+            }
+            return Some(chars.len());
+        }
+    }
+    if chars.get(start) == Some(&'b') && chars.get(start + 1) == Some(&'"') {
+        return Some(scan_escaped_string(chars, start + 2));
+    }
+    if chars.get(start) == Some(&'"') {
+        return Some(scan_escaped_string(chars, start + 1));
+    }
+    if chars.get(start) == Some(&'\'') {
+        return char_literal_end(chars, start).map(|end| end + 1);
+    }
+    None
+}
+
+fn scan_escaped_string(chars: &[char], mut i: usize) -> usize {
+    let mut escaped = false;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == '"' {
+            return i;
+        }
+    }
+    chars.len()
 }
 
 #[cfg(test)]
@@ -1648,5 +1753,19 @@ fn ok() { my_quote!(pub fn real_macro() {}); }
         assert!(!out.contains("fn x()"), "{out}");
         assert!(out.contains("pub fn real_after() {}"), "{out}");
         assert!(out.contains("pub fn real_macro() {}"), "{out}");
+    }
+
+    #[test]
+    fn strip_rust_comments_outside_literals_keeps_literal_text() {
+        let stripped = strip_rust_comments_outside_literals(
+            r##"concat!(/* event, chosen */ "phone-", "call-saved")"##,
+        );
+        assert_eq!(stripped, r##"concat!(  "phone-", "call-saved")"##);
+        let raw = r##"r#"/* event */ // still"#"##;
+        assert_eq!(strip_rust_comments_outside_literals(raw), raw);
+        let ch = "let c = '('; let s = \"//\";";
+        assert_eq!(strip_rust_comments_outside_literals(ch), ch);
+        let life = strip_rust_comments_outside_literals("fn f<'a>(x: &'a str) {}");
+        assert_eq!(life, "fn f<'a>(x: &'a str) {}");
     }
 }

@@ -1554,6 +1554,29 @@ impl OccurrenceResults {
         self.refresh_coverage_line();
     }
 
+    /// Rebuild hit counters after a caller retains `occurrences`.
+    pub fn sync_hit_rollups(&mut self) {
+        let mut files = std::collections::HashMap::<&str, usize>::new();
+        for hit in &self.occurrences {
+            *files.entry(hit.file.as_str()).or_insert(0) += 1;
+        }
+        self.files_matched = files.len();
+        self.total = self.occurrences.len();
+        self.emitted = self.total;
+        self.truncated = false;
+        self.file_context.retain_mut(|context| {
+            let Some(&hits) = files.get(context.file.as_str()) else {
+                return false;
+            };
+            context.hits = hits;
+            true
+        });
+        self.scope_classifications = scope_classification_counts(&self.occurrences);
+        self.role_summary = role_summary(&self.occurrences);
+        self.hit_shape = hit_shape(&self.occurrences);
+        self.suggested_next = suggested_next(&self.query, &self.occurrences);
+    }
+
     /// Replace iterator-local accounting with the owning snapshot universe.
     /// Call after reading snapshot files so unreadable/non-UTF8 paths become an
     /// explicit exclusion instead of disappearing from the denominator.
@@ -1762,29 +1785,32 @@ fn occurrences_in_ascii_line(line: &str, needle: &str, whole_token: bool) -> Vec
     let needle_bytes = needle.as_bytes();
     let n = line_bytes.len();
     let m = needle_bytes.len();
-    if m == 0 || m > n {
+    if m == 0 {
         return Vec::new();
     }
 
     let boundary_aware = uses_token_boundaries(needle, whole_token);
     let mut cols = Vec::new();
-    let mut start = 0usize;
-    while start + m <= n {
-        if line_bytes[start..start + m] == needle_bytes[..] {
-            let left_ok = !boundary_aware
-                || start == 0
-                || !is_boundary_byte(line_bytes[start - 1], whole_token);
-            let right_ok = !boundary_aware
-                || start + m == n
-                || !is_boundary_byte(line_bytes[start + m], whole_token);
-            if left_ok && right_ok {
-                cols.push(start + 1); // ASCII byte offset == char column.
-                start += m;
-                continue;
+    if m <= n {
+        let mut start = 0usize;
+        while start + m <= n {
+            if line_bytes[start..start + m] == needle_bytes[..] {
+                let left_ok = !boundary_aware
+                    || start == 0
+                    || !is_boundary_byte(line_bytes[start - 1], whole_token);
+                let right_ok = !boundary_aware
+                    || start + m == n
+                    || !is_boundary_byte(line_bytes[start + m], whole_token);
+                if left_ok && right_ok {
+                    cols.push(start + 1); // ASCII byte offset == char column.
+                    start += m;
+                    continue;
+                }
             }
+            start += 1;
         }
-        start += 1;
     }
+    append_numeric_underscore_columns(line, needle, whole_token, &mut cols);
     cols
 }
 
@@ -1820,30 +1846,83 @@ pub fn occurrences_in_line_with(line: &str, needle: &str, whole_token: bool) -> 
     let needle_chars: Vec<char> = needle.chars().collect();
     let n = line_chars.len();
     let m = needle_chars.len();
-    if m == 0 || m > n {
-        return Vec::new();
-    }
-
-    let boundary_aware = uses_token_boundaries(needle, whole_token);
     let mut cols = Vec::new();
-    let mut start = 0usize;
-    while start + m <= n {
-        if line_chars[start..start + m] == needle_chars[..] {
-            let left_ok = !boundary_aware
-                || start == 0
-                || !is_boundary_char(line_chars[start - 1], whole_token);
-            let right_ok = !boundary_aware
-                || start + m == n
-                || !is_boundary_char(line_chars[start + m], whole_token);
-            if left_ok && right_ok {
-                cols.push(start + 1); // 1-based column
-                start += m;
+    if m > 0 && m <= n {
+        let boundary_aware = uses_token_boundaries(needle, whole_token);
+        let mut start = 0usize;
+        while start + m <= n {
+            if line_chars[start..start + m] == needle_chars[..] {
+                let left_ok = !boundary_aware
+                    || start == 0
+                    || !is_boundary_char(line_chars[start - 1], whole_token);
+                let right_ok = !boundary_aware
+                    || start + m == n
+                    || !is_boundary_char(line_chars[start + m], whole_token);
+                if left_ok && right_ok {
+                    cols.push(start + 1); // 1-based column
+                    start += m;
+                    continue;
+                }
+            }
+            start += 1;
+        }
+    }
+    append_numeric_underscore_columns(line, needle, whole_token, &mut cols);
+    cols
+}
+
+/// `510_464` and `510464` are the same numeric literal.
+///
+/// A maximal `[0-9_]+` span matches when both sides contain a digit and their
+/// digit folds are equal. Identifier boundaries still apply, so `id` does not
+/// match `utterance_id` and `a510464` does not match `510464`.
+fn append_numeric_underscore_columns(
+    line: &str,
+    needle: &str,
+    whole_token: bool,
+    cols: &mut Vec<usize>,
+) {
+    if !is_numeric_literal_token(needle) {
+        return;
+    }
+    let folded: String = needle.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    let chars: Vec<char> = line.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].is_ascii_digit() || chars[index] == '_' {
+            let start = index;
+            index += 1;
+            while index < chars.len() && (chars[index].is_ascii_digit() || chars[index] == '_') {
+                index += 1;
+            }
+            let span_digits: String = chars[start..index]
+                .iter()
+                .filter(|ch| ch.is_ascii_digit())
+                .collect();
+            if span_digits.is_empty() || span_digits != folded {
                 continue;
             }
+            let left_ok = start == 0 || !is_boundary_char(chars[start - 1], whole_token);
+            let right_ok = index == chars.len() || !is_boundary_char(chars[index], whole_token);
+            if left_ok && right_ok {
+                let column = start + 1;
+                if !cols.contains(&column) {
+                    cols.push(column);
+                }
+            }
+        } else {
+            index += 1;
         }
-        start += 1;
     }
-    cols
+    cols.sort_unstable();
+}
+
+fn is_numeric_literal_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'_')
+        && text.bytes().any(|byte| byte.is_ascii_digit())
 }
 
 fn occurrence_range(line: usize, column: usize, matched_text: &str) -> OccurrenceRange {
@@ -1899,7 +1978,12 @@ pub fn classify_occurrence(line: &str, ident: &str, col_1based: usize) -> Occurr
     //    name carries no `: value` (bare shorthand), and it is terminated by `,`
     //    or `}`. Multiline literals whose `{` is on a previous line stay
     //    `unknown` — we never guess past the current line.
-    if innermost_open_delim(pre) == Some('{')
+    //
+    // An enum declaration (`enum Status { Ready }`) uses the same braces.
+    // The variant is a definition, not a field emission. Construction
+    // (`Status::Ready`, `Ready {`) is classified later.
+    if !line_opens_enum(line)
+        && innermost_open_delim(pre) == Some('{')
         && (suf.is_empty() || suf.starts_with(',') || suf.starts_with('}'))
     {
         return OccurrenceKind::FieldEmitLike;
@@ -1970,6 +2054,8 @@ enum TokenLang {
     Ts,
     /// CSS/SCSS/SASS/LESS.
     Css,
+    /// Swift declarations use `let`/`var` as introducers, not Rust local bindings.
+    Swift,
     Other,
 }
 
@@ -1985,6 +2071,7 @@ fn lang_of_path(path: &str) -> TokenLang {
         "rs" => TokenLang::Rust,
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => TokenLang::Ts,
         "css" | "scss" | "sass" | "less" => TokenLang::Css,
+        "swift" => TokenLang::Swift,
         _ => TokenLang::Other,
     }
 }
@@ -2334,6 +2421,9 @@ fn classify_token(lang: TokenLang, line: &str, ident: &str, col_1based: usize) -
 
     match lang {
         TokenLang::Css => {
+            if ident.starts_with("--") {
+                return OccurrenceKind::CustomProperty;
+            }
             if let Some(kind) = classify_css(&prefix, &suffix) {
                 return kind;
             }
@@ -2345,6 +2435,14 @@ fn classify_token(lang: TokenLang, line: &str, ident: &str, col_1based: usize) -
             // TS/JS share the same line-local let/assignment/field shapes as Rust.
             let role = classify_occurrence(line, ident, col_1based);
             if role != OccurrenceKind::Unknown {
+                return role;
+            }
+        }
+        TokenLang::Swift => {
+            // `let` is a declaration in Swift. Returning DefinitionLike would
+            // collapse it to LocalBinding before the introducer check.
+            let role = classify_occurrence(line, ident, col_1based);
+            if role != OccurrenceKind::Unknown && role != OccurrenceKind::DefinitionLike {
                 return role;
             }
         }
@@ -2403,6 +2501,12 @@ fn derive_match_role(
     }
 
     let prefix: String = chars[..start].iter().collect();
+    if hit_is_construction(lang, line, ident, col_1based) {
+        return MatchRole::Reference;
+    }
+    if line_opens_enum(line) {
+        return MatchRole::Definition;
+    }
     let previous_token = prefix
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .rfind(|token| !token.is_empty());
@@ -2436,10 +2540,51 @@ fn derive_match_role(
 fn declaration_introducer(lang: TokenLang, token: &str) -> bool {
     match lang {
         TokenLang::Ts => token == "function" || shared_introducer_except_fn(token),
+        TokenLang::Swift => {
+            matches!(token, "let" | "typealias" | "init" | "fn")
+                || shared_introducer_except_fn(token)
+        }
         TokenLang::Rust | TokenLang::Css | TokenLang::Other => {
             token == "fn" || shared_introducer_except_fn(token)
         }
     }
+}
+
+/// A line that declares an enum. Variant names on that line are definitions.
+fn line_opens_enum(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("enum ")
+        || trimmed.starts_with("pub enum ")
+        || trimmed.starts_with("pub(crate) enum ")
+        || trimmed.starts_with("pub(super) enum ")
+}
+
+/// `Status::Ready` and statement-level `Ready {` / `Ready(` are uses.
+/// `struct Foo {` stays a definition because the previous token is an introducer.
+/// `::` wins even on an enum declaration line (`enum Status { Ready(Status::Inner) }`).
+fn hit_is_construction(lang: TokenLang, line: &str, ident: &str, col_1based: usize) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let start = col_1based.saturating_sub(1);
+    let ident_len = ident.chars().count();
+    if ident_len == 0 || start + ident_len > chars.len() {
+        return false;
+    }
+    let prefix: String = chars[..start].iter().collect();
+    let suffix: String = chars[start + ident_len..].iter().collect();
+    if prefix.trim_end().ends_with("::") {
+        return true;
+    }
+    if line_opens_enum(line) {
+        return false;
+    }
+    let suffix = suffix.trim_start();
+    if suffix.starts_with('{') || suffix.starts_with('(') {
+        let previous_token = prefix
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .rfind(|token| !token.is_empty());
+        return !previous_token.is_some_and(|token| declaration_introducer(lang, token));
+    }
+    false
 }
 
 /// Introducers shared by every family. `fn` and `function` are family-specific
@@ -4187,6 +4332,21 @@ impl SnapshotOccurrenceIndex {
             return;
         }
 
+        if hit_is_construction(
+            lang_of_path(&occ.file),
+            &occ.context,
+            &occ.matched_text,
+            occ.column,
+        ) {
+            if !matches!(
+                occ.match_role,
+                MatchRole::Mutation | MatchRole::FieldEmission
+            ) {
+                occ.match_role = MatchRole::Reference;
+            }
+            return;
+        }
+
         // Exact definition site from the export table.
         if let Some(def) = self.definition_at_line(&occ.file, occ.line) {
             occ.match_role = MatchRole::Definition;
@@ -5715,7 +5875,7 @@ mod tests {
         assert!(
             res.suggested_next
                 .first()
-                .is_some_and(|s| s.command.contains("^(<{7} |={7}$|>{7} )")),
+                .is_some_and(|s| s.command.contains("^(<{7}( |$)|={7}$|>{7}( |$))")),
             "anchor hint must lead the suggestions: {:?}",
             res.suggested_next
         );
@@ -5730,7 +5890,7 @@ mod tests {
         assert!(
             !res.suggested_next
                 .iter()
-                .any(|s| s.command.contains("^(<{7} ")),
+                .any(|s| s.command.contains("^(<{7}( |$)")),
             "anchored query must not be re-taught: {:?}",
             res.suggested_next
         );
@@ -6455,6 +6615,60 @@ class AgentConstraints {\n\
         assert_eq!(
             res.hit_shape.as_ref().map(|s| s.label),
             Some("single_writer")
+        );
+    }
+
+    #[test]
+    fn underscore_grouped_numeric_literals_match_folded_digits() {
+        let line = "const LIMIT: u32 = 510_464;";
+        let column = line.find("510_464").expect("literal") + 1;
+        assert_eq!(occurrences_in_line(line, "510464"), vec![column]);
+        assert_eq!(occurrences_in_line(line, "510_464"), vec![column]);
+        assert!(occurrences_in_line(line, "a510464").is_empty());
+        assert!(occurrences_in_line("let utterance_id = 1;", "id").is_empty());
+        assert!(occurrences_in_line("let a510464 = 1;", "510464").is_empty());
+    }
+
+    #[test]
+    fn css_theme_custom_property_is_style_variable() {
+        let src = "@theme {\n  --font-sans: \"Inter\";\n}\n";
+        let res = scan_files([("theme.css", src)], "--font-sans");
+        assert_eq!(res.total, 1);
+        assert_eq!(res.occurrences[0].match_role, MatchRole::StyleVariable);
+    }
+
+    #[test]
+    fn swift_let_declaration_is_definition() {
+        let src = "let sessionToken = \"abc\"\nprint(sessionToken)\n";
+        let res = scan_files([("Session.swift", src)], "sessionToken");
+        let roles: Vec<MatchRole> = res.occurrences.iter().map(|hit| hit.match_role).collect();
+        assert!(
+            roles.contains(&MatchRole::Definition),
+            "Swift let must be a definition, got {roles:?}"
+        );
+    }
+
+    #[test]
+    fn enum_variant_construction_is_use_not_definition() {
+        let src =
+            "enum Status { Ready }\nlet value = Status::Ready;\nlet built = Ready { code: 1 };\n";
+        let res = scan_files([("status.rs", src)], "Ready");
+        let by_line: Vec<(usize, MatchRole)> = res
+            .occurrences
+            .iter()
+            .map(|hit| (hit.line, hit.match_role))
+            .collect();
+        assert!(
+            by_line.contains(&(1, MatchRole::Definition)),
+            "variant on the enum line is a definition: {by_line:?}"
+        );
+        assert!(
+            by_line.contains(&(2, MatchRole::Reference)),
+            "Status::Ready is a use: {by_line:?}"
+        );
+        assert!(
+            by_line.contains(&(3, MatchRole::Reference)),
+            "Ready {{ }} construction is a use: {by_line:?}"
         );
     }
 

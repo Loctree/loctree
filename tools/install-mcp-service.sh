@@ -9,6 +9,7 @@ set -euo pipefail
 #
 # Usage:
 #   bash tools/install-mcp-service.sh              # install / refresh service
+#   bash tools/install-mcp-service.sh --refresh-existing # preserve existing HTTP config
 #   bash tools/install-mcp-service.sh --uninstall  # stop and remove service
 #
 # Auth: the server itself refuses to start on a NON-loopback bind unless bearer
@@ -25,10 +26,12 @@ set -euo pipefail
 #   LOCTREE_MCP_TOKEN_STORE           bearer token store path (forwarded to the agent)
 #   LOCTREE_MCP_AUTH_TOKEN            single shared bearer token (forwarded)
 #   LOCTREE_MCP_ALLOW_UNAUTHENTICATED forwarded; opens a non-loopback port
+#   LOCTREE_MCP_PLIST_DIR            LaunchAgent directory (default: ~/Library/LaunchAgents)
 
 LABEL="com.loctree.loctree.mcp"
 LEGACY_LABEL="io.vetcoders.loctree.mcp"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+PLIST_DIR="${LOCTREE_MCP_PLIST_DIR:-$HOME/Library/LaunchAgents}"
+PLIST="$PLIST_DIR/$LABEL.plist"
 LOG_DIR="$HOME/.loctree/logs"
 BIND="${LOCTREE_MCP_BIND:-127.0.0.1:5174}"
 CAPACITY="${LOCTREE_MCP_CACHE_CAPACITY:-20}"
@@ -44,13 +47,92 @@ fi
 # Prints the launchd GUI domain target for the current user.
 gui_domain() { printf 'gui/%s' "$(id -u)"; }
 
+wait_until_unloaded() {
+  local target="$1" ticks=0
+  while launchctl print "$target" >/dev/null 2>&1; do
+    ticks=$((ticks + 1))
+    if [ "$ticks" -ge 25 ]; then
+      break
+    fi
+    sleep 0.2
+  done
+}
+
+bootstrap_with_retry() {
+  local domain="$1" plist="$2" label_target="$3" err="" attempt
+  for attempt in 1 2 3; do
+    err="$(launchctl bootstrap "$domain" "$plist" 2>&1)" && return 0
+    if launchctl print "$label_target" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  if [ -n "$err" ]; then
+    note "loctree HTTP service: bootstrap failed: $err" >&2
+  fi
+  return 1
+}
+
+# npm updates an existing HTTP service without replacing its bind/auth/cache
+# configuration. An explicit throwaway npm prefix must never restart the
+# user's global daemon. Do not activate an absent or deliberately unloaded job.
+if [ "${1:-}" = "--refresh-existing" ]; then
+  if [ "${LOCTREE_SKIP_SERVICE:-0}" = "1" ] ||
+     [ -n "${npm_config_prefix:-${NPM_CONFIG_PREFIX:-}}" ]; then
+    note "loctree HTTP service: refresh skipped (service opt-out or explicit npm prefix)"
+    exit 0
+  fi
+  if [ ! -f "$PLIST" ]; then
+    note "loctree HTTP service: no existing LaunchAgent; unchanged"
+    exit 0
+  fi
+  status="$(launchctl print "$(gui_domain)/$LABEL" 2>/dev/null)" || {
+    note "loctree HTTP service: existing LaunchAgent is unloaded; unchanged"
+    exit 0
+  }
+  old_pid=0
+  if [[ "$status" =~ pid[[:space:]]*=[[:space:]]*([0-9]+) ]]; then
+    old_pid="${BASH_REMATCH[1]}"
+  fi
+  if [ -z "${LOCTREE_MCP_BIN:-}" ] || [ ! -x "$LOCTREE_MCP_BIN" ]; then
+    note "loctree HTTP service: refresh failed — installed binary not executable" >&2
+    exit 1
+  fi
+  "$LOCTREE_MCP_BIN" --version >/dev/null
+  if [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$PLIST")" != "--transport" ] ||
+     [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$PLIST")" != "http" ]; then
+    note "loctree HTTP service: refused — existing job is not the managed HTTP transport" >&2
+    exit 1
+  fi
+  # Change only the executable, retaining all service arguments/environment.
+  /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $LOCTREE_MCP_BIN" "$PLIST"
+  plutil -lint "$PLIST" >/dev/null
+  launchctl bootout "$(gui_domain)/$LABEL" 2>/dev/null || true
+  wait_until_unloaded "$(gui_domain)/$LABEL"
+  bootstrap_with_retry "$(gui_domain)" "$PLIST" "$(gui_domain)/$LABEL"
+  for ((attempt=0; attempt<20; attempt++)); do
+    status="$(launchctl print "$(gui_domain)/$LABEL" 2>/dev/null || true)"
+    if [[ "$status" =~ state[[:space:]]*=[[:space:]]*running ]] &&
+       [[ "$status" =~ pid[[:space:]]*=[[:space:]]*([0-9]+) ]]; then
+      new_pid="${BASH_REMATCH[1]}"
+      if [ "$new_pid" -gt 0 ] && [ "$new_pid" != "$old_pid" ]; then
+        note "loctree HTTP service: relaunched $LABEL (PID $old_pid -> $new_pid)"
+        exit 0
+      fi
+    fi
+    sleep 0.25
+  done
+  note "loctree HTTP service: reload failed — no new running process" >&2
+  exit 1
+fi
+
 # Boot out a launchd label and delete its plist if present. Used for the
 # canonical label and to migrate machines still running the legacy
 # io.vetcoders.loctree.mcp agent so install/uninstall never leave two servers.
 retire_launchd_label() {
   local label="$1"
   launchctl bootout "$(gui_domain)/$label" 2>/dev/null || true
-  rm -f "$HOME/Library/LaunchAgents/$label.plist"
+  rm -f "$PLIST_DIR/$label.plist"
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
@@ -109,7 +191,7 @@ case "$BIND" in
     ;;
 esac
 
-mkdir -p "$HOME/Library/LaunchAgents" "$LOG_DIR"
+mkdir -p "$PLIST_DIR" "$LOG_DIR"
 
 cat > "$PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -151,8 +233,10 @@ plutil -lint "$PLIST" >/dev/null
 # so install never leaves two HTTP MCP servers. Then refresh the canonical
 # label without deleting the plist we just wrote.
 retire_launchd_label "$LEGACY_LABEL"
+wait_until_unloaded "$(gui_domain)/$LEGACY_LABEL"
 launchctl bootout "$(gui_domain)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "$(gui_domain)" "$PLIST"
+wait_until_unloaded "$(gui_domain)/$LABEL"
+bootstrap_with_retry "$(gui_domain)" "$PLIST" "$(gui_domain)/$LABEL" || true
 
 if launchctl print "$(gui_domain)/$LABEL" >/dev/null 2>&1; then
   note "loctree mcp service: running on http://$BIND/mcp via $LABEL"

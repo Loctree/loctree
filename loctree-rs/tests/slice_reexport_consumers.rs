@@ -184,12 +184,14 @@ fn rust_pub_use_alias_and_star_retain_true_consumers() {
         ],
         "src/target.rs",
     );
-    for (path, depth) in [
-        ("src/bridge.rs", 1),
-        ("src/second.rs", 2),
-        ("src/user.rs", 3),
-    ] {
-        assert_eq!(consumer_depth(&slice, path), Some(depth), "{slice}");
+    // Rust re-exports resolve to the defining file (the g6 definition-edge
+    // contract: `assert_definition_edge` in recipes_e5). Since Band 1 Cut 1.1
+    // the alias-through-glob chain resolves too, so the facade `second.rs`
+    // and the importer `user.rs` reach `target.rs` directly instead of
+    // through `bridge.rs`. Every true consumer is retained at depth 1; the
+    // 0.15.3 depths 2 and 3 recorded the chain that was not yet resolved.
+    for path in ["src/bridge.rs", "src/second.rs", "src/user.rs"] {
+        assert_eq!(consumer_depth(&slice, path), Some(1), "{path}: {slice}");
     }
 }
 

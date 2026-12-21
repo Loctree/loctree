@@ -60,11 +60,15 @@ EXAMPLES:
                 opts.confidence = Some(value.clone());
                 i += 2;
             }
-            "--top" => {
+            "--top" | "--limit" => {
                 let value = args
                     .get(i + 1)
-                    .ok_or_else(|| "--top requires a number".to_string())?;
-                opts.top = Some(value.parse().map_err(|_| "--top requires a number")?);
+                    .ok_or_else(|| format!("{arg} requires a number"))?;
+                opts.top = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("{arg} requires a number"))?,
+                );
                 i += 2;
             }
             "--full" | "--all" => {
@@ -171,6 +175,9 @@ OPTIONS:
     --legacy             Use legacy output format (old grouping by pattern)
     --include-artifacts  Disable the artifact fence (report fixture/vendored
                          cycles in the main section)
+    --limit <N>          Show at most N cycles
+    --all                Show every cycle (lifts --limit)
+    --root <DIR>         Scan root (same as the positional PATHS)
     --help, -h           Show this help message
 
 EXAMPLES:
@@ -203,6 +210,20 @@ EXAMPLES:
             }
             "--legacy" => {
                 opts.legacy_format = true;
+                i += 1;
+            }
+            // The handler already truncates `classified_cycles` to `opts.limit`;
+            // only the spelling was missing here.
+            "--limit" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--limit requires a number".to_string())?;
+                opts.limit = Some(value.parse().map_err(|_| "--limit requires a number")?);
+                i += 2;
+            }
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
                 i += 1;
             }
             "--include-artifacts" => {
@@ -587,6 +608,35 @@ EXAMPLES:
         return Err("--exclude-tests supports literal, regex and discovery searches".to_string());
     }
 
+    // Positional 2nd-arg path guard: `loct find <sym> path/to/file.swift`
+    // scopes to that file/dir via `opts.file` instead of treating the path as
+    // a second query token (which caused unrelated repo-wide fuzzy/literal dumps).
+    if positional_dot_query_error(&queries).is_none() && queries.len() >= 2 && !who_imports {
+        let mut path_indices: Vec<usize> = queries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, arg)| looks_like_find_file_scope(arg, &opts.roots))
+            .map(|(idx, _)| idx)
+            .collect();
+        if !path_indices.is_empty() {
+            if opts.file.is_some() {
+                return Err(
+                    "`--file` cannot be combined with a positional file path argument in `loct find`."
+                        .to_string(),
+                );
+            }
+            if path_indices.len() > 1 {
+                return Err(
+                    "Multiple positional file paths passed to `loct find`; pass at most one path via `--file <path>` or as the second positional argument."
+                        .to_string(),
+                );
+            }
+            let path_idx = path_indices.pop().expect("non-empty path_indices");
+            opts.file = Some(queries.remove(path_idx));
+        }
+    }
+
     // Preserve positional queries as provided; dispatch decides split/AND/OR behavior.
     if !queries.is_empty() {
         opts.queries = queries.clone();
@@ -709,6 +759,76 @@ EXAMPLES:
     Ok(Command::Find(opts))
 }
 
+fn is_known_find_path_extension(ext: &str) -> bool {
+    let ext_lower = ext.to_ascii_lowercase();
+    crate::analyzer::classify::is_semantic_code_language(&ext_lower)
+        || matches!(
+            ext_lower.as_str(),
+            "css"
+                | "scss"
+                | "sass"
+                | "less"
+                | "html"
+                | "htm"
+                | "kdl"
+                | "json"
+                | "jsonc"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "md"
+                | "mdx"
+                | "markdown"
+                | "rst"
+                | "txt"
+                | "sql"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "plist"
+                | "xcstrings"
+                | "entitlements"
+                | "conf"
+                | "xml"
+                | "svg"
+                | "storyboard"
+                | "xib"
+                | "java"
+                | "rb"
+                | "php"
+                | "cs"
+        )
+}
+
+fn looks_like_find_file_scope(candidate: &str, roots: &[PathBuf]) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || matches!(trimmed, "." | "..") || trimmed.contains('|') {
+        return false;
+    }
+
+    let path = std::path::Path::new(trimmed);
+    if path.exists() || roots.iter().any(|root| root.join(path).exists()) {
+        return true;
+    }
+
+    if trimmed.chars().any(char::is_whitespace)
+        || trimmed
+            .chars()
+            .any(|ch| matches!(ch, '*' | '?' | '[' | '(' | '^' | '$'))
+    {
+        return false;
+    }
+
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(is_known_find_path_extension)
+}
+
 /// Parse `loct occurrences <ident>` command - literal exact-identifier scan.
 pub(super) fn parse_occurrences_command(args: &[String]) -> Result<Command, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -811,6 +931,11 @@ EXAMPLES:
             }
             "--compact" => {
                 opts.compact = true;
+                i += 1;
+            }
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.limit = None;
                 i += 1;
             }
             "--limit" => {
@@ -1104,7 +1229,8 @@ OPTIONS:
 
 EXAMPLES:
     loct impact src/utils.ts
-    loct impact src/api.ts --depth 2"
+    loct impact src/api.ts --depth 2
+    loct impact src/vault.rs --symbol Vault::open --reverse"
             .to_string());
     }
 
@@ -1114,6 +1240,17 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--symbol" | "-s" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--symbol requires a symbol name".to_string())?;
+                opts.symbol = Some(value.clone());
+                i += 2;
+            }
+            _ if arg.starts_with("--symbol=") => {
+                opts.symbol = Some(arg.trim_start_matches("--symbol=").to_string());
+                i += 1;
+            }
             "--depth" | "--max-depth" => {
                 let value = args
                     .get(i + 1)
@@ -1128,6 +1265,25 @@ EXAMPLES:
                     .ok_or_else(|| format!("{flag} requires a path"))?;
                 opts.root = Some(PathBuf::from(value));
                 i += 2;
+            }
+            "--reverse" => {
+                opts.reverse = true;
+                i += 1;
+            }
+            "--include-tests" => {
+                opts.include_tests = true;
+                i += 1;
+            }
+            "--limit" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--limit requires a number".to_string())?;
+                opts.limit = Some(value.parse().map_err(|_| "--limit requires a number")?);
+                i += 2;
+            }
+            "--all" => {
+                opts.all = true;
+                i += 1;
             }
             _ if !arg.starts_with('-') => {
                 if opts.target.is_empty() {
@@ -1144,7 +1300,7 @@ EXAMPLES:
                 return Err(format_unknown_analysis_option(
                     "impact",
                     arg,
-                    "--depth/--max-depth, --root, --project, --help",
+                    "--symbol, --depth/--max-depth, --reverse, --include-tests, --limit, --all, --root, --project, --help",
                 ));
             }
         }
@@ -1175,12 +1331,15 @@ OPTIONS:
     --offset <N>       Twin-family groups to skip after --class, before --limit
     --class <LIST>     Class filter (EXACT,SHAPE_SIMILAR,NAME_COLLISION,IDIOM; aliases structural, naming)
     --dead-only        Show only dead parrots (exports with 0 imports; capped at 10)
+    --subsystems       Detect semantic subsystem split-brains (O(N) domain buckets)
     --include-tests    Include test files in analysis (excluded by default)
+    --all              Print all groups without default cap
     --help, -h         Show this help message
 
 EXAMPLES:
     loct twins
-    loct twins --dead-only"
+    loct twins --dead-only
+    loct twins --subsystems"
                 .to_string(),
         );
     }
@@ -1191,6 +1350,12 @@ EXAMPLES:
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            // `--all` lifts any `--limit` (last flag wins): full list, no paging.
+            "--all" => {
+                opts.all = true;
+                opts.limit = None;
+                i += 1;
+            }
             "--limit" => {
                 let value = args
                     .get(i + 1)
@@ -1236,6 +1401,10 @@ EXAMPLES:
             }
             "--ignore-conventions" => {
                 opts.ignore_conventions = true;
+                i += 1;
+            }
+            "--subsystems" => {
+                opts.subsystems = true;
                 i += 1;
             }
             _ => {
@@ -1947,6 +2116,78 @@ mod tests {
                 assert!(opts.no_generated);
             }
             other => panic!("expected Command::Occurrences, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_find_second_positional_path_scopes_to_file() {
+        let args = vec![
+            "draftMicrophone".into(),
+            "macos/Codescribe/Screens/Overlay/OverlayChannelStatusView.swift".into(),
+        ];
+        let cmd = parse_find_command(&args).expect("parse find with positional path");
+        match cmd {
+            Command::Find(opts) => {
+                assert_eq!(opts.queries, vec!["draftMicrophone".to_string()]);
+                assert_eq!(
+                    opts.file.as_deref(),
+                    Some("macos/Codescribe/Screens/Overlay/OverlayChannelStatusView.swift")
+                );
+                assert!(opts.literal);
+            }
+            other => panic!("expected Command::Find, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_find_second_positional_bare_filename_scopes_to_file() {
+        let args = vec![
+            "draftMicrophone".into(),
+            "OverlayChannelStatusView.swift".into(),
+        ];
+        let cmd = parse_find_command(&args).expect("parse find with positional filename");
+        match cmd {
+            Command::Find(opts) => {
+                assert_eq!(opts.queries, vec!["draftMicrophone".to_string()]);
+                assert_eq!(opts.file.as_deref(), Some("OverlayChannelStatusView.swift"));
+            }
+            other => panic!("expected Command::Find, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_find_second_positional_existing_dir_scopes_to_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("create src");
+        let args = vec![
+            "--root".into(),
+            dir.path().display().to_string(),
+            "draftMicrophone".into(),
+            "src".into(),
+        ];
+        let cmd = parse_find_command(&args).expect("parse find with positional dir");
+        match cmd {
+            Command::Find(opts) => {
+                assert_eq!(opts.queries, vec!["draftMicrophone".to_string()]);
+                assert_eq!(opts.file.as_deref(), Some("src"));
+            }
+            other => panic!("expected Command::Find, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_find_multi_symbol_queries_remain_queries() {
+        let args = vec!["Props".into(), "Options".into()];
+        let cmd = parse_find_command(&args).expect("parse multi symbol queries");
+        match cmd {
+            Command::Find(opts) => {
+                assert_eq!(
+                    opts.queries,
+                    vec!["Props".to_string(), "Options".to_string()]
+                );
+                assert_eq!(opts.file, None);
+            }
+            other => panic!("expected Command::Find, got {other:?}"),
         }
     }
 }

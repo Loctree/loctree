@@ -31,7 +31,6 @@ pub mod cargo_manifest;
 pub mod classify;
 pub mod coverage;
 pub mod coverage_gaps;
-pub mod crowd;
 mod css;
 pub mod cursor_surface;
 pub mod cycles;
@@ -42,6 +41,7 @@ pub mod dist_vlq;
 pub mod entrypoints;
 pub mod env_truth;
 pub mod findings;
+pub mod findings_text;
 pub mod for_ai;
 pub mod frameworks;
 pub mod go;
@@ -56,13 +56,13 @@ pub mod insights;
 pub mod js;
 pub mod makefile;
 pub mod manifests;
-pub mod memory_lint;
 pub mod occurrences;
 pub mod open_server;
 pub mod output;
 pub mod pipelines;
+pub mod policy;
+pub use pipelines::proxy_bridges;
 pub mod py;
-pub mod react_lint;
 pub mod regexes;
 pub mod report;
 pub mod resolvers;
@@ -75,12 +75,13 @@ pub mod scan;
 #[cfg(feature = "deep-index")]
 pub mod scip;
 pub mod search;
+pub mod semantic_twins;
 pub mod shell;
 pub mod suppression_inventory;
 pub mod swift;
+pub use swift::swift_routes;
 pub mod test_coverage;
 pub mod trace;
-pub mod ts_lint;
 mod tsconfig;
 pub mod twins;
 pub mod zig;
@@ -167,7 +168,6 @@ pub(super) fn offset_to_line(content: &str, offset: usize) -> usize {
 }
 
 /// Check if a file path looks like a test file.
-/// Used by ts_lint and memory_lint to adjust severity.
 /// Single canonical definition lives in [`classify::is_test_file`].
 pub use self::classify::is_test_file;
 

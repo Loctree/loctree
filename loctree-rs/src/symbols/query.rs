@@ -25,7 +25,87 @@ const BLAST_RADIUS_EDGES: &[SymbolEdgeKind] = &[
     SymbolEdgeKind::NotificationObserve,
 ];
 
+impl SymbolEdgeKind {
+    /// Stable, wire-friendly label for a hop in a witness path
+    /// (`calls`, `references`, `conforms`, ...). Kinds outside the
+    /// blast-radius set fall back to `references`: they never reach a witness
+    /// path, but a total function keeps callers free of `Option` plumbing.
+    pub fn witness_label(self) -> &'static str {
+        match self {
+            SymbolEdgeKind::Calls => "calls",
+            SymbolEdgeKind::Overrides => "overrides",
+            SymbolEdgeKind::Conforms => "conforms",
+            SymbolEdgeKind::Implements => "implements",
+            SymbolEdgeKind::Inherits => "inherits",
+            SymbolEdgeKind::Instantiates => "instantiates",
+            SymbolEdgeKind::SelectorMessage => "selector_message",
+            SymbolEdgeKind::NotificationObserve => "notification_observe",
+            SymbolEdgeKind::Bridges => "bridges",
+            _ => "references",
+        }
+    }
+}
+
+/// A blast-radius edge with both endpoints resolved to `(file, name)`.
+///
+/// `consumer_*` depends on `target_*`: changing the target can break the
+/// consumer. Edges whose endpoints carry no defining file are dropped — a
+/// witness path names files, so an unplaced symbol cannot be a hop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSymbolEdge {
+    pub consumer_file: String,
+    pub consumer_name: String,
+    pub target_file: String,
+    pub target_name: String,
+    pub kind: SymbolEdgeKind,
+}
+
 impl SymbolGraph {
+    /// Every [`BLAST_RADIUS_EDGES`] edge whose two endpoints are placed in a
+    /// file, as `(file, name)` pairs. Sorted, so a traversal built on top of
+    /// it is deterministic. This is the C-family input of
+    /// `crate::impact::deep_impact`; Rust / TS / Python symbols are not in
+    /// this graph and come from the per-file analyses instead.
+    pub fn resolved_blast_edges(&self) -> Vec<ResolvedSymbolEdge> {
+        let nodes: HashMap<&SymbolId, &SymbolNode> =
+            self.symbols.iter().map(|n| (&n.id, n)).collect();
+        let mut out: Vec<ResolvedSymbolEdge> = Vec::new();
+        for edge in &self.edges {
+            if !BLAST_RADIUS_EDGES.contains(&edge.kind) {
+                continue;
+            }
+            let (Some(from), Some(to)) = (nodes.get(&edge.from), nodes.get(&edge.to)) else {
+                continue;
+            };
+            let (Some(from_file), Some(to_file)) = (from.file.as_ref(), to.file.as_ref()) else {
+                continue;
+            };
+            out.push(ResolvedSymbolEdge {
+                consumer_file: from_file.to_string_lossy().into_owned(),
+                consumer_name: from.name.clone(),
+                target_file: to_file.to_string_lossy().into_owned(),
+                target_name: to.name.clone(),
+                kind: edge.kind,
+            });
+        }
+        out.sort_by(|a, b| {
+            (
+                &a.target_file,
+                &a.target_name,
+                &a.consumer_file,
+                &a.consumer_name,
+            )
+                .cmp(&(
+                    &b.target_file,
+                    &b.target_name,
+                    &b.consumer_file,
+                    &b.consumer_name,
+                ))
+        });
+        out.dedup();
+        out
+    }
+
     /// All symbols whose `name` matches exactly. Backs `find --where-symbol`.
     pub fn lookup(&self, name: &str) -> Vec<&SymbolNode> {
         self.symbols.iter().filter(|n| n.name == name).collect()

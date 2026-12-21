@@ -13,6 +13,10 @@ use tempfile::TempDir;
 struct TestServer {
     child: Child,
     addr: SocketAddr,
+    // The snapshot store refuses a cache inside the scanned checkout, so each
+    // server gets its own cache dir beside the project. Field drop runs after
+    // `Drop::drop` kills the child, so the dir outlives the process using it.
+    _cache: TempDir,
 }
 
 impl Drop for TestServer {
@@ -109,7 +113,7 @@ fn context_pack_returns_gone_when_atlas_fingerprint_changes_mid_cursor() {
     let first_json: Value = serde_json::from_str(&first.body).expect("json body");
     let cursor = first_json["next_cursor"].as_str().expect("next cursor");
 
-    let manifest_path = project.path().join(".loctree/context-atlas/manifest.json");
+    let manifest_path = checkout_atlas_manifest(server._cache.path());
     let mut manifest: Value =
         serde_json::from_str(&fs::read_to_string(&manifest_path).expect("manifest"))
             .expect("manifest json");
@@ -152,8 +156,27 @@ fn sample_project() -> TempDir {
     tmp
 }
 
+fn checkout_atlas_manifest(cache: &Path) -> std::path::PathBuf {
+    let mut found = Vec::new();
+    if let Ok(entries) = fs::read_dir(cache.join("checkouts")) {
+        for entry in entries.flatten() {
+            let manifest = entry.path().join("context-atlas").join("manifest.json");
+            if manifest.is_file() {
+                found.push(manifest);
+            }
+        }
+    }
+    assert_eq!(
+        found.len(),
+        1,
+        "expected one checkout context atlas, found {found:?}"
+    );
+    found.pop().expect("manifest")
+}
+
 fn start_server(project: &Path) -> TestServer {
     let exe = env!("CARGO_BIN_EXE_loctree-mcp");
+    let cache = TempDir::new().expect("cache dir");
     // Bind an ephemeral port *inside* the child and let it announce the result,
     // rather than pre-reserving a port here and handing the number to the child.
     // The old reserve-then-spawn handshake (`bind(:0)` -> read `local_addr` ->
@@ -172,7 +195,7 @@ fn start_server(project: &Path) -> TestServer {
             "--log-level",
             "error",
         ])
-        .env("LOCT_CACHE_DIR", project.join(".loctree-cache"))
+        .env("LOCT_CACHE_DIR", cache.path())
         // Fixtures live in TMPDIR, outside any git checkout; the scan guard
         // (loctree snapshot.rs) documents this env var as its test-side counterpart.
         .env("LOCT_ALLOW_NON_GIT_ROOT", "1")
@@ -190,7 +213,11 @@ fn start_server(project: &Path) -> TestServer {
         .expect("spawn loctree-mcp");
 
     let addr = read_announced_addr(&mut child);
-    TestServer { child, addr }
+    TestServer {
+        child,
+        addr,
+        _cache: cache,
+    }
 }
 
 /// Read the `listening on <addr>` line the server prints to stdout once it has

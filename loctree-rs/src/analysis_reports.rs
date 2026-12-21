@@ -14,7 +14,6 @@ use crate::analyzer::audit_report::{
     AuditFindings, OrphanFile, ReportProvenance, ShadowExport, audit_health,
 };
 use crate::analyzer::coverage_gaps::{CoverageGap, GapKind, Severity, find_coverage_gaps};
-use crate::analyzer::crowd::detect_all_crowds;
 use crate::analyzer::cycles::{CycleCompilability, find_cycles_classified_with_lazy};
 use crate::analyzer::dead_parrots::{DeadFilterConfig, find_dead_exports};
 use crate::analyzer::findings::{Findings, FindingsConfig, FindingsSummary};
@@ -320,23 +319,12 @@ pub fn audit_findings(
         });
 
     let registry = build_symbol_registry(&snapshot.files, options.include_tests);
-    let mut shadow_exports: Vec<(String, usize, usize)> = Vec::new();
-    for twin in &twins {
-        let mut total_locations = 0;
-        let mut dead_locations = 0;
-        for loc in &twin.locations {
-            total_locations += 1;
-            let key = (loc.file_path.clone(), twin.name.clone());
-            if let Some(entry) = registry.get(&key)
-                && entry.import_count == 0
-            {
-                dead_locations += 1;
-            }
-        }
-        if dead_locations > 0 && dead_locations < total_locations {
-            shadow_exports.push((twin.name.clone(), total_locations, dead_locations));
-        }
-    }
+    let shadow_exports = crate::analyzer::twins::collect_shadow_exports(
+        &snapshot.files,
+        &twins,
+        &registry,
+        Some(root),
+    );
 
     AuditFindings {
         cycles: classified_cycles,
@@ -366,7 +354,6 @@ pub fn audit_findings(
                 dead_locations,
             })
             .collect(),
-        crowds: detect_all_crowds(&snapshot.files),
         total_files: snapshot.files.len(),
         total_loc: snapshot.files.iter().map(|file| file.loc).sum(),
         provenance: Some(ReportProvenance {
@@ -384,17 +371,33 @@ pub fn audit_findings(
                 .git_commit
                 .clone()
                 .filter(|commit| !commit.is_empty()),
+            // Prefer the remote's name: a worktree directory such as
+            // `claude-work-2612...` is not what the repository is called.
+            repo_name: snapshot
+                .metadata
+                .git_repo
+                .clone()
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    root.canonicalize()
+                        .ok()
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .map(str::to_string)
+                }),
+            git_branch: snapshot
+                .metadata
+                .git_branch
+                .clone()
+                .filter(|branch| !branch.is_empty()),
         }),
     }
 }
 
 pub fn audit_json_report(findings: &AuditFindings, limit: Option<usize>) -> Value {
-    let high_confidence = findings
-        .dead_exports
-        .iter()
-        .filter(|dead| dead.confidence == "high")
-        .count();
-    let low_confidence = findings.dead_exports.len().saturating_sub(high_confidence);
+    let (high_confidence, low_confidence) =
+        crate::analyzer::audit_report::dead_confidence_split(findings);
     let high_risk_cycles = findings
         .cycles
         .iter()
@@ -488,10 +491,6 @@ pub fn audit_json_report(findings: &AuditFindings, limit: Option<usize>) -> Valu
         limit,
     );
 
-    let mut crowds = Map::new();
-    crowds.insert("total".to_string(), json!(findings.crowds.len()));
-    insert_audit_collection(&mut crowds, "clusters", &findings.crowds, limit);
-
     let health = audit_health(findings);
 
     Value::Object(Map::from_iter([
@@ -515,7 +514,6 @@ pub fn audit_json_report(findings: &AuditFindings, limit: Option<usize>) -> Valu
             Value::Object(manifest_orphans),
         ),
         ("shadow_exports".to_string(), Value::Object(shadow_exports)),
-        ("crowds".to_string(), Value::Object(crowds)),
         (
             "summary".to_string(),
             json!({
@@ -952,6 +950,118 @@ mod tests {
                 .gaps
                 .iter()
                 .all(|gap| matches!(gap.kind, GapKind::HandlerWithoutTest))
+        );
+    }
+
+    fn k6_edges(reverse: bool) -> Vec<GraphEdge> {
+        let mut edges = Vec::new();
+        for i in 0..6 {
+            for j in 0..6 {
+                if i != j {
+                    edges.push(GraphEdge {
+                        from: format!("n{i}.rs"),
+                        to: format!("n{j}.rs"),
+                        label: "import".to_string(),
+                    });
+                }
+            }
+        }
+        edges.push(GraphEdge {
+            from: "lazy_p.rs".to_string(),
+            to: "lazy_q.rs".to_string(),
+            label: "lazy_import".to_string(),
+        });
+        edges.push(GraphEdge {
+            from: "lazy_q.rs".to_string(),
+            to: "lazy_p.rs".to_string(),
+            label: "lazy_import".to_string(),
+        });
+        if reverse {
+            edges.reverse();
+        }
+        edges
+    }
+
+    fn k6_snapshot(reverse: bool) -> Snapshot {
+        let mut snapshot = Snapshot::new(vec![".".to_string()]);
+        snapshot.files = (0..6)
+            .map(|i| FileAnalysis::new(format!("n{i}.rs")))
+            .chain([
+                FileAnalysis::new("lazy_p.rs".to_string()),
+                FileAnalysis::new("lazy_q.rs".to_string()),
+            ])
+            .collect();
+        snapshot.edges = k6_edges(reverse);
+        snapshot
+    }
+
+    fn findings_strict_rings(findings: &Findings) -> Vec<(Vec<String>, String)> {
+        findings
+            .cycles
+            .iter()
+            .filter(|cycle| cycle.cycle_type != "lazy")
+            .map(|cycle| (cycle.files.clone(), cycle.cycle_type.clone()))
+            .collect()
+    }
+
+    fn audit_strict_rings(findings: &AuditFindings) -> Vec<(Vec<String>, String)> {
+        findings
+            .cycles
+            .iter()
+            .map(|cycle| {
+                let kind = match cycle.compilability {
+                    CycleCompilability::Breaking => "breaking",
+                    CycleCompilability::Structural => "structural",
+                    CycleCompilability::DiamondDependency => "diamond",
+                };
+                (cycle.nodes.clone(), kind.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn findings_and_audit_k6_rings_match_when_edges_are_reversed() {
+        let forward = k6_snapshot(false);
+        let reversed = k6_snapshot(true);
+        let findings_fwd = findings_report(&forward, FindingsReportOptions::default());
+        let findings_rev = findings_report(&reversed, FindingsReportOptions::default());
+        let audit_fwd = audit_findings(&forward, Path::new("."), AuditReportOptions::default());
+        let audit_rev = audit_findings(&reversed, Path::new("."), AuditReportOptions::default());
+
+        let rings = findings_strict_rings(&findings_fwd);
+        assert_eq!(rings.len(), 10, "dense SCC must hit the per-SCC cap");
+        assert!(rings.iter().all(|(ring, _)| !ring.is_empty()));
+        assert_eq!(rings, findings_strict_rings(&findings_rev));
+        assert_eq!(rings, audit_strict_rings(&audit_fwd));
+        assert_eq!(rings, audit_strict_rings(&audit_rev));
+
+        let lazy_fwd: Vec<_> = findings_fwd
+            .cycles
+            .iter()
+            .filter(|cycle| cycle.cycle_type == "lazy")
+            .map(|cycle| cycle.files.clone())
+            .collect();
+        assert_eq!(lazy_fwd.len(), 1);
+        assert_eq!(lazy_fwd, {
+            findings_rev
+                .cycles
+                .iter()
+                .filter(|cycle| cycle.cycle_type == "lazy")
+                .map(|cycle| cycle.files.clone())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            audit_fwd
+                .cycles
+                .iter()
+                .all(|cycle| !cycle.nodes.contains(&"lazy_p.rs".to_string())),
+            "audit drops lazy rings"
+        );
+        assert!(
+            audit_rev
+                .cycles
+                .iter()
+                .all(|cycle| !cycle.nodes.contains(&"lazy_p.rs".to_string()))
         );
     }
 }

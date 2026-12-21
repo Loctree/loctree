@@ -33,6 +33,7 @@ cargo test --workspace
 
 echo "[5/7] npm MCP adapter smoke..."
 node distribution/tests/npm_wrapper_test.js
+bash distribution/tests/installer_registry_test.sh
 
 echo "[6/7] Release dogfooding build..."
 cargo build -p loctree --release --quiet

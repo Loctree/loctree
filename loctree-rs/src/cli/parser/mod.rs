@@ -15,7 +15,7 @@
 //! - [`context_commands`] - slice, trace, focus, coverage, hotspots parsers
 //! - [`tauri_commands`] - commands, events, routes parsers
 //! - [`output_commands`] - report, findings, info, lint, diff, jq_query parsers
-//! - [`misc_commands`] - crowd, tagmap, suppress, dist, layoutmap, health, audit, doctor, help parsers
+//! - [`misc_commands`] - tagmap, suppress, dist, layoutmap, health, audit, doctor, help parsers
 //!
 //! # Usage
 //!

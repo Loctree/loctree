@@ -146,6 +146,64 @@ pub fn scan_css_layout(root: &Path, opts: &LayoutmapOptions) -> io::Result<Vec<L
     Ok(findings)
 }
 
+/// Honest scope statement for Tailwind projects. `layoutmap` reads raw CSS
+/// declarations (`z-index: 5`, `display: flex`); Tailwind utility classes
+/// (`z-10`, `sticky`, `flex`, `grid`) in markup are not analyzed, so a
+/// `0 sticky/fixed, 0 grid, 0 flex` summary on such a repo would be a lie of
+/// omission rather than a measurement.
+pub const TAILWIND_SCOPE_NOTE: &str = "scope: raw CSS only (Tailwind utility classes not analyzed)";
+
+/// Detect whether the scanned tree uses Tailwind CSS.
+///
+/// Signals (any one is enough): a `tailwind.config.{js,cjs,mjs,ts}` file, a
+/// `package.json` that names `tailwindcss` (also covers `@tailwindcss/*`), or
+/// a stylesheet carrying `@import "tailwindcss"` / `@tailwind`
+/// directives (Tailwind 4 needs no config file). Walks with the same ignore
+/// rules as [`scan_css_layout`].
+pub fn detect_tailwind(root: &Path) -> bool {
+    let extra_ignore_patterns = gitignore_patterns(root);
+    let config_names = [
+        "tailwind.config.js",
+        "tailwind.config.cjs",
+        "tailwind.config.mjs",
+        "tailwind.config.ts",
+    ];
+
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !is_ignored(e.path(), &extra_ignore_patterns))
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if config_names.contains(&name) {
+            return true;
+        }
+        if name == "package.json" {
+            if let Ok(content) = fs::read_to_string(path)
+                && content.contains("tailwindcss")
+            {
+                return true;
+            }
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if matches!(ext, "css" | "scss" | "sass" | "less")
+            && let Ok(content) = fs::read_to_string(path)
+            && (content.contains("@import \"tailwindcss")
+                || content.contains("@import 'tailwindcss")
+                || content.contains("@tailwind "))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// H6: best-effort `.gitignore`-aware augmentation of the hardcoded ignore
 /// list in [`is_ignored`]. Full gitignore semantics (negation, per-directory
 /// precedence, nested `.gitignore` files, `**` globs) are out of scope for a
@@ -376,6 +434,13 @@ fn parse_css_file(
         brace_depth = brace_depth.saturating_add(open_braces);
         brace_depth = brace_depth.saturating_sub(close_braces);
 
+        // Capture the selector that owns THIS line before the block-exit reset
+        // below clears it. A single-line rule (`.boot-head { z-index: 5; }`)
+        // opens and closes on the same line, so by the time findings are
+        // emitted `brace_depth` is back at 0 and `current_selector` is empty -
+        // the empty-`selector` bug seen on `centrala` `app.css:46,48,49`.
+        let line_selector = current_selector.clone();
+
         // Reset selector when we exit all blocks
         if brace_depth == 0 {
             current_selector.clear();
@@ -391,7 +456,7 @@ fn parse_css_file(
             findings.push(LayoutFinding::ZIndex {
                 file: file_path.to_string(),
                 line: line_num,
-                selector: current_selector.clone(),
+                selector: line_selector.clone(),
                 z_index: z,
             });
         }
@@ -405,7 +470,7 @@ fn parse_css_file(
             findings.push(LayoutFinding::Sticky {
                 file: file_path.to_string(),
                 line: line_num,
-                selector: current_selector.clone(),
+                selector: line_selector.clone(),
                 position: pos.as_str().to_string(),
             });
         }
@@ -415,7 +480,7 @@ fn parse_css_file(
             findings.push(LayoutFinding::Grid {
                 file: file_path.to_string(),
                 line: line_num,
-                selector: current_selector.clone(),
+                selector: line_selector.clone(),
             });
         }
 
@@ -428,7 +493,7 @@ fn parse_css_file(
             findings.push(LayoutFinding::Flex {
                 file: file_path.to_string(),
                 line: line_num,
-                selector: current_selector.clone(),
+                selector: line_selector.clone(),
             });
         }
     }

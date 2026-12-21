@@ -38,16 +38,93 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Environment variable used to override [`DEFAULT_TIMEOUT`] (in seconds).
 pub const AICX_TIMEOUT_ENV: &str = "LOCT_AICX_TIMEOUT_SECS";
 
+/// Millisecond override. When set to a positive integer it wins over
+/// [`AICX_TIMEOUT_ENV`], so a 15s default can be tightened without losing
+/// the older seconds knob.
+pub const AICX_TIMEOUT_MS_ENV: &str = "LOCT_AICX_TIMEOUT_MS";
+
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-pub fn invocation_timeout() -> Duration {
-    env::var(AICX_TIMEOUT_ENV)
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .filter(|n| *n > 0)
+/// Concurrent `aicx` children. Two permits keep a hung call from occupying
+/// every worker while still allowing one overlapping query.
+const AICX_PERMITS: usize = 2;
+
+struct AicxGate {
+    available: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+fn aicx_gate() -> &'static AicxGate {
+    static GATE: std::sync::OnceLock<AicxGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| AicxGate {
+        available: std::sync::Mutex::new(AICX_PERMITS),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+struct AicxPermit;
+
+impl AicxPermit {
+    fn acquire(deadline: Instant) -> Result<Self, AicxRunFailure> {
+        let gate = aicx_gate();
+        let mut available = gate
+            .available
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while *available == 0 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(AicxRunFailure::Timeout)?;
+            (available, _) = gate
+                .cv
+                .wait_timeout(available, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+        if Instant::now() >= deadline {
+            gate.cv.notify_one();
+            return Err(AicxRunFailure::Timeout);
+        }
+        *available -= 1;
+        Ok(Self)
+    }
+}
+
+impl Drop for AicxPermit {
+    fn drop(&mut self) {
+        let gate = aicx_gate();
+        if let Ok(mut available) = gate.available.lock() {
+            *available = (*available + 1).min(AICX_PERMITS);
+            gate.cv.notify_one();
+        }
+    }
+}
+
+/// Resolve the invocation ceiling from explicit overrides.
+///
+/// `ms` wins when it parses as a positive integer. Otherwise `secs` is used.
+/// Empty, zero, and unparsable values fall through to [`DEFAULT_TIMEOUT`].
+pub fn timeout_from_overrides(ms: Option<&str>, secs: Option<&str>) -> Duration {
+    if let Some(raw) = ms.map(str::trim).filter(|raw| !raw.is_empty())
+        && let Ok(millis) = raw.parse::<u64>()
+        && millis > 0
+    {
+        let timeout = Duration::from_millis(millis);
+        if Instant::now().checked_add(timeout).is_some() {
+            return timeout;
+        }
+    }
+    secs.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
         .map(Duration::from_secs)
         .filter(|timeout| Instant::now().checked_add(*timeout).is_some())
         .unwrap_or(DEFAULT_TIMEOUT)
+}
+
+pub fn invocation_timeout() -> Duration {
+    timeout_from_overrides(
+        env::var(AICX_TIMEOUT_MS_ENV).ok().as_deref(),
+        env::var(AICX_TIMEOUT_ENV).ok().as_deref(),
+    )
 }
 
 /// Resolve which binary to invoke for `aicx`.
@@ -129,7 +206,7 @@ pub(super) fn debug_log(msg: impl AsRef<str>) {
 /// (raise `LOCT_AICX_TIMEOUT_SECS` vs. nothing to recall).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AicxRunFailure {
-    /// The child outlived [`invocation_timeout`] and was killed.
+    /// The invocation budget expired in the queue or while running the child.
     Timeout,
     /// The configured executable could not be found.
     Missing,
@@ -174,6 +251,11 @@ fn run_aicx_captured(
     args: &[&str],
     timeout_cap: Option<Duration>,
 ) -> Result<CapturedOutput, AicxRunFailure> {
+    let timeout = timeout_cap
+        .unwrap_or(Duration::MAX)
+        .min(invocation_timeout());
+    let deadline = Instant::now() + timeout;
+    let _permit = AicxPermit::acquire(deadline)?;
     let bin = aicx_binary();
     let mut cmd = Command::new(&bin);
     #[cfg(test)]
@@ -189,6 +271,9 @@ fn run_aicx_captured(
         cmd.process_group(0);
     }
 
+    if Instant::now() >= deadline {
+        return Err(AicxRunFailure::Timeout);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -224,16 +309,12 @@ fn run_aicx_captured(
         })
     });
 
-    let started = Instant::now();
-    let base_timeout = invocation_timeout();
-    let timeout = timeout_cap
-        .map(|cap| cap.min(base_timeout))
-        .unwrap_or(base_timeout);
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if started.elapsed() > timeout {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     #[cfg(unix)]
                     {
                         let _ = Command::new("kill")
@@ -249,7 +330,7 @@ fn run_aicx_captured(
                     debug_log(format!("timeout after {:?} (args={:?})", timeout, args));
                     return Err(AicxRunFailure::Timeout);
                 }
-                std::thread::sleep(POLL_INTERVAL);
+                std::thread::sleep(POLL_INTERVAL.min(remaining));
             }
             Err(e) => {
                 #[cfg(unix)]
@@ -274,7 +355,7 @@ fn run_aicx_captured(
     // Use the remaining invocation budget instead of silently replacing late
     // output with an empty buffer after an arbitrary 100 ms grace period.
     let receive = |rx: &std::sync::mpsc::Receiver<Vec<u8>>, stream: &str| {
-        rx.recv_timeout(timeout.saturating_sub(started.elapsed()))
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|error| {
                 debug_log(format!("{stream} capture failed (args={args:?}): {error}"));
                 match error {
@@ -591,6 +672,40 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
+    fn queued_invocation_expires_before_spawn() {
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        let first = AicxPermit::acquire(deadline).unwrap();
+        let second = AicxPermit::acquire(deadline).unwrap();
+        // Release on completion, with a watchdog so an unbounded wait fails
+        // the assertion instead of hanging the suite.
+        let (done, wait) = std::sync::mpsc::channel();
+        let release = thread::spawn(move || {
+            let completed = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+            drop((first, second));
+            completed
+        });
+        crate::test_env::set_var(AICX_BINARY_ENV, "/missing/aicx-test-binary");
+        let result = run_aicx_outcome(&[], Some(Duration::from_millis(30)));
+        let _ = done.send(());
+        assert!(release.join().unwrap());
+        assert_eq!(result, Err(AicxRunFailure::Timeout));
+    }
+
+    #[test]
+    fn millisecond_override_wins_over_seconds() {
+        assert_eq!(
+            timeout_from_overrides(Some("1500"), Some("60")),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            timeout_from_overrides(Some("0"), Some("5")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(timeout_from_overrides(Some("nope"), None), DEFAULT_TIMEOUT);
+    }
+
+    #[test]
     fn parse_intents_handles_canonical_payload() {
         let payload = r#"[
             {
@@ -603,7 +718,7 @@ mod tests {
                 "timestamp": "2026-04-28T00:00:00Z",
                 "session_id": "abc123",
                 "count": null,
-                "source_chunk": "/home/x/.aicx/store/foo.md"
+                "source_chunk": "/Users/x/.aicx/store/foo.md"
             }
         ]"#;
         let parsed = parse_intents(payload);
@@ -612,7 +727,7 @@ mod tests {
         assert_eq!(intent.kind, "intent");
         assert_eq!(intent.text, "ship cut5");
         assert_eq!(intent.session_id, "abc123");
-        assert_eq!(intent.source_chunk_path, "/home/x/.aicx/store/foo.md");
+        assert_eq!(intent.source_chunk_path, "/Users/x/.aicx/store/foo.md");
         assert_eq!(intent.timestamp.as_deref(), Some("2026-04-28T00:00:00Z"));
         assert!(intent.frame_kind.is_none());
     }
@@ -624,7 +739,7 @@ mod tests {
                 "backend": "filesystem_fuzzy",
                 "index_kind": "none",
                 "fallback_reason": "fallback_filesystem_fuzzy: content index unavailable",
-                "store_root": "/home/x/.aicx",
+                "store_root": "/Users/x/.aicx",
                 "indexed_count": 0,
                 "scanned_count": 1,
                 "candidate_count": 1,
@@ -642,7 +757,7 @@ mod tests {
                     "date": "2026-05-04",
                     "timestamp": "2026-05-04T12:00:00Z",
                     "session_id": "oracle-1",
-                    "source_chunk": "/home/x/.aicx/store/oracle.md",
+                    "source_chunk": "/Users/x/.aicx/store/oracle.md",
                     "frame_kind": "assistant"
                 }
             ]
@@ -681,7 +796,7 @@ mod tests {
                     "session": "df9d7e52",
                     "cwd": "/tmp",
                     "matches": ["snippet a", "snippet b"],
-                    "path": "/home/x/.aicx/foo.md"
+                    "path": "/Users/x/.aicx/foo.md"
                 }
             ]
         }"#;
@@ -692,7 +807,7 @@ mod tests {
         assert_eq!(row.label.as_deref(), Some("HIGH"));
         assert_eq!(row.frame_kind.as_deref(), Some("tool_call"));
         assert_eq!(row.matches.len(), 2);
-        assert_eq!(row.path, "/home/x/.aicx/foo.md");
+        assert_eq!(row.path, "/Users/x/.aicx/foo.md");
     }
 
     #[test]
@@ -703,7 +818,7 @@ mod tests {
 
     #[test]
     fn parse_steer_handles_three_line_blocks() {
-        let payload = "Loctree/loctree-suite | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n  /home/tester/.aicx/store/foo.md\n\nLoctree/loctree-suite | codex | 2026-04-25 | reports\n  run_id: mrbl-001  prompt_id: cut3-task  model: opus-4.7\n  /home/tester/.aicx/store/bar.md\n";
+        let payload = "Loctree/loctree-suite | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n  /Users/tester/.aicx/store/foo.md\n\nLoctree/loctree-suite | codex | 2026-04-25 | reports\n  run_id: mrbl-001  prompt_id: cut3-task  model: opus-4.7\n  /Users/tester/.aicx/store/bar.md\n";
         let parsed = parse_steer(payload);
         assert_eq!(parsed.len(), 2);
 
@@ -720,7 +835,7 @@ mod tests {
         assert_eq!(parsed[1].model.as_deref(), Some("opus-4.7"));
         assert_eq!(
             parsed[1].source_chunk_path,
-            "/home/tester/.aicx/store/bar.md"
+            "/Users/tester/.aicx/store/bar.md"
         );
     }
 
@@ -757,7 +872,7 @@ mod tests {
                 "index_kind": "none",
                 "fallback_reason": "fallback_filesystem_fuzzy: content index unavailable",
                 "derived_view": "none_filesystem_scan",
-                "store_root": "/home/x/.aicx",
+                "store_root": "/Users/x/.aicx",
                 "indexed_count": 0,
                 "scanned_count": 127,
                 "candidate_count": 1,
@@ -816,7 +931,7 @@ mod tests {
                 "index_kind": "content_chunks",
                 "fallback_reason": null,
                 "derived_view": "embedded_semantic_top_k",
-                "store_root": "/home/x/.aicx",
+                "store_root": "/Users/x/.aicx",
                 "indexed_count": 5000,
                 "scanned_count": 5000,
                 "candidate_count": 5,
@@ -864,7 +979,7 @@ mod tests {
                 "backend": "canonical_corpus",
                 "index_kind": "canonical_chunks",
                 "derived_view": "canonical_chunk_scan_no_semantic_index",
-                "store_root": "/home/x/.aicx",
+                "store_root": "/Users/x/.aicx",
                 "indexed_count": 0,
                 "scanned_count": 200,
                 "candidate_count": 2,

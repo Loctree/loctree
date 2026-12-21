@@ -74,6 +74,21 @@ pub(super) const NON_INVOKE_EXCLUSIONS: &[&str] = &[
     "resolveMockCommand",
 ];
 
+/// Receiver names that are logging/telemetry objects, never Tauri event buses.
+pub const LOGGER_EVENT_RECEIVERS: &[&str] = &[
+    "logger",
+    "log",
+    "console",
+    "telemetry",
+    "metrics",
+    "analytics",
+    "sentry",
+    "tracer",
+    "pino",
+    "winston",
+    "bunyan",
+];
+
 /// Command names that are clearly not Tauri commands (CLI tools / tests)
 pub(super) const INVALID_COMMAND_NAMES: &[&str] = &[
     // CLI tools / shell commands

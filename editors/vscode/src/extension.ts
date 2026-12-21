@@ -29,7 +29,6 @@ import { LoctreeGateway, formatHealthScore, isSnapshotNotLoaded, lspStateLabel, 
 
 let client: LanguageClient | undefined;
 let statusBarItem: vscode.StatusBarItem | undefined;
-let autoRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 let findingsTreeProvider: LoctreeFindingsTreeProvider | undefined;
 let lspRuntimeState: LspRuntimeState = {
     phase: 'stopped',
@@ -38,9 +37,9 @@ let lspRuntimeState: LspRuntimeState = {
 const gateway = new LoctreeGateway(() => client, () => lspRuntimeState);
 
 const INITIALIZE_COMMAND = 'loctree.initialize';
-const SNAPSHOT_FILE = 'snapshot.json';
+// DB-first (0.16): the authoritative publication is `checkouts/<id>/snapshot.db`.
+const SNAPSHOT_DB_FILE = 'snapshot.db';
 
-const AUTO_REFRESH_DEBOUNCE_MS = 1500;
 // `loctree/refresh` is a fire-and-forget notification with no completion
 // signal, so give the server a moment to reload the snapshot before we
 // re-read health. Watcher-driven rescans use loctree/scanProgress instead.
@@ -275,7 +274,7 @@ function cacheBaseDir(): string | null {
  * chars of SHA-256(canonical_project_root). We approximate canonicalization
  * with `fs.realpathSync` (falls back to the raw path when it cannot resolve).
  */
-function projectCacheDir(root: string): string | null {
+function projectBucketDir(root: string, bucket: 'projects' | 'checkouts'): string | null {
     let canonical = root;
     try {
         canonical = fs.realpathSync(root);
@@ -298,16 +297,20 @@ function projectCacheDir(root: string): string | null {
             return null;
         }
         if (!path.isAbsolute(custom)) {
-            return safeChildPath(canonical, custom);
+            // Legacy probe keeps its historical relative-override shape;
+            // the checkout store always lives under `<cache>/checkouts/<id>`.
+            return bucket === 'projects'
+                ? safeChildPath(canonical, custom)
+                : safeChildPath(canonical, custom, bucket, projectId);
         }
-        return safeChildPath(custom, 'projects', projectId);
+        return safeChildPath(custom, bucket, projectId);
     }
 
     const base = cacheBaseDir();
     if (!base) {
         return null;
     }
-    return safeChildPath(base, 'projects', projectId);
+    return safeChildPath(base, bucket, projectId);
 }
 
 /**
@@ -316,7 +319,7 @@ function projectCacheDir(root: string): string | null {
  * per-project global cache. Absent both, an autoscan would scan a random large
  * workspace from scratch — which we avoid unless explicitly opted in.
  */
-async function hasProjectSignal(
+export async function hasProjectSignal(
     workspaceFolder: vscode.Uri,
     workspaceRoot: string
 ): Promise<boolean> {
@@ -328,19 +331,18 @@ async function hasProjectSignal(
         // no workspace-local .loctree
     }
 
-    const cacheDir = projectCacheDir(workspaceRoot);
-    if (cacheDir) {
+    // DB-first (0.16): the per-checkout SQLite store is the authoritative
+    // publication; probe it before the legacy snapshot.json layout.
+    function hasSnapshot(bucket: 'checkouts' | 'projects', file: string): boolean {
+        const dir = projectBucketDir(workspaceRoot, bucket);
+        const snapshot = dir && safeChildPath(dir, file);
         try {
-            const snapshotPath = safeChildPath(cacheDir, SNAPSHOT_FILE);
-            if (snapshotPath && fs.existsSync(snapshotPath)) {
-                return true;
-            }
+            return !!snapshot && fs.statSync(snapshot).isFile();
         } catch {
-            // ignore probe failures; treat as no signal
+            return false;
         }
     }
-
-    return false;
+    return hasSnapshot('checkouts', SNAPSHOT_DB_FILE) || hasSnapshot('projects', 'snapshot.json');
 }
 
 /**
@@ -605,23 +607,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         setInactiveStatus();
     }
 
-    // Auto-refresh on save if enabled. Server-driven rescans arrive via
-    // loctree/scanProgress; this nudges a reload for the saved document.
-    context.subscriptions.push(
-        vscode.workspace.onDidSaveTextDocument(() => {
-            const config = vscode.workspace.getConfiguration('loctree');
-            if (!config.get<boolean>('autoRefresh', false)) {
-                return;
-            }
-            if (autoRefreshTimer) {
-                clearTimeout(autoRefreshTimer);
-            }
-            autoRefreshTimer = setTimeout(() => {
-                triggerRefresh(outputChannel);
-            }, AUTO_REFRESH_DEBOUNCE_MS);
-        })
-    );
-
+    // Saves are the server's job: didSave owns the single-flight refresh.
     context.subscriptions.push(outputChannel);
 
     outputChannel.appendLine('Loctree extension activated');

@@ -38,6 +38,26 @@ impl Project {
         serde_json::from_slice(&output).expect("CLI JSON response")
     }
 
+    /// The canonical consumer read: `loct snapshot export` (DB-first — no
+    /// snapshot.json is published by default).
+    fn export_snapshot(&self) -> Snapshot {
+        let out_dir = tempfile::tempdir().expect("export dir");
+        let out = out_dir.path().join("export.json");
+        cargo_bin_cmd!("loct")
+            .current_dir(self.root.path())
+            .env("LOCT_CACHE_DIR", self.cache.path())
+            .env("LOCT_OPEN_BROWSER", "0")
+            .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
+            .arg("snapshot")
+            .arg("export")
+            .arg(&out)
+            .assert()
+            .success();
+        let envelope: Value = serde_json::from_slice(&std::fs::read(&out).expect("read export"))
+            .expect("export JSON");
+        serde_json::from_value(envelope["snapshot"].clone()).expect("snapshot payload")
+    }
+
     fn parity(&self, files: &[(&str, &str)], query: &str) -> Value {
         let occurrences = self.run(&["occurrences", query, "--json"]);
         let find = self.run(&["find", "--literal", query, "--json"]);
@@ -48,16 +68,7 @@ impl Project {
             );
         }
 
-        let snapshot_path = self.run(&["snapshot-path", "--json"]);
-        let snapshot: Snapshot = serde_json::from_slice(
-            &std::fs::read(
-                snapshot_path["snapshot_path"]
-                    .as_str()
-                    .expect("snapshot path"),
-            )
-            .expect("read CLI snapshot"),
-        )
-        .expect("deserialize CLI snapshot");
+        let snapshot = self.export_snapshot();
         let mut library = scan_files(files.iter().copied(), query);
         let coordinates: Vec<_> = library
             .occurrences

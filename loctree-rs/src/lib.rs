@@ -68,7 +68,7 @@
 //! exist for backward compatibility, but new non-CLI code should not depend on
 //! them.
 
-#![doc(html_root_url = "https://docs.rs/loctree/0.15.3")]
+#![doc(html_root_url = "https://docs.rs/loctree/0.17.3")]
 #![doc(html_favicon_url = "https://loct.io/assets/loctree-logo.png")]
 #![doc(html_logo_url = "https://loct.io/assets/loctree-logo.png")]
 
@@ -143,6 +143,12 @@ pub mod atlas;
 
 /// Library-facing report builders for health, findings, audit, and coverage.
 pub mod analysis_reports;
+
+/// Shared compact `repo-view` overview builder used by CLI and MCP.
+pub mod repo_view;
+
+/// Shared stdout budget: byte caps and `+N more` tails for chatty text views.
+pub mod output_budget;
 
 /// Command-line argument parsing.
 ///
@@ -227,6 +233,11 @@ pub mod focuser;
 /// z-index, position: sticky/fixed, display: grid/flex.
 pub mod layoutmap;
 
+/// Text universe: tracked non-AST config/infra files (`*.conf`, `Caddyfile*`,
+/// `*.plist`, `*.entitlements`, `*.xcstrings`, `*.yaml`/`*.yml`, `*.toml`,
+/// `.env.example`) as first-class literal-search and slice targets.
+pub mod text_universe;
+
 /// Incremental snapshot persistence.
 ///
 /// Saves analysis results to cached artifacts for faster subsequent runs.
@@ -243,6 +254,8 @@ pub mod layoutmap;
 pub(crate) mod wire_order;
 
 pub mod snapshot;
+pub mod snapshot_db;
+pub mod snapshot_diet;
 
 /// Directory tree with LOC counts.
 ///
@@ -330,6 +343,14 @@ pub mod diff;
 /// println!("Found {} importers", result.results.len());
 /// ```
 pub mod query;
+
+/// Tree-sitter S-expression queries over snapshot files.
+///
+/// One executor for the languages already linked into this crate
+/// (JavaScript, TypeScript, TSX, Python, Rust, Swift, Objective-C, C, C++).
+/// `loctree-lsp` and `loctree-mcp` consume [`ast_query::execute_ast_query`];
+/// they do not keep a second query runner.
+pub mod ast_query;
 
 /// Query receipt identity (`loctree.receipt.v1`) — binds answers to root,
 /// live HEAD, dirty fingerprint, snapshot fingerprint, and binary identity.

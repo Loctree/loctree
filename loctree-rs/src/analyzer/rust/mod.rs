@@ -1,5 +1,6 @@
 // Rust analyzer module structure
 mod channels;
+pub mod expand;
 mod imports;
 mod includes;
 mod naming;
@@ -19,7 +20,7 @@ use naming::exposed_command_name;
 use preprocess::{
     cfg_test_external_mod_decls, cfg_test_external_module_names, file_super_scope,
     find_balanced_bracket, inline_mod_depth_at, retreat_inline_supers, strip_cfg_attributes,
-    strip_function_body_uses,
+    strip_function_body_uses, strip_rust_comments_outside_literals,
 };
 pub(crate) use preprocess::{
     cfg_test_external_mod_decls as cfg_test_external_mod_declarations, strip_cfg_test_modules,
@@ -370,9 +371,12 @@ fn collect_rust_log_messages(content: &str) -> Vec<LogMessage> {
     messages
 }
 
-fn collect_rust_local_symbols(content: &str, exported_names: &HashSet<String>) -> Vec<LocalSymbol> {
+fn collect_rust_local_symbols(
+    content: &str,
+    lines: &[&str],
+    exported_names: &HashSet<String>,
+) -> Vec<LocalSymbol> {
     let _indexed = index_lines(content);
-    let lines: Vec<&str> = content.lines().collect();
     let mut locals = Vec::new();
     const SKIP_NAMES: &[&str] = &["fn"];
 
@@ -391,7 +395,7 @@ fn collect_rust_local_symbols(content: &str, exported_names: &HashSet<String>) -
                 name: name_str,
                 kind: (*kind).to_string(),
                 line: Some(line),
-                context: rust_line_context(&lines, line),
+                context: rust_line_context(lines, line),
                 is_exported: false,
             });
         }
@@ -462,6 +466,12 @@ fn collect_rust_enum_variants(content: &str) -> Vec<LocalSymbol> {
                             name: name.to_string(),
                             kind: "enum_variant".to_string(),
                             line: Some(line),
+                            // Keep the qualified `enum variant Owner::Name`
+                            // shape: aicx::memory_link strips this exact
+                            // prefix to build symbol paths, and the
+                            // where-symbol CLI contract (e2e) prints it. The
+                            // raw source line carries neither the owner nor
+                            // the symbol kind.
                             context: format!("enum variant {}::{}", owner.as_str(), name),
                             is_exported: false,
                         });
@@ -1101,8 +1111,25 @@ pub(crate) fn analyze_rust_file(
     }
 
     let exported_names: HashSet<String> = analysis.exports.iter().map(|e| e.name.clone()).collect();
-    let mut locals = collect_rust_local_symbols(&decl_scan_content, &exported_names);
+    let lines: Vec<_> = content.lines().collect();
+    let mut locals = collect_rust_local_symbols(&decl_scan_content, &lines, &exported_names);
     locals.extend(collect_rust_enum_variants(&decl_scan_content));
+    for caps in regex_rust_mod_decl().captures_iter(&decl_scan_content) {
+        if let Some(name) = caps.get(2) {
+            let line = offset_to_line(&decl_scan_content, name.start());
+            locals.push(LocalSymbol {
+                name: name.as_str().into(),
+                kind: "module".into(),
+                line: Some(line),
+                // Same wording as query::ModuleDeclaration::context() so a
+                // where-symbol answer names WHAT it found, not just the line.
+                context: format!("module declaration `mod {};`", name.as_str()),
+                is_exported: lines
+                    .get(line - 1)
+                    .is_some_and(|s| s.trim_start().starts_with("pub ")),
+            });
+        }
+    }
     locals.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.name.cmp(&b.name)));
     locals.dedup_by(|a, b| a.line == b.line && a.name == b.name);
     if !locals.is_empty() {
@@ -1193,10 +1220,13 @@ pub(crate) fn analyze_rust_file(
     // its argument from the original text. Blanking all strings before regex
     // matching would also erase genuine literal event names.
     let event_code = strip_comments(&strip_string_spans(&event_scan_content));
-    let event_code_starts: HashSet<usize> = event_scan_content
+    // The masks are byte-length preserving (a masked char becomes as many
+    // spaces as its UTF-8 length), so byte offsets in `event_code` are byte
+    // offsets in `event_scan_content`. Zipping char streams instead would
+    // drift after the first multi-byte character in a string literal.
+    let event_code_starts: HashSet<usize> = event_code
         .char_indices()
-        .zip(event_code.chars())
-        .filter_map(|((offset, _), code)| (code == '.').then_some(offset))
+        .filter_map(|(offset, code)| (code == '.').then_some(offset))
         .collect();
 
     for caps in regex_event_const_rust().captures_iter(&event_scan_content) {
@@ -1267,7 +1297,23 @@ pub(crate) fn analyze_rust_file(
     };
 
     let resolve_event = |token: &str| -> Option<(String, Option<String>, String, bool)> {
-        let trimmed = token.trim();
+        // Comments are whitespace. Strip them before classification so
+        // `/* event */ "ready"` is the literal, while `r#"/* event */"#`
+        // keeps the comment text as the event name.
+        let stripped = strip_rust_comments_outside_literals(token);
+        let trimmed = stripped.trim();
+
+        // Fold string literals before the `format!` scan. A raw string whose
+        // text happens to contain `format!` is still that literal, not a
+        // dynamic pattern.
+        if let Some(name) = includes::parse_static_event_literal(trimmed) {
+            return Some((
+                name,
+                Some(trimmed.to_string()),
+                "literal".to_string(),
+                false,
+            ));
+        }
 
         // Detect format! pattern - e.g., format!("event:{}", var) or &format!(...)
         if trimmed.contains("format!") {
@@ -1295,14 +1341,11 @@ pub(crate) fn analyze_rust_file(
             ));
         }
 
-        // String literals are always valid event names
-        if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-        {
-            let name = trimmed
-                .trim_start_matches(['"', '\''])
-                .trim_end_matches(['"', '\''])
-                .to_string();
+        // The emit/listen regex still accepts a single-quoted token. Rust
+        // character literals are one scalar; this only preserves that
+        // historical capture for a quoted event name.
+        if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+            let name = trimmed.trim_matches('\'').to_string();
             return Some((
                 name,
                 Some(trimmed.to_string()),
@@ -1311,14 +1354,42 @@ pub(crate) fn analyze_rust_file(
             ));
         }
 
-        // Check if it's a known const
-        if let Some(val) = analysis.event_consts.get(trimmed) {
+        // Check if it's a known const (bare or path-qualified `crate::events::EVT_X`)
+        if let Some(val) = analysis.event_consts.get(trimmed).or_else(|| {
+            trimmed
+                .rsplit("::")
+                .next()
+                .and_then(|tail| analysis.event_consts.get(tail))
+        }) {
             return Some((
                 val.clone(),
                 Some(trimmed.to_string()),
                 "const".to_string(),
                 false,
             ));
+        }
+
+        // Cross-crate SCREAMING_SNAKE_CASE path constant (`crate::events::EVT_READY`)
+        if let Some(tail) = trimmed.rsplit("::").next()
+            && trimmed.contains("::")
+            && tail.len() >= 3
+            && tail.contains('_')
+            && tail
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Some((
+                tail.to_string(),
+                Some(trimmed.to_string()),
+                "const_ref".to_string(),
+                false,
+            ));
+        }
+
+        // An open `concat!`, another macro, or a turbofish fragment is not
+        // an event identifier. Treating it as one invented a ghost emitter.
+        if !is_plain_rust_ident(trimmed) {
+            return None;
         }
 
         // For identifiers, apply filtering
@@ -1348,47 +1419,91 @@ pub(crate) fn analyze_rust_file(
         {
             continue;
         }
-        if let Some(target) = caps.name("target") {
-            // Skip if resolve_event filters out this identifier
-            if let Some((name, raw_name, source_kind, is_dynamic)) = resolve_event(target.as_str())
-            {
-                let full_match = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                let method_name = full_match
-                    .trim_start_matches('.')
-                    .trim_start()
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                let is_canonical_method = CANONICAL_EMIT_METHODS.contains(&method_name);
-                // A non-canonical emit-like method is a domain method, not
-                // the Tauri emit surface — whatever its argument looks like.
-                // `self.emit_status("ready")` fabricated an event named
-                // "ready" when only identifier arguments were rejected
-                // (audit N06).
-                if !is_canonical_method {
-                    continue;
-                }
+        let full_match = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        let method_name = full_match
+            .trim_start_matches('.')
+            .trim_start()
+            .split('(')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let is_canonical_method = CANONICAL_EMIT_METHODS.contains(&method_name);
+        if !is_canonical_method {
+            continue;
+        }
 
-                let payload = caps
-                    .name("payload")
-                    .map(|p| p.as_str().trim().trim_end_matches(')').trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let line = offset_to_line(
-                    &event_scan_content,
-                    caps.get(0).map(|m| m.start()).unwrap_or(0),
-                );
-                event_emits.push(EventRef {
-                    raw_name,
-                    name,
-                    line,
-                    kind: format!("emit_{}", source_kind),
-                    awaited: false,
-                    payload,
-                    is_dynamic,
-                    receiver: None,
-                });
+        // `emit_to(target, event, payload)` names the receiving window first;
+        // its event is the second argument. Parse the real argument list with
+        // tree-sitter-rust so nested calls, comments, raw strings, char
+        // literals, trailing commas, and turbofish commas stay syntax.
+        let emit_to_args = if method_name == "emit_to" {
+            let Some(open) = caps
+                .get(0)
+                .and_then(|m| full_match.find('(').map(|i| m.start() + i))
+            else {
+                continue;
+            };
+            match split_call_args(&event_scan_content, open) {
+                Some(args) if args.len() >= 2 => Some(args),
+                _ => continue,
             }
+        } else {
+            None
+        };
+        let event_token = match &emit_to_args {
+            Some(args) => args[1].as_str(),
+            None => match caps.name("target").map(|m| m.as_str()) {
+                Some(t) => t,
+                None => continue,
+            },
+        };
+        let payload_opt = match &emit_to_args {
+            Some(args) => Some(args[2..].join(", ")),
+            None => caps
+                .name("payload")
+                .map(|p| p.as_str().trim().trim_end_matches(')').trim().to_string()),
+        }
+        .filter(|s| !s.is_empty());
+
+        // Cross-file imported SCREAMING_SNAKE_CASE event const (e.g. `EVENT_LOCK_CHANGED`
+        // imported via `use super::EVENT_LOCK_CHANGED`) resolves later against
+        // snapshot-wide `event_consts`.
+        let clean_token_owned = strip_rust_comments_outside_literals(event_token);
+        let clean_token = clean_token_owned.trim();
+        let imported_const_ref = if !analysis.event_consts.contains_key(clean_token)
+            && clean_token.len() >= 3
+            && clean_token.contains('_')
+            && clean_token
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            Some((
+                clean_token.to_string(),
+                Some(clean_token.to_string()),
+                "const_ref".to_string(),
+                false,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((name, raw_name, source_kind, is_dynamic)) =
+            resolve_event(event_token).or(imported_const_ref)
+        {
+            let line = offset_to_line(
+                &event_scan_content,
+                caps.get(0).map(|m| m.start()).unwrap_or(0),
+            );
+            event_emits.push(EventRef {
+                raw_name,
+                name,
+                line,
+                kind: format!("emit_{}", source_kind),
+                awaited: false,
+                payload: payload_opt,
+                is_dynamic,
+                receiver: None,
+            });
         }
     }
     for caps in regex_event_listen_rust().captures_iter(&event_scan_content) {
@@ -1420,12 +1535,21 @@ pub(crate) fn analyze_rust_file(
         }
     }
 
-    for caps in regex_tauri_command_fn().captures_iter(content) {
-        let attr_raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+    let tauri_scan = if content.contains("command") || content.contains("generate_handler") {
+        strip_comments(&decl_scan_content)
+    } else {
+        String::new()
+    };
+    for caps in regex_tauri_command_fn().captures_iter(&tauri_scan) {
+        let attr_raw = caps
+            .get(1)
+            .map(|m| &tauri_scan[m.range()])
+            .unwrap_or("")
+            .trim();
         let name_match = caps.get(2);
         let params = caps
             .name("params")
-            .map(|p| p.as_str().trim().to_string())
+            .map(|p| tauri_scan[p.range()].trim().to_string())
             .filter(|s| !s.is_empty());
 
         if let Some(name) = name_match {
@@ -1444,7 +1568,7 @@ pub(crate) fn analyze_rust_file(
                 name: fn_name,
                 exposed_name: Some(exposed_name),
                 line,
-                generic_type: None,
+                generic_type: extract_rename_all_tag(attr_raw),
                 payload: params,
                 plugin_name: if is_plugin_command {
                     plugin_identifier.clone()
@@ -1455,6 +1579,12 @@ pub(crate) fn analyze_rust_file(
             });
         }
     }
+
+    tauri::collect_wrapped_handlers(
+        content,
+        plugin_identifier.as_deref(),
+        &mut analysis.command_handlers,
+    );
 
     // Custom command macros (from .loctree/config.toml)
     if let Some(custom_regex) = regex_custom_command_fn(custom_command_macros) {
@@ -1484,7 +1614,7 @@ pub(crate) fn analyze_rust_file(
                     name: fn_name,
                     exposed_name: Some(exposed_name),
                     line,
-                    generic_type: None,
+                    generic_type: extract_rename_all_tag(attr_raw),
                     payload: params,
                     plugin_name: if is_plugin_command {
                         plugin_identifier.clone()
@@ -1500,7 +1630,7 @@ pub(crate) fn analyze_rust_file(
     // Tauri generate_handler! registrations
     // The generate_handler! macro may span multiple lines and contain #[cfg(...)] attributes.
     // We need to handle nested brackets by finding balanced pairs.
-    for caps in regex_tauri_generate_handler().captures_iter(content) {
+    for caps in regex_tauri_generate_handler().captures_iter(&tauri_scan) {
         if let Some(list_match) = caps.get(1) {
             let start_pos = list_match.start();
             // Find the actual end by matching balanced brackets from the start
@@ -1638,6 +1768,109 @@ pub(crate) fn analyze_rust_file(
     }
 
     analysis
+}
+
+pub(super) fn extract_rename_all_tag(attr_raw: &str) -> Option<String> {
+    let compact: String = attr_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("rename_all=\"snake_case\"") || compact.contains("rename_all='snake_case'")
+    {
+        Some("rename_all=snake_case".to_string())
+    } else if compact.contains("rename_all=\"camelCase\"")
+        || compact.contains("rename_all='camelCase'")
+    {
+        Some("rename_all=camelCase".to_string())
+    } else {
+        None
+    }
+}
+
+/// Split the top-level arguments of the call whose `(` sits at byte `open`.
+///
+/// Argument boundaries come from the Rust grammar (the same tree-sitter
+/// grammar the channel and route sensors use). Comments, raw strings,
+/// character literals, `concat!`, trailing commas and turbofish commas are
+/// syntax, not separators. Returns `None` when the call does not close
+/// within a bounded window, so a malformed or truncated file never turns
+/// into a guess.
+fn split_call_args(src: &str, open: usize) -> Option<Vec<String>> {
+    const MAX_CALL_BYTES: usize = 8 * 1024;
+    let rest = src.get(open..)?;
+    if !rest.starts_with('(') {
+        return None;
+    }
+    // `MAX_CALL_BYTES` can land inside a multibyte character later in the
+    // file. Floor to a char boundary so the slice never panics.
+    let window = rest.floor_char_boundary(rest.len().min(MAX_CALL_BYTES));
+    // ASCII prefix, so `PREFIX.len()` is the byte offset of the call's `(`.
+    const PREFIX: &str = "fn __probe(){let _=f";
+    let snippet = format!("{PREFIX}{}", &rest[..window]);
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return None;
+    }
+    let tree = parser.parse(&snippet, None)?;
+    let args = find_arguments_starting_at(tree.root_node(), PREFIX.len())?;
+    if !call_arguments_complete(args) {
+        return None;
+    }
+    let mut cursor = args.walk();
+    let mut out = Vec::new();
+    for child in args.named_children(&mut cursor) {
+        if matches!(child.kind(), "line_comment" | "block_comment") {
+            continue;
+        }
+        out.push(snippet[child.byte_range()].trim().to_string());
+    }
+    Some(out)
+}
+
+fn find_arguments_starting_at(
+    node: tree_sitter::Node<'_>,
+    open_byte: usize,
+) -> Option<tree_sitter::Node<'_>> {
+    if node.kind() == "arguments" && node.start_byte() == open_byte {
+        return Some(node);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.end_byte() <= open_byte {
+            continue;
+        }
+        if child.start_byte() > open_byte {
+            break;
+        }
+        if let Some(found) = find_arguments_starting_at(child, open_byte) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn call_arguments_complete(args: tree_sitter::Node<'_>) -> bool {
+    if args.is_error() || args.is_missing() || args.has_error() {
+        return false;
+    }
+    let mut cursor = args.walk();
+    args.children(&mut cursor)
+        .any(|child| child.kind() == ")" && !child.is_missing())
+}
+
+/// A Rust identifier, including a raw identifier (`r#type`). Expressions,
+/// macros and paths are not identifiers.
+fn is_plain_rust_ident(token: &str) -> bool {
+    let token = token
+        .strip_prefix("r#")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(token);
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
@@ -1797,6 +2030,30 @@ fn caller() {
             !dead.iter().any(|d| d.symbol == "live"),
             "called pub fn must not be dead: {dead:?}"
         );
+    }
+
+    #[test]
+    fn symbol_context_preserves_multibyte_literals_and_module_lines() {
+        let source =
+            "const LABEL: &str = \"żółw\";\nmod app;\nenum Mode {\n    Quiet = 'ą' as isize,\n}";
+        let file = analyze_rust_file(source, "src/lib.rs".into(), &[]);
+        // The point of this fixture: multi-byte literals before a declaration
+        // must not shift its anchored line. Context keeps the typed shape
+        // (`module declaration …`, `enum variant Owner::Name`) consumers
+        // parse; only plain locals carry the raw source line.
+        for (name, kind, line, context) in [
+            ("LABEL", "const", 1, "const LABEL: &str = \"żółw\";"),
+            ("app", "module", 2, "module declaration `mod app;`"),
+            ("Quiet", "enum_variant", 4, "enum variant Mode::Quiet"),
+        ] {
+            let item = file
+                .local_symbols
+                .iter()
+                .find(|s| s.name == name && s.kind == kind)
+                .unwrap();
+            assert_eq!(item.line, Some(line));
+            assert_eq!(item.context, context);
+        }
     }
 
     #[test]
@@ -2448,5 +2705,241 @@ pub fn check_file() {}
             .map(|e| (e.name.as_str(), e.line))
             .collect();
         assert_eq!(export_names, vec![("check_file", Some(10))]);
+    }
+
+    #[test]
+    fn emit_to_takes_the_event_from_its_second_argument() {
+        // Tauri's `emit_to(target, event, payload)` names the receiving
+        // window first. The event is the second argument; reading the first
+        // one invented a ghost event called "main" and left the real event's
+        // listeners looking orphaned.
+        let content = r#"
+const PORTAL_CHANGED_EVENT: &str = "vista-portal-changed";
+fn notify(handle: &tauri::AppHandle, id: &str) {
+    let _ = handle.emit_to("main", "phone-call-saved", serde_json::json!({ "id": id }));
+    let _ = handle.emit_to("main", PORTAL_CHANGED_EVENT, ());
+    let _ = handle.emit_to(EventTarget::webview_window("main"), "window-targeted", (1, 2));
+    let _ = handle.emit("plain-event", ());
+}
+"#;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        let names: Vec<&str> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "phone-call-saved",
+                "vista-portal-changed",
+                "window-targeted",
+                "plain-event"
+            ],
+            "emit_to must report its event argument, never the window target: {:?}",
+            analysis.event_emits
+        );
+        let first = &analysis.event_emits[0];
+        assert_eq!(
+            first.payload.as_deref(),
+            Some(r#"serde_json::json!({ "id": id })"#),
+            "emit_to payload is the third argument"
+        );
+        assert_eq!(
+            analysis.event_emits[2].payload.as_deref(),
+            Some("(1, 2)"),
+            "a tuple payload keeps its parentheses"
+        );
+    }
+
+    #[test]
+    fn emit_to_skips_comments_around_the_event_argument() {
+        let content = r#"
+fn notify(handle: &tauri::AppHandle) {
+    let _ = handle.emit_to("main", /* event, chosen */ "phone-call-saved", ());
+    let _ = handle.emit_to("main", /* event */ "ready", ());
+    let _ = handle.emit_to("main", "/* event */", ());
+}
+"#;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        let names: Vec<&str> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["phone-call-saved", "ready", "/* event */"],
+            "comments must not become event names: {:?}",
+            analysis.event_emits
+        );
+    }
+
+    #[test]
+    fn emit_to_decodes_raw_string_event_names() {
+        let content = r##"
+fn notify(handle: &tauri::AppHandle) {
+    let _ = handle.emit_to("main", r#"phone-call-saved"#, ());
+    let _ = handle.emit_to("main", r"vista-portal-changed", ());
+}
+"##;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        let names: Vec<&str> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["phone-call-saved", "vista-portal-changed"],
+            "raw string literals decode to the event name: {:?}",
+            analysis.event_emits
+        );
+        assert!(
+            analysis
+                .event_emits
+                .iter()
+                .all(|e| e.kind == "emit_literal"),
+            "raw strings are literals, not identifiers: {:?}",
+            analysis.event_emits
+        );
+    }
+
+    #[test]
+    fn emit_to_keeps_char_literals_and_raw_string_payloads() {
+        let content = r##"
+fn notify(handle: &tauri::AppHandle) {
+    let _ = handle.emit_to("main", "ready", '(');
+    let _ = handle.emit_to("main", "saved", r#"say "hi""#);
+}
+"##;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        let names: Vec<&str> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["ready", "saved"],
+            "char and raw-string payloads must not drop the emitter: {:?}",
+            analysis.event_emits
+        );
+        assert_eq!(
+            analysis.event_emits[0].payload.as_deref(),
+            Some("'('"),
+            "the character literal is the payload"
+        );
+        assert_eq!(
+            analysis.event_emits[1].payload.as_deref(),
+            Some(r##"r#"say "hi""#"##),
+            "the raw-string payload keeps its embedded quote"
+        );
+    }
+
+    #[test]
+    fn emit_to_resolves_concat_literals_and_rejects_open_expressions() {
+        let content = r#"
+fn notify(handle: &tauri::AppHandle, suffix: &str) {
+    let _ = handle.emit_to("main", concat!(/* event, chosen */ "phone-", "call-saved"), ());
+    let _ = handle.emit_to("main", concat!("phone-", suffix), ());
+}
+"#;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        let names: Vec<&str> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["phone-call-saved"],
+            "a static concat! is the event; an open concat! is not an identifier: {:?}",
+            analysis.event_emits
+        );
+        assert_eq!(analysis.event_emits[0].kind, "emit_literal");
+    }
+
+    #[test]
+    fn emit_to_rejects_concat_env_markers() {
+        let content = r#"
+fn notify(handle: &tauri::AppHandle) {
+    let _ = handle.emit_to("main", concat!(env!("CARGO_MANIFEST_DIR"), "/ready"), ());
+    let _ = handle.emit_to("main", concat!("phone-", "call-saved"), ());
+}
+"#;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        let names: Vec<&str> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["phone-call-saved"],
+            "an env! marker must not become an emitter: {:?}",
+            analysis.event_emits
+        );
+    }
+
+    #[test]
+    fn split_call_args_rounds_the_window_to_a_char_boundary() {
+        let call = r#"("main", "ready", ())"#;
+        let mut rest = String::from(call);
+        while rest.len() < 8 * 1024 - 1 {
+            rest.push(' ');
+        }
+        assert_eq!(rest.len(), 8191);
+        rest.push('é');
+        rest.push_str(" tail");
+        assert!(
+            !rest.is_char_boundary(8 * 1024),
+            "the regression must actually cross a multibyte character"
+        );
+        let src = format!("f{rest}");
+        let open = src.find('(').expect("call");
+        let args = split_call_args(&src, open).expect("closed call must parse");
+        assert_eq!(args.get(1).map(String::as_str), Some("\"ready\""));
+    }
+
+    #[test]
+    fn emit_to_ignores_a_trailing_comma() {
+        let content = r#"
+fn notify(handle: &tauri::AppHandle, payload: Payload) {
+    let _ = handle.emit_to("main", "phone-call-saved", payload,);
+}
+"#;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        assert_eq!(analysis.event_emits.len(), 1, "{:?}", analysis.event_emits);
+        assert_eq!(analysis.event_emits[0].name, "phone-call-saved");
+        assert_eq!(
+            analysis.event_emits[0].payload.as_deref(),
+            Some("payload"),
+            "a trailing comma must not become part of the payload: {:?}",
+            analysis.event_emits[0].payload
+        );
+    }
+
+    #[test]
+    fn emit_to_does_not_split_turbofish_commas() {
+        let content = r#"
+fn notify(handle: &tauri::AppHandle) {
+    let _ = handle.emit_to(target::<u8, u16>(), "ready", ());
+    let _ = handle.emit_to(target::<Vec<u8, u16>, u32>(), "nested", ());
+    let _ = handle.emit_to(a < b, "saved", ());
+}
+"#;
+        let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
+        let names: Vec<&str> = analysis
+            .event_emits
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["ready", "nested", "saved"],
+            "turbofish commas must not become the event name: {:?}",
+            analysis.event_emits
+        );
     }
 }

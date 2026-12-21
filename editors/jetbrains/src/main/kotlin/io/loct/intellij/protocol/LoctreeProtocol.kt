@@ -156,6 +156,7 @@ data class AstQueryParams(
     @SerializedName("query") val query: String,
     @SerializedName("scope") val scope: AstQueryScope = AstQueryScope(),
     @SerializedName("limit") val limit: Int? = null,
+    @SerializedName("offset") val offset: Int = 0,
     @SerializedName("project") val project: String? = null,
 )
 

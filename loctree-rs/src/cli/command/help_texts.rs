@@ -232,6 +232,7 @@ OPTIONS:
     --root <PATH>      Project root for resolving imports
     --project <PATH>   Alias for --root (same spelling as context/find)
     --rescan           Force snapshot update (includes new/uncommitted files)
+    --include-locals   Include local symbols alongside exports
     --include-untracked Slice an untracked file in-memory without a full rescan
     --help, -h         Show this help message
 
@@ -254,12 +255,17 @@ USAGE:
 OPTIONS:
     --file <PATH>      Focus the context pack on a specific file
     --scope <SELECTOR> Deterministic structural filter (repeatable).
-                       Default: multiple --scope flags are AND (intersection).
-                       Comma-joined selectors (`path:a,path:b`) are OR (union).
+                       Default: multiple --scope flags are OR (union).
+                       Comma-joined selectors (`path:a,path:b`) are always OR.
                        Kinds: path, tag, import, reach. Unknown kinds fail loudly.
     --scope-mode <all|any>
-                       Combine repeated --scope flags: all = AND (default),
-                       any = OR/union. Comma-joined values are always a union.
+                       Combine repeated --scope flags: any = OR/union (default),
+                       all = AND/intersection. Comma-joined values are always a union.
+    --atlas-dir <PATH> Write the Context Atlas to this directory.
+                       Default: the checkout cache `context-atlas` directory.
+    --clean-legacy-atlas
+                       Safely remove stale Loctree-generated files from in-tree
+                       `.loctree/context-atlas` (preserves non-Loctree files)
     --changed          Limit to files changed in the current git worktree
     --task <TEXT>      Semantic task hint; ranks within --scope when scope is present
     --with-aicx        Request AICX memory overlay (default; kept for scripts)
@@ -272,7 +278,8 @@ OPTIONS:
     --json             Output full ContextPack JSON
     --markdown, --md   Output Markdown (lossless pill by default; full Markdown with --full)
     --fresh            Force a fresh scan before composing context
-    --no-scan          Read existing snapshot without scanning if missing/stale
+    --no-scan          Read without scanning, allowing an empty pack if missing
+    --no-rescan        Require a snapshot and warn on stale reuse without scanning
     --fail-stale       Refuse stale or incompatible snapshots with an error
     --help, -h         Show this help message
 
@@ -285,7 +292,9 @@ EXAMPLES:
     loct context
     loct context --file Cargo.toml
     loct context --scope \"path:loctree-rs/src/cli/\"
-    loct context --scope path:loctree-rs/src --scope path:loctree-mcp/src --scope-mode any
+    loct context --scope path:loctree-rs/src --scope path:loctree-mcp/src
+    loct context --scope path:src/ --scope path:README.md --scope-mode all
+    loct context --atlas-dir /tmp/context-atlas
     loct context --scope \"path:loctree-rs/src,path:loctree-mcp/src\"
     loct context --scope path:core --task \"hold-mods versus hands-off\"
     loct context --scope path:src/agent/ --task \"fix SSE retry behavior\" --full --markdown
@@ -796,25 +805,24 @@ USAGE:
     loct lint [OPTIONS] [PATHS...]
 
 DESCRIPTION:
-    Runs structural linting: entrypoints, handlers, ghost events, races.
+    Runs structural linting: declarative graph policy rules (.loctree/policy.toml),
+    entrypoints, handlers, and ghost events.
+    Generic JS/TS/Rust syntax & style linting is delegated to oxlint / clippy.
 
 OPTIONS:
+    --policy <PATH>      Path to policy.toml (auto-loads .loctree/policy.toml if present)
     --entrypoints        List entrypoints
     --sarif              Emit SARIF
     --tauri              Apply Tauri presets
-    --fail               Exit non-zero on findings
-    --deep               Include ts/react/memory lint checks
-    --ts                 Include TypeScript lint checks
-    --react              Include React lint checks
-    --memory             Include memory leak lint checks
+    --fail               Exit non-zero on error findings
     --no-duplicates      Hide duplicate sections in CLI output
     --no-dynamic-imports Hide dynamic import sections in CLI output
     --help, -h           Show this help message
 
 EXAMPLES:
     loct lint
-    loct lint --deep
-    loct lint --fail --sarif";
+    loct lint --fail --sarif
+    loct lint --policy .loctree/policy.toml --fail";
 
 pub(super) const PIPELINES_HELP: &str = "loct pipelines - Pipeline summary (events/commands/risks)
 
@@ -897,22 +905,21 @@ EXAMPLES:
     loct report --output report.html
     loct report --serve --port 4173";
 
-pub(super) const FINDINGS_HELP: &str = "loct findings - Emit findings JSON to stdout
-
+pub(super) const FINDINGS_HELP: &str = "loct findings - Emit bounded findings summary or JSON
+ 
 USAGE:
     loct findings [OPTIONS] [PATHS...]
 
 DESCRIPTION:
-    Runs the full findings pipeline and prints the same issue payload that
-    powers findings.json, but directly to stdout for piping and automation.
-
-    Use --summary for the compact health/counts payload when you only need
-    top-line status in CI or scripts.
+    Runs the findings pipeline from the cached snapshot and prints a bounded
+    human-readable summary (<4 KB) by default. Pass --json for the full
+    findings.json payload, or --summary for the compact health/counts JSON
+    payload in CI or scripts.
 
 OPTIONS:
-    --summary                Emit only the compact summary payload
+    --summary                Emit only the compact summary JSON payload
     --root, --project <PATH> Project root (alias pair; default: current directory)
-    --json                   Output as JSON (default for this command)
+    --json                   Emit the full findings artifact as JSON
     --help, -h               Show this help message
 
 ARGUMENTS:
@@ -920,9 +927,9 @@ ARGUMENTS:
 
 EXAMPLES:
     loct findings
+    loct findings --json > findings.json
     loct findings --summary
     loct findings --project /path/to/repo --summary
-    loct findings src/ > findings.json
     loct findings --summary | jq '.health_score'";
 
 pub(super) const QUERY_HELP: &str = "loct query - Graph queries (who-imports, who-exports, etc.)
@@ -1102,30 +1109,6 @@ RELATED COMMANDS:
     loct scan             Run scan to create snapshot
     loct auto --full-scan Force full rescan";
 
-pub(super) const CROWD_HELP: &str =
-    "loct crowd - Detect functional crowds (similar files clustering)
-
-USAGE:
-    loct crowd [PATTERN] [OPTIONS]
-
-DESCRIPTION:
-    Groups related files around a seed pattern (name or path fragment) with
-    lossless export-overlap clustering. Private and Swift test files are excluded
-    by default unless --include-tests is set.
-
-OPTIONS:
-    --auto, -a          Detect all crowds automatically
-    --min-size <N>      Minimum crowd size to report (default: 2)
-    --limit <N>         Maximum crowds to show (default: unlimited)
-    --include-tests     Include test files (excluded by default)
-    --json              Emit JSON output (global flag)
-    --help, -h          Show this help message
-
-EXAMPLES:
-    loct crowd
-    loct crowd cache
-    loct crowd session --include-tests";
-
 pub(super) const TAGMAP_HELP: &str = "loct tagmap - Unified search around a keyword
 
 USAGE:
@@ -1134,7 +1117,7 @@ USAGE:
 DESCRIPTION:
     Aggregates three analyses into one view:
     1. FILES:  All files with keyword in path or name
-    2. CROWD:  Functional clustering around the keyword
+    2. FACTS:  Indexed exports, imports, and symbol usages matching the keyword
     3. DEAD:   Dead exports related to the keyword
 
     Perfect for understanding everything about a domain/feature at once.
@@ -1150,7 +1133,7 @@ ARGUMENTS:
 
 EXAMPLES:
     loct tagmap patient           # Everything about 'patient' feature
-    loct tagmap auth              # Auth-related files, crowds, dead code
+    loct tagmap auth              # Auth-related files, facts, dead code
     loct tagmap message --json    # JSON output for AI processing
     loct tagmap api --limit 10    # Limit results
 
@@ -1162,10 +1145,9 @@ OUTPUT FORMAT:
       src/hooks/usePatient.ts
       ...
 
-    CROWD ANALYSIS (8 files):
-      Score: 7.2/10
-      Members: PatientsList, PatientDetail, PatientForm...
-      Issues: Consider consolidating similar files
+    INDEXED FACTS MATCHING KEYWORD (8):
+      export PatientList in src/features/patients/PatientsList.tsx:12
+      ...
 
     DEAD EXPORTS (3):
       oldPatientHandler in src/api/patients.ts
@@ -1173,7 +1155,7 @@ OUTPUT FORMAT:
       ...
 
 RELATED COMMANDS:
-    loct crowd <pattern>    Detailed crowd analysis
+    loct twins --subsystems Subsystem twin analysis
     loct dead               All dead exports
     loct find <query>       Symbol/file search
     loct focus <dir>        Directory-level context";
@@ -1467,6 +1449,7 @@ DESCRIPTION:
 
 OPTIONS:
     --consumers, -c    Include files that import from this directory (default)
+    --include-locals   Include local symbols alongside exports
     --no-consumers     Hide files that import from this directory
     --depth <N>        Maximum depth for external dependency traversal
     --root <PATH>      Project root (default: current directory)
@@ -1505,7 +1488,7 @@ OUTPUT FORMAT:
 RELATED COMMANDS:
     loct slice <file>       Extract context for a single file
     loct impact <file>      Show what breaks if you change a file
-    loct crowd <pattern>    Find files clustering around a pattern";
+    loct twins --subsystems Detect subsystem split-brains across domain buckets";
 
 pub(super) const HOTSPOTS_HELP: &str = "loct hotspots - Static dependency degree by file
 
@@ -1605,7 +1588,7 @@ OUTPUT FORMAT:
       [flex]   src/components/Card.css:3       .card-content
 
 RELATED COMMANDS:
-    loct crowd              Find functionally similar components
+    loct twins --subsystems Detect subsystem split-brains across domain buckets
     loct find <pattern>     Search for CSS selectors or properties";
 
 pub(super) const HEALTH_HELP: &str = "loct health - Quick health check summary
@@ -1750,7 +1733,8 @@ OPTIONS:
     --list                 List all cached projects (default if no mode is selected)
     --cache                Inspect cache identity and latest scan metadata
     --scope                Validate snapshot scope (T1)
-    --fix                  Purge scope-mismatched cache entries (T2; interactive)
+    --fix                  Purge scope-mismatched cache entries and clean stale
+                           in-tree `.loctree/context-atlas` files (T2; interactive)
     --yes                  Skip interactive confirmation for --fix
     --json                 Emit JSON report with schema_version = \"1.2\"
     --project PATH         Limit diagnostics to one project path
@@ -1913,14 +1897,17 @@ DESCRIPTION:
 
 SUBCOMMANDS:
     list                   List cached buckets grouped by repo, path, size, and scan metadata
+    stats                  Show global cache store breakdown (projects, checkouts, blobs)
     clean                  Remove cached snapshots
     prune|gc|clear-stale   Alias for clean, intended for quota/ENOSPC recovery
 
 CLEAN OPTIONS:
-    --all                  Target every project bucket (requires --force to delete)
+    --all                  Target all global cache stores (projects, checkouts, blobs);
+                           may be combined with --older-than or --max-size
     --project <DIR>        Only clean cache for a specific project
     --older-than <DAYS>d   Only remove entries older than N days (e.g., 7d, 30d)
-    --max-size <SIZE>      Cap total cache size; evict oldest buckets first
+    --max-size <SIZE>      Cap total cache size across projects, checkouts, and blobs;
+                           GC orphaned blobs first, then evict oldest entries
                            (e.g., 1GB, 500MB, 250M, or plain bytes); fails
                            closed if inventory, recency, or size is incomplete,
                            or if a bucket lock cannot be acquired while a
@@ -2010,16 +1997,39 @@ RELATED COMMANDS:
     loct doctor      Cache/scope diagnostics (similar UX/exit-code shape)";
 pub const ANCHORS_HELP: &str = "loct anchors - Emit deterministic code anchors\n\nUSAGE:\n    loct anchors --format json [PATH]\n\nThe output conforms to docs/contracts/loctree.anchors.v1.schema.json.\n";
 
+pub(super) const SNAPSHOT_TRANSFER_HELP: &str =
+    "loct snapshot - export/import the snapshot as one portable JSON envelope
+
+USAGE:
+    loct snapshot export <OUT.json> [--project PATH] [--json]
+    loct snapshot import <IN.json> [--rebind] [--project PATH] [--json]
+
+Export writes the current snapshot to one file using the versioned
+`loctree.snapshot.export.v1` envelope; it never scans or mutates the cache.
+Import saves the envelope into this checkout's cache exactly like a scan's
+save. An envelope exported from another checkout is refused unless --rebind
+rewrites its root-anchored paths onto this checkout. An incompatible
+analysis generation is always refused (re-scan instead).
+
+OPTIONS:
+    --out PATH        Export destination instead of the positional path
+    --in PATH         Import source instead of the positional path
+                      Supply one path. Use ./-name for a leading dash.
+    --rebind          Import only: rebind a foreign checkout's roots here
+    --project PATH    Project root (defaults to current directory)
+    --json            Structured summary (loctree.snapshot-transfer.v1)";
+
 pub(super) const SNAPSHOT_PATH_HELP: &str =
-    "loct snapshot-path - Resolve snapshot.json path (no body dump)
+    "loct snapshot-path - Resolve the published snapshot path (no body dump)
 
 USAGE:
     loct snapshot-path [PROJECT] [OPTIONS]
 
 DESCRIPTION:
     Prints the on-disk path of the project snapshot without loading or
-    dumping its multi-megabyte body. With --json also reports sibling
-    organ artifacts (agent.json, findings.json, analysis.json, …).
+    dumping its multi-megabyte body. With --json, snapshot_format identifies
+    SQLite or JSON, and legacy_snapshot_path locates the JSON artifact.
+    Use loct snapshot export FILE to obtain a portable JSON document.
 
     Snapshot is inventory SoT. Do not `cat` it into an LLM — stream rows
     with `loct inventory --jsonl` or query with `loct '.files[] | .path'`.
@@ -2155,4 +2165,47 @@ This differs from changes SINCE a commit to --at or the current working tree.
 EXAMPLES:
     loct history src/main.rs --limit 10
     loct history --at v1.0.0 --json
+";
+
+pub(super) const ONBOARD_HELP: &str =
+    "loct onboard - Interactive 5-section setup wizard, config.toml writer, and Skill + MCP installer
+
+USAGE:
+    loct onboard [OPTIONS]
+
+DESCRIPTION:
+    Runs the 5-section Loctree onboarding experience:
+      1. What Loctree Is    Structural perception for the agent era
+      2. How It Works       100% local AST scan -> SQLite cache -> CLI + MCP
+      3. Preferences        Configure scope, cache retention, parser, library mode
+      4. Quick Start        Concrete next commands + MCP snippet after Finish
+      5. Install Skill+MCP  Optionally install canonical loctree skill + loctree-mcp
+
+    Writes valid `config.toml` atomically with `0600` permissions on Unix and
+    sets `onboarding_completed = true`.
+
+OPTIONS:
+    --mode <tui|http>      Onboarding surface: tui (default) or http
+    --web, --http          Shorthand for `--mode http`
+    --scope <user|project> Config target: user (~/.loctree/config.toml, default)
+                           or project (.loctree/config.toml)
+    --port <PORT>          Local 127.0.0.1 HTTP port (default: 0 = ephemeral)
+    --no-open              Do not launch a system browser in HTTP mode
+    --non-interactive      Write defaults + onboarding_completed=true without prompting
+    --install-skill        Install/update canonical loctree skill in detected agent dirs
+    --no-install-skill     Skip Section 5 skill installation in non-interactive mode
+    --install-mcp          Register loctree-mcp in detected MCP client configs
+    --no-install-mcp       Skip Section 5 MCP registration in non-interactive mode
+    --install-all          Shorthand for `--install-skill --install-mcp`
+    --reset                Reset onboarding_completed=false on target scope
+    --project <PATH>       Project root when using `--scope project` (default: .)
+    --help, -h             Show this help message
+
+EXAMPLES:
+    loct onboard
+    loct onboard --web
+    loct onboard --web --no-open --port 0
+    loct onboard --scope project --non-interactive
+    loct onboard --non-interactive --install-all
+    loct onboard --reset
 ";

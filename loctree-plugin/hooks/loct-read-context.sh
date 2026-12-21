@@ -42,8 +42,19 @@ HOOK_INPUT="$(cat)"
 [[ -z "$HOOK_INPUT" ]] && exit 0
 
 # Extract file path
-FILE_PATH="$(printf '%s' "$HOOK_INPUT" | jq -r '.tool_input.file_path // empty' 2>/dev/null)"
+FILE_PATH="$(printf '%s' "$HOOK_INPUT" | jq -j '.tool_input.file_path // empty' 2>/dev/null)"
 [[ -z "$FILE_PATH" ]] && exit 0
+# Walk absolute shell paths, including native Windows input under Git Bash.
+if command -v cygpath >/dev/null 2>&1; then
+  FILE_PATH="$(cygpath -u -- "$FILE_PATH" 2>/dev/null)" || exit 0
+fi
+if [[ "$FILE_PATH" != /* ]]; then
+  SESSION_CWD="$(printf '%s' "$HOOK_INPUT" | jq -j '.session_cwd // .cwd // empty' 2>/dev/null)"
+  if [[ -n "$SESSION_CWD" ]]; then
+    cd -- "$SESSION_CWD" 2>/dev/null || exit 0
+  fi
+  FILE_PATH="$PWD/$FILE_PATH"
+fi
 [[ ! -f "$FILE_PATH" ]] && exit 0
 
 # ---------------------------------------------------------------------------
@@ -66,13 +77,9 @@ if printf '%s' "$FILE_PATH" | grep -qE '(node_modules|/dist/|/build/|/target/|\.
 fi
 
 # ---------------------------------------------------------------------------
-# Working directory & repo root discovery
+# Find the nearest checkout or legacy snapshot directory
 # ---------------------------------------------------------------------------
-SESSION_CWD="$(printf '%s' "$HOOK_INPUT" | jq -r '.session_cwd // .cwd // empty' 2>/dev/null)"
-FILE_DIR="$(dirname "$FILE_PATH")"
-
-# Find repo root (nearest .git or .loctree; augment only when it has .loctree)
-REPO_ROOT="$FILE_DIR"
+REPO_ROOT="$(dirname "$FILE_PATH")"
 # Stop at the nearest repo boundary (.git dir or worktree/submodule file) or snapshot dir,
 # whichever comes first: a nested checkout never borrows an outer folder's stray .loctree.
 while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]] && [[ ! -e "$REPO_ROOT/.git" ]]; do
@@ -80,13 +87,42 @@ while [[ "$REPO_ROOT" != "/" ]] && [[ ! -d "$REPO_ROOT/.loctree" ]] && [[ ! -e "
 done
 
 if [[ ! -d "$REPO_ROOT/.loctree" ]]; then
-  # No .loctree found, skip augmentation
-  exit 0
+  # SQLite snapshots live outside the checkout. Probe only this Git root.
+  [[ -e "$REPO_ROOT/.git" ]] || exit 0
+  (cd "$REPO_ROOT" && loct snapshot-path --json) 2>/dev/null |
+    jq -e '.exists == true' >/dev/null 2>&1 || exit 0
 fi
 
-# Make path relative for loct
-REL_PATH="${FILE_PATH#$REPO_ROOT/}"
-[[ "$REL_PATH" == "$FILE_PATH" ]] && REL_PATH="$FILE_PATH"
+REL_PATH="${FILE_PATH#"$REPO_ROOT"/}"
+
+# One slice injection per canonical file per session. State stays in the
+# cache or TMPDIR, never in the worktree.
+SESSION_ID="$(printf '%s' "$HOOK_INPUT" | jq -r '.session_id // .sessionId // "session"' 2>/dev/null)"
+SESSION_ID="$(printf '%s' "$SESSION_ID" | tr -c 'A-Za-z0-9._-' '_')"
+[[ -n "$SESSION_ID" ]] || SESSION_ID="session"
+if CANON="$(realpath "$FILE_PATH" 2>/dev/null)"; then
+  :
+else
+  CANON="$FILE_PATH"
+fi
+STATE_BASE="${LOCT_CACHE_DIR:-}"
+case "$STATE_BASE" in
+  ""|"$REPO_ROOT"|"$REPO_ROOT"/*) STATE_BASE="${TMPDIR:-/tmp}" ;;
+esac
+STATE_DIR="${STATE_BASE%/}/loct-read-context/${SESSION_ID}"
+if mkdir -p "$STATE_DIR" 2>/dev/null; then
+  if command -v shasum >/dev/null 2>&1; then
+    FILE_HASH="$(printf '%s' "$CANON" | shasum -a 256 | awk '{print $1}')"
+  else
+    FILE_HASH="$(printf '%s' "$CANON" | sha256sum | awk '{print $1}')"
+  fi
+  MARKER="${STATE_DIR}/${FILE_HASH}"
+  if [[ -f "$MARKER" ]]; then
+    exit 0
+  fi
+else
+  MARKER=""
+fi
 
 # Run loct commands in subshell to avoid prompt pollution
 run_loct_in_repo() {
@@ -135,9 +171,25 @@ ${SLICE_OUTPUT}
 "
 fi
 
+# Cap the injected text at 4 KB. The hint names the command that prints the rest.
+MAX_BYTES=4096
+HINT="truncated — run loct slice ${REL_PATH}"
+CONTEXT_BYTES="$(printf '%s' "$CONTEXT" | wc -c | tr -d ' ')"
+if [[ "$CONTEXT_BYTES" -gt "$MAX_BYTES" ]]; then
+  HINT_BYTES="$(printf '%s' $'\n'"$HINT" | wc -c | tr -d ' ')"
+  KEEP_BYTES=$((MAX_BYTES - HINT_BYTES))
+  if [[ "$KEEP_BYTES" -lt 1 ]]; then
+    KEEP_BYTES=1
+  fi
+  CONTEXT="$(printf '%s' "$CONTEXT" | head -c "$KEEP_BYTES")"$'\n'"$HINT"
+fi
+
 # ---------------------------------------------------------------------------
 # Emit JSON output
 # ---------------------------------------------------------------------------
+if [[ -n "${MARKER:-}" ]]; then
+  : >"$MARKER" 2>/dev/null || true
+fi
 CTX_JSON="$(printf '%s' "$CONTEXT" | jq -Rs .)"
 
 cat <<EOF

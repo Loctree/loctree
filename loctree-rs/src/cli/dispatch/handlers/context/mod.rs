@@ -31,7 +31,7 @@ use crate::cli::command::{ContextOptions, GlobalOptions};
 use crate::context_render::current_iso_timestamp;
 use crate::fs_utils::StaticAssetName;
 use crate::pack::{
-    ContextLoadError, ContextPack, aicx_project_bucket, compose_context_pack_with_global,
+    ContextLoadError, ContextPack, aicx_project_bucket, compose_context_pack_and_snapshot,
     context_snapshot_root, format_context_pack_markdown, missing_snapshot_context_pack,
 };
 use crate::snapshot::Snapshot;
@@ -49,14 +49,17 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
         eprintln!("▸ composing ContextPack through pack.rs canon...");
     }
 
-    let pack = match compose_context_pack_with_global(opts, &snapshot_root, global) {
-        Ok(pack) => pack,
+    // The snapshot is loaded ONCE by the composer and handed back: render
+    // metadata, auto-scope and artifacts below reuse it instead of hydrating
+    // `snapshot.db` a second time.
+    let (pack, snapshot) = match compose_context_pack_and_snapshot(opts, &snapshot_root, global) {
+        Ok((pack, snapshot)) => (pack, Some(snapshot)),
         Err(ContextLoadError::NoSnapshotNoScanMode { root }) => {
             eprintln!(
                 "[loct][context] no snapshot found in {} and --no-scan in effect; using empty ContextPack",
                 root.display()
             );
-            missing_snapshot_context_pack(opts, &snapshot_root)
+            (missing_snapshot_context_pack(opts, &snapshot_root), None)
         }
         Err(ContextLoadError::StaleInCiMode { current, snapshot }) => {
             eprintln!(
@@ -74,7 +77,6 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
         }
     };
 
-    let snapshot = Snapshot::load(&snapshot_root).ok();
     let snapshot_files = snapshot
         .as_ref()
         .map(|snapshot| snapshot.files.len())
@@ -109,6 +111,8 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
         snapshot.as_ref(),
         human_status,
         write_human_html,
+        opts.atlas_dir.as_deref(),
+        opts.clean_legacy_atlas,
     );
 
     // I1-01 plan B: when the overlay cache is missing, stale, or beyond its
@@ -195,16 +199,54 @@ fn materialize_context_artifacts(
     snapshot: Option<&Snapshot>,
     human_status: bool,
     write_human_html: bool,
+    atlas_dir: Option<&Path>,
+    clean_legacy_atlas: bool,
 ) {
     if human_status {
         eprintln!("▸ materializing Context Atlas cards…");
     }
 
-    match atlas::materialize_context_atlas(pack, snapshot_root, None) {
-        Ok(manifest) if human_status => {
-            eprintln!("✓ atlas ready: {} cards", manifest.cards.len());
+    match atlas::materialize_context_atlas(pack, snapshot_root, atlas_dir) {
+        Ok(manifest) => {
+            // Stable even for --json / --quiet. Stdout stays the ContextPack.
+            eprintln!("atlas_dir: {}", manifest.atlas_dir);
+            if atlas_dir.is_none() {
+                if clean_legacy_atlas {
+                    match atlas::clean_legacy_in_tree_atlas(snapshot_root) {
+                        Ok(clean)
+                            if !clean.removed_files.is_empty()
+                                || !clean.removed_dirs.is_empty() =>
+                        {
+                            eprintln!(
+                                "cleaned stale in-tree context atlas at {} ({} file(s) removed, {} non-loctree item(s) preserved)",
+                                clean.legacy_dir.display(),
+                                clean.removed_files.len(),
+                                clean.preserved_files.len()
+                            );
+                        }
+                        Ok(clean) if clean.skipped_reason.is_some() => {
+                            eprintln!(
+                                "skipped cleaning in-tree context atlas at {} ({})",
+                                clean.legacy_dir.display(),
+                                clean.skipped_reason.as_deref().unwrap_or("skipped")
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "[loct][context] failed to clean legacy in-tree atlas: {err}"
+                            );
+                        }
+                    }
+                }
+                if let Some(notice) = atlas::legacy_atlas_staleness_line(snapshot_root) {
+                    eprintln!("{notice}");
+                }
+            }
+            if human_status {
+                eprintln!("✓ atlas ready: {} cards", manifest.cards.len());
+            }
         }
-        Ok(_) => {}
         Err(err) => {
             eprintln!("[loct][context] failed to write Context Atlas: {err}");
         }

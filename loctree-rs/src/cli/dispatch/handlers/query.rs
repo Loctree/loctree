@@ -90,13 +90,17 @@ pub fn handle_find_where_symbol_command(
 ) -> DispatchResult {
     use crate::query::query_where_symbol;
 
-    let target = opts
-        .query
-        .clone()
-        .or_else(|| opts.queries.first().cloned())
-        .unwrap_or_default();
+    // Every positional term is a target. Answering only the first one while
+    // the accounting reads `total=1, has_more=false` is a false absence for
+    // the rest (`loct find A B --where-symbol` used to drop `B` silently).
+    let targets: Vec<String> = if opts.queries.is_empty() {
+        opts.query.clone().into_iter().collect()
+    } else {
+        opts.queries.clone()
+    };
+    let targets: Vec<String> = targets.into_iter().filter(|t| !t.is_empty()).collect();
 
-    if target.is_empty() {
+    if targets.is_empty() {
         eprintln!("Error: Query cannot be empty");
         return DispatchResult::Exit(1);
     }
@@ -111,12 +115,22 @@ pub fn handle_find_where_symbol_command(
         }
     };
 
-    let result =
-        query_where_symbol(&snapshot, &target).bounded(if opts.all { None } else { opts.limit });
+    let limit = if opts.all { None } else { opts.limit };
+    let results: Vec<_> = targets
+        .iter()
+        .map(|target| query_where_symbol(&snapshot, target).bounded(limit))
+        .collect();
 
     // Output results
     if global.json {
-        match serde_json::to_string_pretty(&result) {
+        // One target keeps the historical single-object shape; several
+        // targets return one object per target, in argument order.
+        let serialized = if results.len() == 1 {
+            serde_json::to_string_pretty(&results[0])
+        } else {
+            serde_json::to_string_pretty(&results)
+        };
+        match serialized {
             Ok(json) => println!("{}", json),
             Err(e) => {
                 eprintln!("[loct][error] Failed to serialize results: {}", e);
@@ -124,23 +138,28 @@ pub fn handle_find_where_symbol_command(
             }
         }
     } else {
-        println!("where-symbol '{}':", result.target);
-        if result.results.is_empty() {
-            println!("  (no results)");
-        } else {
-            for m in &result.results {
-                if let Some(line) = m.line {
-                    print!("  {}:{}", m.file, line);
-                } else {
-                    print!("  {}", m.file);
-                }
-                if let Some(ref ctx) = m.context {
-                    print!(" - {}", ctx);
-                }
+        for (index, result) in results.iter().enumerate() {
+            if index > 0 {
                 println!();
             }
+            println!("where-symbol '{}':", result.target);
+            if result.results.is_empty() {
+                println!("  (no results)");
+            } else {
+                for m in &result.results {
+                    if let Some(line) = m.line {
+                        print!("  {}:{}", m.file, line);
+                    } else {
+                        print!("  {}", m.file);
+                    }
+                    if let Some(ref ctx) = m.context {
+                        print!(" - {}", ctx);
+                    }
+                    println!();
+                }
+            }
+            print_query_truncation(result);
         }
-        print_query_truncation(&result);
     }
 
     DispatchResult::Exit(0)
@@ -192,26 +211,43 @@ fn handle_body_range(
         eprintln!("[loct][error] --file qualifies symbols; a body range already names its file");
         return DispatchResult::Exit(1);
     }
-    let Some(indexed) = snapshot
-        .files
-        .iter()
-        .find(|entry| entry.path == file.trim_start_matches("./"))
-    else {
-        eprintln!("[loct][error] '{file}' is outside the snapshot boundary (indexed=false)");
-        return DispatchResult::Exit(1);
-    };
-    let Some(content) = crate::body::read_source(snapshot, &indexed.path) else {
-        eprintln!(
-            "[loct][error] cannot read indexed source '{}' from snapshot roots",
-            indexed.path
-        );
-        return DispatchResult::Exit(1);
-    };
+    let wanted = file.trim_start_matches("./");
+    // Analyzer-indexed file, or a tracked config/infra text file (`*.conf`,
+    // `Caddyfile*`, `*.plist`, ...) from the text universe. Anything else is
+    // genuinely outside the boundary.
+    let (indexed_path, indexed_language, content) =
+        if let Some(indexed) = snapshot.files.iter().find(|entry| entry.path == wanted) {
+            let Some(content) = crate::body::read_source(snapshot, &indexed.path) else {
+                eprintln!(
+                    "[loct][error] cannot read indexed source '{}' from snapshot roots",
+                    indexed.path
+                );
+                return DispatchResult::Exit(1);
+            };
+            (indexed.path.clone(), indexed.language.clone(), content)
+        } else if let Some(text) =
+            crate::text_universe::resolve_text_file(&snapshot.metadata.roots, wanted)
+        {
+            let content = snapshot.metadata.roots.iter().find_map(|root| {
+                std::fs::read_to_string(std::path::Path::new(root).join(&text.path)).ok()
+            });
+            let Some(content) = content else {
+                eprintln!(
+                    "[loct][error] cannot read tracked text file '{}' from snapshot roots",
+                    text.path
+                );
+                return DispatchResult::Exit(1);
+            };
+            (text.path, text.language, content)
+        } else {
+            eprintln!("[loct][error] '{file}' is outside the snapshot boundary (indexed=false)");
+            return DispatchResult::Exit(1);
+        };
     let lines: Vec<&str> = content.lines().collect();
     if start > lines.len() || end > lines.len() {
         eprintln!(
             "[loct][error] body range {start}-{end} is out of range: '{}' has {} lines",
-            indexed.path,
+            indexed_path,
             lines.len()
         );
         return DispatchResult::Exit(1);
@@ -222,10 +258,10 @@ fn handle_body_range(
     let returned_end = start + returned_lines - 1;
     let mut body = crate::body::SymbolBody {
         symbol: opts.symbol.clone(),
-        file: indexed.path.clone(),
+        file: indexed_path.clone(),
         start_line: start,
         end_line: returned_end,
-        language: indexed.language.clone(),
+        language: indexed_language.clone(),
         source: lines[start - 1..returned_end].join("\n"),
         truncated: returned_lines < total_lines,
         total_lines,
@@ -267,7 +303,7 @@ fn handle_body_range(
 
 /// Handle the `body` command - bounded symbol or coordinate source retrieval.
 pub fn handle_body_command(opts: &BodyOptions, global: &GlobalOptions) -> DispatchResult {
-    use crate::body::query_symbol_body;
+    use crate::body::query_symbol_body_in_file;
 
     let range = match parse_body_range_target(&opts.symbol) {
         Ok(range) => range,
@@ -295,9 +331,22 @@ pub fn handle_body_command(opts: &BodyOptions, global: &GlobalOptions) -> Dispat
         return handle_body_range(&snapshot, opts, global, file, start, end);
     }
 
-    let unfiltered = query_symbol_body(&snapshot, &opts.symbol, opts.line_cap);
-    let had_candidates = !unfiltered.bodies.is_empty();
-    let mut result = unfiltered.filtered_to_file(opts.file.as_deref());
+    // `--file` is applied to candidates before any source read or re-parse.
+    let mut result = query_symbol_body_in_file(
+        &roots[0],
+        &snapshot,
+        &opts.symbol,
+        opts.line_cap,
+        opts.file.as_deref(),
+    )
+    .filtered_to_file(opts.file.as_deref());
+    // Only the "no definition in --file" hint needs to know whether the name
+    // resolves elsewhere; ask the index (no source reads) and only when needed.
+    let had_candidates = !result.bodies.is_empty()
+        || (opts.file.is_some()
+            && !crate::query::query_where_symbol_indexed(&snapshot, &opts.symbol)
+                .results
+                .is_empty());
     if let Err(error) =
         crate::body::apply_read_limits(&mut result.bodies, opts.max_chars, opts.no_limit)
     {
@@ -600,7 +649,102 @@ pub fn handle_query_command(opts: &QueryOptions, global: &GlobalOptions) -> Disp
         print_query_truncation(&result);
     }
 
+    if let Some(error) = &result.error {
+        eprintln!("[loct][error] {error}");
+        if !result.candidates.is_empty() {
+            eprintln!("[loct][error] nearest files:");
+            for candidate in &result.candidates {
+                eprintln!("  {candidate}");
+            }
+        }
+        return DispatchResult::Exit(1);
+    }
+
     DispatchResult::Exit(0)
+}
+
+/// Execute an S-expression query.
+///
+/// `loct query ast` is a parser seam: `QueryKind` does not yet carry an `Ast`
+/// variant (`options.rs` is outside this cut). Band 5 and Band 7 call
+/// [`crate::ast_query::execute_ast_query`] directly. This handler is the CLI
+/// shape those bands dispatch once the subcommand is registered.
+#[allow(dead_code)]
+pub fn handle_ast_query(
+    root: &std::path::Path,
+    query: &str,
+    lang: Option<&str>,
+    files: &[String],
+    limit: Option<usize>,
+    global: &GlobalOptions,
+) -> DispatchResult {
+    use crate::ast_query::{AstQueryRequest, execute_ast_query};
+
+    let roots = vec![root.to_path_buf()];
+    let snapshot =
+        match load_or_create_query_snapshot_for_roots(&roots, &query_global_options(global)) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("[loct][error] {error}");
+                return DispatchResult::Exit(1);
+            }
+        };
+    let request = AstQueryRequest {
+        root,
+        query,
+        lang,
+        files,
+        // Handler default. `execute_ast_query` treats `None` as unlimited.
+        limit: Some(limit.unwrap_or(100)),
+        live: None,
+    };
+    match execute_ast_query(&snapshot, &request) {
+        Ok(report) => {
+            if global.json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => {
+                        eprintln!("[loct][error] Failed to serialize results: {error}");
+                        return DispatchResult::Exit(1);
+                    }
+                }
+            } else if report.matches.is_empty() {
+                let languages = if report.languages_scanned.is_empty() {
+                    "(no language)".to_string()
+                } else {
+                    report.languages_scanned.join(", ")
+                };
+                println!("ast query: (no matches)");
+                println!("  scanned {} file(s) in {languages}", report.files_scanned);
+            } else {
+                for hit in &report.matches {
+                    let symbol = hit.enclosing_symbol.as_deref().unwrap_or("-");
+                    println!(
+                        "{}:{}:{} [{}] {} {} {}",
+                        hit.file,
+                        hit.line,
+                        hit.column,
+                        hit.language,
+                        hit.capture_name,
+                        symbol,
+                        hit.snippet
+                    );
+                }
+                if report.truncated {
+                    println!(
+                        "  … showing {} of {} matches",
+                        report.matches.len(),
+                        report.total
+                    );
+                }
+            }
+            DispatchResult::Exit(0)
+        }
+        Err(error) => {
+            eprintln!("[loct][error] {error}");
+            DispatchResult::Exit(1)
+        }
+    }
 }
 
 fn print_query_truncation(result: &crate::query::QueryResult) {
@@ -854,6 +998,123 @@ pub fn handle_jq_query_command(opts: &JqQueryOptions, global: &GlobalOptions) ->
         }
     }
 
+    DispatchResult::Exit(0)
+}
+
+/// Options for symbol-level `loct impact <file> --symbol <S>`.
+///
+/// Lives here until the command parser carries the flags: the parser and
+/// `ImpactCommandOptions` are Integrator-owned in Wave B. The dispatcher builds
+/// this from `--symbol`, `--depth`, `--reverse`, `--include-tests`, `--limit`
+/// and `--all`, then calls [`handle_deep_impact_command`].
+#[derive(Debug, Clone, Default)]
+pub struct DeepImpactCommandOptions {
+    /// File that defines the symbol (path or unique suffix).
+    pub target: String,
+    /// Symbol to walk back from: `name` or `Type::name`.
+    pub symbol: String,
+    /// Maximum hops; `None` uses `DEEP_IMPACT_DEFAULT_DEPTH`.
+    pub depth: Option<usize>,
+    /// Present production and test reachers under separate keys.
+    pub reverse: bool,
+    /// Print test-file reachers instead of only counting them.
+    pub include_tests: bool,
+    /// Paths per partition; `None` uses `DEEP_IMPACT_DEFAULT_LIMIT`.
+    pub limit: Option<usize>,
+    /// Print every path, ignoring `limit`.
+    pub all: bool,
+    pub root: Option<std::path::PathBuf>,
+}
+
+/// `loct impact <file> --symbol <S>`: witness paths from every symbol that
+/// reaches `S`, merging snapshot bridges with extra Band 4 cross-boundary
+/// edges (UniFFI, XPC, HTTP, DTO).
+pub fn handle_deep_impact_with_edges(
+    opts: &DeepImpactCommandOptions,
+    extra_edges: &[crate::impact::CrossBoundaryEdge],
+    global: &GlobalOptions,
+) -> DispatchResult {
+    use crate::impact::{
+        DEEP_IMPACT_DEFAULT_DEPTH, DEEP_IMPACT_DEFAULT_LIMIT, DeepImpactOptions, ImpactTargetError,
+        deep_impact, format_deep_impact_text, resolve_live_impact_target,
+    };
+
+    if opts.symbol.trim().is_empty() {
+        eprintln!("[loct][error] --symbol needs a symbol name (`name` or `Type::name`)");
+        return DispatchResult::Exit(1);
+    }
+    let target_path = std::path::Path::new(&opts.target);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = if target_path.is_absolute() && !target_path.starts_with(&cwd) {
+        std::iter::successors(target_path.parent(), |p| p.parent())
+            .find(|p| p.join(".git").exists())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| opts.root.clone().unwrap_or(cwd.clone()))
+    } else {
+        opts.root.clone().unwrap_or(cwd.clone())
+    };
+    let snapshot = match load_or_create_snapshot(&root, global) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            eprintln!("[loct][error] {}", e);
+            return DispatchResult::Exit(1);
+        }
+    };
+    let rel_target = target_path
+        .strip_prefix(&root)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(opts.target.clone());
+    let resolved = match resolve_live_impact_target(&snapshot, &root, &rel_target) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            eprintln!("[loct][error] {err}");
+            if !err.candidates().is_empty() {
+                eprintln!("[loct][hint] Candidates: {}", err.candidates().join(", "));
+            }
+            if matches!(err, ImpactTargetError::NotInSnapshot { .. }) {
+                eprintln!(
+                    "[loct][hint] `--symbol` needs the file that DEFINES the symbol; run `loct find {}` to locate it",
+                    opts.symbol
+                );
+            }
+            return DispatchResult::Exit(1);
+        }
+    };
+
+    let options = DeepImpactOptions {
+        max_depth: opts.depth.unwrap_or(DEEP_IMPACT_DEFAULT_DEPTH),
+        reverse: opts.reverse,
+        include_tests: opts.include_tests,
+        limit: if opts.all {
+            None
+        } else {
+            Some(opts.limit.unwrap_or(DEEP_IMPACT_DEFAULT_LIMIT))
+        },
+    };
+    let result = match deep_impact(
+        &snapshot,
+        &resolved,
+        opts.symbol.trim(),
+        &options,
+        extra_edges,
+    ) {
+        Ok(result) => result,
+        Err(err) => {
+            eprintln!("[loct][error] {err}");
+            return DispatchResult::Exit(1);
+        }
+    };
+    if global.json {
+        match serde_json::to_string_pretty(&result) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("[loct][error] Failed to serialize: {}", e);
+                return DispatchResult::Exit(1);
+            }
+        }
+    } else {
+        print!("{}", format_deep_impact_text(&result));
+    }
     DispatchResult::Exit(0)
 }
 

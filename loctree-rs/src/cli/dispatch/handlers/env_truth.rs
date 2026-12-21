@@ -17,6 +17,15 @@ use crate::snapshot::resolve_snapshot_root;
 use super::super::{DispatchResult, load_or_create_snapshot_for_roots};
 
 pub fn run(opts: &EnvTruthOptions, global: &GlobalOptions) -> DispatchResult {
+    run_with_limit(opts, opts.limit, global)
+}
+
+/// Extended entry point accepting `--limit <N>` for W2 parser wiring.
+pub fn run_with_limit(
+    opts: &EnvTruthOptions,
+    limit: Option<usize>,
+    global: &GlobalOptions,
+) -> DispatchResult {
     let roots: Vec<PathBuf> = if opts.roots.is_empty() {
         vec![PathBuf::from(".")]
     } else {
@@ -90,6 +99,7 @@ pub fn run(opts: &EnvTruthOptions, global: &GlobalOptions) -> DispatchResult {
         let render_opts = RenderOptions {
             all: opts.all,
             show_hashes: opts.show_hashes,
+            limit,
         };
         let md = env_truth::render_markdown(&report, &render_opts);
         print!("{md}");
@@ -118,7 +128,7 @@ fn parse_fail_on(tokens: &[String]) -> Result<Vec<FailOnKind>, String> {
             Some(k) => out.push(k),
             None => {
                 return Err(format!(
-                    "unknown --fail-on kind '{tok}'. Allowed: stale-sealed-overrides-fresh-plain, stale-overrides-fresh, multi-source-mismatch, orphan-code-reference, orphan-declaration, any"
+                    "unknown --fail-on kind '{tok}'. Allowed: stale-sealed-overrides-fresh-plain, stale-overrides-fresh, multi-source-mismatch, orphan-code-reference, orphan-declaration, written-by-parent-never-read, read-by-child-never-passed, cross-process, any"
                 ));
             }
         }
@@ -155,6 +165,8 @@ mod tests {
             EnvWarning::OrphanDeclaration { .. } => "orphan_declaration",
             EnvWarning::SealedSecretSuspectedStale { .. } => "sealed_secret_suspected_stale",
             EnvWarning::EncryptedDecodeBlocked { .. } => "encrypted_decode_blocked",
+            EnvWarning::WrittenByParentNeverRead { .. } => "written_by_parent_never_read",
+            EnvWarning::ReadByChildNeverPassed { .. } => "read_by_child_never_passed",
         }
     }
 

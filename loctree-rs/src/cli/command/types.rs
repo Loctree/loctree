@@ -109,10 +109,10 @@ pub enum Command {
     /// Browse a bounded Git timeline.
     History(HistoryOptions),
 
-    /// Detect functional crowds (similar files clustering).
-    Crowd(CrowdOptions),
+    /// Removed in 0.17 (replaced by `twins --subsystems`); kept as a dispatch migration pointer.
+    Crowd,
 
-    /// Unified search around a keyword - files, crowds, and dead exports.
+    /// Unified search around a keyword - files, facts, and dead exports.
     Tagmap(TagmapOptions),
 
     /// Show symbol registry and dead parrots (semantic duplicate detection).
@@ -132,7 +132,7 @@ pub enum Command {
     /// Analyze test coverage gaps.
     Coverage(CoverageOptions),
 
-    /// Sniff for code smells (twins + dead parrots + crowds).
+    /// Sniff for code smells (twins + dead parrots).
     Sniff(SniffOptions),
 
     /// Query snapshot with jq-style filters (loct '.metadata').
@@ -190,6 +190,10 @@ pub enum Command {
     /// the multi-megabyte snapshot body into a prompt.
     SnapshotPath(SnapshotPathOptions),
 
+    /// Export/import the snapshot as one portable JSON envelope
+    /// (`loct snapshot export|import`).
+    SnapshotTransfer(SnapshotTransferOptions),
+
     /// Stream compact file inventory as JSONL with a coverage receipt.
     ///
     /// Snapshot `files[]` is inventory SoT. First JSONL record is the
@@ -203,6 +207,9 @@ pub enum Command {
     /// (snapshot + inventory command), signals (findings). Never embeds
     /// the raw snapshot body.
     Atlas(AtlasOptions),
+
+    /// Interactive 5-section CLI/HTTP onboarding wizard, `config.toml` writer, and Skill + MCP installer.
+    Onboard(OnboardOptions),
 }
 
 impl Default for Command {

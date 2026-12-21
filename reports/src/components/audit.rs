@@ -279,15 +279,6 @@ fn generate_quick_wins(section: &ReportSection) -> Vec<QuickWin> {
         }
     }
 
-    // Suggest reviewing crowds
-    let high_score_crowds = section.crowds.iter().filter(|c| c.score >= 7.0).count();
-    if high_score_crowds > 0 {
-        wins.push(QuickWin {
-            text: format!("Review {} high-severity naming crowds", high_score_crowds),
-            category: "refactor".into(),
-        });
-    }
-
     // Suggest fixing coverage gaps
     let critical_gaps = section
         .coverage_gaps
