@@ -11,6 +11,28 @@ JetBrains artifact story.
 
 ---
 
+## Required distribution check for every stable release
+
+- [ ] Publish the signed bundles to the loct.io registry from loctree-com
+  (`make release-stage`, verify signatures, then `make release-publish`).
+  Run `make deploy` for the landing site. It excludes the registry.
+  Publish Homebrew formulas and verify the stable version on every tap,
+  including legacy taps, from fresh checkouts. Run the following in a
+  disposable shell and compare each result and the installed commit to the tag.
+
+  ```sh
+  set -eu
+  prefix=$(mktemp -d)
+  curl -fsSL https://loct.io/install.sh | INSTALL_DIR="$prefix" LOCTREE_NO_PROFILE_UPDATE=1 sh
+  "$prefix/loct" --version
+  for tap in tap tools cli mcp; do
+    brew tap "loctree/$tap"
+    for formula in "$(brew --repo "loctree/$tap")"/Formula/loct*.rb; do
+      brew info "loctree/$tap/$(basename "$formula" .rb)"
+    done
+  done
+  ```
+
 ## 0. Historical 0.14.2 state snapshot
 
 | Fact | Value |
