@@ -6,8 +6,11 @@ This repository is the public home of the Loctree engine — the full bundle in 
 
 ```bash
 npm install -g @loctree/loctree
-brew install loctree/tools/loct
+brew install loctree/tap/loct
 ```
+
+If you still use the deprecated Homebrew tap, migrate with
+`brew untap loctree/tools && brew install loctree/tap/loct`.
 
 The canonical npm package exposes `loct`, `loctree`, `loctree-mcp` and
 `loctree-lsp`. The maintained names `@loctree/loctree` (canonical),
