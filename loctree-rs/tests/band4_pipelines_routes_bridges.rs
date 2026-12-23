@@ -1,7 +1,7 @@
 //! Band 4 deterministic regression suite:
 //! - Sealed E2E `pipelines` (Tauri + Python + convergence + CLI <32 KB)
 //! - Two-level Tauri anti-FP (`ClipDo` `has_tauri_stack == false`, `signpath-stages.mjs` local `invoke`, `logger.emit`)
-//! - `vista-next` `invoke` `camelCase <-> snake_case` / `rename_all` arg mismatch (`CLOSED -> OPEN`)
+//! - `demo-next` `invoke` `camelCase <-> snake_case` / `rename_all` arg mismatch (`CLOSED -> OPEN`)
 //! - Swift Hummingbird (`use:`, trailing closures, `:param` vs `{param}` drift, `ServerAPIKeyMiddleware`, SSE), LoopbackHTTP, NSXPCProtocol
 //! - FastAPI `@websocket`, 2-level `APIRouter(prefix) + ""`, `BaseHTTPRequestHandler`, `[test]` exclusion
 //! - `EXTERNAL_BOUNDARY` vs `--roots` (Nginx/Caddy proxy rules + `services.yaml`)
@@ -139,12 +139,12 @@ fn tauri_invoke_arg_validation_and_python_convergence_cli() {
     write(
         root,
         "package.json",
-        r#"{"name":"vista-next","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
+        r#"{"name":"demo-next","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
     );
     write(
         root,
         "src-tauri/Cargo.toml",
-        "[package]\nname = \"vista\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
     );
     write(
         root,
@@ -881,12 +881,12 @@ fn tauri_emit_is_function_scoped_and_excludes_test_and_bare_method_internal_call
     write(
         root,
         "package.json",
-        r#"{"name":"vista-scope","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
+        r#"{"name":"demo-scope","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
     );
     write(
         root,
         "src-tauri/Cargo.toml",
-        "[package]\nname = \"vista_scope\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
+        "[package]\nname = \"demo_scope\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
     );
     // Sibling emit inside `setup_emitter` MUST NOT smear onto unrelated `list_patients`
     // in the same file, and `self.unavailable()` MUST NOT jump to `browser.rs`.
@@ -1060,19 +1060,19 @@ fn tauri_emit_to_and_cross_file_const_events_unquoted() {
     write(
         root,
         "package.json",
-        r#"{"name":"vista-events","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
+        r#"{"name":"demo-events","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
     );
     write(
         root,
         "src-tauri/Cargo.toml",
-        "[package]\nname = \"vista_events\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
+        "[package]\nname = \"demo_events\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
     );
     write(
         root,
         "src-tauri/src/events.rs",
         r#"
-pub(super) const PORTAL_CHANGED_EVENT: &str = "vista-portal-status-changed";
-pub const EVENT_LOCK_CHANGED: &str = "vista-lock-changed";
+pub(super) const PORTAL_CHANGED_EVENT: &str = "demo-portal-status-changed";
+pub const EVENT_LOCK_CHANGED: &str = "demo-lock-changed";
 "#,
     );
     write(
@@ -1085,7 +1085,7 @@ use events::{EVENT_LOCK_CHANGED, PORTAL_CHANGED_EVENT};
 pub fn notify(app: &tauri::AppHandle) {
     let _ = app.emit_to("main", PORTAL_CHANGED_EVENT, ());
     let _ = app.emit_to("main", EVENT_LOCK_CHANGED, ());
-    let _ = app.emit("vista-session-authority-changed", ());
+    let _ = app.emit("demo-session-authority-changed", ());
 }
 "#,
     );
@@ -1095,9 +1095,9 @@ pub fn notify(app: &tauri::AppHandle) {
         r#"
 import { listen } from "@tauri-apps/api/event";
 export async function attachListeners() {
-    await listen("vista-portal-status-changed", () => {});
-    await listen("vista-lock-changed", () => {});
-    await listen("vista-session-authority-changed", () => {});
+    await listen("demo-portal-status-changed", () => {});
+    await listen("demo-lock-changed", () => {});
+    await listen("demo-session-authority-changed", () => {});
 }
 "#,
     );
@@ -1106,7 +1106,7 @@ export async function attachListeners() {
     let json: Value = serde_json::from_slice(&out.stdout).expect("pipelines json");
     let summary_text = serde_json::to_string(&json).unwrap();
     assert!(
-        !summary_text.contains("\\\"vista-session-authority-changed\\\""),
+        !summary_text.contains("\\\"demo-session-authority-changed\\\""),
         "event names must not contain surrounding escaped quotes: {summary_text}"
     );
 
@@ -1121,9 +1121,9 @@ export async function attachListeners() {
             matches!(
                 o["name"].as_str(),
                 Some(
-                    "vista-portal-status-changed"
-                        | "vista-lock-changed"
-                        | "vista-session-authority-changed"
+                    "demo-portal-status-changed"
+                        | "demo-lock-changed"
+                        | "demo-session-authority-changed"
                 )
             )
         }),

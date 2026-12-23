@@ -306,7 +306,7 @@ pub struct SubsystemTwinsResult {
 // --- tokens -----------------------------------------------------------------
 
 /// Lowercase words of `text`, split on non-alphanumerics and camelCase
-/// boundaries (`HTTPServer` -> `http`, `server`; `x9bus` stays whole).
+/// boundaries (`HTTPServer` -> `http`, `server`; `a1bus` stays whole).
 fn split_words(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();

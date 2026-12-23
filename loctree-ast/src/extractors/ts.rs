@@ -236,7 +236,7 @@ fn tsx_query_calls() -> &'static Query {
 /// Binds a query body to a grammar, panicking on a malformed query: the bodies
 /// are crate constants, so a failure here is a build bug rather than bad input.
 fn compile(lang: Language, body: &str) -> Query {
-    Query::new(&lang, body).expect("Plan 19 extractor query is well-formed")
+    Query::new(&lang, body).expect("Extractor query is well-formed")
 }
 
 // ---------------------------------------------------------------------------

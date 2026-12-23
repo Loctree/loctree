@@ -1,4 +1,4 @@
-//! Wave C-1 — heuristic cross-file usage resolution over a merged
+//! Heuristic cross-file usage resolution over a merged
 //! [`SymbolGraph`].
 //!
 //! The Wave-B tree-sitter pass is file-local: an identifier only becomes an
@@ -91,7 +91,7 @@ fn resolvable_target(kind: &SymbolKind) -> bool {
 /// Resolve cross-file usage candidates and synthesize heuristic edges.
 ///
 /// `file_imports` maps a repo-relative path to the module names it imports
-/// (`import Pensieve`, `@testable import Pensieve`) so Swift candidates can
+/// (`import Notebook`, `@testable import Notebook`) so Swift candidates can
 /// also bind across an explicit module import, not only intra-module.
 pub fn resolve_cross_file(graph: &mut SymbolGraph, file_imports: &HashMap<String, Vec<String>>) {
     let replay_candidates = super::replay::candidates(graph);

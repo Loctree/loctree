@@ -912,7 +912,6 @@ mod tests {
         assert!(find.contains("--paths-only"));
         assert!(find.contains("-c, --count-only"));
         assert!(find.contains("--offset"));
-        // Advertised flags must stay parseable (private contributor feedback help↔parser drift).
         for flag in ["--root", "--compact", "--project", "--path"] {
             assert!(find.contains(flag), "find help missing {flag}");
         }

@@ -188,30 +188,6 @@ LOCTREE_LSP_PATH=~/.local/bin/loctree-lsp \
 LOCTREE_BUNDLE_LSP=1 make editors-jetbrains-install          # env form, for make targets
 ```
 
-## Release (operator stop-points)
-
-Signing and publishing never happen as a consequence of a push. They are a
-button: `.github/workflows/jetbrains-publish.yml` runs on `workflow_dispatch`
-only, defaults to `dry_run=true`, and fails fast when a Marketplace secret is
-missing rather than silently skipping.
-
-```bash
-gh workflow run jetbrains-publish.yml -f dry_run=true  -f channel=stable  # rehearsal
-gh workflow run jetbrains-publish.yml -f dry_run=false -f channel=stable  # live
-```
-
-The same environment variables drive it locally:
-
-- Signing: `CERTIFICATE_CHAIN`, `PRIVATE_KEY` (both **file paths**),
-  `PRIVATE_KEY_PASSWORD` → `./gradlew signPlugin`.
-- Publishing: `PUBLISH_TOKEN`, optional `PUBLISH_CHANNEL` (`default` = stable)
-  → `./gradlew publishPlugin`.
-
-`jetbrains-plugin.yml` builds, tests, and verifies on every push without any
-Marketplace secrets. Read
-[docs/release/jetbrains-marketplace.md](../../docs/release/jetbrains-marketplace.md)
-— including its **Blockers** section — before the first real publish.
-
 ## License
 
 This plugin is MIT-licensed (see [LICENSE](LICENSE)); the Loctree language

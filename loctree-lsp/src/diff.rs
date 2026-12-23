@@ -1,4 +1,4 @@
-//! Custom LSP request: `loctree/diff` (Plan 11).
+//! Custom LSP request: `loctree/diff`.
 //!
 //! Session-local structural deltas for the routed workspace —
 //! "what changed since I last asked?". The daemon keeps a per-
@@ -54,10 +54,10 @@ const SYMBOLS_REMOVED_CURSOR_KIND: &str = "loctree/diff.symbols_removed";
 pub struct DiffParams {
     /// `epoch` | `lastScan` | `lastQuery` | git-rev (rejected v1).
     pub since: String,
-    /// Plan 13 multi-workspace routing override.
+    /// multi-workspace routing override.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Opaque Plan 12 cursor returned by one of the delta buckets.
+    /// Opaque cursor returned by one of the delta buckets.
     #[serde(default)]
     pub cursor: Option<String>,
     /// Requested page size for paginated edge/symbol deltas.
@@ -201,7 +201,7 @@ pub fn compute(prev: Option<&Snapshot>, current: &Snapshot, since_label: &str) -
     .expect("default diff pagination should not fail")
 }
 
-/// Compute the diff and wrap edge/symbol buckets in Plan 12 cursor pages.
+/// Compute the diff and wrap edge/symbol buckets in cursor pages.
 pub fn compute_paginated(
     prev: Option<&Snapshot>,
     current: &Snapshot,

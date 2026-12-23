@@ -16,7 +16,7 @@
 //!
 //! # Features
 //!
-//! - Vista Galaxy Black Steel Theme (Space/Holographic)
+//! - Galaxy Black Steel Theme (Space/Holographic)
 //! - App-like layout (Fixed Sidebar + Scrollable Content)
 //! - Monospace typography (JetBrains Mono / Inter)
 //! - Responsive tables and graphs
@@ -3841,7 +3841,6 @@ input[type="range"]::-webkit-slider-thumb {
 
 /* =============================================================================
  * W2-C: Atlas + Tools sidebar views
- * Added by prompt W2-C_report-sidebar (Wave 2C).
  * Mirrors the panel/card chrome of cycles + audit so the new sidebar tabs
  * feel native to the existing report.
  * ============================================================================= */

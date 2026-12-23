@@ -1,14 +1,5 @@
-//! Plan 19 Stage 1 — `LangExtractor` trait and shared per-language extraction
-//! contract for tree-sitter-backed exports / imports / calls.
-//!
-//! This module is intentionally **thin** and **leaf** — it does not depend on
-//! `loctree-rs` types so it stays cycle-free. Mirroring shapes (`ExportSymbol`,
-//! `ImportEntry`, `CallEntry`) live here as Plan 19 v1 contract; the cold-scan
-//! dispatcher in `loctree-rs` adapts these into the existing `loctree::types`
-//! representations behind a feature flag (`analyzer.parser = "ts"`).
-//!
-//! Stage 1 ships TS/JS only. Other languages (`py`, `rs`, `go`, `css`, `dart`,
-//! SFC) stay queued for Stage 2 — see `docs/plans/lsp/19-cross-language-unified-surface.md`.
+//! Shared types for tree-sitter export, import and call extraction.
+//! The analyzer adapts these types to the snapshot representation.
 
 use crate::{LangParser, LoctreeTree};
 
@@ -23,7 +14,7 @@ pub use js::JsExtractor;
 pub use py::PyExtractor;
 pub use ts::TsExtractor;
 
-/// Plan 19 v1 export shape — file-coarse view of an exported symbol.
+/// export shape — file-coarse view of an exported symbol.
 ///
 /// Mirrors `loctree::types::ExportSymbol` so the cold-scan dispatcher can
 /// translate without the `loctree-ast` crate taking a reverse dependency on
@@ -39,12 +30,12 @@ pub struct ExportSymbol {
     pub export_type: String,
     /// 1-based line number of the declaration, when available.
     pub line: Option<usize>,
-    /// Byte range of the declaration (Plan 19 stage 1: covers full export
+    /// Byte range of the declaration (stage 1: covers full export
     /// statement node, not just the identifier).
     pub byte_range: (usize, usize),
 }
 
-/// Plan 19 v1 import shape — module path plus the bound symbols.
+/// import shape — module path plus the bound symbols.
 ///
 /// Mirrors `loctree::types::ImportEntry` for the cold-scan dispatcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,7 +65,7 @@ pub struct ImportBinding {
     pub is_namespace: bool,
 }
 
-/// Plan 19 v1 call shape — minimum-viable callsite record.
+/// call shape — minimum-viable callsite record.
 ///
 /// `name` is the function/method identifier being called. `callee` is the full
 /// callee expression as written (`foo`, `obj.method`, `ns.fn`). Subsequent
@@ -95,7 +86,7 @@ pub struct CallEntry {
     pub line: usize,
 }
 
-/// Plan 19 trait — extends `LangParser` with the three primary cold-scan
+/// trait — extends `LangParser` with the three primary cold-scan
 /// extraction surfaces. Stage 1 implements this for TS/JS only.
 pub trait LangExtractor: LangParser {
     /// Walk the tree and emit every export the language considers public

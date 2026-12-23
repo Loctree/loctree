@@ -3,7 +3,7 @@
 #
 # Emits a `loct context` Agent Context Pack as additionalContext at session
 # startup / clear / compact, so every fresh thread starts with structural
-# perception (vc-init Sense 2) without manual invocation.
+# perception (setup Sense 2) without manual invocation.
 #
 # Behavior:
 #   - Skipped silently when:

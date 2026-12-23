@@ -17,12 +17,12 @@ The policy is deliberately asymmetric:
   draws no note. Raw `grep` and `rg` stay legitimate literal/detail lenses.
 - Strict: zero fallback. Any in-repo content search is denied — including the
   `command` spelling — with the full loct recipe map and the
-  `private contributor feedback (not exported)` feedback contract.
+  issue reporting guidance.
 - In both modes pipe filters such as `git status | grep ...`, file listing
   (`rg --files`), stdin filters, and out-of-repo searches are never policed,
   and no tool output is ever mutated.
 - A fallback that exposes a Loctree miss should be appended to
-  `private contributor feedback (not exported)`.
+  the issue tracker.
 
 This is supervision for expert operators, not a security boundary.
 
@@ -58,7 +58,7 @@ In its shipped (advisory) default the guard always exits 0, stays silent on
 malformed payloads or uncertain repository scope, and never rewrites a command
 or its result — knowledge, not enforcement. On our own machines strict mode is
 the supervising surgeon with teeth: the block message is itself the recipe
-map, and a genuine loct gap goes to `private contributor feedback (not exported)` instead of a silent
+map, and a genuine loct gap goes to the issue tracker instead of a silent
 grep fallback. `LOCTREE_FIRST_GUARD=0` silences the hook entirely.
 
 ## Packages
@@ -151,7 +151,7 @@ recall fails.
 AICX continuity is not installed for Gemini yet. The installer says so loudly
 instead of manufacturing a hook whose output path has not been proven.
 
-## Legacy Memex hard cut
+## Migrating from legacy Memex hooks
 
 The following payloads are removed from this package and cleaned from hook
 registrations owned by the old installer:
@@ -236,19 +236,3 @@ operator runtime, the final gate is:
 Do not bypass that doctor for a real installation. The
 `AI_HOOKS_SKIP_DOCTOR=1` switch exists only for isolated installer tests whose
 temporary HOME has no real session corpus or Codex registry.
-
-## Runtime feedback
-
-Append Loctree misses and awkward fallback cases to:
-
-```text
-private contributor feedback (not exported)
-```
-
-Crash and code-signing truth belongs in the evidence cone too. On macOS, inspect
-`~/Library/Logs/DiagnosticReports/*.ips` before reducing a process death to a
-generic startup failure. A sysdump is runtime testimony: exception class,
-termination namespace, faulting thread, binary image, and timestamp are stronger
-than folklore.
-
-𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by vetcoders.

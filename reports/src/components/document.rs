@@ -225,7 +225,7 @@ fn ReportEvidenceFooter(sections: Vec<ReportSection>) -> impl IntoView {
             <div class="evidence-grid">
                 <div class="evidence-item">
                     <span class="evidence-label">"Renderer"</span>
-                    <span class="evidence-value">{format!("loctree-suite v{}", renderer)}</span>
+                    <span class="evidence-value">{format!("loctree v{}", renderer)}</span>
                 </div>
                 <div class="evidence-item">
                     <span class="evidence-label">"Source project"</span>

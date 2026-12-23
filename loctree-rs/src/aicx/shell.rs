@@ -27,7 +27,7 @@ pub const AICX_BINARY_ENV: &str = "LOCT_AICX_BINARY";
 /// Default ceiling on how long a single `aicx` invocation may run.
 ///
 /// Cut 5 follow-up: T0 originally set this to 5 s, but `aicx intents` on a
-/// busy bucket (loctree-suite during the Cut 4/5 marathon, ~100 rows in 7 s
+/// busy bucket (loctree during the Cut 4/5 marathon, ~100 rows in 7 s
 /// wall clock) routinely exceeds that budget, leaving the memory slice
 /// silently empty. 15 s gives realistic stores headroom while still
 /// bounding worst-case latency. Operators can override per-process via
@@ -712,7 +712,7 @@ mod tests {
                 "kind": "intent",
                 "summary": "ship cut5",
                 "evidence": [],
-                "project": "loctree-suite",
+                "project": "loctree",
                 "agent": "claude",
                 "date": "2026-04-28",
                 "timestamp": "2026-04-28T00:00:00Z",
@@ -752,7 +752,7 @@ mod tests {
                     "kind": "decision",
                     "summary": "keep oracle fallback explicit",
                     "evidence": [],
-                    "project": "loctree-suite",
+                    "project": "loctree",
                     "agent": "codex",
                     "date": "2026-05-04",
                     "timestamp": "2026-05-04T12:00:00Z",
@@ -788,7 +788,7 @@ mod tests {
                 {
                     "score": 85,
                     "label": "HIGH",
-                    "project": "Loctree/loctree-suite",
+                    "project": "Loctree/loctree",
                     "agent": "claude",
                     "date": "2026-04-28",
                     "timestamp": "2026-04-28T00:00:00Z",
@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn parse_steer_handles_three_line_blocks() {
-        let payload = "Loctree/loctree-suite | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n  /Users/tester/.aicx/store/foo.md\n\nLoctree/loctree-suite | codex | 2026-04-25 | reports\n  run_id: mrbl-001  prompt_id: cut3-task  model: opus-4.7\n  /Users/tester/.aicx/store/bar.md\n";
+        let payload = "Loctree/loctree | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n  /Users/tester/.aicx/store/foo.md\n\nLoctree/loctree | codex | 2026-04-25 | reports\n  run_id: mrbl-001  prompt_id: cut3-task  model: opus-4.7\n  /Users/tester/.aicx/store/bar.md\n";
         let parsed = parse_steer(payload);
         assert_eq!(parsed.len(), 2);
 
@@ -847,7 +847,7 @@ mod tests {
 
     #[test]
     fn parse_steer_skips_truncated_blocks() {
-        let payload = "Loctree/loctree-suite | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n";
+        let payload = "Loctree/loctree | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n";
         // Path line missing entirely → no entry is produced.
         let parsed = parse_steer(payload);
         assert!(parsed.is_empty());
@@ -887,7 +887,7 @@ mod tests {
                 {
                     "score": 88,
                     "label": "HIGH",
-                    "project": "Loctree/loctree-suite",
+                    "project": "Loctree/loctree",
                     "agent": "codex",
                     "date": "2026-04-28",
                     "matches": ["snippet"],
@@ -946,7 +946,7 @@ mod tests {
                 {
                     "score": 95,
                     "label": "HIGH",
-                    "project": "Loctree/loctree-suite",
+                    "project": "Loctree/loctree",
                     "agent": "claude",
                     "date": "2026-04-30",
                     "matches": ["embedded match"],

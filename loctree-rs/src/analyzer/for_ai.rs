@@ -93,10 +93,6 @@ pub struct ForAiSummary {
     /// Objective-C repo). Present means: `health_score` reflects only
     /// the parsed subset and is NOT a verdict on the repo.
     ///
-    /// See [`is_semantic_code_language`](super::classify::is_semantic_code_language)
-    /// and the 2026-05-22 private contributor feedback hak about `markdown-editor-mac-objc`
-    /// returning `health_score: 100` while loctree could not parse a
-    /// single `.h`/`.m` file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_warning: Option<CoverageWarning>,
 }
@@ -636,10 +632,6 @@ fn compute_summary(
     // subset, not the repo. Cap health at 50 and emit a loud warning so
     // agents do not propagate a false "HEALTHY" verdict.
     //
-    // See private contributor feedback (not exported) 2026-05-22 — `markdown-editor-mac-objc`
-    // returned `health_score: 100` while loctree could not parse a
-    // single `.h`/`.m` file (36 ObjC files invisible). The repo had
-    // command injection in PandocConverter that loctree never surfaced.
     let (coverage_warning, priority) = match coverage_warning_for(analyses, files_analyzed) {
         Some(warning) if warning.kind == "no_files_analyzed" => {
             // Zero-input: unknown, not a capped 50 and not HEALTHY praise.
@@ -694,7 +686,7 @@ fn compute_summary(
 /// - `files_analyzed == 0` — empty/unscanned input (G-VACUOUS-HEALTH).
 ///   Returns `kind: no_files_analyzed` so callers render unknown, not HEALTHY.
 /// - `files_analyzed > 0` AND zero semantic-code-language files. Catches the
-///   2026-05-22 `markdown-editor-mac-objc` case (4 analyzed files, all
+///   2026-05-22 `editor-example` case (4 analyzed files, all
 ///   CSS/Markdown, 36 unparsed `.h`/`.m`).
 fn coverage_warning_for(
     analyses: &[FileAnalysis],
@@ -960,14 +952,6 @@ fn severity_label(severity: DupSeverity) -> &'static str {
 
 /// Heuristic: detect whether the analyzed project ships a Tauri backend.
 ///
-/// private contributor feedback hak 2026-05-18 Screenscribe HAK 2 (`Tauri-pattern false
-/// positive na non-Tauri repo`): `loct insights` was emitting
-/// `[HIGH] Missing Tauri Handlers` on Screenscribe — a pure
-/// Python+JS app with no `tauri.conf.json`, no `src-tauri/`, and no
-/// `[tauri]` in `Cargo.toml`. The detector below short-circuits the
-/// Tauri-specific quick-wins when none of these signals are present, so
-/// non-Tauri repos stop being told to "add #[tauri::command]" for their
-/// custom JS events.
 pub(crate) fn has_tauri_stack(analyses: &[FileAnalysis]) -> bool {
     for fa in analyses {
         let path = fa.path.as_str();
@@ -1003,10 +987,6 @@ pub(crate) fn extract_quick_wins(
 
     let tauri_present = has_tauri_stack(analyses);
 
-    // Priority 1: Missing handlers (runtime errors!) — Tauri-only.
-    // Skipped on non-Tauri repos (per hak 2026-05-18 Screenscribe HAK 2);
-    // the missing_handlers signal there is almost always custom-JS-event
-    // false positive, not a real `invoke()` ↔ `#[tauri::command]` gap.
     for section in sections {
         if !tauri_present {
             break;
@@ -1585,12 +1565,6 @@ mod tests {
         }
     }
 
-    /// Tauri-stack proxy: a fixture `FileAnalysis` whose path matches the
-    /// `has_tauri_stack` heuristic. Tests that exercise the
-    /// `missing_handlers` / `unregistered_handlers` quick-win path must
-    /// supply this in their `analyses` slice, otherwise the post-2026-05-25
-    /// non-Tauri gate filters those wins out (see
-    /// `private contributor feedback (not exported)` hak 2026-05-18 Screenscribe HAK 2).
     fn tauri_stack_marker() -> FileAnalysis {
         FileAnalysis {
             path: "src-tauri/tauri.conf.json".to_string(),
@@ -1748,12 +1722,8 @@ mod tests {
         }
     }
 
-    /// Coverage warning gate (marbles L5 / 2026-05-22 hak): when the
-    /// parsed surface contains zero semantic-code-language files (only
-    /// docs/styles), health score must be capped at 50 and a loud
-    /// `COVERAGE_WARNING` must precede the priority message.
     ///
-    /// Reproduces the `markdown-editor-mac-objc` scenario: 36 unparsed
+    /// Reproduces the `editor-example` scenario: 36 unparsed
     /// `.h`/`.m` ObjC files, loctree analyzes 4 docs files (css+md),
     /// pre-fix health was `100/100`. Post-fix: ≤50 + warning surfaces.
     #[test]
@@ -2042,11 +2012,6 @@ mod tests {
         assert!(wins[0].location.contains("src/app.ts:42"));
     }
 
-    /// private contributor feedback hak 2026-05-18 Screenscribe HAK 2 regression: on a
-    /// non-Tauri repo the `missing_handlers` and `unregistered_handlers`
-    /// quick-wins must be suppressed entirely — they are almost always
-    /// false positives caused by custom JS events (`addEventListener` /
-    /// `dispatchEvent`) being mis-classified as `invoke()` calls.
     #[test]
     fn quick_wins_skip_tauri_handlers_when_no_tauri_stack() {
         let mut section = mock_section("src", 10);
@@ -2067,7 +2032,7 @@ mod tests {
 
         let sections = vec![section];
         // Pure Python+JS analyses, no Tauri marker → handler wins skipped.
-        let analyses = vec![mock_file("screenscribe/cli.py", 100)];
+        let analyses = vec![mock_file("recorder/cli.py", 100)];
         let wins = extract_quick_wins(&sections, &analyses, None);
 
         let leaked_kinds: Vec<&str> = wins
@@ -2373,7 +2338,7 @@ mod tests {
         let sections = vec![section];
         // Tauri marker required for handler quick-wins to be emitted after
         // the 2026-05-25 non-Tauri gate; without it priorities 1-2 would
-        // be filtered out as Screenscribe-class false positives.
+        // be filtered out as Recorder-class false positives.
         let analyses = vec![tauri_stack_marker()];
         let wins = extract_quick_wins(&sections, &analyses, None);
 

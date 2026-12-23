@@ -126,7 +126,7 @@ fn join_relative(dir: &str, spec: &str) -> Option<String> {
 
 /// Synthesize file-level `Includes` / `ImportsModule` edges from the import
 /// surface. Both endpoints are file/module pseudo-symbols (`kind = "file"` /
-/// `"module"`); Wave C-1 resolves them against real targets.
+/// `"module"`); the resolver links them against real targets.
 pub(super) fn include_edges(
     relative: &str,
     imports: &[ImportEntry],

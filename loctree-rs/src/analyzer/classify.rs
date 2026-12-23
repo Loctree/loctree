@@ -1460,14 +1460,14 @@ mod tests {
 
     #[test]
     fn swift_xcode_test_targets_are_classified_as_tests() {
-        assert!(is_test_file("macos/CodescribeTests/SuiteFixtures.swift"));
+        assert!(is_test_file("macos/ExampleAppTests/SuiteFixtures.swift"));
         assert!(is_test_file(
-            "macos/CodescribeTests/OverlayAutoCollapseTests.swift"
+            "macos/ExampleAppTests/OverlayAutoCollapseTests.swift"
         ));
         assert!(is_test_file("AppUITests/Smoke.swift"));
         assert!(!is_test_file("core/test_coverage.rs"));
         assert!(!is_test_file(
-            "macos/Codescribe/Screens/Overlay/OverlayState.swift"
+            "macos/ExampleApp/Screens/Overlay/OverlayState.swift"
         ));
         assert!(!is_test_file("src/attestation.swift"));
     }

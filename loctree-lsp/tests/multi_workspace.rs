@@ -1,4 +1,4 @@
-//! Integration tests for Plan 13 — multi-workspace context routing.
+//! Integration tests for multi-workspace context routing.
 //!
 //! These cover the discovery surface (`discover_loctree_dirs`,
 //! `max_depth_from_options`) and the wire-shape contract for
@@ -16,7 +16,7 @@ use loctree_lsp::{
 use serde_json::json;
 use tempfile::TempDir;
 
-/// Vista monorepo shape: root + apps/web + apps/api/src + packages/ui.
+/// Example monorepo shape: root + apps/web + apps/api/src + packages/ui.
 ///
 /// Each `.loctree/` carries a `snapshot.json` marker so discovery
 /// treats the parent as a real addressable sub-project. Empty
@@ -152,7 +152,7 @@ fn workspaces_response_serializes_root_first_then_subs() {
 }
 
 /// A real snapshot saved into a sub-project's `.loctree/` should be
-/// loadable independently — proves Plan 13's per-workspace ownership.
+/// loadable independently — proves per-workspace ownership.
 #[tokio::test]
 async fn subproject_snapshot_loads_independently() {
     let temp = TempDir::new().expect("tempdir");

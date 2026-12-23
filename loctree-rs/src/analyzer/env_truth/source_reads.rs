@@ -76,7 +76,7 @@ static RUST_ENV_WRAPPER_READ: Lazy<Regex> = Lazy::new(|| {
 ///
 /// ```text
 /// stt_engine: effective_env_string(
-///     "CODESCRIBE_STT_ENGINE",
+///     "EXAMPLEAPP_STT_ENGINE",
 /// ```
 ///
 /// Long argument lists get wrapped as a matter of routine, so a scanner that
@@ -742,11 +742,11 @@ mod tests {
         // H5a: a Python-heavy repo previously reported 0 read sites because
         // the inventory only scanned rust/swift/js.
         let mut reads = Vec::new();
-        let source = "import os\nv = os.environ.get(\"SCREENSCRIBE_MODEL\")\nw = os.environ[\"API_BASE\"]\nx = os.getenv(\"CACHE_DIR\", None)\ny = os.environ.get(dynamic_key)\n";
+        let source = "import os\nv = os.environ.get(\"RECORDER_MODEL\")\nw = os.environ[\"API_BASE\"]\nx = os.getenv(\"CACHE_DIR\", None)\ny = os.environ.get(dynamic_key)\n";
         collect_file_reads("python", "app/config.py", source, &mut reads);
         let names: Vec<&str> = reads.iter().map(|r| r.name.as_str()).collect();
         assert!(
-            names.contains(&"SCREENSCRIBE_MODEL"),
+            names.contains(&"RECORDER_MODEL"),
             "environ.get literal: {names:?}"
         );
         assert!(names.contains(&"API_BASE"), "environ[] literal: {names:?}");
@@ -794,22 +794,19 @@ mod tests {
         assert!(reads.iter().all(|read| !read.access_kind.contains("TOKEN")));
     }
 
-    /// Tier 2. Regression for the 2026-08-16 Codescribe hak: the live STT
-    /// contract keys are read through `effective_env_string(..)`, never through
-    /// `env::var`, so a `env::var`-only scanner reported them as non-existent.
     #[test]
     fn accessor_wrappers_count_as_reads() {
         let mut reads = Vec::new();
         collect_file_reads(
             "rust",
             "bridge/src/config.rs",
-            "stt_engine: effective_env_string(\"CODESCRIBE_STT_ENGINE\", settings, &env_file),\n\
+            "stt_engine: effective_env_string(\"EXAMPLEAPP_STT_ENGINE\", settings, &env_file),\n\
              let idle = env_u64(\"IDLE_UNLOAD_SECS\", 300);\n",
             &mut reads,
         );
 
         let names: Vec<&str> = reads.iter().map(|read| read.name.as_str()).collect();
-        assert_eq!(names, vec!["CODESCRIBE_STT_ENGINE", "IDLE_UNLOAD_SECS"]);
+        assert_eq!(names, vec!["EXAMPLEAPP_STT_ENGINE", "IDLE_UNLOAD_SECS"]);
         assert_eq!(reads[0].access_kind, "effective_env_string()");
         assert_eq!(reads[0].line, 1);
     }
@@ -832,7 +829,7 @@ mod tests {
     }
 
     /// rustfmt wraps long argument lists as a matter of routine. A one-line
-    /// scanner therefore misses real wrappers systematically — in Codescribe it
+    /// scanner therefore misses real wrappers systematically — in ExampleApp it
     /// saw 1 of the 3 `effective_env_string` call sites.
     #[test]
     fn calls_broken_across_lines_are_still_reads() {
@@ -841,7 +838,7 @@ mod tests {
             "rust",
             "bridge/src/config.rs",
             "stt_engine: effective_env_string(\n\
-             \x20   \"CODESCRIBE_STT_ENGINE\",\n\
+             \x20   \"EXAMPLEAPP_STT_ENGINE\",\n\
              \x20   settings.stt_engine.clone(),\n\
              ),\n\
              let raw = std::env::var(\n\
@@ -856,7 +853,7 @@ mod tests {
         let names: Vec<&str> = reads.iter().map(|read| read.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["CODESCRIBE_STT_ENGINE", "SPLIT_DIRECT_READ"],
+            vec!["EXAMPLEAPP_STT_ENGINE", "SPLIT_DIRECT_READ"],
             "the write-shaped wrapper must stay out even when broken across lines"
         );
         // The read is attributed to the call site, matching the single-line case.
@@ -884,7 +881,7 @@ mod tests {
 
     /// Mutation verbs beyond the obvious `set_`/`remove_` pair: `save_to_env`
     /// and `restore_env_for_test` write the environment, and both were counted
-    /// as readers on the first pass over the Codescribe tree.
+    /// as readers on the first pass over the ExampleApp tree.
     #[test]
     fn mutation_verbs_are_rejected() {
         let mut reads = Vec::new();
@@ -950,8 +947,8 @@ mod tests {
             "pub const PROMOTED_SETTINGS_KEYS: &[&str] = &[\n\
              \x20   \"WHISPER_MODEL\",\n\
              \x20   // comment between entries\n\
-             \x20   \"CODESCRIBE_ASR_MODE\",\n\
-             \x20   \"CODESCRIBE_CLOUD_CONSENT\",\n\
+             \x20   \"EXAMPLEAPP_ASR_MODE\",\n\
+             \x20   \"EXAMPLEAPP_CLOUD_CONSENT\",\n\
              ];\n\
              pub const UNRELATED_LIMITS: &[usize] = &[1, 2];\n\
              let ignored = \"NOT_IN_A_REGISTRY\";\n",
@@ -963,8 +960,8 @@ mod tests {
             names,
             vec![
                 "WHISPER_MODEL",
-                "CODESCRIBE_ASR_MODE",
-                "CODESCRIBE_CLOUD_CONSENT"
+                "EXAMPLEAPP_ASR_MODE",
+                "EXAMPLEAPP_CLOUD_CONSENT"
             ],
             "registry harvesting must start at the opener and stop at `];`"
         );

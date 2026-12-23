@@ -2589,19 +2589,7 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
     )
 }
 
-/// Hard cap on lines for each Atlas card body (JSON payload only — frame
-/// lines like the header / lead / footer are added on top). Mirrors the
-/// 2026-05-21 operator decision that no single card should pass 1000 lines
-/// and surface the truncation honestly when it does.
-///
-/// private contributor feedback hak 2026-05-23 #3: the Memory Trail card was emitting
-/// 740 lines / 35 KB out of a ~50 KB atlas (87 % of total bytes). Without
-/// a per-card cap, one fat slice silently pushed the other five cards
-/// off the operator's screen budget. The cap below truncates the JSON
-/// payload to `ATLAS_CARD_JSON_LINE_CAP` lines and appends a clear
-/// `// truncated: N more lines, run \`loct context --full --json\` for
-/// raw data` marker so the operator never reads a clipped card as
-/// canonical truth.
+/// Maximum JSON payload lines per card, excluding headings and footers.
 pub(crate) const ATLAS_CARD_JSON_LINE_CAP: usize = 1000;
 
 fn render_json_card(
@@ -3423,10 +3411,6 @@ mod tests {
         assert_eq!(catalog_tasks, task_dirs.len());
     }
 
-    /// private contributor feedback hak 2026-05-23 #3 regression: a fat JSON card body
-    /// must be truncated to the per-card line cap and append a clearly
-    /// labelled tail so the operator never reads a clipped card as
-    /// canonical truth.
     #[test]
     fn cap_json_payload_truncates_with_marker_pointing_at_sibling() {
         let big: String = (0..1500)
@@ -3474,9 +3458,6 @@ mod tests {
         );
     }
 
-    /// private contributor feedback tail 2026-06-22 regression: an over-cap card body must keep
-    /// the complete payload around (for the sibling artifact) and embed an
-    /// on-card marker pointing at that concrete file.
     #[test]
     fn render_json_card_overflow_carries_full_payload_and_marker() {
         let pack = ContextPack::empty(ProjectIdentity {
@@ -3590,9 +3571,6 @@ mod tests {
         );
     }
 
-    /// private contributor feedback tail 2026-06-22 regression: the manifest must explicitly
-    /// flag partial cards and name the concrete complete artifact, instead of
-    /// silently quoting a line count for a clipped card.
     #[test]
     fn manifest_marks_partial_cards_and_points_to_full_artifact() {
         let manifest = ContextAtlasManifest {
@@ -4258,7 +4236,7 @@ mod tests {
                 {
                     "intent_id": "int1:hubthesis0000001",
                     "target": { "kind": "path", "path": "src/types.rs" },
-                    "thesis": "centralizacja shared types utrzymana; rozbicie odrzucone",
+                    "thesis": "keep shared types together",
                     "status": "current",
                     "authority": "operator_confirmed",
                     "verification_status": "verified",
@@ -4271,7 +4249,7 @@ mod tests {
                 {
                     "intent_id": "int1:repothesis000001",
                     "target": { "kind": "repo" },
-                    "thesis": "force-feed pełnej struktury; on-demand zakazany dla warstwy bazowej",
+                    "thesis": "load the index at startup",
                     "status": "current",
                     "authority": "agent_derived",
                     "verification_status": "unverified",
@@ -4281,22 +4259,22 @@ mod tests {
                 {
                     "intent_id": "int1:antithesis000001",
                     "target": { "kind": "path", "path": "install.sh" },
-                    "thesis": "shadow-cleanup kasował binarki hosta — nie przywracać",
+                    "thesis": "preserve existing binaries",
                     "status": "disputed",
                     "authority": "operator_confirmed",
                     "verification_status": "verified",
                     "valid_from": "2026-06-30T09:00:00Z",
-                    "refs": [{ "evidence_event_id": "ev1:z", "ref": "session:0ac52090-0000-0000-0000-000000000000#turn-7" }]
+                    "refs": [{ "evidence_event_id": "ev1:z", "ref": "session:33333333-0000-0000-0000-000000000000#turn-7" }]
                 },
                 {
                     "intent_id": "int1:oldthesis0000001",
                     "target": { "kind": "path", "path": "src/types.rs" },
-                    "thesis": "per-plik atomic write uznany za wystarczający",
+                    "thesis": "replace files atomically",
                     "status": "superseded",
                     "authority": "agent_derived",
                     "verification_status": "verified",
                     "valid_from": "2026-06-04T08:00:00Z",
-                    "refs": [{ "evidence_event_id": "ev1:w", "ref": "session:e0568e95-0000-0000-0000-000000000000#turn-3" }]
+                    "refs": [{ "evidence_event_id": "ev1:w", "ref": "session:22222222-0000-0000-0000-000000000000#turn-3" }]
                 },
                 {
                     "intent_id": "int1:brokenthesis0001",
@@ -4357,23 +4335,23 @@ mod tests {
         assert!(md.contains("\nsrc/types.rs\n"));
         assert!(
             md.contains(
-                "  ✓[V] 2026-07-12 · operator_confirmed · centralizacja shared types utrzymana; rozbicie odrzucone · session 11111111 §turn-42"
+                "  ✓[V] 2026-07-12 · operator_confirmed · keep shared types together · session 11111111 §turn-42"
             ),
             "hub thesis must follow the golden grammar: {md}"
         );
         // Repo-wide thesis keeps the opaque chunk ref verbatim.
         assert!(md.contains("## Repo-wide"));
-        assert!(md.contains("  ✓[U] 2026-07-13 · agent_derived · force-feed"));
+        assert!(md.contains("  ✓[U] 2026-07-13 · agent_derived · load the index"));
         assert!(md.contains("· chunk:deadbeef01"));
         // Anti-recommendation renders ✗ and the current+refuted entry is
         // demoted there — ✓[R] never appears.
         assert!(md.contains("## Anti-recommendations (AicxFailure)"));
-        assert!(md.contains("✗[V] 2026-06-30 · operator_confirmed · shadow-cleanup"));
+        assert!(md.contains("✗[V] 2026-06-30 · operator_confirmed · preserve existing"));
         assert!(md.contains("✗[R] 2026-07-01 · inferred · producer-side contract violation"));
         assert!(!md.contains("✓[R]"), "refuted ⊥ current: {md}");
         // Superseded history collected at the end, ⊘-marked.
         let superseded_pos = md.find("## Superseded").expect("superseded section");
-        assert!(md[superseded_pos..].contains("⊘[V] 2026-06-04 · agent_derived · per-plik"));
+        assert!(md[superseded_pos..].contains("⊘[V] 2026-06-04 · agent_derived · replace files"));
         for section in ["## Per-hub", "## Repo-wide", "## Anti-recommendations"] {
             assert!(
                 md.find(section).expect("section") < superseded_pos,

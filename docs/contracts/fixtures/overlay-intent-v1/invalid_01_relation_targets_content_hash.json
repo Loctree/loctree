@@ -1,6 +1,6 @@
 {
   "schema": "loctree.overlay.intent.v1",
-  "repo_id": "Loctree/loctree-suite",
+  "repo_id": "Loctree/loctree",
   "snapshot_commit": "48a9526d",
   "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
   "store_revision": "sr1:5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a",
@@ -11,7 +11,7 @@
       "intent_id": "int1:bbbb444455556666",
       "content_hash": "ch1:22ff22ff22ff22ff22ff22ff22ff22ff22ff22ff22ff22ff22ff22ff22ff22ff",
       "target": { "kind": "repo" },
-      "thesis": "KONTRAKT ZŁAMANY CELOWO: relacja celuje w content_hash zamiast intent_id — relacje wiszą po każdej zmianie treści klastra (v3 bug).",
+      "thesis": "Check the example configuration.",
       "status": "current",
       "authority": "agent_derived",
       "verification_status": "unverified",
@@ -27,7 +27,7 @@
       ],
       "refs": [
         {
-          "evidence_event_id": "ev1:codex:9f1d2b73-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567",
+          "evidence_event_id": "ev1:codex:55555555-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567",
           "ref": "chunk:d9100591-0007"
         }
       ]

@@ -4,7 +4,7 @@
 //! params, similarity, dead status, cross-matches) — same shape as the
 //! `loct find` CLI, mapped to JSON for daemon-mode agent consumption.
 //!
-//! Plan 07 of the LSP roadmap.
+//!
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
@@ -79,11 +79,10 @@ pub struct FindParams {
     /// Cap each match list to this many entries (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Workspace project root override. Reserved for Plan 13
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Opaque Plan 12 cursor returned by any paginated match bucket.
+    /// Opaque cursor returned by any paginated match bucket.
     #[serde(default)]
     pub cursor: Option<String>,
     /// Requested page size for paginated match buckets.
@@ -105,15 +104,14 @@ pub struct FindParams {
     /// Literal mode only: zero-based occurrence offset for paged output.
     #[serde(default)]
     pub offset: usize,
-    /// **Plan 18 v1 contract.** Stable identifier for the symbol the
+    /// Stable identifier for the symbol the
     /// caller wants to anchor on (`<file_path>::<symbol_name>`). When
     /// present, the response echoes it back so agents can correlate
     /// chunked or paginated calls without re-deriving the id.
     ///
     /// v1 ids only survive renames within a file when the symbol name
     /// is unchanged — see [`SymbolIdV1`] doc comment for the v2
-    /// contract roadmap (deferred until the tree-sitter substrate
-    /// from Plan 16 lands).
+    /// contract.
     #[serde(default)]
     pub symbol_id: Option<SymbolIdV1>,
 }
@@ -145,8 +143,7 @@ pub struct FindResponse {
     pub symbol_id: Option<SymbolIdV1>,
     /// Wire version of the symbol-id contract in this response. Always
     /// emitted so clients can probe before relying on body-sensitive
-    /// behavior (current value: `"v1-string"` — body hash deferred to
-    /// Plan 18 v2).
+    /// behavior (current value: `"v1-string"`).
     pub symbol_id_version: &'static str,
     /// **Literal mode only.** Exact identifier-boundary occurrences from the
     /// W1 truth layer, byte-for-byte identical to `loct occurrences` /

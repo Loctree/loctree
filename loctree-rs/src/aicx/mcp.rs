@@ -452,7 +452,7 @@ mod tests {
             "results": 1,
             "items": [
                 {
-                    "project": "Loctree/loctree-suite",
+                    "project": "Loctree/loctree",
                     "agent": "codex",
                     "date": "2026-04-28",
                     "kind": "reports",
@@ -465,7 +465,7 @@ mod tests {
         }"#;
         let parsed = parse_mcp_steer(payload);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].project, "Loctree/loctree-suite");
+        assert_eq!(parsed[0].project, "Loctree/loctree");
         assert_eq!(parsed[0].run_id.as_deref(), Some("impl-1"));
         assert_eq!(parsed[0].source_chunk_path, "/tmp/chunk.md");
     }

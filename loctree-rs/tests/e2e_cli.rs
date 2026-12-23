@@ -2217,12 +2217,12 @@ case "$1" in
     {
       "kind": "intent",
       "summary": "{\"call_id\":\"call_123\",\"unified_diff\":\"diff --git a/src/types.ts b/src/types.ts\\n--- a/src/types.ts\\n+++ b/src/types.ts\\n@@ -1 +1 @@\\n-old\\n+new\"}",
-      "project": "loctree-suite",
+      "project": "loctree",
       "agent": "codex",
       "date": "2026-06-11",
       "timestamp": "2026-06-11T12:00:00Z",
       "session_id": "pill-honesty",
-      "source_chunk": "/tmp/aicx/store/loctree-suite/2026-06-11/codex/pill-honesty.md"
+      "source_chunk": "/tmp/aicx/store/loctree/2026-06-11/codex/pill-honesty.md"
     }
   ]
 }
@@ -3061,7 +3061,7 @@ mod auto_scan {
 
     #[test]
     fn monorepo_with_legacy_sub_loctree_preserves_root_project_identity() {
-        // Regression for the scope-drift bug Monika reported in 0.9.3:
+        // Regression for the scope-drift bug in 0.9.3:
         // `loct context --file sub-tauri/...` from monorepo root would
         // shadow-pick a stale per-branch snapshot from a sub-`.loctree/`
         // (often left over from another env) and report the sub-project
@@ -4142,10 +4142,6 @@ mod analysis_commands {
 
     #[test]
     fn follow_all_json_emits_single_aggregated_object() {
-        // private contributor feedback (not exported) (2026-06-19): `loct --help` advertised `follow all`
-        // and global `--json`, but `loct follow all --json` errored
-        // ("not available yet"). It must now emit ONE valid JSON object with
-        // per-scope machine-readable counts.
         let fixture = fixtures_path().join("circular_imports");
 
         let assert = loctree()
@@ -5906,8 +5902,6 @@ mod management_commands {
             .stdout(predicate::str::starts_with("{").or(predicate::str::starts_with("[")));
     }
 
-    // CLI flag drift (private contributor feedback (not exported)): `loct find --mode <x>` used to fail with
-    // `Unknown option '--mode'`. It now aliases 1:1 onto the mode flags.
     #[test]
     fn find_mode_alias_where_symbol_does_not_error() {
         let fixture = fixtures_path().join("simple_ts");
@@ -5990,7 +5984,7 @@ mod management_commands {
             .success();
     }
 
-    /// Plan 23 round-trip: `loct report --output <path>` against a real fixture
+    /// round-trip: `loct report --output <path>` against a real fixture
     /// must write an HTML artifact whose body contains analyzer-derived facts
     /// for that fixture, not generic shell text or sample data.
     #[test]
@@ -6023,7 +6017,7 @@ mod management_commands {
         );
         let html = std::fs::read_to_string(&report_path).expect("read generated HTML");
 
-        // Provenance (Plan 23 round-trip evidence contract).
+        // Provenance (round-trip evidence contract).
         assert!(
             html.contains("<!DOCTYPE html>"),
             "report must start with DOCTYPE, got first chars: {:?}",
@@ -6063,7 +6057,7 @@ mod management_commands {
         }
 
         // JS asset emitted next to the report so the graph survives opening
-        // the artifact directly from disk (Plan 23 acceptance criterion).
+        // the artifact directly from disk (acceptance criterion).
         let cytoscape_path = report_path
             .parent()
             .unwrap()
@@ -6075,7 +6069,7 @@ mod management_commands {
         );
     }
 
-    /// Plan 23: `loct report` with no `--output` must write HTML to the
+    /// `loct report` with no `--output` must write HTML to the
     /// canonical artifacts directory beside the snapshot. Previously the
     /// command only refreshed cached JSON and silently skipped the HTML
     /// write — the help text promised HTML, the behaviour did not.
@@ -6969,7 +6963,7 @@ export const app = bootOnly + lazyThing;
 }
 
 // ============================================
-// Cut 8 (P0) — `loct env-truth` declaration-side audit
+// `loct env-truth` declaration-side audit
 // ============================================
 
 mod env_truth {
@@ -7284,13 +7278,13 @@ mod env_truth {
         assert!(stdout.contains("sha256:"));
     }
 
-    /// W2-c: default report stays small even on a codescribe-like surface
+    /// W2-c: default report stays small even on a exampleapp-like surface
     /// (the 2026-line wall regression).
     #[test]
     fn default_report_is_bounded_under_200_lines() {
         let temp = TempDir::new().unwrap();
         stage_env_drift(&temp, 30, 2);
-        // Add a codescribe-like pile of one-off declarations to fatten the
+        // Add a exampleapp-like pile of one-off declarations to fatten the
         // would-be full dump.
         let mut extra = String::new();
         for i in 0..120 {
@@ -7514,7 +7508,7 @@ mod env_truth {
 mod occurrences_cli {
     use super::*;
 
-    /// W1-A regression — the codescribe `utterance_id` failure class.
+    /// W1-A regression — the exampleapp `utterance_id` failure class.
     ///
     /// `loct occurrences <ident>` must find LOCAL-variable occurrences buried
     /// inside a large function — exactly the case `find`/`tagmap` missed (they
@@ -7522,7 +7516,7 @@ mod occurrences_cli {
     /// local `let mut` init and the increments, every result tagged
     /// `source: "literal"` and never a fuzzy suggestion.
     #[test]
-    fn occurrences_finds_local_idents_codescribe_class() {
+    fn occurrences_finds_local_idents_exampleapp_class() {
         let fixture = fixtures_path().join("occurrences_local_idents");
 
         let output = loctree()
@@ -8082,13 +8076,6 @@ mod occurrences_cli {
         );
     }
 
-    // private contributor feedback 2026-08-11: the find JSON envelope key changed with the mode
-    // (`literal_matches` vs `regex_matches`) and nothing announced it. A parser
-    // written against one key reads the other mode as zero occurrences with
-    // `coverage: None` — i.e. "not found" instead of "wrong key", which is the
-    // one failure shape the coverage line exists to prevent. Both modes must now
-    // also answer to a stable `matches` alias, without dropping the historical
-    // per-mode key that loctree-lsp and loctree-mcp still read.
     #[test]
     fn find_json_exposes_mode_stable_matches_alias() {
         let temp = TempDir::new().unwrap();
@@ -8583,7 +8570,7 @@ mod find_literal_cli {
     /// `loct find --literal <ident> --json` must return a `literal_matches`
     /// section whose occurrences are byte-for-byte the same lines `loct
     /// occurrences` surfaces — every result tagged `source: "literal"`, and the
-    /// buried-local codescribe lines (`let mut utterance_id`, `utterance_id += 1`)
+    /// buried-local exampleapp lines (`let mut utterance_id`, `utterance_id += 1`)
     /// present. This is the W1-B acceptance: when the mode says literal, the
     /// answer is literal.
     #[test]
@@ -10465,7 +10452,7 @@ mod dead_truth {
         );
     }
 
-    /// Empiria: codescribe stt-bridge — runtime entry files spawned only by
+    /// Empiria: exampleapp stt-bridge — runtime entry files spawned only by
     /// string. The fixture carries BOTH a Cargo [[bin]]
     /// (`src/bin/stt_bridge.rs`) and a package.json bin
     /// (`daemon/voice_daemon.js`, spawned via `spawn('voice-daemon')`).
@@ -10832,10 +10819,6 @@ mod dead_truth {
         }
     }
 
-    /// Regression for W5.1 (private contributor feedback (not exported) 2903,2978,2990,3052): dash-prefixed
-    /// literals must not be parsed as CLI options. `find --literal -- <str>`
-    /// and `occurrences -- <str>` must work (or the lenient post-literal path).
-    /// The bug is not closed until a test would catch regression on the parser.
     #[test]
     fn find_and_occurrences_accept_dashed_literals_via_separator_or_lenient() {
         let (fixture, cache) = dead_truth_fixture("dead_truth_spawn");

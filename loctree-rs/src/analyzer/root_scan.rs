@@ -1166,12 +1166,6 @@ fn scan_single_root(
             .iter()
             .map(|analysis| (analysis.path.as_str(), analysis.language.as_str()))
             .collect();
-        // A bare-name usage is only trustworthy when exactly one file exports
-        // that type name *in the using file's own language*. With two or
-        // more same-language exporters (nested `enum Error` in several files,
-        // same type name across Xcode targets) the edge target is a guess,
-        // and guessing wrong floods fan-in with module-sized clusters
-        // (private contributor feedback (not exported) 2026-07-25, blinksh/blink).
         let mut implicit_exporter_count: HashMap<(&str, &str), usize> = HashMap::new();
         for (name, path) in &implicit_symbol_exports {
             if let Some(lang) = path_language.get(path.as_str()) {

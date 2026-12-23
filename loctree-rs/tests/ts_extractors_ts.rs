@@ -1,4 +1,4 @@
-//! Plan 19 Stage 1 — integration coverage for the tree-sitter TS/JS extractor
+//! integration coverage for the tree-sitter TS/JS extractor
 //! pipeline reachable through `analyzer::scan::ts_dispatch_js`.
 //!
 //! These tests exercise the public-facing surface (FileAnalysis fields) so we

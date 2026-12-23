@@ -1,4 +1,4 @@
-//! Plan 19 Stage 1 — tree-sitter parity sanity vs hand-computed expectations
+//! tree-sitter parity sanity vs hand-computed expectations
 //! on the `simple_ts` fixture. Runs as `#[ignore]` so it stays out of the
 //! green test set; invoke explicitly to print a per-category match table.
 //!

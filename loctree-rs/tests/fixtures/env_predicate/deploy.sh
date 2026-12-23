@@ -3,7 +3,7 @@
 # builtins must produce ZERO orphan env reads; $DEPLOY_TOKEN stays a real one.
 set -euo pipefail
 
-APP_NAME="codescribe"
+APP_NAME="exampleapp"
 GREEN='\033[0;32m'
 NC='\033[0m'
 export RELEASE_CHANNEL="stable"

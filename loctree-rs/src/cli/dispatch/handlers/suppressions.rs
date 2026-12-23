@@ -11,13 +11,6 @@
 //!
 //! # Tier boundary (read once, internalize forever)
 //!
-//! This handler is **free-tier scope**. It does NOT call semantic similarity
-//! search, embedding-based suggestion, or LLM classification — and it MUST
-//! NOT in any future revision. Adding "this suppression looks suspicious"
-//! enrichment crosses into paid-tier Wave 7+ territory (see
-//! `analyzer::suppression_inventory` module docs). Future agents touching
-//! this file: keep the path literal-only or add an explicit
-//! `feature = "semantic"` flag boundary.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 

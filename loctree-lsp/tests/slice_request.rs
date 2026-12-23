@@ -1,4 +1,4 @@
-//! Integration test for the `loctree/slice` custom LSP request (Plan 05).
+//! Integration test for the `loctree/slice` custom LSP request.
 //!
 //! Covers: params deserialization, `HolographicSlice` → `SliceResponse`
 //! mapping, response serialization shape (paths-only contract — no
@@ -188,8 +188,8 @@ fn response_serializes_identity_when_attached() {
         commit: Some("abc1234".into()),
         snapshot_id: "main@abc1234".into(),
         scan_id: Some("main@abc1234".into()),
-        repo: Some("loctree-suite".into()),
-        owner_repo: Some("Loctree/loctree-suite".into()),
+        repo: Some("loctree".into()),
+        owner_repo: Some("Loctree/loctree".into()),
     });
     let json = serde_json::to_value(&response).expect("response serializes");
     let identity = json
@@ -203,8 +203,8 @@ fn response_serializes_identity_when_attached() {
     assert_eq!(identity["commit"], "abc1234");
     assert_eq!(identity["snapshot_id"], "main@abc1234");
     assert_eq!(identity["scan_id"], "main@abc1234");
-    assert_eq!(identity["repo"], "loctree-suite");
-    assert_eq!(identity["owner_repo"], "Loctree/loctree-suite");
+    assert_eq!(identity["repo"], "loctree");
+    assert_eq!(identity["owner_repo"], "Loctree/loctree");
 }
 
 #[test]

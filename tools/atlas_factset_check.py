@@ -30,8 +30,7 @@ Legacy mode (E1-01a forcefeed probe)::
     python3 tools/atlas_factset_check.py --payload <file> [--receipt <manifest.json>] [--out <file>]
 
 Substring completeness check over a captured bootstrap feed. Exit 0 always
-(the probe's caller decides). Kept verbatim so ``tools/forcefeed-probe/run.sh``
-continues to work.
+(the probe's caller decides). The caller evaluates the resulting counts.
 """
 
 from __future__ import annotations

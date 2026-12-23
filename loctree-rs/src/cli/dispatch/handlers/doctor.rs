@@ -139,7 +139,7 @@ pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
     }
 
     // No mode flag picked → pick the right default for *this* invocation.
-    // The vc-init skill instructs operators to call `doctor()` before any
+    // The setup skill instructs operators to call `doctor()` before any
     // edit window to compare fingerprint against the last call. The old
     // default (global cache list of every cached project) made that reflex
     // useless — operators got 9000+ tmp fixtures, not a diagnostic for the
@@ -344,7 +344,7 @@ fn needs_default_mode(opts: &DoctorOptions, _global: &GlobalOptions) -> bool {
 enum DefaultMode {
     /// The current working directory has a recognizable snapshot; run a
     /// per-project scope diagnostic for it (the Living Tree fingerprint
-    /// check that the `vc-init` skill assumes).
+    /// check that the `setup` skill assumes).
     PerProject(PathBuf),
     /// No snapshot near the cwd. Emit the hint and walk NOTHING — the
     /// historical implicit fallback to the global `--list` violated the
@@ -1568,7 +1568,7 @@ mod tests {
             .path()
             .canonicalize()
             .expect("canonicalize project root");
-        // Empty cache, but operator asked about a specific project. We
+        // The cache is empty for the requested project. We
         // should synthesize a NotFound entry rather than swallow the gap.
         let mut entries: Vec<CacheEntry> = Vec::new();
         annotate_scope(&mut entries, Some(&canonical_root));

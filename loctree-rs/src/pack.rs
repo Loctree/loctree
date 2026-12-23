@@ -68,10 +68,6 @@ const MAKE_RUNTIME_TARGET_LIMIT: usize = 6;
 /// token hits (path +5 / export +3) so `launch.sh` is not buried by recency
 /// hotspots that merely share a word (G-TASK-RANKING).
 const EXACT_NAME_TASK_BOOST: usize = 50;
-/// Task prose that carries no structural signal. Matched as substrings
-/// (`the` → `theme`, `for` → `format`) these words buried the files a task
-/// actually named under every file with a long export list
-/// (G-TASK-RANKING, private contributor feedback (not exported) 2026-10-16).
 const TASK_STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "into", "that", "this", "when", "then", "than", "not",
     "are", "was", "were", "has", "have", "had", "add", "fix", "make", "use", "using", "via", "per",
@@ -3115,9 +3111,6 @@ fn compose_risk_slice_shared(
         })
         .collect();
 
-    // Successful zero-file corpus is not `missing_snapshot` and not a normal
-    // populated `fresh` tree — consumers need an explicit empty state
-    // (private contributor feedback 2026-08-11 empty-directory scan).
     let empty_corpus = snapshot.files.is_empty();
 
     RiskSlice {
@@ -3490,7 +3483,6 @@ pub fn compose_memory_slice(
             continue;
         }
         chunks.insert(intent.source_chunk_path.clone());
-        // Authority gating — Wave 6b prep (loctree-side-needs.md §2).
         //
         // The kind-based label (`decision`/`task`/...) tells us what the
         // operator/agent claimed. The per-row `oracle_status` tells us how
@@ -5605,11 +5597,6 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
     }
     md.push('\n');
 
-    // W6.4 / private contributor feedback (not exported) 3352: synthesis-first for --full so Risk/Action survive
-    // read-truncation (Read tool ~450 lines, MCP token caps). Pill is already
-    // synthesis-first; --full was enumeration wall first. Move Risk+Action here
-    // (after identity, before bulk Files/Symbols/Imports/Consumers tables).
-    // Full enumeration follows as drill-down.
     for line in crate::context_render::consumer_coverage_document_lines(
         pack.structural
             .consumer_coverage
@@ -6056,10 +6043,6 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
             );
             for entry in &pack.memory.entries {
                 let text = summarize_entry(&entry.text).text.replace('|', "\\|");
-                // private contributor feedback hak 2026-05-23 #2: never leak raw
-                // `~/.aicx/store/...` absolute paths into commitable markdown
-                // output. Use the same opaque `chunk:<hash>` reference the
-                // pill renderer emits.
                 let chunk = chunk_ref(&entry.source_chunk);
                 md.push_str(&format!(
                     "| `{}` | `{}` | {} | {} | {} | *{:?}* | `{}` |
@@ -6725,7 +6708,7 @@ mod tests {
     #[test]
     fn compose_runtime_slice_recognizes_swiftui_app_and_swiftpm_executable() {
         let mut snapshot = Snapshot::new(vec![".".to_string()]);
-        let app_path = "Pensieve/Sources/Pensieve/App/PensieveApp.swift";
+        let app_path = "Notebook/Sources/Notebook/App/NotebookApp.swift";
 
         let mut app = FileAnalysis::new(app_path.to_string());
         app.language = "swift".to_string();
@@ -6734,7 +6717,7 @@ mod tests {
             .push(ImportEntry::new("SwiftUI".to_string(), ImportKind::Static));
         snapshot.files.push(app);
 
-        let mut manifest = FileAnalysis::new("Pensieve/Package.swift".to_string());
+        let mut manifest = FileAnalysis::new("Notebook/Package.swift".to_string());
         manifest.language = "swift".to_string();
         manifest.imports.push(ImportEntry::new(
             "PackageDescription".to_string(),
@@ -6743,7 +6726,7 @@ mod tests {
         manifest.symbol_usages.push(SymbolUsage {
             name: "executable".to_string(),
             line: 18,
-            context: ".executable(name: \"Pensieve\", targets: [\"Pensieve\"])".to_string(),
+            context: ".executable(name: \"Notebook\", targets: [\"Notebook\"])".to_string(),
         });
         snapshot.files.push(manifest);
 
@@ -6767,8 +6750,8 @@ mod tests {
             .iter()
             .find(|hint| hint.kind == "swiftpm_executable_target")
             .expect("SwiftPM executable hint");
-        assert_eq!(swiftpm.symbol, "Pensieve");
-        assert_eq!(swiftpm.file, "Pensieve/Package.swift");
+        assert_eq!(swiftpm.symbol, "Notebook");
+        assert_eq!(swiftpm.file, "Notebook/Package.swift");
         assert_eq!(swiftpm.line, Some(18));
         assert!(
             swiftpm
@@ -7239,8 +7222,6 @@ mod tests {
 
     #[test]
     fn compose_risk_slice_empty_corpus_is_empty_snapshot_not_missing() {
-        // private contributor feedback 2026-08-11: successful zero-file scan must not read as
-        // missing_snapshot — emit empty_snapshot so verified absence is explicit.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
         snapshot.metadata.roots = vec![tmp.path().display().to_string()];
@@ -8766,7 +8747,7 @@ python_version = "3.12"
         let runtime = RuntimeSlice::default();
 
         // Even when a client is present, the flag is the gate.
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let memory = compose_memory_slice(&opts, &structural, &runtime, Some(&client));
 
         assert!(
@@ -8794,7 +8775,7 @@ python_version = "3.12"
             "loctree-rs/src/cli/dispatch/handlers/context.rs",
             &["compose_memory_slice"],
         );
-        let client = AicxClient::new_budgeted("loctree-suite", Some(Duration::ZERO));
+        let client = AicxClient::new_budgeted("loctree", Some(Duration::ZERO));
 
         let memory =
             compose_memory_slice(&opts, &structural, &RuntimeSlice::default(), Some(&client));
@@ -8835,9 +8816,9 @@ python_version = "3.12"
         // Three intents: two mention compose_memory_slice / context.rs (in scope),
         // one is about an unrelated payments refactor (out of scope).
         let payload = r#"[
-            {"kind":"decision","summary":"Adopt compose_memory_slice composer for context handler","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"s1","source_chunk":"/tmp/aicx/store/s1.md"},
-            {"kind":"task","summary":"Wire context.rs run() to memory slice","project":"loctree-suite","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"s2","source_chunk":"/tmp/aicx/store/s2.md"},
-            {"kind":"decision","summary":"Refactor stripe payment webhook handler","project":"loctree-suite","agent":"gemini","date":"2026-04-26","timestamp":"2026-04-26T10:00:00Z","session_id":"s3","source_chunk":"/tmp/aicx/store/s3.md"}
+            {"kind":"decision","summary":"Adopt compose_memory_slice composer for context handler","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"s1","source_chunk":"/tmp/aicx/store/s1.md"},
+            {"kind":"task","summary":"Wire context.rs run() to memory slice","project":"loctree","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"s2","source_chunk":"/tmp/aicx/store/s2.md"},
+            {"kind":"decision","summary":"Refactor stripe payment webhook handler","project":"loctree","agent":"gemini","date":"2026-04-26","timestamp":"2026-04-26T10:00:00Z","session_id":"s3","source_chunk":"/tmp/aicx/store/s3.md"}
         ]"#;
         let script = write_mock_aicx(dir.path(), payload);
 
@@ -8846,7 +8827,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -8890,11 +8871,11 @@ python_version = "3.12"
         // All four touch the in-scope token "context" so every row stays
         // after relevance filtering.
         let payload = r#"[
-            {"kind":"decision","summary":"context handler keeps ContextPack composers","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sd","source_chunk":"/tmp/aicx/store/sd.md"},
-            {"kind":"intent","summary":"add memory slice composer for context","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"si","source_chunk":"/tmp/aicx/store/si.md"},
-            {"kind":"outcome","summary":"context tests pass on macOS arm64","project":"loctree-suite","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:02:00Z","session_id":"so","source_chunk":"/tmp/aicx/store/so.md"},
-            {"kind":"task","summary":"document context flag --with-aicx","project":"loctree-suite","agent":"gemini","date":"2026-04-28","timestamp":"2026-04-28T01:03:00Z","session_id":"st","source_chunk":"/tmp/aicx/store/st.md"},
-            {"kind":"outcome","summary":"context build failed on Windows after rollback","project":"loctree-suite","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:04:00Z","session_id":"sf","source_chunk":"/tmp/aicx/store/sf.md"}
+            {"kind":"decision","summary":"context handler keeps ContextPack composers","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sd","source_chunk":"/tmp/aicx/store/sd.md"},
+            {"kind":"intent","summary":"add memory slice composer for context","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"si","source_chunk":"/tmp/aicx/store/si.md"},
+            {"kind":"outcome","summary":"context tests pass on macOS arm64","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:02:00Z","session_id":"so","source_chunk":"/tmp/aicx/store/so.md"},
+            {"kind":"task","summary":"document context flag --with-aicx","project":"loctree","agent":"gemini","date":"2026-04-28","timestamp":"2026-04-28T01:03:00Z","session_id":"st","source_chunk":"/tmp/aicx/store/st.md"},
+            {"kind":"outcome","summary":"context build failed on Windows after rollback","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:04:00Z","session_id":"sf","source_chunk":"/tmp/aicx/store/sf.md"}
         ]"#;
         let script = write_mock_aicx(dir.path(), payload);
 
@@ -8903,7 +8884,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -8943,7 +8924,7 @@ python_version = "3.12"
         let mut rows = Vec::new();
         for i in 0..10 {
             rows.push(format!(
-                "{{\"kind\":\"task\",\"summary\":\"work on context handler #{i}\",\"project\":\"loctree-suite\",\"agent\":\"claude\",\"date\":\"2026-04-28\",\"timestamp\":\"2026-04-28T01:00:{i:02}Z\",\"session_id\":\"sess{i}\",\"source_chunk\":\"/tmp/aicx/store/sess{i}.md\"}}"
+                "{{\"kind\":\"task\",\"summary\":\"work on context handler #{i}\",\"project\":\"loctree\",\"agent\":\"claude\",\"date\":\"2026-04-28\",\"timestamp\":\"2026-04-28T01:00:{i:02}Z\",\"session_id\":\"sess{i}\",\"source_chunk\":\"/tmp/aicx/store/sess{i}.md\"}}"
             ));
         }
         let payload = format!("[{}]", rows.join(","));
@@ -8955,7 +8936,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
             crate::test_env::set_var("LOCT_CONTEXT_MEMORY_LIMIT", "3");
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -8991,9 +8972,9 @@ python_version = "3.12"
     fn compose_memory_slice_includes_source_chunk_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
         let payload = r#"[
-            {"kind":"decision","summary":"context composer chooses absolute paths","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/Users/op/.aicx/store/loctree-suite/2026/04/28/sa.md"},
-            {"kind":"task","summary":"context source chunk wiring test","project":"loctree-suite","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"sb","source_chunk":"/Users/op/.aicx/store/loctree-suite/2026/04/28/sb.md"},
-            {"kind":"task","summary":"another context follow-up referencing same chunk","project":"loctree-suite","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:02:00Z","session_id":"sc","source_chunk":"/Users/op/.aicx/store/loctree-suite/2026/04/28/sb.md"}
+            {"kind":"decision","summary":"context composer chooses absolute paths","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/Users/op/.aicx/store/loctree/2026/04/28/sa.md"},
+            {"kind":"task","summary":"context source chunk wiring test","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"sb","source_chunk":"/Users/op/.aicx/store/loctree/2026/04/28/sb.md"},
+            {"kind":"task","summary":"another context follow-up referencing same chunk","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:02:00Z","session_id":"sc","source_chunk":"/Users/op/.aicx/store/loctree/2026/04/28/sb.md"}
         ]"#;
         let script = write_mock_aicx(dir.path(), payload);
 
@@ -9002,7 +8983,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -9042,12 +9023,12 @@ python_version = "3.12"
         assert!(
             memory
                 .source_chunks
-                .contains(&"/Users/op/.aicx/store/loctree-suite/2026/04/28/sa.md".to_string())
+                .contains(&"/Users/op/.aicx/store/loctree/2026/04/28/sa.md".to_string())
         );
         assert!(
             memory
                 .source_chunks
-                .contains(&"/Users/op/.aicx/store/loctree-suite/2026/04/28/sb.md".to_string())
+                .contains(&"/Users/op/.aicx/store/loctree/2026/04/28/sb.md".to_string())
         );
     }
 
@@ -9080,8 +9061,8 @@ python_version = "3.12"
             },
             "results": 2,
             "items": [
-                {"kind":"decision","summary":"Adopt compose_memory_slice composer for context handler","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/tmp/aicx/store/sa.md"},
-                {"kind":"task","summary":"Wire context.rs run() to memory slice","project":"loctree-suite","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"sb","source_chunk":"/tmp/aicx/store/sb.md"}
+                {"kind":"decision","summary":"Adopt compose_memory_slice composer for context handler","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/tmp/aicx/store/sa.md"},
+                {"kind":"task","summary":"Wire context.rs run() to memory slice","project":"loctree","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"sb","source_chunk":"/tmp/aicx/store/sb.md"}
             ]
         }"#;
         let script = write_mock_aicx(dir.path(), payload);
@@ -9091,7 +9072,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -9164,8 +9145,8 @@ python_version = "3.12"
             },
             "results": 2,
             "items": [
-                {"kind":"decision","summary":"Adopt compose_memory_slice composer for context handler","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/tmp/aicx/store/sa.md"},
-                {"kind":"task","summary":"Wire context.rs run() to memory slice","project":"loctree-suite","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"sb","source_chunk":"/tmp/aicx/store/sb.md"}
+                {"kind":"decision","summary":"Adopt compose_memory_slice composer for context handler","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/tmp/aicx/store/sa.md"},
+                {"kind":"task","summary":"Wire context.rs run() to memory slice","project":"loctree","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"sb","source_chunk":"/tmp/aicx/store/sb.md"}
             ]
         }"#;
         let script = write_mock_aicx(dir.path(), payload);
@@ -9175,7 +9156,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -9203,7 +9184,6 @@ python_version = "3.12"
         }
     }
 
-    /// Wave 6b prep — authority gating on `loctree_scope_safe`.
     ///
     /// Unit-level guard on [`super::gate_authority_on_oracle`]: an AICX-tier
     /// kind authority (`AicxOperator` / `AicxAgent` / `AicxFailure`) MUST
@@ -9274,7 +9254,6 @@ python_version = "3.12"
         }
     }
 
-    /// Wave 6b prep — end-to-end authority gating through `compose_memory_slice`.
     ///
     /// The kind-based mapping in pack.rs has long promoted `decision` /
     /// `task` rows to `AicxOperator` / `AicxAgent` regardless of how
@@ -9284,11 +9263,6 @@ python_version = "3.12"
     /// MUST reflect that or downstream agents silently treat fuzzy hits
     /// as canonical operator decisions.
     ///
-    /// This test mirrors `compose_memory_slice_populates_retrieval_mode_from_oracle_status`
-    /// (same envelope shape) but asserts on the per-entry `authority`
-    /// field rather than the per-entry `retrieval_mode`. Closes the
-    /// audit finding documented at
-    /// `~/internal-artifacts/inbox/Loctree/aicx/blockers/loctree-side-needs.md`.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(aicx_env)]
@@ -9312,8 +9286,8 @@ python_version = "3.12"
             },
             "results": 2,
             "items": [
-                {"kind":"decision","summary":"context composer keeps absolute source_chunk paths","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/tmp/aicx/store/sa.md"},
-                {"kind":"task","summary":"wire compose_memory_slice authority gating","project":"loctree-suite","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"sb","source_chunk":"/tmp/aicx/store/sb.md"}
+                {"kind":"decision","summary":"context composer keeps absolute source_chunk paths","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sa","source_chunk":"/tmp/aicx/store/sa.md"},
+                {"kind":"task","summary":"wire compose_memory_slice authority gating","project":"loctree","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T15:00:00Z","session_id":"sb","source_chunk":"/tmp/aicx/store/sb.md"}
             ]
         }"#;
         let script = write_mock_aicx(dir.path(), payload);
@@ -9323,7 +9297,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -9444,7 +9418,7 @@ python_version = "3.12"
         imp.resolution = crate::types::ImportResolutionKind::Local;
         imp.resolved_path = Some("src/config.py".to_string());
         imp.symbols.push(crate::types::ImportSymbol {
-            name: "ScreenScribeConfig".to_string(),
+            name: "RecorderConfig".to_string(),
             alias: None,
             is_default: false,
         });
@@ -9494,7 +9468,7 @@ python_version = "3.12"
             "expected hotspot surfaced: {cmds:?}"
         );
         assert!(
-            cmds.iter().any(|c| c.contains("ScreenScribeConfig")),
+            cmds.iter().any(|c| c.contains("RecorderConfig")),
             "expected top public symbol surfaced: {cmds:?}"
         );
     }
@@ -9549,7 +9523,7 @@ python_version = "3.12"
             snapshot.files.push(noise);
         }
 
-        let app_path = "Pensieve/Sources/Pensieve/App/PensieveApp.swift";
+        let app_path = "Notebook/Sources/Notebook/App/NotebookApp.swift";
         let mut app = FileAnalysis::new(app_path.to_string());
         app.language = "swift".to_string();
         app.loc = 1;
@@ -9581,7 +9555,7 @@ python_version = "3.12"
         let mut config = FileAnalysis::new("src/config.py".to_string());
         config.language = "python".to_string();
         config.exports.push(crate::types::ExportSymbol::new(
-            "ScreenScribeConfig".to_string(),
+            "RecorderConfig".to_string(),
             "class",
             "named",
             Some(10),
@@ -9599,7 +9573,7 @@ python_version = "3.12"
         imp_high.resolution = crate::types::ImportResolutionKind::Local;
         imp_high.resolved_path = Some("src/config.py".to_string());
         imp_high.symbols.push(crate::types::ImportSymbol {
-            name: "ScreenScribeConfig".to_string(),
+            name: "RecorderConfig".to_string(),
             alias: None,
             is_default: false,
         });
@@ -9665,7 +9639,7 @@ python_version = "3.12"
             "agent": "claude",
             "date": "2026-04-01",
             "session_id": "leg",
-            "project": "loctree-suite",
+            "project": "loctree",
             "relevance": 4
         }"#;
         let entry: MemoryEntry =
@@ -9691,7 +9665,7 @@ python_version = "3.12"
             date: "2026-04-28".to_string(),
             timestamp: None,
             session_id: "x".to_string(),
-            project: "loctree-suite".to_string(),
+            project: "loctree".to_string(),
             relevance: 1,
             retrieval_score: None,
             retrieval_label: None,
@@ -9709,7 +9683,7 @@ python_version = "3.12"
     fn w5_01_leaky_overlay() -> crate::aicx::overlay::OverlayRenderState {
         crate::aicx::overlay::OverlayRenderState {
             schema_version: "loctree.overlay.intent.v1".to_string(),
-            repo_id: "loctree-suite".to_string(),
+            repo_id: "loctree".to_string(),
             store_revision: format!("sr1:{}", "a".repeat(64)),
             overlay_revision: format!("ov1:{}", "b".repeat(64)),
             snapshot_commit: "abc1234".to_string(),
@@ -9748,7 +9722,7 @@ python_version = "3.12"
             date: "2026-09-19".to_string(),
             timestamp: None,
             session_id: "s1".to_string(),
-            project: "loctree-suite".to_string(),
+            project: "loctree".to_string(),
             relevance: 9,
             retrieval_score: None,
             retrieval_label: None,
@@ -9831,9 +9805,9 @@ python_version = "3.12"
         // distinct intent. Without dedup the slice would surface the dup
         // pair twice and crowd out distinct decisions when the limit is small.
         let payload = r#"[
-            {"kind":"decision","summary":"compose context handler memory slice","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"s1","source_chunk":"/tmp/aicx/store/dup.md"},
-            {"kind":"task","summary":"compose context handler memory slice","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:30Z","session_id":"s1b","source_chunk":"/tmp/aicx/store/dup.md"},
-            {"kind":"intent","summary":"document context flag --with-aicx","project":"loctree-suite","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"s2","source_chunk":"/tmp/aicx/store/distinct.md"}
+            {"kind":"decision","summary":"compose context handler memory slice","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"s1","source_chunk":"/tmp/aicx/store/dup.md"},
+            {"kind":"task","summary":"compose context handler memory slice","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:30Z","session_id":"s1b","source_chunk":"/tmp/aicx/store/dup.md"},
+            {"kind":"intent","summary":"document context flag --with-aicx","project":"loctree","agent":"codex","date":"2026-04-28","timestamp":"2026-04-28T01:01:00Z","session_id":"s2","source_chunk":"/tmp/aicx/store/distinct.md"}
         ]"#;
         let script = write_mock_aicx(dir.path(), payload);
 
@@ -9842,7 +9816,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -9928,10 +9902,10 @@ python_version = "3.12"
         // exists and would normally produce a different bucket name.
         let opts = ContextOptions {
             project: Some(PathBuf::from("/tmp/some-monorepo-fixture")),
-            aicx_project_override: Some("loctree-suite".to_string()),
+            aicx_project_override: Some("loctree".to_string()),
             ..ContextOptions::default()
         };
-        assert_eq!(aicx_project_bucket(&opts), "loctree-suite");
+        assert_eq!(aicx_project_bucket(&opts), "loctree");
     }
 
     #[test]
@@ -9952,10 +9926,10 @@ python_version = "3.12"
     #[test]
     fn aicx_project_bucket_trims_override() {
         let opts = ContextOptions {
-            aicx_project_override: Some("  loctree-suite  ".to_string()),
+            aicx_project_override: Some("  loctree  ".to_string()),
             ..ContextOptions::default()
         };
-        assert_eq!(aicx_project_bucket(&opts), "loctree-suite");
+        assert_eq!(aicx_project_bucket(&opts), "loctree");
     }
 
     #[cfg(unix)]
@@ -9967,8 +9941,8 @@ python_version = "3.12"
         // structural scope keywords. Without the fallback, the slice
         // would be empty even though AICX has a bag of recent rows.
         let payload = r#"[
-            {"kind":"decision","summary":"Refactor stripe payment webhook handler","project":"loctree-suite","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sx","source_chunk":"/tmp/aicx/store/sx.md"},
-            {"kind":"task","summary":"Update billing pricing copy","project":"loctree-suite","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T01:00:00Z","session_id":"sy","source_chunk":"/tmp/aicx/store/sy.md"}
+            {"kind":"decision","summary":"Refactor stripe payment webhook handler","project":"loctree","agent":"claude","date":"2026-04-28","timestamp":"2026-04-28T01:00:00Z","session_id":"sx","source_chunk":"/tmp/aicx/store/sx.md"},
+            {"kind":"task","summary":"Update billing pricing copy","project":"loctree","agent":"codex","date":"2026-04-27","timestamp":"2026-04-27T01:00:00Z","session_id":"sy","source_chunk":"/tmp/aicx/store/sy.md"}
         ]"#;
         let script = write_mock_aicx(dir.path(), payload);
 
@@ -9977,7 +9951,7 @@ python_version = "3.12"
             crate::test_env::set_var(crate::aicx::AICX_MODE_ENV, "cli");
             crate::test_env::set_var(crate::aicx::AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let opts = ContextOptions {
             with_aicx: true,
             ..ContextOptions::default()
@@ -10090,7 +10064,7 @@ python_version = "3.12"
         let memory = MemorySlice {
             overlay: Some(crate::aicx::overlay::OverlayRenderState {
                 schema_version: "loctree.overlay.intent.v1".to_string(),
-                repo_id: "x9bus".to_string(),
+                repo_id: "a1bus".to_string(),
                 store_revision: "sr1:aaa".to_string(),
                 overlay_revision: "ov1:bbb".to_string(),
                 snapshot_commit: "abc1234".to_string(),
@@ -10102,7 +10076,7 @@ python_version = "3.12"
                 key_transition: None,
                 theses: vec![
                     "✓[U] 2026-11-24 · agent thesis (AicxAgent)".to_string(),
-                    "✓[V] 2026-11-24 · founder rule (AicxOperator)".to_string(),
+                    "✓[V] 2026-11-24 · project policy (AicxOperator)".to_string(),
                 ],
                 scope_paths: vec![],
                 refresh_command: "aicx overlay".to_string(),

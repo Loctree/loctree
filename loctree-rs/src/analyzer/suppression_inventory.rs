@@ -13,11 +13,6 @@
 //! semantically similar ones in other files were fixed" scoring. Every match
 //! is reported verbatim with the exact line snippet that triggered it.
 //!
-//! Semantic enrichment (suspicious / stale / similar-to-fixed) lives in the
-//! **paid tier** (Wave 7+, post-aicx-library integration). Any future change
-//! to this module that crosses that boundary MUST be gated behind a clean
-//! `feature = "semantic"` flag (or runtime tier check) and MUST NOT degrade
-//! the free-tier path.
 //!
 //! Why this matters: the silencer surface is one of the highest-leverage
 //! "forgotten gems" detectors in any repo (parked `#[allow(dead_code)]`
@@ -46,11 +41,6 @@ use crate::types::Options;
 
 /// Kind of silencer detected at a source-side call site.
 ///
-/// These are the source-side annotations engineers leave in code to mute
-/// linters/checkers — NOT to be confused with `crate::suppressions::SuppressionType`
-/// which models loctree's own finding-suppression file (`.loctree/suppressions.toml`).
-/// Different concepts, similar word — the name collision is documented in
-/// `private contributor feedback (not exported)` (2026-05-17 entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SilencerKind {
@@ -1266,13 +1256,6 @@ fn scan_nosemgrep_line(
     if !want(filter, SilencerKind::Nosemgrep) {
         return;
     }
-    // Skip Rust/JS doc-comment context (`///`, `//!`) and lines where the
-    // token sits inside a string literal — these are *documentation about*
-    // silencers, not active silencers. Heuristic: if the `nosemgrep` token
-    // is preceded by a `"` on the same line, it's almost certainly inside a
-    // string literal (test fixture / help text). This is intentionally
-    // conservative; semantic detection of "is this token active?" lives in
-    // paid-tier scope (Wave 7+).
     let trimmed = line.trim_start();
     if trimmed.starts_with("///") || trimmed.starts_with("//!") {
         return;

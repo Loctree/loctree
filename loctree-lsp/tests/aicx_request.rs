@@ -1,4 +1,4 @@
-//! Integration tests for Plan 08 — `loctree/aicx` request module.
+//! Integration tests for `loctree/aicx` request module.
 //!
 //! Pure-function coverage: kinds filter, default/clamp limits, the
 //! `aicx_unavailable` graceful response, the entry projection. The
@@ -45,9 +45,9 @@ fn clamp_limit_default_and_cap() {
 
 #[test]
 fn unavailable_response_carries_hint_and_status() {
-    let resp = unavailable_response("loctree-suite".into(), "file".into());
+    let resp = unavailable_response("loctree".into(), "file".into());
     assert_eq!(resp.status, "aicx_unavailable");
-    assert_eq!(resp.namespace, "loctree-suite");
+    assert_eq!(resp.namespace, "loctree");
     assert_eq!(resp.scope, "file");
     assert!(resp.hint.is_some());
     assert!(resp.entries.is_empty());

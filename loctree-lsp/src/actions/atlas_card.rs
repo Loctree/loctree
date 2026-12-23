@@ -2,12 +2,12 @@
 //!
 //! Each loctree diagnostic (dead export, cycle, twin) maps to one of
 //! the atlas cards materialized at `<repo>/.loctree/context-atlas/`
-//! (the per-repo layout from Plan 01). We surface that mapping as a
+//! (the per-repository layout). We surface that mapping as a
 //! `CodeAction` with command form. The server validates the card
 //! exists and returns the path; the client (VS Code, Helix, etc.)
 //! opens the file via its own `loctree.openAtlasCard` handler.
 //!
-//! Plan 04 of the LSP roadmap.
+//!
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 

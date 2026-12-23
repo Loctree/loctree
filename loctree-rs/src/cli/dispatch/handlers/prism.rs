@@ -1,6 +1,6 @@
 //! Handler for `loct prism`.
 //!
-//! V0 gives `vc-polarize` a stable runtime contract: compare several
+//! V0 gives `task review` a stable runtime contract: compare several
 //! task-scoped ContextPacks, score conceptual smear on the canonical 0..15
 //! rubric, and emit either markdown or JSON.
 
@@ -639,10 +639,8 @@ fn prism_recommendation(score: u8) -> &'static str {
     match score {
         0..=4 => "Keep local. No polarization pass required from prism evidence alone.",
         5..=8 => "Capture a local note or tag before implementation continues.",
-        9..=12 => "Create a context-corpus entry and run vc-polarize if product truth is split.",
-        _ => {
-            "Run vc-polarize now: choose one axis, reject competing truths, and emit DoU/release handoff."
-        }
+        9..=12 => "Record the differences and verify whether separate tasks are needed.",
+        _ => "Separate the tasks and document the expected result for each.",
     }
 }
 

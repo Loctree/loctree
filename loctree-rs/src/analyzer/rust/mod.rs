@@ -784,7 +784,7 @@ pub(crate) fn analyze_rust_file(
     // `super` is counted from the inline module that contains the `use`, not
     // from the file. A file-level `use super::*` is already on the first pass;
     // the glob climber owns that parent edge.
-    // See private contributor feedback (not exported):2900,3144 and AGENTS "fix the ENGINE".
+    // See regression tests:2900,3144 and AGENTS "fix the ENGINE".
     for caps in regex_rust_use().captures_iter(content) {
         let original = caps
             .get(1)
@@ -832,7 +832,7 @@ pub(crate) fn analyze_rust_file(
     }
 
     // Qualified trait or type paths in `impl <Trait> for <Type>` headers
-    // (e.g. `impl codescribe_core::ai_formatting::FormattingAgent for MaxConsultation`)
+    // (e.g. `impl exampleapp_core::ai_formatting::FormattingAgent for MaxConsultation`)
     // reference modules without a separate `use` statement.
     let impl_blocks = if production_content.contains("impl") && production_content.contains("::") {
         let impl_scan_content = strip_comments(&strip_string_spans(&production_content));
@@ -2714,7 +2714,7 @@ pub fn check_file() {}
         // one invented a ghost event called "main" and left the real event's
         // listeners looking orphaned.
         let content = r#"
-const PORTAL_CHANGED_EVENT: &str = "vista-portal-changed";
+const PORTAL_CHANGED_EVENT: &str = "demo-portal-changed";
 fn notify(handle: &tauri::AppHandle, id: &str) {
     let _ = handle.emit_to("main", "phone-call-saved", serde_json::json!({ "id": id }));
     let _ = handle.emit_to("main", PORTAL_CHANGED_EVENT, ());
@@ -2732,7 +2732,7 @@ fn notify(handle: &tauri::AppHandle, id: &str) {
             names,
             vec![
                 "phone-call-saved",
-                "vista-portal-changed",
+                "demo-portal-changed",
                 "window-targeted",
                 "plain-event"
             ],
@@ -2780,7 +2780,7 @@ fn notify(handle: &tauri::AppHandle) {
         let content = r##"
 fn notify(handle: &tauri::AppHandle) {
     let _ = handle.emit_to("main", r#"phone-call-saved"#, ());
-    let _ = handle.emit_to("main", r"vista-portal-changed", ());
+    let _ = handle.emit_to("main", r"demo-portal-changed", ());
 }
 "##;
         let analysis = analyze_rust_file(content, "src/lib.rs".to_string(), &[]);
@@ -2791,7 +2791,7 @@ fn notify(handle: &tauri::AppHandle) {
             .collect();
         assert_eq!(
             names,
-            vec!["phone-call-saved", "vista-portal-changed"],
+            vec!["phone-call-saved", "demo-portal-changed"],
             "raw string literals decode to the event name: {:?}",
             analysis.event_emits
         );

@@ -247,7 +247,7 @@ pub(crate) struct AnalyzeContext<'a> {
     pub command_cfg: &'a CommandDetectionConfig,
 }
 
-/// Plan 19 Stage 1 parser knob. Read from `LOCTREE_PARSER` env override or the
+/// parser knob. Read from `LOCTREE_PARSER` env override or the
 /// `analyzer.parser` field in `.loctree/config.toml` via
 /// [`crate::config::LoctreeConfig::parser_strategy`]. We keep this resolution
 /// inside `scan` (rather than threading the value through `AnalyzeContext`) so
@@ -281,7 +281,7 @@ fn is_scan_only_resource_extension(ext: &str) -> bool {
     )
 }
 
-/// Plan 19 Stage 1 — tree-sitter dispatch for JS/TS cold-scan files.
+/// tree-sitter dispatch for JS/TS cold-scan files.
 ///
 /// Produces a `FileAnalysis` populated from `loctree-ast` extractors:
 /// `imports`, `exports`, and `symbol_usages` (call sites). Tauri command

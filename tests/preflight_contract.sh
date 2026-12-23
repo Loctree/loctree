@@ -106,10 +106,10 @@ if ! printf '%s\n' "$ci_executable" | grep -Eq "runner: '?\"?ubuntu-latest\"?'?[
   echo "authoritative Linux CI is not routed to a hosted runner" >&2
   exit 1
 fi
-# Stronger than the old ops-linux-only check: no self-hosted host may be
+# Stronger than the old single-host check: no self-hosted host may be
 # trusted with repository code, whatever it is named. Comments are stripped
 # from $ci_executable above, so historical mentions do not trip this.
-if printf '%s\n' "$ci_executable" | grep -Eq 'self-hosted|ops-linux|dragon-macos'; then
+if printf '%s\n' "$ci_executable" | grep -Eq 'self-hosted|runner-private'; then
   echo "CI still schedules work on a self-hosted runner" >&2
   exit 1
 fi

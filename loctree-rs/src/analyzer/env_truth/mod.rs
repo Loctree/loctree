@@ -1,6 +1,6 @@
-//! Cut 8 (P0) — `loct env-truth`: declaration-side env audit.
+//! `loct env-truth`: declaration-side env audit.
 //!
-//! Lane 4 of the LOCTREE_NEXT.md doctrine. Surfaces **where** env vars are
+//! Shows **where** env vars are
 //! declared (dotenv, dockerfile, docker-compose, k8s, helm, GHA, npm,
 //! tauri.conf, sops markers) and cross-references the read side already
 //! produced by Cut 3B (`semantic_facts.env_contracts`).
@@ -644,10 +644,6 @@ pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String 
 
 /// State the read-scan surface explicitly.
 ///
-/// "No reader found" is only actionable next to "here is where we looked".
-/// Without this line an operator reads an empty `Reads:` block as proof that a
-/// key is dead and deletes a live flag — the exact failure the 2026-08-16
-/// Codescribe hak recorded.
 fn render_source_read_coverage(report: &EnvTruthReport, md: &mut String) {
     md.push_str("\n### Read-side coverage\n\n");
     match &report.source_reads {
@@ -809,7 +805,7 @@ fn render_value_presence(v: &ValuePresence, show_hashes: bool) -> String {
     match v {
         // Label EXPLICITLY as a hash so operators do not read the SHA-256
         // first-12-hex as if it were the literal value. Past incident
-        // (Screenscribe 2026-05-18): `HEALTH_THRESHOLD: 50` rendered as
+        // (Recorder 2026-05-18): `HEALTH_THRESHOLD: 50` rendered as
         // `value: plain '1a6562590ef1'`, operator concluded the value was
         // `1a6562590ef1`. The bytes never lied — the *label* did.
         // W2-c: the hash now hides behind `--hashes` entirely; the default
@@ -1019,11 +1015,6 @@ spec:
         compute_env_truth(&cfg, Some(snapshot))
     }
 
-    /// Regression for the 2026-08-16 Codescribe hak, lie #1: the live STT
-    /// contract keys had no heading at all. `semantic_facts.env_contracts`
-    /// only ever carried shell / Python / Make readers, so a contract consumed
-    /// exclusively by Rust looked like a contract nobody consumes — and a
-    /// catalogue that omits a live key invites an agent to delete it.
     #[test]
     fn rust_only_readers_earn_their_own_declaration() {
         let tmp = fresh_repo();
@@ -1038,7 +1029,7 @@ spec:
             &tmp,
             &mut snap,
             "bridge/src/config.rs",
-            "let stt_engine = effective_env_string(\"CODESCRIBE_STT_ENGINE\", saved, &env_file);\n\
+            "let stt_engine = effective_env_string(\"EXAMPLEAPP_STT_ENGINE\", saved, &env_file);\n\
              let final_pass = effective_env_string(\"FINAL_PASS_MODE\", saved, &env_file);\n",
         );
         stage_rust_file(
@@ -1046,8 +1037,8 @@ spec:
             &mut snap,
             "core/config/settings.rs",
             "pub const PROMOTED_SETTINGS_KEYS: &[&str] = &[\n\
-             \x20   \"CODESCRIBE_ASR_MODE\",\n\
-             \x20   \"CODESCRIBE_CLOUD_CONSENT\",\n\
+             \x20   \"EXAMPLEAPP_ASR_MODE\",\n\
+             \x20   \"EXAMPLEAPP_CLOUD_CONSENT\",\n\
              ];\n",
         );
 
@@ -1059,10 +1050,10 @@ spec:
             .collect();
         for expected in [
             "STT_ENDPOINT",
-            "CODESCRIBE_STT_ENGINE",
+            "EXAMPLEAPP_STT_ENGINE",
             "FINAL_PASS_MODE",
-            "CODESCRIBE_ASR_MODE",
-            "CODESCRIBE_CLOUD_CONSENT",
+            "EXAMPLEAPP_ASR_MODE",
+            "EXAMPLEAPP_CLOUD_CONSENT",
         ] {
             assert!(
                 names.contains(&expected),
@@ -1075,7 +1066,7 @@ spec:
         let engine = report
             .declarations
             .iter()
-            .find(|decl| decl.name == "CODESCRIBE_STT_ENGINE")
+            .find(|decl| decl.name == "EXAMPLEAPP_STT_ENGINE")
             .expect("engine declaration");
         assert_eq!(
             engine.reads[0].symbol.as_deref(),
@@ -1084,7 +1075,7 @@ spec:
         assert_eq!(engine.reads[0].line, Some(1));
     }
 
-    /// Lie #2: `CODESCRIBE_WHISPER_IDLE_UNLOAD_SECS` was declared in a dotenv
+    /// Lie #2: `EXAMPLEAPP_WHISPER_IDLE_UNLOAD_SECS` was declared in a dotenv
     /// and read by `std::env::var` in Rust, yet the report libelled it
     /// `orphan-declaration: declared but never read`.
     #[test]
@@ -1092,7 +1083,7 @@ spec:
         let tmp = fresh_repo();
         fs::write(
             tmp.path().join(".env"),
-            "CODESCRIBE_WHISPER_IDLE_UNLOAD_SECS=300\n",
+            "EXAMPLEAPP_WHISPER_IDLE_UNLOAD_SECS=300\n",
         )
         .unwrap();
         let mut snap = make_empty_snapshot();
@@ -1100,14 +1091,14 @@ spec:
             &tmp,
             &mut snap,
             "core/stt/whisper/singleton.rs",
-            "let secs = std::env::var(\"CODESCRIBE_WHISPER_IDLE_UNLOAD_SECS\").ok();\n",
+            "let secs = std::env::var(\"EXAMPLEAPP_WHISPER_IDLE_UNLOAD_SECS\").ok();\n",
         );
 
         let report = compute_for(&tmp, &snap);
         let decl = report
             .declarations
             .iter()
-            .find(|decl| decl.name == "CODESCRIBE_WHISPER_IDLE_UNLOAD_SECS")
+            .find(|decl| decl.name == "EXAMPLEAPP_WHISPER_IDLE_UNLOAD_SECS")
             .expect("declaration present");
         assert!(
             !decl.reads.is_empty(),
@@ -1123,7 +1114,7 @@ spec:
         );
     }
 
-    /// Lie #3: `CODESCRIBE_LAYERED_TRANSCRIPTION` was reported as read only by
+    /// Lie #3: `EXAMPLEAPP_LAYERED_TRANSCRIPTION` was reported as read only by
     /// a shell e2e script, hiding the promoted-settings reader that makes it a
     /// product-facing toggle. Both readers must appear side by side.
     #[test]
@@ -1132,7 +1123,7 @@ spec:
         let mut snap = make_empty_snapshot();
         snap.semantic_facts = Some(SemanticFacts {
             env_contracts: vec![crate::semantic::EnvContract {
-                name: "CODESCRIBE_LAYERED_TRANSCRIPTION".into(),
+                name: "EXAMPLEAPP_LAYERED_TRANSCRIPTION".into(),
                 used_in_files: vec!["scripts/e2e-blackhole-dictation.sh".into()],
                 required_for: vec!["layered transcription gate".into()],
                 occurrences: vec![],
@@ -1144,7 +1135,7 @@ spec:
             &mut snap,
             "core/config/settings.rs",
             "pub const PROMOTED_SETTINGS_KEYS: &[&str] = &[\n\
-             \x20   \"CODESCRIBE_LAYERED_TRANSCRIPTION\",\n\
+             \x20   \"EXAMPLEAPP_LAYERED_TRANSCRIPTION\",\n\
              ];\n",
         );
 
@@ -1152,7 +1143,7 @@ spec:
         let decl = report
             .declarations
             .iter()
-            .find(|decl| decl.name == "CODESCRIBE_LAYERED_TRANSCRIPTION")
+            .find(|decl| decl.name == "EXAMPLEAPP_LAYERED_TRANSCRIPTION")
             .expect("declaration present");
         let files: Vec<&str> = decl.reads.iter().map(|r| r.file.as_str()).collect();
         assert!(
@@ -1222,12 +1213,6 @@ spec:
         }
     }
 
-    /// Regression for the 2026-05-18 Screenscribe hak: `HEALTH_THRESHOLD`
-    /// declared at workflow `env:` block was read three times in the same
-    /// workflow's shell `run:` step (`$HEALTH_THRESHOLD`) yet env-truth
-    /// reported `orphan-declaration: declared but never read`. Cross-block
-    /// shell reads now merge into the read index so the warning stays
-    /// silent for in-workflow self-references.
     #[test]
     fn workflow_shell_var_read_in_run_block_suppresses_orphan_declaration() {
         let tmp = fresh_repo();
@@ -1289,11 +1274,6 @@ jobs:
         );
     }
 
-    /// Regression for private contributor feedback entry 22: Makefile variables like
-    /// `CURRENT_VERSION := ...` are make-local symbols, not runtime env reads.
-    /// Old cached snapshots may still contain the previous
-    /// `required_for = Makefile variable assignment` contract, so env-truth
-    /// filters that namespace before it can become an orphan env read.
     #[test]
     fn makefile_variable_assignments_are_not_orphan_env_reads() {
         let tmp = fresh_repo();
@@ -1336,11 +1316,6 @@ jobs:
         );
     }
 
-    /// Regression for the 2026-05-18 Screenscribe hak: the markdown
-    /// renderer used to print `plain '{value_hash}'` which operators
-    /// read as the literal value. Now `value_hash` MUST be wrapped with
-    /// an explicit `hash` / `sha256:` label so no one mistakes a hash
-    /// for a value.
     #[test]
     fn render_value_presence_labels_hash_explicitly() {
         let rendered = render_value_presence(

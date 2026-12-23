@@ -1,4 +1,4 @@
-//! Integration test for the cursor-pagination wire shape (Plan 12).
+//! Integration test for the cursor-pagination wire shape.
 //!
 //! Walks a synthetic result set through first / middle / final
 //! chunks, then verifies the snapshot-drift error path (cursor was

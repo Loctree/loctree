@@ -367,9 +367,6 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
         None
     };
 
-    // Detect route-level twins — runtime contract drift surface.
-    // Source hak: 2026-05-18 Screenscribe HAK 6 (two FastAPI handlers
-    // registered `POST /api/stt`, twin detector reported 0 groups).
     let mut route_twins = if !opts.dead_only {
         detect_route_twins(&snapshot.files)
     } else {
@@ -722,7 +719,7 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
 /// Options for `loct twins --subsystems`.
 ///
 /// Lives here until the twins parser carries the flag: `TwinsOptions` and
-/// `parse_twins_command` are Integrator-owned in Wave B. The dispatcher builds
+/// `parse_twins_command` are defined by the command parser. The dispatcher builds
 /// this from `--subsystems` (+ `--include-tests`, `--limit`, `--all`).
 #[derive(Debug, Clone, Default)]
 pub struct SubsystemTwinsCommandOptions {

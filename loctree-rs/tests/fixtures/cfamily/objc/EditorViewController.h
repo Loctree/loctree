@@ -1,4 +1,4 @@
-// Minimal Objective-C interface fixture for symbol_graph Wave B extraction.
+// Minimal Objective-C interface fixture for symbol_graph extraction extraction.
 // Exercises: @interface declaration (Declares edge), #import (Includes edge),
 // @property, and an IBAction declaration (IBActionBinding surface).
 

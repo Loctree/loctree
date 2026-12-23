@@ -680,7 +680,7 @@ fn find_dead_exports_with_sources(
                 continue;
             }
             if is_shell_file && exp.kind != "function" {
-                // Exported env vars such as PATH and VIBECRAFTED_HOME are
+                // Exported env vars such as PATH and EXAMPLE_HOME are
                 // process contracts, not dead-code candidates.
                 continue;
             }
@@ -2072,16 +2072,6 @@ mod tests {
         );
     }
 
-    // private contributor feedback 2026-08-12: `canBecomeKey` (an AppKit `override`) was promoted
-    // to a delete quick-win with confidence=high. An override is dispatched by the
-    // superclass, so "no references from Swift code" is what a correct override
-    // looks like — not evidence that it is dead.
-    // Pensieve report 2026-08-12: ~90% of the 21 "high-confidence dead" symbols
-    // were AppKit/SwiftUI witnesses — a forwarding NSWindowDelegate proxy, a
-    // ButtonStyle `makeBody`, NSViewRepresentable lifecycle, a Markdown visitor,
-    // LocalizedError. Following the report's own "Quick Win: remove 16 dead
-    // exports" would have deleted a working conscious-close path. Each case here
-    // is one named symbol from that report.
     #[test]
     fn swift_framework_witnesses_are_not_high_confidence_dead() {
         let tmp = tempfile::tempdir().unwrap();

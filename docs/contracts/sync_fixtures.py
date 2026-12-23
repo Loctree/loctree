@@ -2,7 +2,7 @@
 """Mirror overlay-intent-v1 fixtures into the aicx repo, byte-identical.
 
 Contract (C0-01): fixtures live canonically in
-`loctree-suite/docs/contracts/fixtures/overlay-intent-v1/` and are mirrored
+`loctree/docs/contracts/fixtures/overlay-intent-v1/` and are mirrored
 into `$AICX_ROOT/tests/fixtures/overlay-intent-v1/` with sha256 equality.
 
 Usage:

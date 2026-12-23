@@ -1,6 +1,6 @@
 //! C0-01 consumer seam: `aicx overlay` transport, full-key cache, detached refresh.
 //!
-//! # Architecture (I1-01, substrate-makieta v4 plan B)
+//! # Architecture (I1-01, contract v4 plan B)
 //!
 //! The bare `loct context` render NEVER waits for the producer. It reads the
 //! last validated overlay document from `.loctree/aicx-overlay.v1.json`,
@@ -1153,7 +1153,7 @@ mod tests {
         format!(
             r#"{{
   "schema": "{OVERLAY_SCHEMA_VERSION}",
-  "repo_id": "Loctree/loctree-suite",
+  "repo_id": "Loctree/loctree",
   "snapshot_commit": "176fdba9",
   "anchor_catalog_revision": "acr1:{acr}",
   "store_revision": "sr1:{sr}",
@@ -1171,8 +1171,8 @@ mod tests {
       "valid_from": "2026-07-13T16:13:24.877Z",
       "refs": [
         {{
-          "evidence_event_id": "ev1:claude:49a84e4c:002279:user:7dd32539a72ba6fc",
-          "ref": "session:49a84e4c#turn-888"
+          "evidence_event_id": "ev1:claude:aaaaaaaa:000001:user:aaaaaaaaaaaaaaaa",
+          "ref": "session:aaaaaaaa#turn-1"
         }}
       ]
     }},
@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn parse_accepts_contract_shaped_document() {
         let doc = valid_doc();
-        assert_eq!(doc.repo_id, "Loctree/loctree-suite");
+        assert_eq!(doc.repo_id, "Loctree/loctree");
         assert_eq!(doc.entries.len(), 2);
         assert_eq!(doc.key().schema_version, OVERLAY_SCHEMA_VERSION);
     }
@@ -1394,7 +1394,7 @@ mod tests {
     fn staleness_is_local_truth_driven() {
         let key = valid_doc().key();
         let matching = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
+            repo_id: Some("Loctree/loctree".into()),
             snapshot_commit: Some("176fdba9".into()),
             anchor_catalog_revision: Some(format!("acr1:{}", "3".repeat(64))),
         };
@@ -1426,7 +1426,7 @@ mod tests {
             current.starts_with("✓[U] 2026-07-13 · "),
             "lifecycle+evidence+date grammar, got: {current}"
         );
-        assert!(current.contains("(session:49a84e4c#turn-888)"), "{current}");
+        assert!(current.contains("(session:aaaaaaaa#turn-1)"), "{current}");
 
         let superseded = thesis_line(&doc.entries[1]);
         assert!(
@@ -1460,7 +1460,7 @@ mod tests {
         fs::write(&cache, valid_overlay_json()).unwrap();
 
         let local = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
+            repo_id: Some("Loctree/loctree".into()),
             snapshot_commit: Some("176fdba9".into()),
             anchor_catalog_revision: Some(format!("acr1:{}", "3".repeat(64))),
         };
@@ -1486,7 +1486,7 @@ mod tests {
         fs::write(&cache, valid_overlay_json()).unwrap();
 
         let local = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
+            repo_id: Some("Loctree/loctree".into()),
             snapshot_commit: Some("beefbeef".into()),
             anchor_catalog_revision: None,
         };
@@ -1532,7 +1532,7 @@ mod tests {
         fs::write(&cache, &big).unwrap();
 
         let stale_local = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
+            repo_id: Some("Loctree/loctree".into()),
             snapshot_commit: Some("deadbeef".into()),
             anchor_catalog_revision: None,
         };

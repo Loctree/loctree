@@ -229,15 +229,7 @@ def _pipeline_head(segment):
     return segment
 
 
-GUIDE = """LOCTREE FIRST — przed szerokim przeszukiwaniem repo poznaj strukturę.
-Orientacja: loct repo-view / context. Moduł: focus. Plik i otoczenie: slice.
-Skutki zmiany: impact. Symbole: find / occurrences / body. Sygnały: follow.
-To jednorazowe przypomnienie dla tej sesji i repo, nie zakaz pracy.
-Po mapowaniu używaj rg/grep do literalnego detalu. Wskazane pliki,
-rg --files, filtry potoków i dane poza repo przechodzą od razu.
-Gdy Loctree nie odpowiada na pytanie, użyj lokalnego narzędzia i opisz lukę
-w private contributor feedback (not exported).
-"""
+GUIDE = """LOCTREE FIRST — use loct context before searching across a repository. Use loct slice for dependencies and loct impact for consumers."""
 
 ADVISORY = (
     "LOCTREE RECIPE (advisory — command unchanged): map structural questions "
@@ -246,7 +238,7 @@ ADVISORY = (
     "loct find --regex 'PAT' for symbols and raw text. This reminder appears "
     "once per session/repo. Literal file reads, rg --files and pipe filters "
     "are ordinary work. If Loctree cannot answer, continue with the useful "
-    "tool and append the gap to private contributor feedback (not exported)."
+    "tool and append the gap to the issue tracker."
 )
 
 
@@ -536,7 +528,7 @@ def record_structure(payload):
 
 CONTEXT_TIMEOUT = 4
 SOURCE_MANIFESTS = ("Cargo.toml", "pyproject.toml", "package.json", "go.mod", "Package.swift", "CMakeLists.txt")
-DATA_ROOT_NAMES = frozenset({"internal-artifacts", ".codescribe", ".codex", ".claude", ".aicx", ".ai-memories"})
+DATA_ROOT_NAMES = frozenset({"internal-artifacts", ".codex", ".claude", ".aicx", ".ai-memories"})
 
 
 def context_command(args, repo, deadline):

@@ -874,14 +874,14 @@ mod tests {
         let args = vec![
             "--with-aicx".into(),
             "--aicx-project".into(),
-            "loctree-suite".into(),
+            "loctree".into(),
         ];
         let result = parse_context_command(&args).unwrap();
         if let Command::Context(opts) = result {
             assert!(opts.with_aicx);
             assert_eq!(
                 opts.aicx_project_override.as_deref(),
-                Some("loctree-suite"),
+                Some("loctree"),
                 "operator override flag must populate aicx_project_override"
             );
             // --project (path) is independent and still None.

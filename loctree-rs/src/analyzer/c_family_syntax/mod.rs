@@ -1,4 +1,4 @@
-//! C-family (Swift / Objective-C / C / C++) analyzer — Wave B tree-sitter
+//! C-family (Swift / Objective-C / C / C++) analyzer — tree-sitter
 //! symbol extraction.
 //!
 //! Dispatched from `scan.rs` for `.swift/.m/.mm/.c/.cc/.cpp/.cxx/.h/.hpp`.
@@ -7,7 +7,7 @@
 //! [`SymbolGraph`] fragment stored in `FileAnalysis::symbol_fragment`. The
 //! snapshot builder merges fragments into `Snapshot::symbol_graph`.
 //!
-//! Authority discipline (Wave A contract, `crate::symbols`): every node is
+//! Authority discipline (extraction contract, `crate::symbols`): every node is
 //! `SymbolProvenance::TreeSitter`, every occurrence/edge is
 //! `Confidence::Heuristic`. Tier 1 never claims `Precise`.
 

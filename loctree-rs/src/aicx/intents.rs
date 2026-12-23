@@ -184,7 +184,7 @@ pub fn score_intent(intent: &AicxIntent, keywords: &ScopeKeywords) -> u32 {
 /// classification used by [`authority_for_intent`].
 ///
 /// Decision order (encoded as a `match` on the resolution enum, not as an
-/// if-chain — see Plan L01 / Findings #2 #3 #4 / Monika 2026-05-06):
+/// if-chain):
 ///
 /// 1. [`AuthorityResolution::ExplicitFailed`] — text or metadata
 ///    explicitly reports failure / rollback (after word-boundary,
@@ -496,7 +496,7 @@ mod tests {
             date: "2026-04-28".to_string(),
             timestamp: Some("2026-04-28T01:43:37Z".to_string()),
             session_id: "session-test".to_string(),
-            project: "loctree-suite".to_string(),
+            project: "loctree".to_string(),
             source_chunk_path: "/tmp/aicx/store/test.md".to_string(),
             frame_kind: None,
             oracle_status: None,
@@ -687,10 +687,9 @@ mod tests {
 
     #[test]
     fn intent_is_failure_rejects_prevention_guidance() {
-        // Verbatim audit example from Monika 2026-05-06.
         let intent = make_intent(
             "intent",
-            "Do not modify source files unless smoke test reveals a regression.",
+            "Do not update the baseline unless tests detect a regression.",
         );
         assert_eq!(authority_for_intent(&intent), IntentAuthority::Operator);
     }

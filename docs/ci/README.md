@@ -7,10 +7,10 @@
 Add this badge to your README:
 
 ```markdown
-[![loctree](https://raw.githubusercontent.com/Loctree/loctree-suite/main/assets/loctree-badge.svg)](https://github.com/Loctree/loctree-suite)
+[![loctree](https://raw.githubusercontent.com/Loctree/loctree/main/assets/loctree-badge.svg)](https://github.com/Loctree/loctree)
 ```
 
-Result: [![loctree](https://raw.githubusercontent.com/Loctree/loctree-suite/main/assets/loctree-badge.svg)](https://github.com/Loctree/loctree-suite)
+Result: [![loctree](https://raw.githubusercontent.com/Loctree/loctree/main/assets/loctree-badge.svg)](https://github.com/Loctree/loctree)
 
 ## GitHub Actions Workflow
 
@@ -38,7 +38,7 @@ jobs:
 
 ### Full (with SARIF + PR comments)
 
-See [examples/ci/loctree-ci-v2.yml](../examples/ci/loctree-ci-v2.yml)
+See [examples/ci/loctree-ci-v2.yml](../../examples/ci/loctree-ci-v2.yml)
 
 ## Key Commands for CI
 

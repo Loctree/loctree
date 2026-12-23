@@ -235,16 +235,6 @@ fn capitalize_word(word: &str) -> String {
 }
 
 fn top_hubs_by_importer(snapshot: &Snapshot, limit: usize) -> Vec<HubEntry> {
-    // private contributor feedback hak 2026-05-23 #1: test fixtures must not be
-    // promoted to repo-root hub status. A fixture file with internal
-    // edges (`tests/fixtures/tauri_app/src/App.tsx` ↔
-    // `tests/fixtures/tauri_app/src/components/...`) was being
-    // surfaced as `Path: App.tsx` + Authority: RepoVerified + Role:
-    // Target, which is structurally false: the file lives under
-    // `tests/fixtures/`, not at the canonical repo root, and its
-    // authority is *FixtureSource*, not *RepoVerified*. We drop fixture
-    // targets from auto-scope while keeping the importer metric itself
-    // canonical in `crate::metrics`.
     top_hubs_by_importers_direct_filtered(snapshot, limit, |metric| !is_fixture_path(&metric.file))
         .into_iter()
         .map(|metric| HubEntry {
@@ -353,10 +343,6 @@ mod tests {
         assert!(parse_branch_hint("feat/").is_none());
     }
 
-    /// private contributor feedback hak 2026-05-23 #1 regression: fixture files (under
-    /// `tests/fixtures/`, `__snapshots__/`, etc.) must NOT enter the hub
-    /// ranking that drives `loct context` scope selection. A pure-fixture
-    /// edge graph must produce an empty top-hubs list.
     #[test]
     fn fixture_paths_are_excluded_from_top_hubs() {
         let mut snapshot = Snapshot::new(vec![".".to_string()]);

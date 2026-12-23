@@ -264,14 +264,6 @@ struct FromImportContext<'a> {
 
 /// Process a `from X import Y, Z` statement and update analysis.
 ///
-/// This is extracted to handle both single-line and multiline imports uniformly.
-/// Normalize a `from <module> import ...` module string while PRESERVING the
-/// leading relative-import dots (`.`, `..`) that encode the package level and
-/// that `resolve_python_relative` counts. A naive `trim_end_matches('.')`
-/// reduced a pure-dots module (`.`, `..`) to "" and dropped the whole import
-/// edge, so `from . import (CONST, ...)` recorded nothing and intra-package
-/// symbols looked dead (private contributor feedback (not exported), 2026-06-16). Only a stray trailing dot
-/// on the NON-dot remainder is trimmed (e.g. `pkg.` → `pkg`).
 fn normalize_relative_import_module(raw: &str) -> &str {
     let raw = raw.trim();
     let leading_dots = raw.len() - raw.trim_start_matches('.').len();
@@ -1654,11 +1646,6 @@ api = fastapi.FastAPI(lifespan=hooks.lifespan_ctx)
 
     #[test]
     fn python_module_level_const_assignments_are_local_symbols() {
-        // Hak (private contributor feedback (not exported), 2026-06-15): `loct body FRAMEWORK_LAUNCHER_MARKERS`
-        // returned "(no source body found)" because module-level tuple/const
-        // assignments were never recorded as symbols, so where-symbol/body found
-        // nothing. They must land in local_symbols (NOT exports, to avoid new
-        // dead-export false positives).
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         let path = root.join("markers.py");
@@ -1771,10 +1758,6 @@ api = fastapi.FastAPI(lifespan=hooks.lifespan_ctx)
 
     #[test]
     fn tracks_bare_dot_relative_import_edge() {
-        // private contributor feedback (not exported) (2026-06-16): `from . import (CONST, ...)` (bare-dot
-        // relative import of package __init__ symbols) recorded NO import edge,
-        // so intra-package consts were false dead. Root cause was
-        // trim_end_matches('.') reducing module "." to "" → early return.
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("pkg")).expect("mkdir pkg");

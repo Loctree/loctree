@@ -9,7 +9,7 @@
 //! — there are no fuzzy suggestions promoted as primary results, because a
 //! suggestion is not evidence.
 //!
-//! The codescribe `utterance_id` failure class is the canonical motivation: a
+//! The exampleapp `utterance_id` failure class is the canonical motivation: a
 //! `let mut utterance_id` plus later `utterance_id += 1` increments living
 //! inside a 400-line function were invisible to `find`/`tagmap`. The literal
 //! scanner sees them because it does not depend on symbol extraction.
@@ -1263,11 +1263,6 @@ pub struct OccurrenceResults {
 ///   (`.` in `foo.bar`, `(` in `init(`) is that term's exact text, not a
 ///   veto of the split. Real regex OR is `--regex`.
 ///
-/// This closes the private contributor feedback class where agents type
-/// `find 'global_async_runtime|get_tokio_runtime'`, get `fixed_string` total 0
-/// (looking for the pipe character), and fall back to `grep -E` — and the
-/// follow-on class where `foo.bar|baz` used to degrade the same way because
-/// `.` / `(` in *any* term vetoed the split.
 ///
 /// Escaped `\|` keeps the pipe inside a segment.
 pub fn expand_literal_patterns(raw_queries: &[String]) -> Vec<String> {
@@ -2278,7 +2273,7 @@ pub(crate) fn scope_classification(path: &str, content: Option<&str>) -> ScopeCl
         return ScopeClassification::Production;
     }
 
-    // Extensionless scripts (`bin/vc-theme`, first line `#!/usr/bin/env bash`)
+    // Extensionless scripts (`bin/theme`, first line `#!/usr/bin/env bash`)
     // still carry a real source language; shebang-sniff before the honest
     // Unknown default rather than losing them to a blank extension.
     if ext.is_empty()
@@ -2633,10 +2628,6 @@ fn equals_after_last_token(prefix: &str) -> bool {
 /// buckets — deliberately NOT the shared `excluded:` summary shape, which
 /// still means real exclusion in diff/watch/analysis fences.
 ///
-/// Denominator is the **indexed** universe, not the full working tree. Saying
-/// "repo files" here was a false-completeness signal when gitignored /
-/// unindexed paths still held matches (private contributor feedback: absolute "absence is
-/// trustworthy" while `exclusions>0`).
 fn coverage_line_for(
     files_scanned: usize,
     files_in_universe: usize,
@@ -5285,17 +5276,17 @@ mod tests {
 
     #[test]
     fn scope_classification_shebang_sniffs_extensionless_scripts() {
-        // A1/A6: `bin/vc-theme` with no extension but a real bash shebang must
+        // A1/A6: `bin/theme` with no extension but a real bash shebang must
         // not collapse into Unknown when content is available to sniff.
         let content = "#!/usr/bin/env bash\necho hi\n";
         assert_eq!(
-            scope_classification("bin/vc-theme", Some(content)),
+            scope_classification("bin/theme", Some(content)),
             ScopeClassification::Production,
             "shebang-sniffed extensionless script should classify as production"
         );
         // Without content, the honest Unknown default is unchanged (no regression).
         assert_eq!(
-            scope_classification("bin/vc-theme", None),
+            scope_classification("bin/theme", None),
             ScopeClassification::Unknown,
             "no content available to sniff — stay honest, do not guess"
         );
@@ -5648,8 +5639,6 @@ mod tests {
 
     #[test]
     fn scan_files_with_regex_finds_pattern_and_labels_context() {
-        // private contributor feedback (not exported) (2026-06-21): `--literal` false-cleans a regex query
-        // like `100\.[0-9]+\.[0-9]+`. `--regex` actually evaluates the pattern.
         let re = regex::Regex::new(r"100\.[0-9]+\.[0-9]+\.[0-9]+").unwrap();
         let res = scan_files_with_regex(
             [
@@ -5734,7 +5723,7 @@ mod tests {
         );
     }
 
-    /// div0 field crash (2026-09-28): `context` is a WINDOWED snippet of a
+    /// Regression: `context` is a WINDOWED snippet of a
     /// long line, but A2 handed [`qualifier_before`] the occurrence's
     /// full-line column — `chars[idx - 1]` then read past the snippet
     /// ("index out of bounds: the len is 206 but the index is 314") and a
@@ -7152,7 +7141,6 @@ class AgentConstraints {\n\
 
     #[test]
     fn expand_literal_patterns_splits_agent_pipe_or() {
-        // private contributor feedback: agents type A|B as one fixed_string → total 0 + grep.
         let patterns =
             expand_literal_patterns(&["global_async_runtime|get_tokio_runtime".to_string()]);
         assert_eq!(

@@ -2,7 +2,7 @@
 
 End users install **prebuilt binaries**. You do not need a Rust toolchain, you do not need to clone this repo, and you
 do not need `cargo build`. If you want to contribute or build from source,
-see [dev/01_installation.md](./dev/01_installation.md).
+see [building from source](#building-from-source).
 
 ## Pick a path
 
@@ -10,7 +10,7 @@ see [dev/01_installation.md](./dev/01_installation.md).
 |-------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------|
 | `curl -fsSL https://loct.io/install.sh \| bash` | Signed bundle: `loct`, `loctree`, `loctree-mcp`, `loctree-lsp`, `aicx`, `aicx-mcp` (GPG-verified).                                                        | Most users                          |
 | `npm install -g @loctree/loctree`                  | One install: `loct`, `loctree`, `loctree-mcp`, `loctree-lsp`                                                                                               | Node-first toolchains, editor users |
-| Homebrew                                        | `loct` today; MCP/LSP formulae follow the thin-repo release tracks                                                                                         | macOS / Linux Homebrew users        |
+| Homebrew                                        | Prebuilt CLI and server packages                                                                                         | macOS / Linux Homebrew users        |
 | `cargo install --locked loctree`                | crates.io 0.13.0 core analyzer + `loct`/`loctree` CLIs                                                                                                     | Rust toolchain users                |
 | `cargo add loctree@0.13.0`                      | library dependency for Rust integrations                                                                                                                   | Rust library consumers              |
 
@@ -66,12 +66,14 @@ loctree-lsp --version
 Install via the official Homebrew taps:
 
 ```bash
-brew install loctree/cli/loct
+brew install loctree/tap/loct
 ```
 
-The MCP/LSP Homebrew tracks are documented but should not be treated as published channels until their thin-repo syncs
-land. Use npm or the signed bundle for `loctree-mcp` / `loctree-lsp` in the meantime. See
-[01_homebrew_release.md](./01_homebrew_release.md) for the active release shape.
+## Building from source
+
+Install Rust and the Protocol Buffers compiler, then run
+`cargo build --locked --workspace` at the repository root.
+Run `target/debug/loct --version` to check the build.
 
 ## Which binary do I use?
 

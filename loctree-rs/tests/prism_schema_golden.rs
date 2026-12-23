@@ -176,7 +176,7 @@ fn prism_v1_1_task_summary_excludes_internal_file_set() {
 
 #[test]
 fn prism_v1_1_axes_pin_the_five_canonical_axis_names() {
-    // `vc-polarize` consumes axes by name; renaming or reordering breaks the
+    // `task review` consumes axes by name; renaming or reordering breaks the
     // recommendation logic in handlers/prism.rs::prism_recommendation.
     let report = synthetic_minimal_report();
     let value = serde_json::to_value(&report).expect("PrismReport must serialize");

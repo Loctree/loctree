@@ -320,15 +320,14 @@ EXAMPLES:
     loct repo-view
     loct repo-view /path/to/project";
 
-pub(super) const PRISM_HELP: &str =
-    "loct prism - Compare task framings and score conceptual smear
+pub(super) const PRISM_HELP: &str = "loct prism - Compare task framings and score conceptual smear
 
 USAGE:
     loct prism --task <TEXT> --task <TEXT> [OPTIONS]
 
 DESCRIPTION:
     Builds ContextPacks for multiple task framings, compares the surfaces they
-    retrieve, and emits the 0..15 Prism Score used by vc-polarize.
+    retrieve, and emits the 0..15 Prism Score.
 
 OPTIONS:
     --task <TEXT>             Task framing to compare (repeat at least twice)
@@ -343,7 +342,7 @@ OPTIONS:
 
 EXAMPLES:
     loct prism --task \"auth\" --task \"auth core\" --task \"auth core portal\"
-    loct prism --project . --aicx-project loctree-suite --task \"marbles\" --task \"polarize\" --json";
+    loct prism --project . --aicx-project loctree --task \"marbles\" --task \"polarize\" --json";
 
 pub(super) const FOLLOW_HELP: &str = "loct follow - Unified signal follower
 
@@ -1380,10 +1379,7 @@ DESCRIPTION:
     suppression file at .loctree/suppressions.toml). This command detects
     silencers engineers left in code to mute external linters/checkers.
 
-    Literal-only detection (regex matching). Semantic enrichment
-    (suspicious/stale/similar-to-fixed classification) is a paid-tier
-    delta (Wave 7+ post-aicx-library integration). Free-tier scope is
-    locked to this literal surface.
+    Literal matching only. The command does not classify suppressions by intent.
 
 OPTIONS:
     --type <KIND>        Filter to one kind (repeatable). Tokens:

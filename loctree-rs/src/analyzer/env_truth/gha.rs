@@ -170,7 +170,7 @@ fn walk_strings<F: FnMut(&str)>(value: &Value, f: &mut F) {
 /// declared in the same workflow's `env:` block does not trigger a false
 /// `orphan-declaration` warning.
 ///
-/// Past incident (Screenscribe 2026-05-18): `HEALTH_THRESHOLD` declared at
+/// Past incident (Recorder 2026-05-18): `HEALTH_THRESHOLD` declared at
 /// `env:` line 16 of `loctree-ci.yml` and read three times in the same
 /// file's shell `run:` block (lines 72/73/76). `env-truth` reported
 /// `orphan-declaration: declared but never read` because read-detection
@@ -358,10 +358,6 @@ jobs:
         assert!(names.contains(&"STEP_FLAG"));
     }
 
-    /// Regression for the 2026-05-18 Screenscribe hak: shell `$VAR` /
-    /// `${VAR}` references in workflow `run:` blocks count as legitimate
-    /// reads, while GHA template expressions `${{ env.VAR }}` are
-    /// excluded (those are evaluated by Actions, not POSIX shell).
     #[test]
     fn shell_reads_include_dollar_and_brace_forms_skip_gha_expr() {
         let tmp = TempDir::new().unwrap();

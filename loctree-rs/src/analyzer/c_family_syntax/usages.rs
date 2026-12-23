@@ -4,7 +4,7 @@
 //! defined in this file become `Reference`/`Call` occurrences (confidence
 //! `Heuristic`). Identifiers matching nothing local are emitted as
 //! **unresolved candidates** (sentinel `unresolved::<name>` descriptor,
-//! deduplicated per `(name, role)`) so the Wave C-1 snapshot-build resolver
+//! deduplicated per `(name, role)`) so the snapshot-build resolver
 //! can bind them cross-file; candidates that stay unresolved are dropped
 //! from the merged graph there.
 

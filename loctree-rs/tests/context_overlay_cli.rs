@@ -158,8 +158,8 @@ fn overlay_json(repo_id: &str, snapshot_commit: &str, acr: &str) -> String {
       "valid_from": "2026-07-13T16:13:24.877Z",
       "refs": [
         {{
-          "evidence_event_id": "ev1:claude:49a84e4c:002279:user:7dd32539a72ba6fc",
-          "ref": "session:49a84e4c#turn-888"
+          "evidence_event_id": "ev1:claude:aaaaaaaa:000001:user:aaaaaaaaaaaaaaaa",
+          "ref": "session:aaaaaaaa#turn-1"
         }}
       ]
     }}

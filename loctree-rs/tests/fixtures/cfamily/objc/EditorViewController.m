@@ -1,4 +1,4 @@
-// Minimal Objective-C implementation fixture for symbol_graph Wave B.
+// Minimal Objective-C implementation fixture for symbol_graph extraction.
 // Exercises: @implementation (Defines, pairs with @interface in the .h),
 // #import of the header (Includes edge), @selector (SelectorMessage edge),
 // target-action wiring, and an NSNotificationCenter post/observe pair

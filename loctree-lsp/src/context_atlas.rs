@@ -1,12 +1,12 @@
 //! Custom LSP request: `loctree/contextAtlas`
 //!
 //! Returns a typed pointer to the materialized Context Atlas at
-//! `<workspace_root>/.loctree/context-atlas/manifest.json` (Plan 01).
+//! `<workspace_root>/.loctree/context-atlas/manifest.json`.
 //! Daemon-mode agents bootstrap from this in <1s — they get the card
 //! manifest + reading order over JSON-RPC and open cards on disk
 //! themselves. No 124 KB inline payload, no host-truncation risk.
 //!
-//! Plan 02 of the LSP roadmap.
+//!
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
@@ -20,8 +20,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, Deserialize, Default, JsonSchema)]
 pub struct ContextAtlasParams {
     /// Optional project root override. When `None`, the LSP backend
-    /// substitutes its workspace root. Reserved for Plan 13
-    /// (multi-workspace) — single-workspace clients can omit.
+    /// substitutes its workspace root. Single-workspace clients can omit this field.
     #[serde(default)]
     pub project: Option<PathBuf>,
 }

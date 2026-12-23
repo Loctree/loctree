@@ -5,7 +5,7 @@
 //!   while filtering out local/loop/assigned bash variables (`local`, `for`,
 //!   `X=`, `_`, `ZIEL`, `WURZEL`, `AAB`).
 //! - Connects Rust `env!()` / `option_env!()` + `Makefile` + `Info.plist` keys
-//!   (e.g. `CODESCRIBE_PREBUILD_BETA_UNTIL`, `CSDeveloperSurface`).
+//!   (e.g. `EXAMPLEAPP_PREBUILD_BETA_UNTIL`, `CSDeveloperSurface`).
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 

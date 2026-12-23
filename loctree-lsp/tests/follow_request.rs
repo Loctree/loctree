@@ -1,4 +1,4 @@
-//! Integration test for the `loctree/follow` custom LSP request (Plan 15).
+//! Integration test for the `loctree/follow` custom LSP request.
 //!
 //! Covers params parsing, severity classification, scope dispatch
 //! (known / supported / unknown / stub), the response envelope shape,

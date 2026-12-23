@@ -178,7 +178,7 @@ fn makefile_recipe_script_paths_become_call_edges_only_when_the_script_exists() 
 /// persists the recipe resolution (`resolved_path`) into the cached analysis;
 /// `--fresh` reuses that analysis and used to re-derive the edge as a plain
 /// `import`, so `loct diff --auto-scan-base` reported every recipe edge as
-/// removed+added (codescribe 2026-10-16: 62 Makefile edges flipping per diff).
+/// removed+added (exampleapp 2026-10-16: 62 Makefile edges flipping per diff).
 #[test]
 fn makefile_recipe_call_edges_keep_their_label_across_an_incremental_rescan() {
     let fixture = fixtures_path().join("recipes_h8_makefile_dispatch");

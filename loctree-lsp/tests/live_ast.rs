@@ -1,4 +1,4 @@
-//! Integration tests for Plan 17 v2 — INCREMENTAL textDocument sync via
+//! Integration tests for INCREMENTAL textDocument sync via
 //! tree-sitter `InputEdit` translation.
 //!
 //! These tests drive [`LiveAstStore::apply_change`] (the LSP backend's

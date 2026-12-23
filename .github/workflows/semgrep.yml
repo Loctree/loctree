@@ -19,9 +19,7 @@ jobs:
   semgrep:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Scan
-    # Private Loctree/loctree-suite routes to self-hosted ops-loctree; the
-    # public Loctree/loctree mirror (via engine.manifest) falls back to ubuntu-latest.
-    runs-on: ${{ github.repository == 'Loctree/loctree-suite' && fromJSON('["self-hosted", "ops-loctree"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
 
     steps:
       - name: Allow git in GitHub Actions workspace

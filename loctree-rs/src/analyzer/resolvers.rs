@@ -3301,12 +3301,6 @@ fn resolve_rust_module_path_inner(
     require_all_segments: bool,
     depth: usize,
 ) -> Option<PathBuf> {
-    // Resolve a crate-relative (or relative) module path (e.g. "foo::bar" or "foo::bar::Item"
-    // or "foo::{A,B}") to the *file that owns the module* (the .rs or mod.rs surface).
-    // Trailing ::Item or ::{...} (the imported symbol(s)) must not prevent resolution
-    // to the defining module file. This powers consumer edges for impact/slice/who-imports
-    // on leaf modules and on module-directory facades (mod.rs).
-    // See private contributor feedback (not exported):2997 (facade), 3144 (cross-module use with item), 2900 (fn-body use).
     if depth > 8 || module.is_empty() {
         return None;
     }

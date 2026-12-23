@@ -290,13 +290,6 @@ impl GitIgnoreChecker {
         let Some(relative) = self.workdir_relative(full_path) else {
             return false;
         };
-        // A tracked path is never ignored: `git check-ignore` stays silent on
-        // it and the committed tree (what `loct diff --auto-scan-base`
-        // exports) carries it. libgit2's `is_path_ignored` answers from the
-        // patterns alone, so without this guard a force-added file
-        // (`git add -f` under a `Bridge/` or `logs/` rule) vanished from the
-        // live index while the historical export kept it — 1521 phantom
-        // "removed exports" on one UniFFI bridge (private contributor feedback (not exported) 2026-10-16).
         if self.tracked.contains(&relative) {
             return false;
         }
@@ -556,11 +549,6 @@ fn matchers_exclude(matchers: &IgnoreMatchers, abs_path: &Path) -> bool {
 /// excluded from the snapshot by `.loctignore`, return a hint naming the
 /// responsible pattern.
 ///
-/// Returns `None` when the target is absent on disk (a genuine wrong path) or is
-/// not loctignore-excluded. This lets callers (focus / slice) distinguish
-/// "wrong path — check it" from "right path, but parked outside the snapshot by
-/// .loctignore", instead of misleadingly telling the user to check a path that
-/// is in fact correct (private contributor feedback (not exported): example-app `docs/` excluded by .loctignore).
 pub fn loctignore_exclusion_hint(root: &Path, target: &str) -> Option<String> {
     let abs = root.join(target);
     if !abs.exists() {
@@ -2183,10 +2171,6 @@ mod tests {
 
     #[test]
     fn loctignore_exclusion_hint_distinguishes_ignored_from_wrong_path() {
-        // private contributor feedback (not exported) (2026-06-25, example-app): focus(docs)/slice fell back with
-        // "No files found. Check the path." when docs/ EXISTS on disk but is
-        // excluded by .loctignore. The hint must name .loctignore so the agent
-        // does not chase a wrong-path that is actually correct.
         let tmp = tempfile::tempdir().expect("tmp dir");
         let root = tmp.path();
         std::fs::create_dir_all(root.join("docs/operations")).expect("mkdir docs");

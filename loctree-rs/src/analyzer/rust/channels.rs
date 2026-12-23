@@ -1,13 +1,6 @@
 //! Rust channel endpoint extraction: creation sites, sends and receives for
 //! tokio / std / crossbeam / flume / async-channel channels.
 //!
-//! Rust syntax supplies physical coordinates, scope and literal/test fences.
-//! Local creation identities are lexical observations; types and naming hints
-//! remain inferred and never prove a shared cross-file runtime transport.
-//! Whatever the file cannot resolve stays `channel:?<binding>`
-//! and is reported, never paired (private contributor feedback (not exported) 2026-10-16: `loct events`
-//! and `follow pipelines` saw Tauri bridges only, codescribe's mpsc/oneshot
-//! fabric was invisible).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

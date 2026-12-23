@@ -43,7 +43,7 @@ fn argon2id() -> Argon2<'static> {
 /// A single token entry persisted in tokens.json (v2 schema).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TokenEntry {
-    /// Human-readable identifier (for example, "monika-iphone").
+    /// Human-readable identifier (for example, "example-phone").
     pub id: String,
     /// Argon2id hash of the token. Plaintext is never stored.
     pub token_hash: String,

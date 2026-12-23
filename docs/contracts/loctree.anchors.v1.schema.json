@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://contracts.loctree.dev/loctree.anchors.v1.schema.json",
   "title": "loctree.anchors.v1",
-  "description": "Frozen contract for the loctree anchor catalog (substrate-makieta v4, C0-01 freezes the SCHEMA; the real producer is L0-01: `loct anchors --format json`). Anchors give attribution (A1-01) stable, snapshot-aligned targets: anchor_id survives renames via the aliases history. anchor_catalog_revision from this catalog is embedded into loctree.overlay.intent.v1 documents.",
+  "description": "Snapshot-aligned code anchors and their revision identifiers.",
   "type": "object",
   "additionalProperties": false,
   "required": [

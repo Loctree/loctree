@@ -628,7 +628,7 @@ pub fn runtime_entrypoint_paths(
     }
 
     // F2a: metadata.manifest_summary only summarizes the scan roots
-    // themselves, so a monorepo's nested manifest (vibecrafted-core/
+    // themselves, so a monorepo's nested manifest (example-core/
     // pyproject.toml with 26 [project.scripts]) never fences its script
     // targets and `loct dead` reports them all. Summarize every nested
     // manifest straight off the indexed file list; declared paths come back
@@ -829,10 +829,6 @@ const SWIFT_DELEGATE_PREFIXES: &[&str] = &[
 /// quick-wins. That asymmetry is why name matching is acceptable: a false fence
 /// costs noise in one report, a false delete costs a working close path.
 ///
-/// Not covered: `extension` of a type declared outside the repo, and witnesses
-/// whose names collide with ordinary helpers. Those need resolved conformances.
-/// (private contributor feedback 2026-08-12, Pensieve report: ~90% of "high-confidence dead"
-/// were AppKit/SwiftUI witnesses.)
 pub fn probe_framework_dispatched_declaration(
     full_path: &std::path::Path,
     rel_path: &str,

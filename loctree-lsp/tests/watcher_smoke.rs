@@ -1,4 +1,4 @@
-//! Integration test for the background watcher (Plan 10).
+//! Integration test for the background watcher.
 //!
 //! A true LSP-stdio smoke test (spawn the binary, drive JSON-RPC,
 //! assert `loctree/scanProgress` arrives) is captured as a follow-up

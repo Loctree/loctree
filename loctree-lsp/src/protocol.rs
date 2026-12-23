@@ -1,4 +1,4 @@
-//! Streaming + cursor pagination wire shapes for LSP responses (Plan 12).
+//! Streaming + cursor pagination wire shapes for LSP responses.
 //!
 //! Heavy responses (slice on a hub file, find with hundreds of hits,
 //! semantic facts on a 3000-file workspace) trip the host-truncation
@@ -155,7 +155,7 @@ pub fn clamp_chunk_size(requested: usize) -> usize {
 /// Read `loctree.protocol.defaultChunkSize` from `initializationOptions`.
 /// Honors both nested (`{"loctree":{"protocol":{...}}}`) and flat
 /// (`{"loctree.protocol.defaultChunkSize": 100}`) shapes for parity with
-/// the watcher config (Plan 10).
+/// the watcher config.
 pub fn chunk_size_from_options(options: Option<&Value>) -> usize {
     let Some(value) = options else {
         return DEFAULT_CHUNK_SIZE;

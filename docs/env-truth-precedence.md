@@ -1,27 +1,6 @@
-# `loct env-truth` — Precedence Doctrine (Cut 8 / Lane 4)
+# Environment variable precedence
 
-> Higher rank means "more likely to win at deploy time." This is a heuristic
-> ranking, NOT a verified runtime claim. The orchestrator labels every fact
-> as `SemanticGuess` so downstream agents do not mistake the ranking for
-> ground truth.
-
-## Why Lane 4 exists
-
-Vista (April 2026) shipped 10 days with broken auth because a stale
-`SealedSecret` payload silently overrode a freshly-edited `.env`. Nobody
-caught it. Reason: every project that combines plain `.env` + Docker
-Compose + k8s manifests + sealed/SOPS secrets + GitHub Actions secrets has
-the same blind spot — there is no tool that surfaces the **precedence
-chain** of env declarations and warns when **stale source overrides fresh
-source**.
-
-`loct env-truth` is that tool. Lane 4 of the LOCTREE_NEXT.md doctrine:
-
-- Lane 1: structural truth.
-- Lane 2: runtime semantics (idiom + dispatch + env READ contracts).
-- Lane 3: memory / intent overlay (AICX).
-- **Lane 4: config truth — env DECLARATION-side audit + drift.**
-- Lane 5: live runtime introspection (out of scope here).
+The ranking estimates which source wins at deployment. Verify the effective value in the running process.
 
 ## What we never do
 
@@ -163,22 +142,16 @@ A stale-overrides-fresh warning fires when:
 - the highest-precedence source is materially older than a lower-rank source by
 - at least `stale_threshold_days` (default: 7).
 
-The Vista-specific specialization (`SealedSecretSuspectedStale`) fires when
+The sealed secret warning (`SealedSecretSuspectedStale`) fires when
 the highest-precedence source is `SealedSecret` / `SOPS` / `ExternalSecret`
 **and** any lower-rank `Plain` source is materially fresher. That covers
 the "stale ciphertext masks rotated plaintext" pattern even when the
 fresh plain source is several precedence layers below the sealed payload.
 
-## Out of scope
+## Scope
 
-- AWS Secrets Manager / GCP Secret Manager / HashiCorp Vault — runtime
-  introspection, Lane 5.
-- Live process env (`/proc/PID/environ`) — runtime introspection.
-- Multi-environment matrix diff (dev / staging / prod) — possible
-  follow-up `loct env-diff <env-a> <env-b>`.
-- Cross-repo scan — env-truth audits a single repo tree.
-- Pulumi / Terraform variable extraction — possible follow-up.
-- Auto-fix / auto-rotate suggestions — surfacing only.
+The analysis examines files in one repository. It does not retrieve live
+process variables, query external secret stores or rotate credentials.
 
 ## Output discipline
 
@@ -196,11 +169,3 @@ on:
 Markdown output is operator-runbook friendly: H1 / H2 hierarchy, tables,
 authority labels rendered in italics. Suitable for `loct env-truth --md > ENV.md`
 and pasting into a runbook.
-
-## See also
-
-- `loctree-rs/src/analyzer/env_truth/` — implementation.
-- `loctree-rs/tests/fixtures/env_drift/` — drift fixture replicating the
-  Vista pattern.
-- `LOCTREE_NEXT.md` — Lane doctrine.
-- `docs/semantic-spec.md` — Lane 2/3 (read-side env_contracts, AICX overlay).

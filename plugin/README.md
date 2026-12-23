@@ -5,7 +5,7 @@ This directory is **not** a peer install path.
 ## Canonical agent plugin (in-suite)
 
 ```text
-loctree-suite/loctree-plugin/
+loctree/loctree-plugin/
 ```
 
 Install:
@@ -15,7 +15,7 @@ Install:
 claude --plugin-dir ./loctree-plugin
 
 # Or absolute
-/plugin install /path/to/loctree-suite/loctree-plugin
+/plugin install /path/to/loctree/loctree-plugin
 ```
 
 The full surface lives there: skills for every MCP map tool (`context`,

@@ -243,7 +243,7 @@ pub(super) fn is_runtime_provided_env(name: &str) -> bool {
 }
 
 /// The one-character shell colour-shorthand idiom (G/N/R/Y in
-/// vc-workspace's scripts): exempt from orphan evidence only when every
+/// workspace's scripts): exempt from orphan evidence only when every
 /// read site is a shell script. A single-letter env var read from Rust or
 /// Python is a real contract — the old blanket `len() == 1` exemption
 /// erased genuine evidence by name alone (audit N08).

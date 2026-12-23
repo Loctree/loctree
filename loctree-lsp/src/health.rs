@@ -5,7 +5,7 @@
 //! counts that drive that score, snapshot freshness, top risks, and a
 //! short list of recommended actions.
 //!
-//! Plan 09 of the LSP roadmap.
+//!
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
@@ -24,8 +24,7 @@ const TOP_RISKS_LIMIT: usize = 8;
 /// Parameters for `loctree/health`.
 #[derive(Debug, Deserialize, Default, JsonSchema)]
 pub struct HealthParams {
-    /// Workspace project root override. Reserved for Plan 13
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
     /// When true, include the `top_risks` array in the response.

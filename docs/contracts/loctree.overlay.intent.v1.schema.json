@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://contracts.loctree.dev/loctree.overlay.intent.v1.schema.json",
   "title": "loctree.overlay.intent.v1",
-  "description": "Frozen contract for the AICX intent overlay consumed by loctree (substrate-makieta v4, C0-01). Carries THREE identities per Doctrine 6: evidence_event_id (stable source event, parser derivation v1), intent_id (persistent cluster identity, minted once by A1, persisted in the aicx side-index, NEVER recomputed from content) and content_hash (revision of the current distillate + relations; changes on merge/append). Relations target intent_id and must carry evidence (evidence_ref + confidence + observed_at). store_revision is produced EXCLUSIVELY by the C6 canonical store and describes the source corpus; overlay_revision is produced by A1 and changes with store_revision, snapshot/anchor catalog, or attribution/dedup/model/threshold versions. An attribution-only change MUST NOT mutate store_revision. Low-confidence attribution candidates live in unresolved_attributions (payload-only, Doctrine 7) and never reach the force-fed card.",
+  "description": "Intent records linked to repository, path or symbol targets.",
   "type": "object",
   "additionalProperties": false,
   "required": [

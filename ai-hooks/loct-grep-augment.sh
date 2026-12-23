@@ -132,7 +132,7 @@ log_claude_search() {
 
       # Show filenames
       printf '%s' "$tool_resp" | jq -r '.filenames[]? // empty' 2>/dev/null | head -10 | while IFS= read -r filepath; do
-        local short="${filepath##*/Libraxis/}"
+        local short="${filepath#"$HOME"/}"
         [[ ${#short} -gt 60 ]] && short="...${short: -57}"
         log_line "  -> $short"
       done

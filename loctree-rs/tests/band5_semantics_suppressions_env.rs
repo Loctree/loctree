@@ -98,12 +98,12 @@ fn deep_impact_five_hop_reverse_prod_vs_test_and_cross_boundary() {
     write(
         root,
         "package.json",
-        r#"{"name":"vista-next","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
+        r#"{"name":"demo-next","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
     );
     write(
         root,
         "src-tauri/Cargo.toml",
-        "[package]\nname = \"vista\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
     );
     write(
         root,
@@ -1014,7 +1014,7 @@ fn deep_impact_symbol_reverse_rejects_module_fallback_and_inline_cfg_test() {
     write(
         root,
         "Cargo.toml",
-        "[package]\nname = \"vista_probe\"\nversion = \"0.1.0\"\n",
+        "[package]\nname = \"demo_probe\"\nversion = \"0.1.0\"\n",
     );
     write(
         root,

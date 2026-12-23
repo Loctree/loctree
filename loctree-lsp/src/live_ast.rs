@@ -1,6 +1,6 @@
 //! Per-document live AST cache for the LSP daemon.
 //!
-//! Plan 17 — wires the [`loctree-ast`] substrate (Plan 16) into the LSP edit
+//! wires the [`loctree-ast`] substrate into the LSP edit
 //! lifecycle. Each open JS/TS/TSX document keeps a live tree-sitter tree keyed
 //! by URI; on every `textDocument/didChange` the store applies tree-sitter
 //! [`InputEdit`]s and reparses incrementally so subsequent reads see the buffer
@@ -19,8 +19,7 @@
 //!   Files outside that set silently bypass the store — they don't get a live
 //!   tree and `loctree/documentChanged` is not emitted for them.
 //! - **No symbol extractors**: the per-document `exports` / `imports` slice
-//!   from the original Plan 17 sketch depends on per-language extractors
-//!   that belong to Plan 19. The notification carries `lang`, `version`,
+//!   requires per-language extractors. The notification carries `lang`, `version`,
 //!   `has_error`, `root_kind`, and a parse-duration probe — the smallest
 //!   credible signal that the daemon parsed the buffer the editor showed.
 //! - **Position encoding**: LSP defaults to UTF-16 code units. The translator
@@ -503,9 +502,7 @@ impl LiveAstStore {
             "incremental_edits": true,
             "position_encoding": "utf-16",
             "extractors": false,
-            "extractors_reason": "per-language exports/imports extractors are Plan 19 — the \
-                                  notification carries `lang`/`version`/`has_error`/`root_kind` \
-                                  + `parse_duration_ms` only until extractors land."
+            "extractors_reason": "Notifications contain parse metadata only."
         })
     }
 
@@ -518,7 +515,7 @@ impl LiveAstStore {
 /// Payload emitted on every successful live parse. The shape is the
 /// minimum credible signal of "the daemon parsed the buffer the editor
 /// showed" — extractor-driven diff fields (`exports_added`, …) join the
-/// payload when Plan 19 lands and stay backwards-compatible because
+/// payload in future releases and stay backwards-compatible because
 /// they are additive serde fields.
 ///
 /// `lang` is owned [`String`] (not `&'static str`) so `tower_lsp`'s
@@ -543,15 +540,15 @@ impl Notification for LoctreeDocumentChanged {
 }
 
 // ----------------------------------------------------------------------
-// Plan 18 v2 — symbol-level granularity surface
+// symbol-level granularity surface
 // ----------------------------------------------------------------------
 
-/// One top-level symbol extracted from a live tree-sitter tree. Plan 18
+/// One top-level symbol extracted from a live tree-sitter tree.
 /// v2 minimum-viable shape: `(name, kind, byte_range)` is enough to
 /// classify added / removed / moved / rewritten without a full
 /// per-language extractor.
 ///
-/// Plan 19 will replace the inline tree walker that produces these with
+/// will replace the inline tree walker that produces these with
 /// a `LangExtractor::extract_exports` trait surface that also fills in
 /// imports, re-exports, and type-level kinds. Until then this carries
 /// only function and class declarations — see the doc comment on
@@ -560,7 +557,7 @@ impl Notification for LoctreeDocumentChanged {
 pub struct LiveSymbol {
     /// Identifier captured from the declaration node.
     pub name: String,
-    /// Symbol kind: `"function"` or `"class"` in Plan 18 v2.
+    /// Symbol kind: `"function"` or `"class"`.
     pub kind: String,
     /// Inclusive-exclusive byte offsets of the declaration node in the
     /// source buffer. Used both as the symbol's location and as input
@@ -597,7 +594,7 @@ pub struct SymbolMetadata {
     pub ast_node_id: Option<u64>,
     /// Previous byte ranges observed for this id, newest-first. Plan
     /// 18 v2 keeps the last 4 entries — enough for the move-trail
-    /// query `loctree/symbolHistory` Plan 19+ will surface.
+    /// query `loctree/symbolHistory` can display.
     pub prev_locations: Vec<(usize, usize)>,
     /// Hash of the symbol's declaration source bytes from the most
     /// recent observation. Used by [`diff_symbol_sets`] to suppress
@@ -655,7 +652,7 @@ fn hash_body(source: &[u8]) -> u64 {
 ///
 /// Two symbols with identical bodies but different names produce
 /// `rewritten` (same start, new name); two symbols whose name and body
-/// are unchanged but whose start byte shifted produce `moved`. Plan 18
+/// are unchanged but whose start byte shifted produce `moved`.
 /// v3 will add cross-file moves and semantic-equivalence dedup; until
 /// then, callers must treat the classification as a syntactic hint,
 /// not ground truth.
@@ -727,16 +724,10 @@ impl Notification for LoctreeSymbolChanged {
 /// Walk the live tree-sitter tree and collect top-level function /
 /// class declarations as [`LiveSymbol`]s.
 ///
-/// **v1 minimum extraction (Plan 18 v2).** Uses tree-sitter
+/// Uses tree-sitter
 /// [`Query`] over the live tree to capture `function_declaration` and
 /// `class_declaration` (TS/JS) plus the TS-only `abstract_class_declaration`.
-/// Imports, re-exports, type aliases, and inner symbols stay invisible
-/// until Plan 19 lands proper `LangExtractor::extract_exports` per
-/// language.
-///
-/// TODO(plan-19): replace this walker with the lang-specific extractor
-/// once the trait surface lands. The notification kinds and the cache
-/// shape stay stable across that swap.
+/// Imports, re-exports, type aliases, and inner symbols stay outside this query.
 pub fn extract_live_symbols(tree: &LoctreeTree) -> Vec<LiveSymbol> {
     let parsers = Parsers::new_default();
     let Some(parser) = parsers.lookup(tree.lang) else {
@@ -986,7 +977,7 @@ pub fn diff_symbol_sets(
     (changes, next_metadata)
 }
 
-/// Capability JSON for `loctree/symbolChanged`. Plan 18 v2 flips
+/// Capability JSON for `loctree/symbolChanged`. flips
 /// `available` from `false` to `true` and advertises the four diff
 /// kinds the classifier emits.
 pub fn symbol_changed_capability_json() -> serde_json::Value {
@@ -996,10 +987,7 @@ pub fn symbol_changed_capability_json() -> serde_json::Value {
         "version": SymbolIdV1::VERSION,
         "scope": "open_documents_js_ts_tsx",
         "extraction": "v1-minimum",
-        "extractionNote": "Plan 18 v2 walks function_declaration / class_declaration / \
-                          abstract_class_declaration top-level nodes only. Plan 19's \
-                          LangExtractor will replace the walker with full per-language \
-                          extractor coverage; the notification shape stays stable.",
+        "extractionNote": "Only top-level functions, classes and abstract classes are included.",
     })
 }
 

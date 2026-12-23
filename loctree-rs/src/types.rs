@@ -296,7 +296,7 @@ pub struct Collectors<'a> {
     pub stats: &'a mut Stats,
 }
 
-/// Plan 19 v1 callsite contract.
+/// callsite contract.
 ///
 /// Re-exported from `loctree-ast` so the cold-scan dispatcher and downstream
 /// analyzers share one shape for tree-sitter call extraction. Stage 1 emits
@@ -432,9 +432,9 @@ pub struct ExportSymbol {
     /// Function parameters (empty for non-functions).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ParamInfo>,
-    /// Stable identifier for this symbol (Plan 18 v2). Default-empty
+    /// Stable identifier for this symbol. Default-empty
     /// when populated by callers that don't yet carry a v2-quality id
-    /// (most cold-scan extractors prior to Plan 19). The LSP live path
+    /// (including older cold-scan extractors). The LSP live path
     /// fills this in from `SymbolIdV1::from_export` so per-symbol
     /// metadata maps and `loctree/symbolChanged` diff classification
     /// have a typed key without breaking the v1 wire contract.
@@ -462,13 +462,7 @@ pub struct ExportSymbol {
 /// bare `String`, while the underlying format stays compatible with
 /// every fact already keyed by `<file>::<name>` in the snapshot.
 ///
-/// **v2 contract — deferred to Plan 18.** The full per-symbol tracking
-/// described in `docs/plans/lsp/18-symbol-level-granularity.md` requires
-/// a stable byte-range / node-id hash so the id survives line moves and
-/// rolls when a body is rewritten. That depends on the Plan 16
-/// tree-sitter substrate, which is **not** integrated yet (see
-/// `LOCTREE_NEXT.md` P0 #1). Until the substrate lands, callers must
-/// treat v1 ids as file-coarse: they survive renames within a file only
+/// Treat v1 ids as file-coarse: they survive renames within a file only
 /// when the symbol name is unchanged, and they cannot tell apart "moved
 /// to line N" from "rewritten in place".
 ///
@@ -481,7 +475,7 @@ pub struct ExportSymbol {
 pub struct SymbolIdV1(pub String);
 
 impl SymbolIdV1 {
-    /// Wire-version label. Bumped to `"v2-tree-sitter"` once Plan 18
+    /// Wire-version label. Bumped to `"v2-tree-sitter"` once
     /// lands the byte-range hash variant.
     pub const VERSION: &'static str = "v1-string";
 
@@ -509,8 +503,7 @@ impl SymbolIdV1 {
 
     /// True when this id carries no string content. Used by serde's
     /// `skip_serializing_if` so back-compatible callers that did not
-    /// populate `symbol_id` keep emitting the same wire shape they did
-    /// before Plan 18 v2.
+    /// populate `symbol_id` keep emitting the same wire shape.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -521,7 +514,7 @@ impl SymbolIdV1 {
     }
 }
 
-/// Stable identifier for a symbol — **v2 contract** (Plan 18 v2).
+/// Stable identifier for a symbol — **v2 contract**.
 ///
 /// Format: `<file>::<kind>::<name>::<hash16>` where `<hash16>` is the
 /// hex-encoded `u64` from a [`std::hash::DefaultHasher`] over the
@@ -532,7 +525,7 @@ impl SymbolIdV1 {
 /// **Heuristic, not semantic.** Two symbols with different bodies that
 /// "do the same thing" still get different ids; two symbols with
 /// identical bodies in different files still get different ids because
-/// `<file>` is part of the key. Cross-file moves (Plan 18 v3 candidate)
+/// `<file>` is part of the key. Cross-file moves (v3 candidate)
 /// are out of scope.
 ///
 /// **Intentional cohabitation with [`SymbolIdV1`].** v2 is opt-in and
@@ -1031,7 +1024,7 @@ pub struct FileAnalysis {
     pub crate_membership: Option<String>,
 
     /// Per-file symbol-graph fragment from the C-family tree-sitter extractor
-    /// (Wave B). Transient parser output: moved into `Snapshot::symbol_graph`
+    ///. Transient parser output: moved into `Snapshot::symbol_graph`
     /// at snapshot build. Accepted on deserialization for legacy caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_fragment: Option<crate::symbols::SymbolGraph>,
@@ -1088,7 +1081,7 @@ impl ImportEntry {
 impl ExportSymbol {
     /// Create export symbol without params (backwards compatible).
     ///
-    /// `symbol_id` defaults to empty — Plan 18 v2 callers that have a
+    /// `symbol_id` defaults to empty — callers that have a
     /// containing file path should call [`Self::with_symbol_id`] (or
     /// set the field directly) so per-symbol tracking can key on a
     /// non-empty id.
@@ -1124,7 +1117,7 @@ impl ExportSymbol {
     }
 
     /// Populate [`Self::symbol_id`] from `(file, name)` and return
-    /// the modified export. Plan 18 v2 entry point used by the LSP
+    /// the modified export. Entry point used by the LSP
     /// live extractor and snapshot pipelines that know which file
     /// they're attaching the export to.
     pub fn with_symbol_id(mut self, file: &str) -> Self {
@@ -1322,7 +1315,7 @@ mod symbol_id_v1_tests {
 
     #[test]
     fn export_default_symbol_id_serializes_without_field_for_back_compat() {
-        // Plan 18 v2: legacy ExportSymbol consumers (cold-scan analyzers)
+        // legacy ExportSymbol consumers (cold-scan analyzers)
         // use `ExportSymbol::new` which leaves symbol_id empty. The
         // serialized JSON must not carry `symbol_id` so existing
         // snapshot consumers stay byte-compatible.

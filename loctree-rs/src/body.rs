@@ -1430,7 +1430,7 @@ mod tests {
 
     /// rustfmt ends a multi-line `where` clause with a trailing comma and puts
     /// the body `{` on its own line. That `{` is the body, not a type object:
-    /// Rust has no structural type literals. Shape from codescribe
+    /// Rust has no structural type literals. Shape from exampleapp
     /// `app/controller/mod.rs::process_terminal_stop_error`, where the body
     /// used to run on into the next method while reporting `brace`/complete.
     #[test]
@@ -1857,10 +1857,6 @@ pub fn neighbor() { let other = 1; other }
 
     #[test]
     fn test_extract_balances_assignment_collection_not_fixed_window() {
-        // Hak (private contributor feedback (not exported), 2026-06-15): a module-level tuple/list/dict const
-        // has no `{` fn-body brace, so it fell into the fixed 40-line window and
-        // over-captured trailing code. An assignment that opens `(`/`[`/`{` should
-        // balance that bracket and stop at its close.
         let src =
             "FRAMEWORK_LAUNCHER_MARKERS = (\n    \"a\",\n    \"b\",\n)\n\nOTHER = 1\nmore = 2";
         let lines: Vec<&str> = src.lines().collect();
@@ -2221,7 +2217,7 @@ pub fn neighbor() { let other = 1; other }
         let source_path = tmp.path().join("markers.py");
         std::fs::write(
             &source_path,
-            "FRAMEWORK_LAUNCHER_MARKERS = (\n    \"vibecrafted\",\n    \"loctree\",\n)\n",
+            "FRAMEWORK_LAUNCHER_MARKERS = (\n    \"example\",\n    \"loctree\",\n)\n",
         )
         .expect("write source");
 

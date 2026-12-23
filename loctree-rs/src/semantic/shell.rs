@@ -802,7 +802,7 @@ pub(crate) fn path_matches_source_directive(
 /// (typically a literal path tail) can be reasoned about. Best-effort, not a
 /// full shell expression parser. Handles a single level of `$(...)` nesting,
 /// which covers the synthetic-dispatch / dirname-style patterns seen in the
-/// LOCTREE_NEXT.md false-positive corpus. Deeper nesting falls back to the
+/// shell regression fixtures. Deeper nesting falls back to the
 /// basename-match path in `path_matches_source_directive`.
 fn strip_shell_expressions(input: &str) -> String {
     static RE_DOLLAR_PAREN: Lazy<Regex> =
@@ -1314,7 +1314,7 @@ echo "${LANG:-en_US.UTF-8}"
 
     #[test]
     fn env_contract_skips_locally_assigned_uppercase_vars() {
-        // W2-c regression (codescribe 126 / suite 152 false orphans):
+        // W2-c regression (exampleapp 126 / suite 152 false orphans):
         // `APP_NAME=x` + `echo $APP_NAME` is a script-local variable, not an
         // env contract. Same for ANSI color locals and loop variables.
         let tmp = tempfile::tempdir().unwrap();
@@ -1322,7 +1322,7 @@ echo "${LANG:-en_US.UTF-8}"
             tmp.path(),
             "assigned.sh",
             r#"#!/usr/bin/env bash
-APP_NAME="codescribe"
+APP_NAME="exampleapp"
 GREEN='\033[0;32m'
 NC='\033[0m'
 export RELEASE_CHANNEL="stable"

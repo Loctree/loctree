@@ -216,7 +216,6 @@ fn w4_03_mcp_single_instance_lock() {
         "instance 1 should exit cleanly on SIGTERM"
     );
 
-    // Runtime proof requirement: "zabić pierwszego, pidfile sprzątnięty"
     assert!(
         !pid_file.exists(),
         "pidfile must be cleaned up when instance 1 terminates"

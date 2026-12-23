@@ -1004,7 +1004,7 @@ pub fn handle_jq_query_command(opts: &JqQueryOptions, global: &GlobalOptions) ->
 /// Options for symbol-level `loct impact <file> --symbol <S>`.
 ///
 /// Lives here until the command parser carries the flags: the parser and
-/// `ImpactCommandOptions` are Integrator-owned in Wave B. The dispatcher builds
+/// `ImpactCommandOptions` are defined by the command parser. The dispatcher builds
 /// this from `--symbol`, `--depth`, `--reverse`, `--include-tests`, `--limit`
 /// and `--all`, then calls [`handle_deep_impact_command`].
 #[derive(Debug, Clone, Default)]

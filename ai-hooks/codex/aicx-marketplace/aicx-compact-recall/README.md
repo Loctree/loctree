@@ -9,9 +9,7 @@ The runtime pair is intentionally asymmetric:
   compaction. Codex ignores plain stdout from `PostCompact`, so using the
   literal `PostCompact` event would silently lose model-visible recall.
 
-The Codex-specific scripts live inside this versioned plugin. They were
-recovered from the operator-owned implementations in `~/.claude/hooks/`, then
-adapted with `AICX_HOOK_AGENT=codex`. Codex extraction uses the hook-provided
+Codex extraction uses the hook-provided
 `transcript_path`, avoiding the slow global session scan.
 
 The current parser contract is direct-file only:

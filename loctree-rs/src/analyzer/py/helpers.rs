@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn rejects_fstring_class_capture() {
-        // The exact false-positive shape from the ScreenScribe context-tool
+        // The exact false-positive shape from the Recorder context-tool
         // bug report: JS `class FrameMarker {` embedded in a Python f-string
         // arrives at the parser as `FrameMarker {{`.
         assert!(!is_valid_python_identifier("FrameMarker {{"));

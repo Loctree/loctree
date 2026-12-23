@@ -245,11 +245,6 @@ pub struct QuickWin {
     pub file: String,
     /// The declaration this win is about, when the win is symbol-scoped.
     ///
-    /// Without it a `delete_candidate` for one dead constant renders as
-    /// `delete_candidate: <path>` and reads as a verdict on the whole file —
-    /// a reader who then checks whether the *file* is used finds it very much
-    /// alive and dismisses a true finding. Carrying the symbol keeps the
-    /// proposal at the size it was actually made at. (private contributor feedback 2026-08-12)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     /// 1-based line of `symbol`, when known.

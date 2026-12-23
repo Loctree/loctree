@@ -78,12 +78,6 @@ impl GraphCoverage {
     }
 }
 
-/// Edge labels that declare containment rather than usage. A Rust
-/// `mod x;` line binds `x.rs` into the crate tree; the declaring file must
-/// change when `x.rs` goes, but nothing that imports the declaring file
-/// consumes `x.rs` through that line. Walking through such an edge turns
-/// every module's radius into the whole crate (340 of 415 files for each
-/// codescribe module, private contributor feedback (not exported) 2026-10-16).
 pub const DECLARATION_EDGE_LABELS: &[&str] = &["mod"];
 
 /// True when the reverse walk must list the consumer but not expand it.

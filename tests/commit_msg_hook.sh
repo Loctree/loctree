@@ -30,13 +30,13 @@ expect_reject() {
 cat > "$tmpdir/valid-agent.msg" <<'MSG'
 [claude/interactive] fix: restore native toolbar, Replace, Share + tab UX
 
-Addresses six findings from a ScreenScribe review of the editor.
+Addresses six findings from a Recorder review of the editor.
 
 Prior invalid history is just body text and must not be validated here:
 docs(spec): VS Code Context-King surface design
 
 Authored-By: claude <agents@vetcoders.io>
-session_id: 9c13d55e-1af1-4dc0-ae3b-382659e4f766
+session_id: 11111111-2222-4333-8444-555555555555
 time: 2026-06-04T15:36:27-06:00
 runtime: claude-code
 MSG
@@ -50,7 +50,7 @@ cat > "$tmpdir/valid-agent-zulu.msg" <<'MSG'
 Adds the Z variant to the hook contract fixtures.
 
 Authored-By: grok <agents@vetcoders.io>
-session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+session_id: 11111111-2222-4333-8444-555555555555
 time: 2026-06-05T12:52:47Z
 runtime: grok
 MSG
@@ -64,7 +64,7 @@ cat > "$tmpdir/vendor-footer.msg" <<'MSG'
 Locks the MCP server per project root.
 
 Authored-By: junie <agents@vetcoders.io>
-session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+session_id: 11111111-2222-4333-8444-555555555555
 time: 2026-06-05T12:52:47-06:00
 runtime: junie
 Co-Authored-By: Junie <junie@jetbrains.com>
@@ -79,7 +79,7 @@ cat > "$tmpdir/legacy-date.msg" <<'MSG'
 Explains the change.
 
 Authored-By: codex <agents@vetcoders.io>
-session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+session_id: 11111111-2222-4333-8444-555555555555
 date: 2026-06-04T15:36:27 MDT
 runtime: codex
 MSG
@@ -93,7 +93,7 @@ cat > "$tmpdir/legacy-timestamp.msg" <<'MSG'
 Explains the change.
 
 Authored-By: codex <agents@vetcoders.io>
-session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+session_id: 11111111-2222-4333-8444-555555555555
 timestamp: 2026_0604_1536_MDT
 time: 2026-06-04T15:36:27-06:00
 runtime: codex
@@ -133,7 +133,7 @@ cat > "$tmpdir/agent-mismatch.msg" <<'MSG'
 Derives atlas status from snapshot presence and staleness.
 
 Authored-By: grok <agents@vetcoders.io>
-session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+session_id: 11111111-2222-4333-8444-555555555555
 time: 2026-06-05T12:52:47-06:00
 runtime: grok
 MSG
@@ -145,7 +145,7 @@ cat > "$tmpdir/no-body.msg" <<'MSG'
 [codex/interactive] fix: repair release commit message validation
 
 Authored-By: codex <agents@vetcoders.io>
-session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+session_id: 11111111-2222-4333-8444-555555555555
 time: 2026-06-04T15:36:27-06:00
 runtime: codex
 MSG
@@ -159,7 +159,7 @@ cat > "$tmpdir/version-flow.msg" <<'MSG'
 loctree=0.12.2 loctree-mcp=0.12.2 loctree-lsp=0.12.2
 
 Authored-By: codex <agents@vetcoders.io>
-session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+session_id: 11111111-2222-4333-8444-555555555555
 time: 2026-06-04T15:36:27Z
 runtime: make-version
 MSG

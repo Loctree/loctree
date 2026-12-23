@@ -2771,10 +2771,6 @@ mod tests {
         assert_eq!(parse_duration_days(&u64::MAX.to_string()), None);
     }
 
-    /// Source hak: 2026-05-23 div0 system-cleanup. Parser must accept the
-    /// common operator vocabulary (GB/MB/KB plus shorter G/M/K aliases) and
-    /// hard-fail on garbage so the handler does not silently nuke the
-    /// whole cache.
     #[test]
     fn parse_size_budget_supports_human_units() {
         assert_eq!(parse_size_budget("1GB"), Some(1_000_000_000));

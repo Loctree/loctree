@@ -1,7 +1,7 @@
 //! Local offline HTTP `config.toml` configurator (`loct onboard --web`).
 //!
 //! Binds strictly to `127.0.0.1:<port>`, generates a per-session random CSRF
-//! token, serves a self-contained Vibecrafted Mineral Editorial 5-section HTML
+//! token, serves a self-contained example Mineral Editorial 5-section HTML
 //! wizard (zero CDN links), atomically writes `config.toml` (`0600`) on
 //! `POST /api/config`, and optionally installs Section 5 Skill + MCP entries on
 //! `POST /api/integrations`.
@@ -708,7 +708,7 @@ fn render_rerun_html() -> String {
     out
 }
 
-/// Render the self-contained 100% offline Vibecrafted Mineral Editorial HTML page.
+/// Render the self-contained 100% offline example Mineral Editorial HTML page.
 pub fn render_onboarding_html(cfg: &HttpServerConfig, csrf_token: &str) -> String {
     let payload = build_initial_payload(cfg);
     let state_json = serde_json::to_string(&payload)

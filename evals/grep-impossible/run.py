@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""grep-impossible — the eval-set that measures what grep can NEVER answer.
-
-Parity suites measure how well `loct find` imitates grep. This suite measures
-the opposite axis: questions whose answers require a dependency graph, symbol
-roles, runtime semantics, or coverage accounting — surfaces where text search
-has no move at all. Every question is a live command against this repository
-(or a bundled fixture) with a machine-checked assertion.
-
-Run:  python3 evals/grep-impossible/run.py            # scorecard, exit 1 on fail
-      python3 evals/grep-impossible/run.py --list     # questions only
-"""
+"""Exercise structural queries against a checkout and its fixtures."""
 
 from __future__ import annotations
 
@@ -26,18 +16,7 @@ FIXTURES = REPO / "loctree-rs" / "tests" / "fixtures"
 
 
 def loct_bin() -> str:
-    """Resolve the binary UNDER TEST — the repo build, not whatever is on PATH.
-
-    This suite measures THIS engine. Bare `loct` resolves through PATH, which
-    on a fleet machine answers with whichever sibling cut installed last; a
-    green run then proves nothing about the working tree. Same guard, same
-    rationale as `tools/makieta-eval/run.sh`: LOCT_BIN, else the repo build,
-    else PATH as a last resort.
-
-    (Kept character-for-character identical to the sibling cut
-    w1-a-body-redirect, ffadc32c — two cuts hit the same wall in the same wave;
-    one spelling, so the integrator merges instead of choosing.)
-    """
+    """Prefer LOCT_BIN, then the local release or debug build, then PATH."""
     env_bin = os.environ.get("LOCT_BIN")
     if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
         return env_bin
@@ -298,8 +277,7 @@ def q_scope():
     assert "Scoped" in payload or "scope" in payload, "expected scope identity in the context pack"
 
 
-# ── Known gaps (desired behavior asserted; observed 2026-08-19 by the
-# vc-layouty session, verified live here — see README "Known gaps") ──────────
+# Module lookup and ranking regressions
 
 @question(
     "module-redirect",
@@ -364,11 +342,7 @@ def q_health_split_brain():
     a = json.loads(raw[raw.index("{") :])
     fs = f.get("health_score")
     asc = a.get("summary", {}).get("health_score") or a.get("health_score")
-    # One scorer, one number. Both surfaces build their HealthMetrics through
-    # `analyzer::health_inputs::structural_defects`; before that they shared
-    # the formula but not the gates, and read 85 vs 72 on df35a677.
-    # audit_report.md scores a strictly narrower collector and says so in the
-    # report itself ("audit basis") rather than emitting a silent third number.
+    # Both commands should use the same structural health inputs.
     assert fs == asc, f"split-brain scorer: findings={fs} vs agent.json={asc}"
 
 

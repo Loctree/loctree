@@ -2175,7 +2175,7 @@ pub struct Snapshot {
     pub semantic_facts: Option<crate::semantic::SemanticFacts>,
     /// Symbol graph — semantic-topology layer beside the file-level
     /// `import_graph` (edges/export_index). `None` for snapshots produced
-    /// before C-family symbol awareness (Wave A) or when no symbol engine ran.
+    /// before C-family symbol awareness or when no symbol engine ran.
     /// Optional + `skip_serializing_if` keeps older snapshots byte-compatible:
     /// every existing consumer of this struct sees the same wire shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3109,15 +3109,9 @@ impl Snapshot {
     ///
     /// Nested `subdir/.loctree/legacy@…` plants (foreign env leftovers) are **not**
     /// treated as project roots — walking continues to the monorepo/git root.
-    /// That is the Monika/0.9.3 scope-drift class: `loct context --file sub/…`
+    /// That is a scope regression: `loct context --file sub/…`
     /// must not collapse Project Identity onto a stale sub-`.loctree/`.
     ///
-    /// Git is a hard project boundary. Once we reach a directory that has
-    /// `.git` (directory *or* worktree file) we stop — even if no cache exists
-    /// yet. Walking further would pick up a parent monorepo's snapshot
-    /// (private contributor feedback 2026-08-10/11: linked Codescribe worktrees nested under
-    /// `~/internal-artifacts` were served the parent atlas while the identity header
-    /// still named the worktree).
     pub fn find_loctree_root(start: &Path) -> Option<PathBuf> {
         let mut current = start.canonicalize().ok()?;
         loop {
@@ -4363,9 +4357,7 @@ impl Snapshot {
 /// single directory strictly inside a git checkout root. Such a request must
 /// be answered by the full-checkout snapshot plus an in-memory filter
 /// ([`Snapshot::scoped_to_subdir`]). Scanning only the subdirectory would
-/// persist its few files over the checkout's one `snapshot.db` (field
-/// incident 2026-12: `lbrx-services` 1,912 -> 31 files after `loct routes
-/// apps/<App>`).
+/// overwrite the full snapshot with a partial file list.
 ///
 /// Not applied for `Exact` roots, ephemeral `--include-ignored` reads, or when
 /// the resolved snapshot root is not itself a git root (project-marker
@@ -5280,7 +5272,7 @@ pub(crate) fn build_snapshot_with_cache(
                 eprintln!("[loctree][warn] IndexStore import skipped: {err}");
             }
         }
-        // Wave C-1: resolve cross-file usage candidates (Swift intra-module
+        // Resolve cross-file usage candidates (Swift intra-module
         // names, C-family unique-name matches) into Heuristic edges and the
         // `file_projection.referenced` lists that back `slice`. Runs after
         // every engine merged so deep-mode symbols also serve as targets;
@@ -6883,9 +6875,6 @@ mod tests {
     #[test]
     #[serial]
     fn perception_scan_does_not_mutate_gitignore() {
-        // private contributor feedback 2026-07-26 / 2026-08-02: impact/slice first-touch used to
-        // append `.loctree/` to `.gitignore`. Perception auto-scan must leave
-        // the checkout alone; only explicit scan/auto/watch set the mutation bit.
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
 
         let perception = TempDir::new().expect("temp dir");
@@ -7649,7 +7638,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_find_loctree_root_skips_legacy_only_nested_loctree() {
-        // Monika/0.9.3 class: subdir/.loctree/legacy@* must not pin identity
+        // subdir/.loctree/legacy@* must not pin identity
         // when walking up from a nested --file path.
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -7677,9 +7666,6 @@ mod tests {
     #[test]
     #[serial]
     fn find_loctree_root_stops_at_linked_worktree_not_parent_cache() {
-        // private contributor feedback 2026-08-10/11: linked worktree nested under a larger
-        // git-controlled infrastructure root must not inherit the parent's
-        // cache when the worktree itself is a distinct git checkout (.git file).
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
@@ -7845,7 +7831,7 @@ mod tests {
         let tmp = TempDir::new().expect("create temp dir");
         let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
         snapshot.metadata.git_repo = Some("loctree".to_string());
-        snapshot.metadata.git_owner_repo = Some("Loctree/loctree-suite".to_string());
+        snapshot.metadata.git_owner_repo = Some("Loctree/loctree".to_string());
         snapshot.metadata.git_branch = Some("main".to_string());
         snapshot.metadata.git_commit = Some("abc1234".to_string());
         snapshot.metadata.git_scan_id = Some("main@abc1234".to_string());
@@ -7853,10 +7839,7 @@ mod tests {
         let authority = snapshot.authority_report(tmp.path());
 
         assert_eq!(authority.git.repo.as_deref(), Some("loctree"));
-        assert_eq!(
-            authority.git.owner_repo.as_deref(),
-            Some("Loctree/loctree-suite")
-        );
+        assert_eq!(authority.git.owner_repo.as_deref(), Some("Loctree/loctree"));
         assert_eq!(authority.staleness.dirty_worktree, None);
         assert!(!authority.staleness.stale);
         assert_eq!(authority.fingerprint.value, snapshot.fingerprint());

@@ -1,6 +1,3 @@
-# Shell Rich Fixture
+# Shell analysis fixtures
 
-Source: copied from `loctree-suite/scripts/` and `install.sh` at commit `<HEAD-at-T4-start>`
-Purpose: regression baseline for shell semantic analyzer
-
-DO NOT auto-update this fixture from the live tree without re-running the benchmark (we are deliberately freezing the noise baseline).
+These scripts exercise variable reads, command invocation and shell control flow. Run the shell analyzer tests after editing an example.

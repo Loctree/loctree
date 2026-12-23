@@ -36,11 +36,11 @@ mod macos_feature {
             script,
             r#"#!/bin/sh
 cat <<'JSONL'
-{{"kind":"symbol","usr":"s:9Pensieve18WorkspaceSubstrateV","name":"WorkspaceSubstrate","language":"swift","symbol_kind":"struct","file":"Sources/App/Workspace.swift","range":{{"start_line":1,"start_col":8,"end_line":1,"end_col":26}},"visibility":"internal"}}
-{{"kind":"symbol","usr":"s:9Pensieve18WorkspaceSubstrateV","name":"WorkspaceSubstrate","language":"objc","symbol_kind":"class","file":"Sources/App/WorkspaceBridge.m","range":{{"start_line":1,"start_col":17,"end_line":1,"end_col":32}},"visibility":"internal"}}
-{{"kind":"occurrence","usr":"s:9Pensieve18WorkspaceSubstrateV","file":"Sources/App/Workspace.swift","role":"definition","range":{{"start_line":1,"start_col":8,"end_line":1,"end_col":26}}}}
-{{"kind":"occurrence","usr":"s:9Pensieve18WorkspaceSubstrateV","file":"Sources/App/Workspace.swift","role":"reference","range":{{"start_line":3,"start_col":14,"end_line":3,"end_col":32}}}}
-{{"kind":"occurrence","usr":"s:9Pensieve18WorkspaceSubstrateV","file":"Sources/App/WorkspaceBridge.m","role":"reference","range":{{"start_line":1,"start_col":17,"end_line":1,"end_col":32}}}}
+{{"kind":"symbol","usr":"s:9Notebook18WorkspaceSubstrateV","name":"WorkspaceSubstrate","language":"swift","symbol_kind":"struct","file":"Sources/App/Workspace.swift","range":{{"start_line":1,"start_col":8,"end_line":1,"end_col":26}},"visibility":"internal"}}
+{{"kind":"symbol","usr":"s:9Notebook18WorkspaceSubstrateV","name":"WorkspaceSubstrate","language":"objc","symbol_kind":"class","file":"Sources/App/WorkspaceBridge.m","range":{{"start_line":1,"start_col":17,"end_line":1,"end_col":32}},"visibility":"internal"}}
+{{"kind":"occurrence","usr":"s:9Notebook18WorkspaceSubstrateV","file":"Sources/App/Workspace.swift","role":"definition","range":{{"start_line":1,"start_col":8,"end_line":1,"end_col":26}}}}
+{{"kind":"occurrence","usr":"s:9Notebook18WorkspaceSubstrateV","file":"Sources/App/Workspace.swift","role":"reference","range":{{"start_line":3,"start_col":14,"end_line":3,"end_col":32}}}}
+{{"kind":"occurrence","usr":"s:9Notebook18WorkspaceSubstrateV","file":"Sources/App/WorkspaceBridge.m","role":"reference","range":{{"start_line":1,"start_col":17,"end_line":1,"end_col":32}}}}
 JSONL"#
         )
         .expect("write helper");
@@ -109,7 +109,7 @@ JSONL"#
         );
         assert_eq!(
             target.symbols[0].usr.as_deref(),
-            Some("s:9Pensieve18WorkspaceSubstrateV")
+            Some("s:9Notebook18WorkspaceSubstrateV")
         );
         assert_eq!(target.symbols[0].provenance, SymbolProvenance::IndexStore);
         assert!(
@@ -123,7 +123,7 @@ JSONL"#
             target
                 .occurrences
                 .iter()
-                .all(|o| o.symbol_id.as_str() == "s:9Pensieve18WorkspaceSubstrateV")
+                .all(|o| o.symbol_id.as_str() == "s:9Notebook18WorkspaceSubstrateV")
         );
         assert!(
             target.occurrences.iter().any(|o| {

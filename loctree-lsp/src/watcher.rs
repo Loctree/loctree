@@ -1,5 +1,5 @@
 //! Background filesystem watcher with debounced rescan + scan-progress
-//! notifications. Plan 10 of the LSP roadmap.
+//! notifications.
 //!
 //! Design:
 //! - A single `notify::RecommendedWatcher` subscribes to the workspace
@@ -822,7 +822,7 @@ mod tests {
         for path in [
             "logs/trace.json",
             "scratch/temp.rs",
-            ".vibecrafted/log.txt",
+            ".hidden/log.txt",
             ".loctree/snapshot.json",
             "local-cache/objects/123/snapshot.json",
         ] {

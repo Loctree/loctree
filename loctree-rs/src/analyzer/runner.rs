@@ -94,7 +94,7 @@ pub fn default_analyzer_exts() -> HashSet<String> {
         "xml",
         "svg",
         "txt",
-        // W2-01: vc-frame `.kdl` layouts carry executable argv, and tracked
+        // W2-01: terminal `.kdl` layouts carry executable argv, and tracked
         // snapshot/hash/template sidecars are literal truth — they must sit
         // in the indexed universe, not only on disk.
         "kdl",
@@ -1005,9 +1005,6 @@ mod tests {
         }
     }
 
-    /// Regression for recurring private contributor feedback entries where `Cargo.toml`,
-    /// workflow YAML, and repo-local markdown plans were missing from the
-    /// snapshot, forcing shell fallback for docs/manifest truth.
     #[test]
     fn default_analyzer_exts_includes_manifest_docs_and_workflows() {
         let exts = default_analyzer_exts();
@@ -1052,7 +1049,7 @@ mod tests {
         }
     }
 
-    /// W2-01: vc-frame `.kdl` layouts carry executable argv, and tracked
+    /// W2-01: terminal `.kdl` layouts carry executable argv, and tracked
     /// snapshot/hash/template sidecars are literal truth — they must sit in
     /// the indexed universe, not only on disk.
     #[test]

@@ -1361,7 +1361,7 @@ mod tests {
         PillInput {
             pack,
             scope,
-            project_name: "loctree-suite".to_string(),
+            project_name: "loctree".to_string(),
             timestamp_iso: "2026-04-28T16:58:02Z".to_string(),
             snapshot_files: 231,
             snapshot_edges: 421,
@@ -1698,7 +1698,7 @@ mod tests {
                 date: "2026-06-11".to_string(),
                 timestamp: None,
                 session_id: "raw".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 9,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1752,7 +1752,7 @@ mod tests {
                 date: "2026-06-11".to_string(),
                 timestamp: None,
                 session_id: "raw".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 9,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1875,7 +1875,7 @@ mod tests {
                 date: "2026-04-28".to_string(),
                 timestamp: None,
                 session_id: "s1".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 10,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1896,14 +1896,11 @@ mod tests {
         assert!(md.contains("AicxOperator"));
     }
 
-    /// Regression for private contributor feedback hak 2026-05-23 #2: aicx-store absolute
-    /// paths must never leak into rendered context output, including the
-    /// per-entry chunk hint and the Source-chunk-pointers footer.
     #[test]
     fn pill_aicx_memory_does_not_leak_absolute_aicx_store_paths() {
         let mut pack = fixture_pack();
         let leaky_path =
-            "/Users/tester/.aicx/store/Loctree/loctree-suite/2026_0525/conversations/claude/s1.md";
+            "/Users/tester/.aicx/store/Loctree/loctree/2026_0525/conversations/claude/s1.md";
         pack.memory = MemorySlice {
             entries: vec![MemoryEntry {
                 kind: "decision".to_string(),
@@ -1914,7 +1911,7 @@ mod tests {
                 date: "2026-04-28".to_string(),
                 timestamp: None,
                 session_id: "s1".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 10,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1983,7 +1980,7 @@ mod tests {
         let input = input_with(&pack, &scope, AicxRenderStatus::Disabled);
         let md = render_pill(input);
         assert!(md.starts_with("# Loctree Context · "));
-        assert!(md.contains("loctree-suite"));
+        assert!(md.contains("loctree"));
         assert!(md.contains("2026-04-28T16:58:02Z"));
         assert!(md.contains("231 files"));
         assert!(md.contains("421 import edges"));
@@ -2006,7 +2003,7 @@ mod tests {
         let input = PillInput {
             pack: &pack,
             scope: &scope,
-            project_name: "loctree-suite".to_string(),
+            project_name: "loctree".to_string(),
             timestamp_iso: "2026-07-06T09:00:00Z".to_string(),
             snapshot_files: 0,
             snapshot_edges: 0,
@@ -2040,7 +2037,7 @@ mod tests {
     ) -> crate::aicx::overlay::OverlayRenderState {
         crate::aicx::overlay::OverlayRenderState {
             schema_version: "loctree.overlay.intent.v1".to_string(),
-            repo_id: "loctree-suite".to_string(),
+            repo_id: "loctree".to_string(),
             store_revision: "sr1:abcabcabcabcabcabc".to_string(),
             overlay_revision: "ov1:defdefdefdefdefdef".to_string(),
             snapshot_commit: "abc1234".to_string(),

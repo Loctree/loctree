@@ -8,7 +8,7 @@ name: Sync Homebrew Taps
 # Formula SHA256 values are taken from the GPG-signed SHA256SUMS manifest of
 # the release — never recomputed from an unauthenticated download.
 #
-# ONE-TIME SETUP (owner: Maciej):
+# ONE-TIME SETUP:
 #   Repository secret `TAP_SYNC_TOKEN` on Loctree/loctree. Cross-repo pushes
 #   cannot use OIDC, so a credential is unavoidable here. Minimal scope:
 #   a fine-grained PAT (or GitHub App token) with ONLY `contents: write` on

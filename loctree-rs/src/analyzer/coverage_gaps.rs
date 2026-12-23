@@ -26,8 +26,6 @@ use std::collections::{HashMap, HashSet};
 /// `pydantic.BaseModel`) are not exports of the repo; flagging them as
 /// "production usage that lacks a test" drowns real coverage gaps in noise.
 ///
-/// Source hak: 2026-05-18 Screenscribe HAK 3 (`loct coverage` mixes external
-/// imports as "missing exports"). See `private contributor feedback (not exported)`.
 fn import_is_local_repo_symbol(import: &ImportEntry, local_paths: &HashSet<&str>) -> bool {
     match import.resolution {
         ImportResolutionKind::Local => true,
@@ -447,12 +445,6 @@ fn find_export_gaps(
         }
 
         for import in &file.imports {
-            // External symbols (stdlib, npm/pip packages, dynamic imports,
-            // unresolved bare specifiers) are not our exports. Flagging them
-            // as production-used-but-untested generates ~30 false coverage
-            // gaps for `from typing import Annotated`, `from rich.progress
-            // import BarColumn`, etc. — drowning real gaps in noise.
-            // See private contributor feedback (not exported) 2026-05-18 Screenscribe HAK 3.
             if !import_is_local_repo_symbol(import, &local_paths) {
                 continue;
             }
@@ -813,21 +805,18 @@ mod tests {
         }
     }
 
-    /// Source hak: 2026-05-18 Screenscribe HAK 3 — `from typing import
-    /// Annotated` triggered a coverage gap for stdlib symbol. Filter must
-    /// drop stdlib resolution before computing production_usage.
     #[test]
     fn find_export_gaps_skips_stdlib_imports() {
         let files = vec![
             file_with_imports(
-                "screenscribe/analyze_server.py",
+                "recorder/analyze_server.py",
                 vec![
                     stdlib_import("typing", "Annotated"),
                     stdlib_import("typing", "Callable"),
                 ],
             ),
             file_with_imports(
-                "screenscribe/cli.py",
+                "recorder/cli.py",
                 vec![
                     stdlib_import("typing", "Annotated"),
                     stdlib_import("typing", "Callable"),
@@ -849,21 +838,18 @@ mod tests {
         );
     }
 
-    /// Source hak: 2026-05-18 Screenscribe HAK 3 — `from rich.progress import
-    /// BarColumn` (bare specifier, resolution Unknown) flagged as gap. Same
-    /// noise reduction applies to npm/pip package imports.
     #[test]
     fn find_export_gaps_skips_bare_specifier_imports() {
         let files = vec![
             file_with_imports(
-                "screenscribe/api_utils.py",
+                "recorder/api_utils.py",
                 vec![
                     unknown_bare_import("rich.progress", "BarColumn"),
                     unknown_bare_import("rich.console", "Console"),
                 ],
             ),
             file_with_imports(
-                "screenscribe/cli.py",
+                "recorder/cli.py",
                 vec![
                     unknown_bare_import("rich.progress", "BarColumn"),
                     unknown_bare_import("rich.console", "Console"),
@@ -988,16 +974,13 @@ mod tests {
     #[test]
     fn find_export_gaps_keeps_local_imports() {
         let files = vec![
-            file_with_exports(
-                "screenscribe/internal_util.py",
-                vec![("process_video", "def")],
-            ),
+            file_with_exports("recorder/internal_util.py", vec![("process_video", "def")]),
             file_with_imports(
-                "screenscribe/cli.py",
+                "recorder/cli.py",
                 vec![local_import("./internal_util", "process_video")],
             ),
             file_with_imports(
-                "screenscribe/report.py",
+                "recorder/report.py",
                 vec![local_import("./internal_util", "process_video")],
             ),
         ];

@@ -1,4 +1,4 @@
-//! Custom LSP request: `loctree/semantic` (Plan 14).
+//! Custom LSP request: `loctree/semantic`.
 //!
 //! Surfaces Loctree's meaning layer — idiom tags, dispatch edges,
 //! reachability, env contracts, Tauri command/event bridges, and
@@ -16,7 +16,7 @@
 //!   `status: "symbol_scope_unimplemented"` with a hint to use file
 //!   scope (the original plan flagged this as a known constraint).
 //! - `scope = "project"` aggregates per-file runtime facts across the
-//!   snapshot and applies the Plan 12 cursor pagination so the
+//!   snapshot and applies the cursor pagination so the
 //!   response stays inside the host JSON-RPC payload limit.
 //! - Every entry preserves its `AuthorityLabel` so agents can weigh
 //!   `RepoVerified` vs. `LoctreeDerived` vs. `SemanticGuess`.
@@ -39,7 +39,7 @@ use crate::cursor::CursorState;
 use crate::protocol::{Paginated, paginate, single_page};
 
 /// Default snapshot id used when the routed snapshot has no recorded
-/// commit/scan id. The id is what the cursor pattern (Plan 12) keys
+/// commit/scan id. The id is what the cursor pattern keys
 /// pagination off — even a stable placeholder gives chunked clients a
 /// continuation token they can present back to the daemon.
 const SNAPSHOT_ID_FALLBACK: &str = "loctree-lsp:semantic";
@@ -58,14 +58,14 @@ pub struct SemanticParams {
     /// `tauri_events`, `framework_hints`. `None` = all kinds.
     #[serde(default)]
     pub kinds: Option<Vec<String>>,
-    /// Plan 13 multi-workspace routing override.
+    /// multi-workspace routing override.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Plan 12 cursor — pass back the `next_cursor` from a prior
+    /// cursor — pass back the `next_cursor` from a prior
     /// response to fetch the next chunk of `scope = "project"` data.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Plan 12 chunk size override (clamped server-side).
+    /// chunk size override (clamped server-side).
     #[serde(default)]
     pub chunk_size: Option<usize>,
 }
@@ -87,7 +87,7 @@ pub struct SemanticResponse {
     pub target: Option<String>,
     /// Filtered runtime facts. Empty when `status != "ok"`.
     pub data: SemanticData,
-    /// Plan 12 pagination envelope — populated for `scope = "project"`
+    /// pagination envelope — populated for `scope = "project"`
     /// when the response was chunked. `chunk = 0`, `total_chunks = 1`,
     /// `next_cursor = None` for non-paginated responses.
     pub pagination: SemanticPagination,

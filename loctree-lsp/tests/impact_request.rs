@@ -1,4 +1,4 @@
-//! Integration test for the `loctree/impact` custom LSP request (Plan 06).
+//! Integration test for the `loctree/impact` custom LSP request.
 //!
 //! Covers: params deserialization, severity classification, dynamic-import
 //! warnings, and the response-shape contract (paths-only, plus blast metadata).

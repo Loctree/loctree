@@ -1,4 +1,4 @@
-//! Custom LSP request: `loctree/aicx` (Plan 08).
+//! Custom LSP request: `loctree/aicx`.
 //!
 //! Read-only AICX memory continuity for LSP-connected agents. Reuses
 //! the canonical Loctree memory composer
@@ -10,7 +10,7 @@
 //! ## Contract
 //!
 //! - Params: `scope`, `target`, `symbol_id`, `kinds`, `hours`, `limit`, `project`.
-//! - Routes through Plan 13's workspace map via `params.project`.
+//! - Routes through the workspace map via `params.project`.
 //! - When AICX is unreachable, returns
 //!   `{status: "aicx_unavailable", hint: "..."}` rather than a
 //!   `ServerError`. Agents probe `loctree/aicx` for capability without
@@ -74,7 +74,7 @@ pub struct AicxParams {
     /// Result cap. Clamped to [`MAX_LIMIT`]. Defaults to [`DEFAULT_LIMIT`].
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Plan 13 multi-workspace routing override.
+    /// multi-workspace routing override.
     #[serde(default)]
     pub project: Option<PathBuf>,
 }

@@ -1,4 +1,4 @@
-//! Integration test for the `loctree/contextAtlas` custom LSP request (Plan 02).
+//! Integration test for the `loctree/contextAtlas` custom LSP request.
 //!
 //! Covers params parsing, manifest-on-disk → response mapping, the
 //! `missing` zero-state, and the response-shape contract.

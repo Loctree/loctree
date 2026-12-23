@@ -11,9 +11,6 @@
 //! Loctree slice composers that operate inside a single `loct context`
 //! invocation, so multiple consumers do not re-shell-out for the same window.
 //!
-//! See `LOCTREE_NEXT.md` Lane 3 ("Memory slice — AICX overlay") for the
-//! product context: AICX is the third leg of the agent-pack, alongside the
-//! structural and runtime/risk overlays.
 //!
 //! # Runtime discovery
 //!
@@ -342,7 +339,7 @@ pub struct AicxIntent {
     pub timestamp: Option<String>,
     /// Session id segment (truncated form used by AICX).
     pub session_id: String,
-    /// AICX project bucket (e.g. `loctree-suite`).
+    /// AICX project bucket (e.g. `loctree`).
     pub project: String,
     /// Absolute path to the source markdown chunk inside `~/.aicx/store/...`.
     pub source_chunk_path: String,
@@ -375,7 +372,7 @@ pub struct SteerFilters {
 /// One row from `aicx steer` (3-line text block parsed into a struct).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AicxSteerResult {
-    /// Repo bucket, e.g. `Loctree/loctree-suite`.
+    /// Repo bucket, e.g. `Loctree/loctree`.
     pub project: String,
     pub agent: String,
     pub date: String,
@@ -910,7 +907,7 @@ impl SemanticReadiness {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProjectScope {
     /// Bind retrieval to a single AICX project bucket (e.g.
-    /// `loctree-suite`). The wrapper passes the bucket name to every
+    /// `loctree`). The wrapper passes the bucket name to every
     /// surface unchanged.
     Single(String),
     /// Bind retrieval to an explicit list of AICX project buckets. For
@@ -2099,7 +2096,7 @@ mod tests {
             crate::test_env::set_var(AICX_BINARY_ENV, &cli_script);
         }
 
-        let client = AicxClient::new("Loctree/loctree-suite");
+        let client = AicxClient::new("Loctree/loctree");
         let rows = client.intents(168, 100);
 
         {
@@ -2151,13 +2148,13 @@ case "$1" in
     printf '{text}'
     ;;
   steer)
-    printf 'Loctree/loctree-suite | codex | 2026-04-28 | reports
+    printf 'Loctree/loctree | codex | 2026-04-28 | reports
   run_id: -  prompt_id: -  model: -
   /tmp/cli.md
 '
     ;;
   search)
-    printf '{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree-suite","agent":"codex","date":"2026-04-28","matches":["cli"],"path":"/tmp/cli.md"}}]}}'
+    printf '{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree","agent":"codex","date":"2026-04-28","matches":["cli"],"path":"/tmp/cli.md"}}]}}'
     ;;
   *)
     exit 0
@@ -2192,10 +2189,10 @@ while IFS= read -r line; do
           out="$INTENTS_TEXT"
           ;;
         *aicx_search*)
-          out='{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree-suite","agent":"codex","date":"2026-04-28","matches":["mcp"],"path":"/tmp/mcp.md"}}]}}'
+          out='{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree","agent":"codex","date":"2026-04-28","matches":["mcp"],"path":"/tmp/mcp.md"}}]}}'
           ;;
         *aicx_steer*)
-          out='{{"results":1,"items":[{{"project":"Loctree/loctree-suite","agent":"codex","date":"2026-04-28","kind":"reports","path":"/tmp/mcp.md"}}]}}'
+          out='{{"results":1,"items":[{{"project":"Loctree/loctree","agent":"codex","date":"2026-04-28","kind":"reports","path":"/tmp/mcp.md"}}]}}'
           ;;
         *)
           out='[]'
@@ -2223,7 +2220,7 @@ done
             crate::test_env::set_var(AICX_BINARY_ENV, "/this/path/does/not/exist/aicx-12345");
         }
 
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let intents = client.intents(720, 100);
         let steer = client.steer(SteerFilters::default());
         let search = client.search("foo", 168, 20);
@@ -2245,7 +2242,7 @@ done
 
     #[cfg(unix)]
     const DELAYED_READY_SCRIPT: &str = r#"#!/bin/sh
-(sleep 0.35; printf '%s' '{"oracle_status":{"backend":"content_semantic","loctree_scope_safe":true},"results":1,"items":[{"kind":"decision","summary":"semantic ready","project":"loctree-suite","agent":"codex","date":"2026-10-14","timestamp":"2026-10-14T00:00:00Z","session_id":"fixture","source_chunk":"/tmp/fixture.md"}]}') &
+(sleep 0.35; printf '%s' '{"oracle_status":{"backend":"content_semantic","loctree_scope_safe":true},"results":1,"items":[{"kind":"decision","summary":"semantic ready","project":"loctree","agent":"codex","date":"2026-10-14","timestamp":"2026-10-14T00:00:00Z","session_id":"fixture","source_chunk":"/tmp/fixture.md"}]}') &
 exit 0
 "#;
 
@@ -2260,7 +2257,7 @@ exit 0
         enable_aicx_for_test();
         crate::test_env::set_var(AICX_MODE_ENV, "cli");
         crate::test_env::set_var(AICX_BINARY_ENV, &script);
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let rows = client.intents(168, 10);
         clear_aicx_env();
         assert_eq!(
@@ -2285,7 +2282,7 @@ exit 0
         enable_aicx_for_test();
         crate::test_env::set_var(AICX_MODE_ENV, "cli");
         crate::test_env::set_var(AICX_BINARY_ENV, &script);
-        let client = AicxClient::new_budgeted("loctree-suite", Some(Duration::from_millis(50)));
+        let client = AicxClient::new_budgeted("loctree", Some(Duration::from_millis(50)));
         let rows = client.intents(168, 10);
         clear_aicx_env();
         assert!(rows.is_empty());
@@ -2312,7 +2309,7 @@ exit 0
             crate::test_env::set_var(AICX_MODE_ENV, "cli");
             crate::test_env::set_var(AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let intents = client.intents(720, 100);
         let search = client.search("foo", 168, 20);
         {
@@ -2389,7 +2386,7 @@ exit 0
             date: "2026-04-28".to_string(),
             timestamp: Some("2026-04-28T00:00:00Z".to_string()),
             session_id: "s1".to_string(),
-            project: "loctree-suite".to_string(),
+            project: "loctree".to_string(),
             source_chunk_path: "/tmp/a.md".to_string(),
             frame_kind: None,
             oracle_status: None,
@@ -2667,9 +2664,9 @@ exit 0
 
     #[test]
     fn aicx_client_with_projects_keeps_back_compat_single() {
-        let client = AicxClient::with_projects(["loctree-suite".to_string()]);
-        assert!(matches!(client.scope(), ProjectScope::Single(s) if s == "loctree-suite"));
-        assert_eq!(client.project(), "loctree-suite");
+        let client = AicxClient::with_projects(["loctree".to_string()]);
+        assert!(matches!(client.scope(), ProjectScope::Single(s) if s == "loctree"));
+        assert_eq!(client.project(), "loctree");
     }
 
     #[test]

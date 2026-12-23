@@ -1,4 +1,4 @@
-//! Opaque cursor tokens for paginated LSP responses (Plan 12).
+//! Opaque cursor tokens for paginated LSP responses.
 //!
 //! A cursor encodes `(snapshot_id, offset, kind)` so the server can
 //! reject a follow-up request if the underlying snapshot has changed

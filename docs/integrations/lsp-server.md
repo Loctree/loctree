@@ -134,5 +134,5 @@ loctree-lsp --root /path/to/repo
 ## See Also
 
 - [MCP Server Integration](./mcp-server.md)
-- [loctree CLI Reference](../dev/03_cli_reference.md)
+- [loctree CLI Reference](../cli/commands.md)
 - [Architecture](../architecture.md)

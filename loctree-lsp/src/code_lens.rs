@@ -1,4 +1,4 @@
-//! Code-lens provider: per-export importer counts (Plan 03).
+//! Code-lens provider: per-export importer counts.
 //!
 //! Passive structural annotation for IDE clients. Every top-level
 //! export gets a CodeLens at its `line`:
@@ -20,7 +20,7 @@
 //! nothing, but the title renders. This is the documented v1 contract.
 //! Future iteration (tracked as a follow-up) can register
 //! `loctree.showImporters` and wire click-through behaviour, mirroring
-//! how Plan 04 registered `loctree.openAtlasCard`.
+//! how the server registered `loctree.openAtlasCard`.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
@@ -158,7 +158,7 @@ pub fn format_title(count: usize) -> String {
 ///
 /// ## Why `command: Some(Command { title, command: "" })` and not `None`
 ///
-/// The original Plan 03 sketch asked for `command: None`. In practice,
+/// The original sketch asked for `command: None`. In practice,
 /// mainstream LSP clients (VS Code, Helix, Zed, neovim) only render a
 /// CodeLens title when the `command` field is populated. With
 /// `resolve_provider: Some(false)` the client cannot ask the server to

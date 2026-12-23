@@ -189,12 +189,6 @@ pub fn collect_ai_insights(
         });
     }
 
-    // Gate Tauri-specific insight on actual Tauri stack presence.
-    // private contributor feedback hak 2026-05-18 Screenscribe HAK 2: pure Python/JS
-    // projects with custom JS event dispatch were getting false HIGH
-    // severity "Missing Tauri Handlers" because the gap-detector picks
-    // up any `invoke('foo')`-like call. Reuse the `has_tauri_stack`
-    // heuristic from `for_ai` (already powering `extract_quick_wins`).
     if !gap_missing.is_empty() && has_tauri_stack(files) {
         insights.push(AiInsight {
             title: "Missing Tauri Handlers".to_string(),
@@ -464,12 +458,6 @@ mod tests {
 
     #[test]
     fn test_collect_ai_insights_skips_missing_handlers_when_no_tauri_stack() {
-        // private contributor feedback hak 2026-05-18 Screenscribe HAK 2 regression
-        // guard: pure Python/JS repo with custom JS event dispatch
-        // produces non-empty `gap_missing`, but no `tauri.conf.json`,
-        // no `src-tauri/`, no `@tauri-apps/` imports. The insight must
-        // be suppressed — otherwise every non-Tauri project gets a
-        // false HIGH severity recommendation to add a Tauri handler.
         let files = vec![
             mock_file("src/cli.py", "py", 200),
             mock_file("src/frontend.js", "js", 80),

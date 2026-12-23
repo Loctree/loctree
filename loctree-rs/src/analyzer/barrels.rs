@@ -882,9 +882,6 @@ mod tests {
 
     #[test]
     fn w3_02_barrel_advice_respects_directory_language() {
-        // Mixed repo: both acceptance fixtures in one snapshot (the original hak).
-        // Repo-wide is_pure_rust_project is false because of the .ts files, so
-        // the old guard would advise "create index.ts" for rust/src and pkg.
         let snapshot = snapshot_with(
             vec![
                 file("rust/src/lib.rs"),

@@ -638,13 +638,6 @@ fn scan_multi_literal(
 
 /// Handle `loct find --regex <pattern>` — regex over raw file TEXT.
 ///
-/// This is the mode `--literal` could never be: `--literal` is exact-string and,
-/// on a query carrying regex metacharacters, can only report "matched as exact
-/// string" (private contributor feedback (not exported) 2026-06-21 — the dangerous false-clean). `--regex`
-/// actually compiles and evaluates the pattern, so a clean result is genuinely
-/// trustworthy. It keeps loct's artifact-fence coverage accounting and per-hit
-/// context labels (comment / string_literal / code) that the grep/sed fallback
-/// cannot give — exactly where verification trust matters most.
 pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> DispatchResult {
     let mut pattern = literal_find_ident(opts);
     if let Some(preset) = opts.preset {
@@ -1213,13 +1206,6 @@ fn named_zero_hit_exclusion(results: &OccurrenceResults, ctx: ZeroHitCtx<'_>) ->
         .map(|count| format!("excluded {count} test occurrences"))
 }
 
-/// Detect regex metacharacters that strongly imply the caller meant a *pattern*
-/// rather than a literal string. A lone `.` is deliberately EXCLUDED: it is
-/// ambiguous (IP addresses like `100.64.0.1`, filenames like `package.json`) and
-/// flagging it would flood every legitimate literal query with false warnings.
-/// The 2026-06-21 private contributor feedback report draws exactly this line — the clean
-/// `100.64.0.1` (dots only) versus the dangerous `100\.[0-9]+\.[0-9]+`
-/// (backslash, character class, quantifier).
 fn query_has_regex_metachars(query: &str) -> bool {
     query.chars().any(|c| {
         matches!(
@@ -2106,9 +2092,6 @@ mod tests {
 
     #[test]
     fn regex_metachars_flag_pattern_queries_but_not_plain_literals() {
-        // Regression for the 2026-06-21 private contributor feedback report: `--literal` must not
-        // claim a "trustworthy absence" for a query it could only exact-match.
-        // Pattern-shaped queries (the dangerous false-clean case) must flag true.
         for pattern in [
             r"100\.[0-9]+\.[0-9]+",
             r"/Users/[^/]+/",

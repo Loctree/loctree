@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vibecrafted commit-msg hook.
+# Loctree commit-msg hook.
 #
 # Enforces the agent/runtime commit standard:
 #
@@ -8,7 +8,7 @@
 #   Refactors the help target to use structured printf output.
 #
 #   Authored-By: codex <agents@vetcoders.io>
-#   session_id: 019e93be-379d-7303-9ad4-ffae468db99f
+#   session_id: 11111111-2222-4333-8444-555555555555
 #   time: 2026-06-05T12:52:47-06:00
 #   runtime: iterm2
 
@@ -83,7 +83,7 @@ if [ "$has_body" -ne 1 ]; then
 fi
 
 if [ "${#failures[@]}" -ne 0 ]; then
-    printf 'commit-msg: invalid Vibecrafted commit message\n' >&2
+    printf 'commit-msg: invalid Loctree commit message\n' >&2
     for failure in "${failures[@]}"; do
         printf '  - %s\n' "$failure" >&2
     done
@@ -91,7 +91,7 @@ if [ "${#failures[@]}" -ne 0 ]; then
     printf '  [codex/interactive] chore: Polish Makefile help output formatting\n\n' >&2
     printf '  Refactors the help target to use structured printf output.\n\n' >&2
     printf '  Authored-By: codex <agents@vetcoders.io>\n' >&2
-    printf '  session_id: 019e93be-379d-7303-9ad4-ffae468db99f\n' >&2
+    printf '  session_id: 11111111-2222-4333-8444-555555555555\n' >&2
     printf '  time: 2026-06-05T12:52:47-06:00\n' >&2
     printf '  runtime: iterm2\n' >&2
     printf '\nSession id discovery:\n' >&2

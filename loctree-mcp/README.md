@@ -25,7 +25,7 @@ Twelve tools — a sharp agent surface, not a mirrored CLI. Report-style command
 | `tree` | Directory structure with LOC counts; depth is unlimited when omitted and path/files/match/summary/top controls mirror the CLI. |
 | `follow` | Field-level follow-up: `dead`, `cycles`, `twins`, `hotspots`, `trace`, `commands`, `events`, `pipelines`. |
 | `suppressions` | Source-side silencer inventory (Rust `#[allow]`/`#[ignore]`/`unsafe`, `nosemgrep`, `@ts-ignore`, `eslint-disable`, `# noqa`, `# type: ignore`, shellcheck disables). Literal-only detection (free-tier scope); semantic enrichment is a paid-tier delta, out of scope here. |
-| `prism` | Score conceptual smear across two or more task framings; emits `loctree.prism.v1` JSON for `vc-polarize` gating. |
+| `prism` | Score conceptual smear across two or more task framings; emits `loctree.prism.v1` JSON. |
 
 All tools read from the same snapshot and accept a `project` parameter,
 auto-scanning on first use.
@@ -149,6 +149,4 @@ to Apache License 2.0 on 2030-04-13.
 ## More
 
 Full tool reference, recommended flow, and troubleshooting:
-[docs/integrations/mcp-server.md](https://github.com/Loctree/loctree-suite/blob/main/docs/integrations/mcp-server.md)
-(private monorepo; public issues/PRs for this crate belong on
-[Loctree/loctree-mcp](https://github.com/Loctree/loctree-mcp)).
+[docs/integrations/mcp-server.md](https://github.com/Loctree/loctree/blob/main/docs/integrations/mcp-server.md)

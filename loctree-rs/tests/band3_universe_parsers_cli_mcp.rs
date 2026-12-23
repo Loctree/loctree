@@ -59,11 +59,11 @@ fn config_fixture() -> tempfile::TempDir {
     .unwrap();
     fs::write(
         root.join(".env.example"),
-        "LU_LOCAL_API_BASE=http://localhost\n",
+        "LOCAL_API_BASE=http://localhost\n",
     )
     .unwrap();
     // A real .env is NEVER part of the universe.
-    fs::write(root.join(".env"), "LU_LOCAL_API_BASE=secret-value\n").unwrap();
+    fs::write(root.join(".env"), "LOCAL_API_BASE=secret-value\n").unwrap();
     fs::write(root.join("notes.txt"), "proxy_pass in a txt file\n").unwrap();
     temp
 }
@@ -175,7 +175,7 @@ fn literal_scan_over_text_universe_hits_with_exact_lines() {
 
     let env = scan_files_for_literal_query(
         &borrowed,
-        "LU_LOCAL_API_BASE",
+        "LOCAL_API_BASE",
         ScanOptions::default(),
         FileScope::default(),
     );
@@ -500,11 +500,11 @@ fn find_literal_file_scope_resolves_tracked_text_universe_config_files() {
     fs::create_dir_all(root.join("ops/caddy")).unwrap();
     fs::write(root.join("src/index.ts"), "export const ready = true;\n").unwrap();
     fs::write(
-        root.join("ops/caddy/x9bus-fleet.caddy"),
-        "(x9bus_fleet) {\n\t@fleet_status path /status.json\n\thandle @fleet_status {\n\t\treverse_proxy 127.0.0.1:8765\n\t}\n}\n",
+        root.join("ops/caddy/a1bus-fleet.caddy"),
+        "(a1bus_fleet) {\n\t@fleet_status path /status.json\n\thandle @fleet_status {\n\t\treverse_proxy 127.0.0.1:8765\n\t}\n}\n",
     )
     .unwrap();
-    git(&["add", "src/index.ts", "ops/caddy/x9bus-fleet.caddy"]);
+    git(&["add", "src/index.ts", "ops/caddy/a1bus-fleet.caddy"]);
     git(&["commit", "-q", "-m", "init"]);
 
     let run_find = |argv: &[&str]| {
@@ -530,7 +530,7 @@ fn find_literal_file_scope_resolves_tracked_text_universe_config_files() {
         "--literal",
         "status.json",
         "--file",
-        "ops/caddy/x9bus-fleet.caddy",
+        "ops/caddy/a1bus-fleet.caddy",
         "--compact",
     ]);
     let compact_stdout = String::from_utf8_lossy(&compact.stdout);
@@ -539,7 +539,7 @@ fn find_literal_file_scope_resolves_tracked_text_universe_config_files() {
         "expected resolved/indexed file scope for caddy config, got:\n{compact_stdout}"
     );
     assert!(
-        compact_stdout.contains("ops/caddy/x9bus-fleet.caddy:2"),
+        compact_stdout.contains("ops/caddy/a1bus-fleet.caddy:2"),
         "expected exact line match inside caddy config, got:\n{compact_stdout}"
     );
 
@@ -548,7 +548,7 @@ fn find_literal_file_scope_resolves_tracked_text_universe_config_files() {
         "--literal",
         "status.json",
         "--file",
-        "ops/caddy/x9bus-fleet.caddy",
+        "ops/caddy/a1bus-fleet.caddy",
         "--json",
     ]);
     let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("json");

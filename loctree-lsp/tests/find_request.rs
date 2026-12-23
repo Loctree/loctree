@@ -1,4 +1,4 @@
-//! Integration test for the `loctree/find` custom LSP request (Plan 07).
+//! Integration test for the `loctree/find` custom LSP request.
 //!
 //! Covers params parsing, mode/lang/exported_only/dead_only/limit
 //! post-processing, and the response shape contract.

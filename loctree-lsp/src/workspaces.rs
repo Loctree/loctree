@@ -1,4 +1,4 @@
-//! Multi-workspace snapshot routing (Plan 13 of the LSP roadmap).
+//! Multi-workspace snapshot routing.
 //!
 //! A monorepo can hold several sub-projects, each with its own
 //! `.git` identity or `.loctree/` snapshot directory. One LSP daemon
@@ -19,7 +19,7 @@
 //! - Common noise directories (`.git`, `target`, `node_modules`,
 //!   `dist`, `build`, `.next`, `.turbo`, `.cache`) are pruned during
 //!   the walk. They never host meaningful sub-projects and unbounded
-//!   walks of `node_modules` were the bug Monika hit on Vista.
+//!   walks of `node_modules` can stall workspace discovery.
 //!
 //! ## Wire shape
 //!
@@ -48,7 +48,7 @@ use crate::snapshot::SnapshotState;
 pub const DEFAULT_MAX_DEPTH: usize = 4;
 
 /// Hard ceiling — even when init options ask for more, we cap to keep
-/// monorepo discovery bounded. A depth of 8 already covers Vista's
+/// monorepo discovery bounded. A depth of 8 already covers a typical workspace's
 /// `apps/<name>/src-tauri/...` chain twice over.
 pub const MAX_DEPTH_CEILING: usize = 8;
 
@@ -400,7 +400,7 @@ pub(crate) fn watcher_scope(
 /// Directory names pruned during workspace discovery.
 ///
 /// They never host meaningful sub-projects and walking `node_modules`
-/// was the original Vista monorepo bug — pruning is mandatory, not a
+/// was the original Example monorepo bug — pruning is mandatory, not a
 /// performance suggestion.
 const PRUNED_DIRS: &[&str] = &[
     ".git",

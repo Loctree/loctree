@@ -6,7 +6,7 @@
 //! "show me the structural smells in this scope" instead of reaching
 //! for seven separate requests.
 //!
-//! Plan 15 of the LSP roadmap.
+//!
 //!
 //! ## Stage 2 truth pass (2026-05-08)
 //!
@@ -91,11 +91,10 @@ pub struct FollowParams {
     /// Cap on emitted items per bucket (default 25).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Workspace project root override. Reserved for Plan 13
-    /// (multi-workspace context).
+    /// Workspace project root override. Used in multi-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Opaque Plan 12 cursor returned by `items.next_cursor`.
+    /// Opaque cursor returned by `items.next_cursor`.
     #[serde(default)]
     pub cursor: Option<String>,
     /// Requested page size for the paginated item payload.
@@ -178,7 +177,7 @@ pub fn compute(
         .expect("default follow pagination should not fail")
 }
 
-/// Top-level dispatcher with Plan 12 cursor support.
+/// Top-level dispatcher with cursor support.
 pub fn compute_paginated(
     snapshot: &Snapshot,
     root: &std::path::Path,

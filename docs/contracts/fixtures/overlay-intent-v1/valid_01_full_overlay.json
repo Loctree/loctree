@@ -1,6 +1,6 @@
 {
   "schema": "loctree.overlay.intent.v1",
-  "repo_id": "Loctree/loctree-suite",
+  "repo_id": "Loctree/loctree",
   "snapshot_commit": "48a9526d",
   "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
   "store_revision": "sr1:5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a",
@@ -11,15 +11,15 @@
       "intent_id": "int1:aaaa111122223333",
       "content_hash": "ch1:11ee11ee11ee11ee11ee11ee11ee11ee11ee11ee11ee11ee11ee11ee11ee11ee",
       "target": { "kind": "repo" },
-      "thesis": "Force-feed pełnej struktury na starcie; on-demand zakazany dla warstwy bazowej.",
+      "thesis": "Load the file index at startup.",
       "status": "current",
       "authority": "operator_confirmed",
       "verification_status": "verified",
       "valid_from": "2026-07-12T18:30:00Z",
       "refs": [
         {
-          "evidence_event_id": "ev1:claude:c4d187f9-aaaa-bbbb-cccc-001122334455:000042:text:0123456789abcdef",
-          "ref": "session:c4d187f9#turn-42"
+          "evidence_event_id": "ev1:claude:44444444-aaaa-bbbb-cccc-001122334455:000042:text:0123456789abcdef",
+          "ref": "session:44444444#turn-42"
         }
       ]
     },
@@ -34,7 +34,7 @@
         "signature_hash": "sig1:0123456789abcdef",
         "anchor_id": "anc1:feed0123abcd4567"
       },
-      "thesis": "Single-flight lock na cache-bucket przy równoległych skanach zastępuje per-plik atomic write.",
+      "thesis": "Serialize writes to the same cache.",
       "status": "current",
       "authority": "agent_derived",
       "verification_status": "unverified",
@@ -54,17 +54,17 @@
           "relation": "implements",
           "match_kind": "qualified_symbol",
           "confidence": 0.95,
-          "evidence_ref": "ev1:codex:9f1d2b73-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567"
+          "evidence_ref": "ev1:codex:55555555-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567"
         }
       ],
       "refs": [
         {
-          "evidence_event_id": "ev1:codex:9f1d2b73-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567",
+          "evidence_event_id": "ev1:codex:55555555-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567",
           "ref": "chunk:d9100591-0007"
         },
         {
-          "evidence_event_id": "ev1:junie:8a7b6c5d-4444-5555-6666-778899aabbcc:step:s12:plan:block_snapshot:fedcba9876543210",
-          "ref": "session:8a7b6c5d#step-s12"
+          "evidence_event_id": "ev1:junie:88888888-4444-5555-6666-778899aabbcc:step:s12:plan:block_snapshot:fedcba9876543210",
+          "ref": "session:88888888#step-s12"
         }
       ]
     },
@@ -76,7 +76,7 @@
         "path": "loctree-rs/src/snapshot.rs",
         "language": "rust"
       },
-      "thesis": "Per-plik atomic write uznany za wystarczający dla cache snapshotu.",
+      "thesis": "Replace each file atomically.",
       "status": "superseded",
       "authority": "agent_derived",
       "verification_status": "verified",
@@ -93,8 +93,8 @@
       ],
       "refs": [
         {
-          "evidence_event_id": "ev1:claude:e0568e95-7777-8888-9999-aabbccddeeff:000009:tool_use:a1b2c3d4e5f60718",
-          "ref": "session:e0568e95#turn-9"
+          "evidence_event_id": "ev1:claude:22222222-7777-8888-9999-aabbccddeeff:000009:tool_use:a1b2c3d4e5f60718",
+          "ref": "session:22222222#turn-9"
         }
       ]
     }

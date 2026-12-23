@@ -137,7 +137,7 @@ fn assert_body(files: &[(&str, &str)], expect: Expect<'_>) {
 // Rust: where clause closed by rustfmt's trailing comma
 // ---------------------------------------------------------------------------
 
-/// The codescribe shape: a method in an impl, a multi-line where clause with a
+/// The exampleapp shape: a method in an impl, a multi-line where clause with a
 /// trailing comma (and an `->` inside a bound), the body `{` on its own line,
 /// then another method.
 const RUST_CONTROLLER: &str = r#"pub struct Controller;

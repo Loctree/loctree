@@ -989,10 +989,6 @@ ship:
         // `case` arms leave `pattern)` shaped tokens (e.g. `true)`, `*.txt)`)
         // after the split. Those are not commands and must never leak.
         //
-        // L4 scope: we filter the pattern tails out. Recovering the per-arm
-        // body command (`echo` etc.) from inside the same segment is a more
-        // invasive parse and is deferred — the priority for codex's HAK was
-        // killing the false positives, not adding new positives.
         let content = "\
 classify:
 \tcase $$x in true) echo yes ;; false) echo no ;; esac
