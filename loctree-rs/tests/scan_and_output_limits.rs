@@ -1,11 +1,4 @@
-//! Band 1 regression suite: SQLite diet, heavy build-dir ignores, subdirectory
-//! read-only safety, `body --file` prefilter, D2-A findings (lint off by
-//! default), `context` target budget and likely tests, and `doctor --json`
-//! parity with its stale in-tree atlas warning.
-//!
-//! Written under COMPILE_EMBARGO: this file has never been compiled or run.
-//! Every assertion states the contract it pins; a red test here is a finding to
-//! investigate against the implementation, not a baseline to wave through.
+//! Snapshot size, ignored paths, read-only queries and output budgets.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use git2::{Repository, Signature};
@@ -120,7 +113,7 @@ fn heavy_analysis(path: &str, language: &str, size: u64) -> FileAnalysis {
 }
 
 // ---------------------------------------------------------------------------
-// Cut 1: SQLite diet
+// SQLite diet
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -223,7 +216,7 @@ fn scan_does_not_persist_swiftpm_or_derived_data_sources() {
 }
 
 // ---------------------------------------------------------------------------
-// Cut 1: subdirectory read-only guard
+// subdirectory read-only guard
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -273,7 +266,7 @@ fn read_only_subdir_query_never_shrinks_the_root_snapshot() {
 }
 
 // ---------------------------------------------------------------------------
-// Cut 2: body --file prefilter
+// body --file prefilter
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -310,7 +303,7 @@ fn body_file_filter_selects_the_requested_definition() {
 }
 
 // ---------------------------------------------------------------------------
-// Cut 2: D2-B findings (delegated linting, no custom JS/TS linters)
+// findings (delegated linting, no custom JS/TS linters)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -350,7 +343,7 @@ fn findings_default_path_runs_no_disk_lint() {
     for lint in ["react_lint", "ts_lint", "memory_lint"] {
         assert!(
             json.get(lint).is_none(),
-            "D2-B: `{lint}` must be removed from findings JSON: {json}"
+            "`{lint}` must be removed from findings JSON: {json}"
         );
     }
     assert_eq!(json["delegated_linting"]["js_ts"], "oxlint");
@@ -371,7 +364,7 @@ fn findings_default_path_runs_no_disk_lint() {
     for lint in ["react_lint", "ts_lint", "memory_lint"] {
         assert!(
             summary.get(lint).is_none(),
-            "D2-B: summary carries no `{lint}` field: {summary}"
+            "summary carries no `{lint}` field: {summary}"
         );
     }
 
@@ -383,7 +376,7 @@ fn findings_default_path_runs_no_disk_lint() {
 }
 
 // ---------------------------------------------------------------------------
-// Cut 2: context target budget and likely tests
+// context target budget and likely tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -468,7 +461,7 @@ fn context_likely_tests_find_rust_and_python_suites_by_convention() {
 }
 
 // ---------------------------------------------------------------------------
-// Cut 3: doctor --json parity and stale in-tree atlas warning
+// doctor --json parity and stale in-tree atlas warning
 // ---------------------------------------------------------------------------
 
 #[test]

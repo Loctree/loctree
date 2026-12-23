@@ -67,7 +67,7 @@ const K8S_DIR_HINTS: &[&str] = &[
 /// Restrictions match by `starts_with` semantics so passing `k8s/` will
 /// pull every YAML below.
 ///
-/// H5: this `WalkDir` is independent of the main scanner and gitignore-blind
+/// this `WalkDir` is independent of the main scanner and gitignore-blind
 /// — it only knows the hardcoded `SKIP_DIRS` list, so its file membership can
 /// silently diverge from the rest of loctree's (a repo-specific ignored
 /// directory not on that list gets walked anyway; a directory that merely
@@ -84,11 +84,6 @@ const K8S_DIR_HINTS: &[&str] = &[
 /// is the whole point of `env-truth` — and the main snapshot typically never
 /// indexes dotfiles as analyzable source in the first place, so there is
 /// nothing useful to reuse for them anyway.
-///
-/// No `ignore`-crate dependency exists in this crate yet (checked
-/// `Cargo.toml` before choosing this approach over adding one, which is
-/// outside this executor's edit surface) — the snapshot-reuse path is the
-/// documented fallback for closing this gap without one.
 pub fn discover_candidates(
     roots: &[PathBuf],
     restricted_paths: &[PathBuf],
@@ -125,7 +120,7 @@ pub fn discover_candidates(
             {
                 continue;
             }
-            // N08 (audit): the walk honors the repo's own .gitignore
+            // (audit): the walk honors the repo's own.gitignore
             // patterns (segment-matched, additive over SKIP_DIRS) for every
             // source bucket — EXCEPT the dotenv/envrc/SOPS family, whose
             // whole point is to be audited even when gitignored. The
@@ -205,7 +200,7 @@ fn classify_into_fs_only(out: &mut CandidateFiles, path: &Path, root: &Path) {
 
 /// Plain (non-glob, non-negated) `.gitignore` lines of `root`, for
 /// segment-boundary matching. Additive over `SKIP_DIRS`, never subtractive —
-/// same contract as `layoutmap::gitignore_patterns` (audit N08).
+/// same contract as `layoutmap::gitignore_patterns`.
 fn gitignore_patterns(root: &Path) -> Vec<String> {
     let Ok(content) = std::fs::read_to_string(root.join(".gitignore")) else {
         return Vec::new();
@@ -283,7 +278,7 @@ fn classify_into(out: &mut CandidateFiles, path: &Path, root: &Path) {
         && !name.ends_with(".swp")
         && !name.ends_with(".bak")
         && !name.ends_with('~');
-    // H5: monorepo naming conventions like `s4.env.example` are dotenv
+    // monorepo naming conventions like `s4.env.example` are dotenv
     // TEMPLATES even though they don't start with a leading `.env` - the
     // `.env.example`/`.env.template`/`.env.sample` SUFFIX is the actual
     // signal, not the leading dot. Without this, such a file never even
@@ -424,7 +419,7 @@ mod tests {
         assert_eq!(candidates.k8s_yaml.len(), 1);
     }
 
-    /// H5 RED: `s4.env.example` is a dotenv TEMPLATE by monorepo convention
+    /// `s4.env.example` is a dotenv TEMPLATE by monorepo convention
     /// (`<service>.env.example`) even though it has no leading `.env` — the
     /// old leading-dot-only match made it invisible to env-truth entirely.
     #[test]
@@ -445,7 +440,7 @@ mod tests {
         );
     }
 
-    /// H5 RED: the independent WalkDir's hardcoded `SKIP_DIRS` list can
+    /// the independent WalkDir's hardcoded `SKIP_DIRS` list can
     /// disagree with the real (gitignore-aware) scanner — a repo-specific
     /// directory literally named "dist" that ISN'T actually ignored here
     /// still gets skipped by this module's own walk. Supplementing with the
@@ -473,7 +468,7 @@ mod tests {
             "the snapshot's own file list must recover the file the raw walk skipped"
         );
     }
-    /// N08 (audit): the walk honors the repo's own .gitignore for source
+    /// (audit): the walk honors the repo's own.gitignore for source
     /// buckets — only the dotenv/SOPS family keeps its deliberate
     /// audited-even-when-ignored exception.
     #[test]

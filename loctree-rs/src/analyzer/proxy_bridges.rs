@@ -63,7 +63,7 @@ pub struct BridgeEndpoint {
     pub symbol: String,
 }
 
-/// Directed cross-language / cross-process edge exported to Band 5 (`deep impact`)
+/// Directed cross-language / cross-process edge exported to  (`deep impact`)
 /// and consumed by [`build_sealed_pipelines`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeEdge {
@@ -1230,7 +1230,7 @@ pub fn extract_bridge_edges_with_reader(
     build_sealed_pipelines_with_reader(analyses, roots, read).bridge_edges
 }
 
-/// Convert Band 4 [`BridgeEdge`]s into Band 5 [`crate::impact::CrossBoundaryEdge`]s
+/// Convert  [`BridgeEdge`]s into  [`crate::impact::CrossBoundaryEdge`]s
 /// so `deep_impact`, `analyze_impact_with_edges`, and `detect_subsystem_twins`
 /// traverse UniFFI, XPC, Tauri, HTTP, SSE, proxy, and C-ABI boundaries end-to-end.
 pub fn bridge_edges_to_cross_boundary(
@@ -1297,8 +1297,8 @@ pub fn bridge_edges_to_cross_boundary(
     out
 }
 
-/// Extract Band 4 cross-boundary edges for a loaded [`crate::snapshot::Snapshot`]
-/// and convert them into Band 5 [`crate::impact::CrossBoundaryEdge`]s.
+/// Extract cross-boundary edges for a loaded [`crate::snapshot::Snapshot`]
+/// and convert them into  [`crate::impact::CrossBoundaryEdge`]s.
 pub fn cross_boundary_edges_for_snapshot(
     snapshot: &crate::snapshot::Snapshot,
     roots: &[PathBuf],

@@ -1322,7 +1322,7 @@ mod git_commands {
             .assert()
             .success()
             .stdout(predicate::str::contains("not_implemented"))
-            .stdout(predicate::str::contains("Phase 2"));
+            .stdout(predicate::str::contains("is unavailable in this version"));
     }
 
     #[test]
@@ -1335,7 +1335,7 @@ mod git_commands {
             .assert()
             .success()
             .stdout(predicate::str::contains("not_implemented"))
-            .stdout(predicate::str::contains("Phase 3"));
+            .stdout(predicate::str::contains("is unavailable in this version"));
     }
 
     #[test]
@@ -1348,7 +1348,7 @@ mod git_commands {
             .assert()
             .success()
             .stdout(predicate::str::contains("not_implemented"))
-            .stdout(predicate::str::contains("Phase 3"));
+            .stdout(predicate::str::contains("is unavailable in this version"));
     }
 
     #[test]
@@ -1405,7 +1405,7 @@ mod impact_mode {
     }
 
     #[test]
-    /// LCT-C: zero consumers in the import graph is absence of evidence, not
+    /// zero consumers in the import graph is absence of evidence, not
     /// removal safety. The CLI must emit the fail-closed incomplete-coverage
     /// diagnostic and never a removal-safety claim.
     fn impact_no_consumers_reports_incomplete_coverage() {
@@ -3715,11 +3715,11 @@ mod instant_commands {
             .success()
             .stdout(predicate::str::contains("0"));
 
-        // W1 regression: module-dir facade + use-with-trailing-item
+        // regression: module-dir facade + use-with-trailing-item
         // (use crate::pipeline::streaming::StreamItem in c.rs) must make the
         // streaming/mod.rs report c.rs as consumer via impact/slice/who-imports.
         // This covers the cross-module crate::...::modname::Item case and
-        // mod.rs facade aggregation (fail.md 2997, 3144, dispatch W1.1/W1.2).
+        // mod.rs facade aggregation (fail.md 2997, 3144, dispatch /).
         loct()
             .current_dir(&fixture)
             .env("LOCT_CACHE_DIR", cache.path())
@@ -3879,7 +3879,7 @@ mod instant_commands {
     }
 
     // ----------------------------------------
-    // Artifact Fence Tests (w1-b / W2-02)
+    // Artifact Fence Tests
     // ----------------------------------------
 
     /// Isolated copy of the `artifact_fence` fixture plus a private snapshot
@@ -4239,7 +4239,7 @@ mod analysis_commands {
     }
 
     // ----------------------------------------
-    // Twins classification (W2-b): EXACT / SHAPE_SIMILAR /
+    // Twins classification: EXACT / SHAPE_SIMILAR /
     // NAME_COLLISION / IDIOM — "Consolidate" exclusively for EXACT.
     // ----------------------------------------
 
@@ -6080,7 +6080,7 @@ mod management_commands {
         std::fs::create_dir_all(&src_dir).unwrap();
         std::fs::write(
             src_dir.join("hub.ts"),
-            "export function hub() { return 'plan23'; }\n",
+            "export function hub() { return 'example'; }\n",
         )
         .unwrap();
 
@@ -6729,7 +6729,7 @@ export const app = bootOnly + lazyThing;
             "export function stray() {\n  return 1;\n}\n",
         )
         .unwrap();
-        // W2-01: untracked sources no longer break the indexed reuse fence
+        // untracked sources no longer break the indexed reuse fence
         // (`--include-untracked` is the overlay). Dist `--src` still uses
         // Strict acquire, which reuses when the fence matches. Stage the new
         // file so it is a tracked dirty `.ts` and Strict must rescan.
@@ -7245,7 +7245,7 @@ mod env_truth {
         let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
         assert!(stdout.contains("# loct env-truth report"));
         assert!(stdout.contains("## Summary"));
-        // W2-c: default is the Top-problems view, not the full dump.
+        // default is the Top-problems view, not the full dump.
         assert!(stdout.contains("## Top problems"));
         assert!(
             !stdout.contains("## Declarations"),
@@ -7260,7 +7260,7 @@ mod env_truth {
         );
     }
 
-    /// W2-c: `--all` restores the full per-declaration dump and the
+    /// `--all` restores the full per-declaration dump and the
     /// precedence table; `--hashes` reveals the sha256 value hashes.
     #[test]
     fn markdown_all_flag_restores_full_dump() {
@@ -7278,7 +7278,7 @@ mod env_truth {
         assert!(stdout.contains("sha256:"));
     }
 
-    /// W2-c: default report stays small even on a exampleapp-like surface
+    /// default report stays small even on a exampleapp-like surface
     /// (the 2026-line wall regression).
     #[test]
     fn default_report_is_bounded_under_200_lines() {
@@ -7365,7 +7365,7 @@ mod env_truth {
     }
 
     // ----------------------------------------
-    // W2-c — assignment-scope predicate + TEMPLATE class
+    // assignment-scope predicate + TEMPLATE class
     // ----------------------------------------
 
     fn stage_env_predicate(temp: &TempDir) {
@@ -7373,7 +7373,7 @@ mod env_truth {
         copy_tree(&src, temp.path());
     }
 
-    /// W2-c acceptance: a shell script with `APP_NAME=x`, `echo $APP_NAME`,
+    /// acceptance: a shell script with `APP_NAME=x`, `echo $APP_NAME`,
     /// ANSI color locals, and shell/CI builtins produces ZERO false orphan
     /// code references — while the genuinely-unassigned `$DEPLOY_TOKEN`
     /// read survives as a real orphan.
@@ -7442,7 +7442,7 @@ mod env_truth {
         );
     }
 
-    /// W2-c acceptance: `.env.example` never appears in the source ranking;
+    /// acceptance: `.env.example` never appears in the source ranking;
     /// drift between the template and the live `.env` is reported as
     /// `template_drift` instead.
     #[test]
@@ -7501,14 +7501,14 @@ mod env_truth {
 }
 
 // ============================================
-// Occurrences Command Tests (W1-A literal truth layer)
+// Occurrences Command Tests (literal truth layer)
 // ============================================
 // 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
 mod occurrences_cli {
     use super::*;
 
-    /// W1-A regression — the exampleapp `utterance_id` failure class.
+    /// regression — the exampleapp `utterance_id` failure class.
     ///
     /// `loct occurrences <ident>` must find LOCAL-variable occurrences buried
     /// inside a large function — exactly the case `find`/`tagmap` missed (they
@@ -7560,7 +7560,7 @@ mod occurrences_cli {
         );
     }
 
-    /// W2-B acceptance — local mutation/dataflow classification rides on every
+    /// acceptance — local mutation/dataflow classification rides on every
     /// literal occurrence as `occurrence_kind`. The fixture proves all three
     /// proven Rust shapes at once: `let mut utterance_id` (definition-like),
     /// `utterance_id += 1` (mutation-like), and the single-line
@@ -8213,7 +8213,7 @@ mod occurrences_cli {
 
         run_git(temp.path(), &["init"]);
         run_git(temp.path(), &["config", "user.email", "n3@example.invalid"]);
-        run_git(temp.path(), &["config", "user.name", "N3"]);
+        run_git(temp.path(), &["config", "user.name", "Test User"]);
         run_git(temp.path(), &["add", "."]);
         run_git(temp.path(), &["commit", "-m", "init"]);
 
@@ -8367,7 +8367,7 @@ mod occurrences_cli {
 
         let json: Value = serde_json::from_slice(&output).expect("valid JSON");
 
-        // W2-02 truth contract: the generated file is scanned and its hit
+        // truth contract: the generated file is scanned and its hit
         // reported; the artifact class survives only as accounting.
         let occ = json["occurrences"].as_array().expect("occurrences list");
         assert_eq!(occ.len(), 2);
@@ -8542,7 +8542,7 @@ mod occurrences_cli {
 }
 
 // ============================================
-// find --literal Tests (W1-B literal mode wired into find)
+// find --literal Tests (literal mode wired into find)
 // ============================================
 // 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
@@ -8571,7 +8571,7 @@ mod find_literal_cli {
     /// section whose occurrences are byte-for-byte the same lines `loct
     /// occurrences` surfaces — every result tagged `source: "literal"`, and the
     /// buried-local exampleapp lines (`let mut utterance_id`, `utterance_id += 1`)
-    /// present. This is the W1-B acceptance: when the mode says literal, the
+    /// present. This is the acceptance: when the mode says literal, the
     /// answer is literal.
     #[test]
     fn find_literal_returns_literal_matches_section() {
@@ -8820,7 +8820,7 @@ mod find_literal_cli {
 }
 
 // ============================================
-// occurrence_kind taxonomy + whole_token + aggregation (W1 output quality)
+// occurrence_kind taxonomy + whole_token + aggregation (output quality)
 // ============================================
 // Drives the real `loct` binary over a CSS/TSX fixture to prove, end to end,
 // that the literal layer now classifies (no blanket `unknown`), can tighten the
@@ -10015,7 +10015,7 @@ pub enum Commands {
 }
 
 // ============================================
-// Snapshot freshness authority golden tests (W1-a)
+// Snapshot freshness authority golden tests
 //
 // One guardian (`snapshot::acquire_snapshot`) decides snapshot freshness and
 // every internal rescan rebuilds the SAME unified file universe as the
@@ -10130,7 +10130,7 @@ mod snapshot_authority_golden {
         }
     }
 
-    /// W1-03 acceptance after the atlas left the worktree.
+    /// acceptance after the atlas left the worktree.
     /// `LOCT_NO_GITIGNORE=1` suppresses the first-scan append. Scan artifacts,
     /// including the context atlas, stay in the checkout cache, so read verbs
     /// must not `[DRIFT]`-rescan and must not invent a `.gitignore`.
@@ -10292,7 +10292,7 @@ mod snapshot_authority_golden {
         assert!(initial_count > 0, "initial scan must index files");
 
         // 2. Move HEAD without touching the indexed universe so the next
-        //    analytic command performs a genuine [DRIFT] rescan. Since W2-02
+        //    analytic command performs a genuine [DRIFT] rescan. Since
         //    `.txt` is part of the literal-truth universe, so the outside-file
         //    needs an extension no analyzer or resource path claims.
         fs::write(
@@ -10373,7 +10373,7 @@ mod snapshot_authority_golden {
 }
 
 // ============================================
-// Dead truth (W2-a): one count, candidates not verdicts,
+// Dead truth: one count, candidates not verdicts,
 // cross-check before verdict, entry-point fence
 // ============================================
 
@@ -10546,7 +10546,7 @@ mod dead_truth {
         }
     }
 
-    /// LCT-G01: SwiftUI owns an `@main App` through framework dispatch. The
+    /// wiftUI owns an `@main App` through framework dispatch. The
     /// declaration has no ordinary identifier references, but it must never
     /// be presented as high-confidence dead on dead/follow/health surfaces.
     #[test]
@@ -10625,7 +10625,7 @@ mod dead_truth {
         );
     }
 
-    /// W9-A (class F/G): SwiftUI previews and protocol-requirement `body`
+    /// (class F/G): SwiftUI previews and protocol-requirement `body`
     /// are reached through framework enumeration/dispatch, never by
     /// identifier. They must not surface as high-confidence dead, while the
     /// genuinely dormant control in the same fixture stays high.
@@ -10668,7 +10668,7 @@ mod dead_truth {
         );
     }
 
-    /// W9-B: AppKit delegate/datasource protocol requirements
+    /// AppKit delegate/datasource protocol requirements
     /// (`NSToolbarDelegate`, `NSTableViewDataSource`, …) are framework-
     /// dispatched. They must never be high-confidence dead while the dormant
     /// control in the same fixture stays high.
@@ -10704,7 +10704,7 @@ mod dead_truth {
         );
     }
 
-    /// LCT-F01: one physical `@main` declaration must yield ONE body. The
+    /// One physical `@main` declaration must yield ONE body. The
     /// tree-sitter surface anchors its range on the attribute line while the
     /// per-language analyzer anchors on the keyword line — the where-symbol
     /// merge must recognize them as the same declaration.
@@ -10950,7 +10950,7 @@ mod dead_truth {
 }
 
 // ============================================
-// Answer-instead-of-dead-end surfaces (cut w1-a-body-redirect)
+// Answer-instead-of-dead-end surfaces (cut -body-redirect)
 // ============================================
 
 /// Two surfaces used to know the answer and refuse to say it: `body` on a

@@ -618,7 +618,7 @@ fn collect_loader_or_lifespan(
                     .local_uses
                     .push(source[value.byte_range()].to_owned()),
                 // A dotted callable credits both forms: the full path and the
-                // base object it is read from (ported from claude 193747fb).
+                // base object it is read from
                 "attribute" => {
                     let text = &source[value.byte_range()];
                     if let Some(base) = text.split('.').next() {
@@ -635,7 +635,7 @@ fn collect_loader_or_lifespan(
             entry.resolution = ImportResolutionKind::Dynamic;
             // Relative loader arguments resolve next to the calling file
             // first, then against the scan root as the launch directory
-            // (ported from claude 193747fb). Both stay confined to the root.
+            // Both stay confined to the root.
             let beside = std::path::Path::new(&analysis.path)
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())

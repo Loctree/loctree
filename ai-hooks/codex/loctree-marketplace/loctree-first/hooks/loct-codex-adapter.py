@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Map first, then let engineers work. One reminder per session/repository.
+"""Suggest structural queries once per session and repository.
 
 Advisory is the shipped default. Strict pauses only the first broad search;
 completed CLI/MCP structural queries clear the reminder. Files, listing, stdin,
@@ -85,9 +85,8 @@ def _consume_heredoc_body(command, start, delim, strip_tabs):
 def split_command_segments(command):
     """Split on unquoted `&&`, `;`, and newlines; skip heredoc bodies.
 
-    Quote-blind `re.split(r"&&|;|\\n")` cut commit messages and heredoc
-    contents, which produced false positives. Any parse error fail-opens
-    to a single segment (the original command).
+    Keep separators inside quoted arguments and heredoc content literal.
+    On a parse error, return the original command as a single segment.
     """
     try:
         return _split_command_segments(command)
@@ -232,13 +231,11 @@ def _pipeline_head(segment):
 GUIDE = """LOCTREE FIRST — use loct context before searching across a repository. Use loct slice for dependencies and loct impact for consumers."""
 
 ADVISORY = (
-    "LOCTREE RECIPE (advisory — command unchanged): map structural questions "
-    "with loct repo-view / context / focus; inspect loct slice FILE before "
-    "editing and loct impact FILE before refactoring. Use loct find NAME or "
-    "loct find --regex 'PAT' for symbols and raw text. This reminder appears "
-    "once per session/repo. Literal file reads, rg --files and pipe filters "
-    "are ordinary work. If Loctree cannot answer, continue with the useful "
-    "tool and append the gap to the issue tracker."
+    "LOCTREE RECIPE (advisory) — the command runs unchanged. "
+    "Use loct repo-view for the project, loct focus DIR for a directory, "
+    "loct slice FILE for dependencies and loct impact FILE for consumers. "
+    "Use loct find NAME for literal matches or loct find --regex 'PAT' "
+    "for patterns. This reminder appears once per session and repository."
 )
 
 
@@ -609,8 +606,7 @@ def file_context(payload):
         repo = context_source_repo(p, deadline)
         if repo is None or not p.is_file():
             continue
-        # Slice's legacy path ignores --no-scan; context materializes an atlas.
-        # Focus/impact use the shared non-acquiring snapshot authority instead.
+        # Only query an existing snapshot. Never start a scan on a file read.
         action = "impact" if editing else "focus"
         target = p.relative_to(repo) if editing else p.parent.relative_to(repo)
         r = context_command(["loct", action, str(target), "--no-scan",

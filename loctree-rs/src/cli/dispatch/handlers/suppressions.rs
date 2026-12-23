@@ -7,9 +7,9 @@
 //!    style of `loct findings --summary` so operators get visual parity.
 //! 2. `--json` — full structured array (one record per occurrence).
 //! 3. Filtered human listing when `--type` is provided without `--summary`
-//!    or `--json` (each match printed `file:line  kind  snippet`).
+//!    or `--json` (each match printed `file:line kind  snippet`).
 //!
-//! # Tier boundary (read once, internalize forever)
+//! # Detection limits (read once, internalize forever)
 //!
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
@@ -35,7 +35,7 @@ pub fn handle_suppressions_command(
 
 /// Extended entry point supporting `--since <git-ref>` and `--fail-on <rule>`.
 ///
-/// W2 Integrator wires `opts.since` / `opts.fail_on` into this entrypoint.
+/// Pass `opts.since` / `opts.fail_on` into this entrypoint.
 pub fn handle_suppressions_with_gate(
     opts: &SuppressionsOptions,
     since: Option<&str>,

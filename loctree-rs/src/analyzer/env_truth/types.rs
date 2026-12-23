@@ -1,6 +1,6 @@
 //! Schema types for `loct env-truth` — declaration-side env audit.
 //!
-//! Cut 8 (P0). See `docs/env-truth-precedence.md` for the precedence-rank
+//! See `docs/env-truth-precedence.md` for the precedence-rank
 //! model and why we never decode sealed/SOPS payloads.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
@@ -24,7 +24,7 @@ use crate::pack::AuthorityLabel;
 /// Schema bumps follow semver: bug fixes don't bump, additive fields are
 /// minor (`"1.1"`), breaking changes are major (`"2.0"`).
 ///
-/// `"1.1"` (W2-c): additive `template_drift` top-level field; template
+/// `"1.1"`: additive `template_drift` top-level field; template
 /// files (`.env.example` & friends) no longer appear in `sources`.
 ///
 /// `"1.2"`: additive `source_reads` top-level field. The read side is no
@@ -233,7 +233,7 @@ pub enum ValuePresence {
 
 /// Code site that reads this env variable (from
 /// `snapshot.semantic_facts.env_contracts`). Authoritative provenance is the
-/// Cut 3B semantic analyzer.
+/// semantic analyzer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvReadSite {
     pub file: String,
@@ -257,7 +257,7 @@ pub struct OrphanRead {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EnvWarning {
     /// A higher-precedence declaration is materially older than a
-    /// lower-precedence one. The classic example-app incident: stale SealedSecret
+    /// lower-precedence one. A stale SealedSecret
     /// (highest precedence, slow update cadence) overrides a freshly-edited
     /// `.env` / ConfigMap.
     StaleOverridesFresh {

@@ -1,4 +1,4 @@
-//! Acceptance and regression tests for W4-03:
+//! Acceptance and regression tests for
 //! MCP server single-instance lock and idle-timeout watchdog.
 //!
 //! 1. Single-instance guard: A second `loctree-mcp` for the same project root is
@@ -109,8 +109,8 @@ fn http_get_status(addr: SocketAddr, path: &str) -> u16 {
 }
 
 #[test]
-fn w4_03_mcp_single_instance_lock() {
-    let project = sample_project("w4_03_lock_proj");
+fn mcp_single_instance_lock() {
+    let project = sample_project("lock_proj");
     let project_path = project.path();
     let cache_dir = project_cache_dir(project_path);
     let pid_file = cache_dir.join("mcp.pid");
@@ -273,8 +273,8 @@ fn w4_03_mcp_single_instance_lock() {
 }
 
 #[test]
-fn w4_03_mcp_idle_timeout_exits() {
-    let project = sample_project("w4_03_idle_proj");
+fn mcp_idle_timeout_exits() {
+    let project = sample_project("idle_proj");
     let project_path = project.path();
     let cache_dir = project_cache_dir(project_path);
     let pid_file = cache_dir.join("mcp.pid");
@@ -327,8 +327,8 @@ fn w4_03_mcp_idle_timeout_exits() {
 }
 
 #[test]
-fn w4_03_mcp_idle_timeout_reset_by_requests() {
-    let project = sample_project("w4_03_idle_reset_proj");
+fn mcp_idle_timeout_reset_by_requests() {
+    let project = sample_project("idle_reset_proj");
     let project_path = project.path();
 
     // 0.03 minutes = 1.8 seconds idle timeout
@@ -381,8 +381,8 @@ fn w4_03_mcp_idle_timeout_reset_by_requests() {
 }
 
 #[test]
-fn w4_03_mcp_exit_on_stdin_eof_no_regression() {
-    let project = sample_project("w4_03_stdin_eof_proj");
+fn mcp_exit_on_stdin_eof_no_regression() {
+    let project = sample_project("stdin_eof_proj");
     let project_path = project.path();
     let cache_dir = project_cache_dir(project_path);
     let pid_file = cache_dir.join("mcp.pid");
@@ -422,9 +422,9 @@ fn w4_03_mcp_exit_on_stdin_eof_no_regression() {
 }
 
 #[test]
-fn w4_03_mcp_distinct_projects_run_concurrently() {
-    let proj_a = sample_project("w4_03_proj_a");
-    let proj_b = sample_project("w4_03_proj_b");
+fn mcp_distinct_projects_run_concurrently() {
+    let proj_a = sample_project("proj_a");
+    let proj_b = sample_project("proj_b");
 
     let mut child_a = Command::new(env!("CARGO_BIN_EXE_loctree-mcp"))
         .args([

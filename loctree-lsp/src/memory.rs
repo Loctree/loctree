@@ -83,14 +83,7 @@ pub(crate) fn current_rss_bytes() -> Option<u64> {
     None
 }
 
-/// RSS sentinel thresholds for long-lived editor processes.
-///
-/// Field evidence (2026-08-19): editor-embedded loctree-lsp instances reached
-/// 3.9 GB / 3.0 GB RSS after ~38 h of uptime. The soft limit sheds every
-/// rebuildable cache and asks the allocator to return free pages; the hard
-/// limit — measured AGAIN after relief — exits the process so the editor's
-/// standard LSP restart brings back a fresh server. Either leg can be
-/// disabled by setting its env var to 0.
+/// Limit memory use in long-running editor sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RssSentinelConfig {
     pub soft_limit_bytes: u64,

@@ -148,7 +148,7 @@ fn paths_match(a: &str, b: &str) -> bool {
     false
 }
 /// Reason identifier for a Swift member that may be a requirement of a
-/// protocol outside the snapshot with unknown requirements (Band 2 Cut 2.3);
+/// protocol outside the snapshot with unknown requirements;
 /// a stable id consumed downstream instead of prose.
 pub const SWIFT_EXTERNAL_WITNESS_REASON: &str = "swift_external_protocol_witness_candidate";
 
@@ -308,7 +308,7 @@ fn find_dead_exports_with_sources(
                     .any(is_python_library)
         });
 
-    // Snapshot-wide Swift protocol-witness credit (W3-05): protocol `P` in
+    // Snapshot-wide Swift protocol-witness credit: protocol `P` in
     // one file, `struct S: P` implementing P's requirements in another.
     let known_protocols: HashSet<_> = analyses
         .iter()
@@ -1591,7 +1591,7 @@ pub fn cross_check_dead_exports(
                     push_hit(&mut string_hits, sym, &fa.path, lit.line, true, &mut seen);
                 }
             }
-            // Stem hits need spawn/exec context (F1: same-stem string-hit
+            // Stem hits need spawn/exec context (same-stem string-hit
             // fencing must not broadcast to every candidate in the file).
             // The snapshot's `string_literals` fact carries only the
             // literal's own text, not its surrounding line, so it cannot be
@@ -1646,7 +1646,7 @@ pub fn cross_check_dead_exports(
                     if occ.occurrence_kind != OccurrenceKind::StringLiteral {
                         continue;
                     }
-                    // F1: a string literal that merely contains the file's
+                    // a string literal that merely contains the file's
                     // stem is not spawn-by-string evidence on its own — an
                     // unrelated log message ("loading from hf_cache") must
                     // not degrade every export in hf_cache.rs. Require the
@@ -2641,9 +2641,7 @@ mod tests {
         assert_eq!(result[0].symbol, "unusedHelper");
     }
 
-    fn w3_04_write_sidecar_fixture(
-        spawn_src: &str,
-    ) -> (tempfile::TempDir, crate::snapshot::Snapshot) {
+    fn write_sidecar_fixture(spawn_src: &str) -> (tempfile::TempDir, crate::snapshot::Snapshot) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -2676,26 +2674,26 @@ mod tests {
         (tmp, snapshot)
     }
 
-    fn w3_04_sidecar_files(dead: &[DeadExport]) -> Vec<&DeadExport> {
+    fn sidecar_files(dead: &[DeadExport]) -> Vec<&DeadExport> {
         dead.iter()
             .filter(|c| c.file.contains("helper-tool"))
             .collect()
     }
 
-    /// W3-04: `Command::new("helper-tool")` is a runtime root, not a dead
+    /// `Command::new("helper-tool")` is a runtime root, not a dead
     /// candidate. The unused `src/orphan.rs` export stays on the list so the
     /// credit is spawn-specific, not a blanket drop.
     #[test]
-    fn w3_04_sidecar_spawn_is_runtime_root() {
+    fn sidecar_spawn_is_runtime_root() {
         let spawn_src = r#"use std::process::Command;
 pub fn boot() {
     let _ = Command::new("helper-tool").spawn();
 }
 "#;
-        let (_tmp, snapshot) = w3_04_write_sidecar_fixture(spawn_src);
+        let (_tmp, snapshot) = write_sidecar_fixture(spawn_src);
         let truth = compute_dead_truth_with(&snapshot, DeadFilterConfig::default(), false);
         assert!(
-            w3_04_sidecar_files(&truth.dead).is_empty(),
+            sidecar_files(&truth.dead).is_empty(),
             "Command::new(\"helper-tool\") must exclude helper-tool from dead candidates: {:?}",
             truth.dead
         );
@@ -2714,20 +2712,20 @@ pub fn boot() {
         );
     }
 
-    /// W3-04: `const HELPER: &str = "helper-tool"; Command::new(HELPER)`
+    /// `const HELPER: &str = "helper-tool"; Command::new(HELPER)`
     /// resolves the binding and credits the sidecar the same as a literal.
     #[test]
-    fn w3_04_sidecar_spawn_const_string_is_runtime_root() {
+    fn sidecar_spawn_const_string_is_runtime_root() {
         let spawn_src = r#"use std::process::Command;
 const HELPER: &str = "helper-tool";
 pub fn boot() {
     let _ = Command::new(HELPER).spawn();
 }
 "#;
-        let (_tmp, snapshot) = w3_04_write_sidecar_fixture(spawn_src);
+        let (_tmp, snapshot) = write_sidecar_fixture(spawn_src);
         let truth = compute_dead_truth_with(&snapshot, DeadFilterConfig::default(), false);
         assert!(
-            w3_04_sidecar_files(&truth.dead).is_empty(),
+            sidecar_files(&truth.dead).is_empty(),
             "const-resolved Command::new(HELPER) must exclude helper-tool: {:?}",
             truth.dead
         );
@@ -2738,23 +2736,23 @@ pub fn boot() {
         );
     }
 
-    /// W3-04: opaque `Command::new(env/format)` is not a false-dead high hit.
+    /// opaque `Command::new(env/format)` is not a false-dead high hit.
     /// Sidecar-shaped leftovers are `unknown` with an explicit reason.
     #[test]
-    fn w3_04_sidecar_spawn_opaque_arg_is_unknown() {
+    fn sidecar_spawn_opaque_arg_is_unknown() {
         let spawn_src = r#"use std::process::Command;
 pub fn boot() {
     let _ = Command::new(std::env::var("HELPER").unwrap()).spawn();
 }
 "#;
-        let (_tmp, snapshot) = w3_04_write_sidecar_fixture(spawn_src);
+        let (_tmp, snapshot) = write_sidecar_fixture(spawn_src);
         let truth = compute_dead_truth_with(&snapshot, DeadFilterConfig::default(), false);
         assert!(
             truth.cross_check.spawn_unknown >= 1,
             "opaque Command::new arg must count as unknown: {:?}",
             truth.cross_check
         );
-        let sidecar = w3_04_sidecar_files(&truth.dead);
+        let sidecar = sidecar_files(&truth.dead);
         assert!(
             !sidecar.is_empty(),
             "unresolved spawn must not silently drop the sidecar: {:?}",
@@ -2781,7 +2779,7 @@ pub fn boot() {
     }
 
     #[test]
-    fn w1_02_workspace_closed_flags_unreachable_pub() {
+    fn workspace_closed_flags_unreachable_pub() {
         let lib = crate::analyzer::rust::analyze_rust_file(
             "pub fn unreachable_pub() {}\npub fn live_pub() {}\nfn boot() { live_pub(); }\n",
             "closed_ws/src/lib.rs".to_string(),

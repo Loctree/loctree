@@ -299,9 +299,7 @@ pub struct Collectors<'a> {
 /// callsite contract.
 ///
 /// Re-exported from `loctree-ast` so the cold-scan dispatcher and downstream
-/// analyzers share one shape for tree-sitter call extraction. Stage 1 emits
-/// this from the TS/JS extractors; Stage 2 will swap it into `SymbolUsage`
-/// once parity for member-call resolution lands.
+/// analyzers share one shape for tree-sitter call extraction.
 pub use loctree_ast::CallEntry;
 
 /// An import statement (JS/TS/Python).
@@ -628,7 +626,7 @@ pub struct CommandRef {
     /// True when this call was detected only by its wrapper-shaped NAME
     /// (`*Command*` heuristic) in a file with no Tauri import in sight.
     /// Downstream gap analysis treats such evidence as a smell, never as a
-    /// CRITICAL missing handler (audit N06).
+    /// CRITICAL missing handler.
     #[serde(default)]
     pub unconfirmed_import: bool,
 }
@@ -717,7 +715,7 @@ pub struct EventRef {
     pub is_dynamic: bool,
     /// Receiver of a member-expression call (`server` in `server.listen(..)`),
     /// recorded so spelling alone cannot promote a foreign API to a Tauri
-    /// event (audit N06). `None` for bare calls.
+    /// event. `None` for bare calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver: Option<String>,
 }

@@ -487,7 +487,7 @@ pub(super) fn collect_identifier_mentions(content: &str, local_uses: &mut Vec<St
             || t.starts_with("///")
             || t.starts_with("//!")
         {
-            continue; // skip comment tokens entirely for local_uses (W2.2)
+            continue; // skip comment tokens entirely for local_uses
         }
         // Definition sites (including `async fn`, `pub(crate) fn`, attr-wrapped
         // methods in `impl`) must not count the declared name as a local use.
@@ -1251,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_02_async_fn_def_line_not_a_use() {
+    fn async_fn_def_line_not_a_use() {
         let content = r#"
 #[inline]
 async fn sleeper() {}

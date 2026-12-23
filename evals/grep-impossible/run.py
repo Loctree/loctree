@@ -287,7 +287,7 @@ def q_scope():
 def q_module_redirect():
     proc = loct(["body", "health_score"])
     out = proc.stdout + proc.stderr
-    # Closed 2026-08-19: `mod x;` declarations became definition sites, so
+    # `mod x;` declarations became definition sites, so
     # where-symbol answers module names and body redirects to the symbols that
     # do have bodies (fuzzy_suggestions → HealthScore rides along).
     assert "HealthScore" in out or "module" in out.lower(), (
@@ -303,7 +303,7 @@ def q_module_redirect():
 def q_shape_honesty():
     proc = loct(["find", "health_score"])
     out = proc.stdout
-    # Answered 2026-08-19: the dataflow labels are gated on the sole definition
+    # the dataflow labels are gated on the sole definition
     # being a *value* declaration, so `pub mod health_score;` no longer gets a
     # state-flag story. Narrative authority must not exceed what the
     # definitions support.
@@ -322,7 +322,7 @@ def q_ranking():
     occ = d["regex_matches"]["occurrences"][:10]
     assert occ, "expected hits"
     non_docs = [h for h in occ if not str(h.get("file", "")).endswith((".md", ".yml"))]
-    # Answered 2026-08-19: emission is ranked (scope > role > path/line/col)
+    # emission is ranked (scope > role > path/line/col)
     # before paging, so the first screen carries code rather than CHANGELOG.
     assert len(non_docs) >= 3, (
         f"first screen is documentation, not answers: {[h.get('file') for h in occ]}"
@@ -347,14 +347,7 @@ def q_health_split_brain():
 
 
 def _provenance() -> str:
-    """Name the binary AND whether it matches the checkout being questioned.
-
-    Naming the path is half the guard: `~/.local/bin/loct` looks authoritative
-    while being built from an unrelated commit. On 2026-08-19 that read as a
-    FAIL on question 19 (85 vs 72) against a worktree that had already fixed
-    the split-brain. Advisory, not fatal: measuring an installed binary is a
-    legitimate release check — it just must never be silent.
-    """
+    """Report version mismatches while allowing checks of an installed CLI."""
     try:
         version = subprocess.run(
             [LOCT, "--version"], capture_output=True, text=True, timeout=60, check=False

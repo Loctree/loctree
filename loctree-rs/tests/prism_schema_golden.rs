@@ -2,7 +2,7 @@
 //!
 //! Pins the wire shape that `loct prism --json` and the `loctree-mcp`
 //! `prism` tool emit. Any change here is a breaking change for the
-//! polarize runner contract — bump the schema version and emit a
+//! scoring runner contract — bump the schema version and emit a
 //! migration note in CHANGELOG before adjusting the fixture.
 
 use std::collections::BTreeSet;

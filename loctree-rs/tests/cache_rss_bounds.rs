@@ -1,15 +1,5 @@
-//! W7-A resource-contract harness for cache/doctor enumeration.
-//!
-//! Audit class H (independent reproduction 2026-07-21, probe LCT-E01):
-//! `loct doctor --cache --scope --json` on a temporary clone walked the
-//! global cache and peaked at 20.8 GiB RSS in 54 s. The repaired contract:
-//!
-//! 1. `--cache`/`--scope` are project-local by default; the global walk
-//!    requires the explicit `--list` (doctor) / `--all` (cache list) opt-in.
-//! 2. Enumeration streams snapshot metadata (no whole-file reads), caps
-//!    per-bucket walks, budgets wall clock, and reports truncation honestly.
-//! 3. Ceiling constants are part of the product contract and enforced here
-//!    against a live binary run, not just documented.
+//! Bound resource use when listing cached snapshots. Read metadata without
+//! loading every analysis graph into memory.
 
 use assert_cmd::Command;
 use serde_json::{Value, json};
@@ -95,7 +85,7 @@ fn seed_project(dir: &Path) {
     .expect("write project snapshot");
 }
 
-/// The LCT-E01 shape: doctor `--cache --scope` inside a project must inspect
+/// The shape: doctor `--cache --scope` inside a project must inspect
 /// ONLY that project's bucket, never the global cache.
 #[test]
 fn doctor_cache_scope_is_project_local_by_default() {
@@ -260,7 +250,7 @@ fn cache_list_default_is_project_local() {
     );
 }
 
-/// LCT-E01 acceptance replay against the live binary: the doctor probe on a
+/// acceptance replay against the live binary: the doctor probe on a
 /// synthetic multi-bucket cache stays under the documented RSS / wall /
 /// output ceilings. RSS is measured with `/usr/bin/time` (`-l` on macOS,
 /// `-v` on Linux); when the tool is unavailable the RSS clause is skipped

@@ -585,8 +585,7 @@ fn run_for_ai(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
 /// DB-first structural truth: the snapshot comes from the same freshness
 /// authority as every query command (cached `snapshot.db` when trustworthy),
 /// instead of a cold `scan_roots(cached_analyses: None)` over the whole tree.
-/// Generic JS/TS/Rust syntax & style linting is delegated to `oxlint` / `clippy`
-/// (Decision D2-B).
+/// Generic JS/TS/Rust syntax & style linting is delegated to `oxlint` / `clippy`.
 ///
 /// `--summary` always emits the summary JSON (its documented contract). The
 /// full artifact is JSON only on request (`--json`); a bare `loct findings`
@@ -1394,7 +1393,7 @@ fn run_git_compare(
 fn run_git_blame(_repo: &git::GitRepo, file: &str, _parsed: &ParsedArgs) -> std::io::Result<()> {
     let response = serde_json::json!({
         "status": "not_implemented",
-        "message": "git blame is planned for Phase 2",
+        "message": "git blame is unavailable in this version",
         "file": file,
         "hint": "Use 'loct git compare' for snapshot comparison"
     });
@@ -1411,7 +1410,7 @@ fn run_git_history(
 ) -> std::io::Result<()> {
     let response = serde_json::json!({
         "status": "not_implemented",
-        "message": "git history is planned for Phase 3",
+        "message": "git history is unavailable in this version",
         "symbol": symbol,
         "file": file,
         "limit": limit,
@@ -1430,7 +1429,7 @@ fn run_git_when_introduced(
 ) -> std::io::Result<()> {
     let response = serde_json::json!({
         "status": "not_implemented",
-        "message": "git when-introduced is planned for Phase 3",
+        "message": "git when-introduced is unavailable in this version",
         "circular": circular,
         "dead": dead,
         "import": import,

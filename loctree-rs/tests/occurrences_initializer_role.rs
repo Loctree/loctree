@@ -1,48 +1,5 @@
-//! Initializer reads are references. The binding name stays a definition.
-//!
-//! `loct occurrences <SYMBOL> --json` was reporting `match_role: "definition"`
-//! for the right-hand identifier of `const AFTER_F1: fn() = target_symbol`.
-//! That token is a read of `target_symbol`. The enclosing const is already
-//! correct and must stay put.
-//!
-//! Contract:
-//! - Rust: an identifier on the right of `=` in `const` / `static` / `let`
-//!   (one line, or continued onto the next line) is `reference`.
-//! - TypeScript and JavaScript: `export const handler = targetSymbol` and
-//!   `const x = targetSymbol` — `targetSymbol` is `reference`. A value whose
-//!   previous word is the introducer `fn` (`{ fn: targetSymbol }`) is
-//!   `reference` too, including when that value sits on the following line.
-//! - Guards, pinned to the role measured on `42fe00b4` (not to the wish):
-//!   `fn target_symbol() {}` and `const target_symbol: u8 = 1` are
-//!   `definition`, enclosed by the file. `pub use` is `import`, enclosed by
-//!   the file. A call is `reference`. Private `const` / `static` names are
-//!   `local_binding`. `let` names are `local_binding`. Exported `handler` is
-//!   `definition` with kind `var`. Private `const x` is `mutation` (the `=`
-//!   suffix is read as an assignment) with kind `variable`.
-//!   `enclosing_symbol` is the value measured below on every hit.
-//!
-//! Mutants this file kills (the assertion is `match_role` unless noted):
-//! - every token on an `=` line becomes `reference`, including the left-hand
-//!   name — `rust_const_name_stays_local_binding`,
-//!   `rust_static_name_stays_local_binding`,
-//!   `rust_let_name_stays_local_binding`,
-//!   `ts_handler_name_stays_definition`, `js_binding_name_stays_definition`,
-//!   `ts_x_name_stays_mutation`, `js_x_name_stays_mutation`
-//! - the patch covers Rust only — `ts_fn_key_value_is_reference`,
-//!   `js_fn_key_value_is_reference`
-//! - the patch covers only a line that itself starts with `const` /
-//!   `static` / `let` — `rust_split_const_rhs_is_reference`,
-//!   `rust_split_static_rhs_is_reference`, `rust_split_let_rhs_is_reference`
-//! - the patch covers only `const`, not `static` or `let` —
-//!   `rust_static_fn_pointer_initializer_is_reference`,
-//!   `rust_let_fn_pointer_initializer_is_reference`
-//!
-//! On base `42fe00b4` the right-hand tests whose previous word is `fn` fail
-//! because `match_role` is `definition`. A value that is alone on the line
-//! after `=` is already `reference`. Plain `= targetSymbol` reads are
-//! already `reference`.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Check the distinction between declarations and references in initializers.
+//! The binding and the expression can occupy the same source line.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::Value;
@@ -200,7 +157,7 @@ fn rust_fn_item_stays_definition() {
     let json = rust_target_hits();
     let line = unique_line(RUST_LIB, "fn target_symbol() {}");
     let hit = hit_at_line(occurrences(&json), RUST_FILE, line);
-    // Measured on 42fe00b4: the one-line item is `definition`, enclosed by the file.
+    // the one-line item is `definition`, enclosed by the file.
     assert_role(hit, "definition", RUST_FILE, "file");
 }
 
@@ -209,7 +166,7 @@ fn rust_const_item_stays_definition() {
     let json = rust_target_hits();
     let line = unique_line(RUST_LIB, "const target_symbol: u8 = 1;");
     let hit = hit_at_line(occurrences(&json), RUST_FILE, line);
-    // Measured on 42fe00b4: `definition`, enclosed by the file.
+    // `definition`, enclosed by the file.
     assert_role(hit, "definition", RUST_FILE, "file");
 }
 
@@ -218,7 +175,7 @@ fn rust_pub_use_stays_import() {
     let json = rust_target_hits();
     let line = unique_line(RUST_LIB, "pub use crate::target_symbol;");
     let hit = hit_at_line(occurrences(&json), RUST_FILE, line);
-    // Measured on 42fe00b4: a `use` path is `import`, enclosed by the file.
+    // a `use` path is `import`, enclosed by the file.
     assert_role(hit, "import", RUST_FILE, "file");
 }
 
@@ -227,7 +184,7 @@ fn rust_call_in_function_body_stays_reference() {
     let json = rust_target_hits();
     let line = unique_line(RUST_LIB, "target_symbol();");
     let hit = hit_at_line(occurrences(&json), RUST_FILE, line);
-    // Measured on 42fe00b4: a call is `reference`, enclosed by `caller`.
+    // a call is `reference`, enclosed by `caller`.
     assert_role(hit, "reference", "caller", "function");
 }
 
@@ -260,7 +217,7 @@ fn rust_multiline_const_rhs_is_reference() {
     let json = rust_target_hits();
     let line = unique_line(RUST_LIB, "value-on-next-line const");
     let hit = hit_at_line(occurrences(&json), RUST_FILE, line);
-    // Measured on 42fe00b4: already `reference`, and the const does not own the next line.
+    // already `reference`, and the const does not own the next line.
     assert_role(hit, "reference", RUST_FILE, "file");
 }
 
@@ -312,7 +269,7 @@ fn rust_const_name_stays_local_binding() {
     assert_eq!(json["total"], 1, "only the const name: {occ:#?}");
     let line = unique_line(RUST_LIB, "const AFTER_F1: fn() = target_symbol;");
     let hit = hit_at_line(occ, RUST_FILE, line);
-    // Measured on 42fe00b4: a private const name is `local_binding`.
+    // a private const name is `local_binding`.
     assert_role(hit, "local_binding", "AFTER_F1", "const");
 }
 
@@ -323,7 +280,7 @@ fn rust_static_name_stays_local_binding() {
     assert_eq!(json["total"], 1, "only the static name: {occ:#?}");
     let line = unique_line(RUST_LIB, "static AFTER_STATIC: fn() = target_symbol;");
     let hit = hit_at_line(occ, RUST_FILE, line);
-    // Measured on 42fe00b4: a private static name is `local_binding`.
+    // a private static name is `local_binding`.
     assert_role(hit, "local_binding", "AFTER_STATIC", "static");
 }
 
@@ -334,7 +291,7 @@ fn rust_let_name_stays_local_binding() {
     assert_eq!(json["total"], 1, "only the let name: {occ:#?}");
     let line = unique_line(RUST_LIB, "let after_let: fn() = target_symbol;");
     let hit = hit_at_line(occ, RUST_FILE, line);
-    // Measured on 42fe00b4: `let` names are `local_binding`, not `definition`.
+    // `let` names are `local_binding`, not `definition`.
     assert_role(hit, "local_binding", "lets", "function");
 }
 
@@ -392,7 +349,7 @@ fn ts_export_const_rhs_is_reference() {
     let json = ts_target_hits();
     let line = unique_line(TS_SRC, "export const handler = targetSymbol;");
     let hit = hit_at_line(occurrences(&json), TS_FILE, line);
-    // Measured on 42fe00b4: already `reference`. Exported const kind is `var`.
+    // already `reference`. Exported const kind is `var`.
     assert_role(hit, "reference", "handler", "var");
 }
 
@@ -453,7 +410,7 @@ fn ts_x_name_stays_mutation() {
     assert_eq!(json["total"], 1, "only the const name: {occ:#?}");
     let line = unique_line(TS_SRC, "const x = targetSymbol;");
     let hit = hit_at_line(occ, TS_FILE, line);
-    // Measured on 42fe00b4: `const x =` is classified as an assignment.
+    // `const x =` is classified as an assignment.
     assert_role(hit, "mutation", "x", "variable");
 }
 
@@ -561,6 +518,6 @@ fn js_x_name_stays_mutation() {
     assert_eq!(json["total"], 1, "only the const name: {occ:#?}");
     let line = unique_line(JS_SRC, "const x = targetSymbol;");
     let hit = hit_at_line(occ, JS_FILE, line);
-    // Measured on 42fe00b4: `const x =` is classified as an assignment.
+    // `const x =` is classified as an assignment.
     assert_role(hit, "mutation", "x", "variable");
 }

@@ -1,6 +1,6 @@
 //! Multi-token auth with per-token scopes and namespace ACLs.
 //!
-//! Ported from `rust-memex` and adapted for the loctree MCP SaaS surface.
+//! Authentication for the MCP server.
 //! Each token is hashed with argon2id at rest. Plaintext is shown once on
 //! creation and never persisted.
 //!
@@ -512,7 +512,7 @@ impl AuthManager {
         Ok(result)
     }
 
-    /// Backward-compatible alias for callers ported from rust-memex.
+    /// Compatibility alias for existing callers.
     pub(crate) async fn authorize(
         &self,
         bearer_token: &str,

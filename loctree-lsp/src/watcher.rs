@@ -1211,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_05_lsp_rescan_backs_off_on_enospc() {
+    fn lsp_rescan_backs_off_on_enospc() {
         let t0 = Instant::now();
         let mut backoff = RescanBackoff::default();
         assert!(backoff.allow(t0));

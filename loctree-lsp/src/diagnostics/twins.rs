@@ -186,7 +186,7 @@ mod tests {
             twin_diagnostics(&state, "src/a.rs", &super::SeverityPolicy::default()).await;
         assert_eq!(diagnostics.len(), 1);
         let diag = &diagnostics[0];
-        // Band 7: same-language twins are information unless the client overrides the code.
+        // same-language twins are information unless the client overrides the code.
         assert_eq!(diag.severity, Some(DiagnosticSeverity::INFORMATION));
         assert_eq!(
             diag.code,

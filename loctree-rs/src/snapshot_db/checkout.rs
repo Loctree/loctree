@@ -572,7 +572,7 @@ impl CheckoutStore {
 /// `files[].path` (multi-root scans whose relative paths collide) keep the
 /// first row per path in `files` for deterministic point queries; the
 /// colliding rows are preserved in `overlapping_files` so hydration loses
-/// nothing. (Ported from the codex Band 3 variant, `aa85a6db`.)
+/// nothing.
 /// Open (or create) the writer connection and bootstrap journal mode and
 /// schema. Split out of [`write_snapshot`] so the writer can recover from a
 /// corrupt store header by rotating the file and retrying once.
@@ -601,7 +601,7 @@ pub(crate) fn write_snapshot(
     input_key: Option<&str>,
 ) -> io::Result<u64> {
     // Exhaustive destructuring: adding a `Snapshot` section is a compile
-    // error here instead of a silently unpersisted field (codex `aa85a6db`).
+    // error here instead of a silently unpersisted field.
     let Snapshot {
         cache_lease: _,
         metadata: snapshot_metadata,
@@ -640,8 +640,7 @@ pub(crate) fn write_snapshot(
         // the checkout: the caller holds the exclusive project lock, the
         // store is a derived cache, and `loct scan` is its documented
         // repair path. Rotate the corrupt bytes aside for forensics and
-        // recreate. Never triggered by ordinary read errors (Agy's A3
-        // regression class): only the writer recovers, and only on this
+        // recreate. Never triggered by ordinary read errors. Only the writer recovers, and only on this
         // specific corruption verdict.
         Err(err) if err.to_string().contains("is not a database") => {
             let _lease = try_checkout_retirement(&dir)?;
@@ -852,14 +851,8 @@ pub(crate) fn write_snapshot(
     if journal_mode == "wal" {
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
-    // The fresh generation supersedes any earlier failed-save marker.
-    // Best-effort by design: the transaction already committed, so no error
-    // past this point may surface as a failed save. Reporting a failure here
-    // would make the caller invalidate a freshly committed store and a retry
-    // would bump the generation after a reported failure (codex `aa85a6db`,
-    // X-prof checkout.rs:373-374 / snapshot_store.rs:57-62). If the marker
-    // cannot be removed the store merely stays hidden until the next save,
-    // which is safe: loads fall back to the authoritative JSON publication.
+    // After the transaction commits, marker cleanup is best effort. A failure
+    // here must not invalidate committed data or trigger a new generation.
     match fs::remove_file(dir.join(INVALID_MARKER)) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}

@@ -894,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn w2_02_scope_union_matches_either() {
+    fn scope_union_matches_either() {
         let snapshot = snapshot(&[
             "loctree-rs/src/lib.rs",
             "loctree-mcp/src/main.rs",
@@ -928,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn w2_02_unknown_selector_kind_fails_loudly() {
+    fn unknown_selector_kind_fails_loudly() {
         let snapshot = snapshot(&["src/lib.rs"]);
         let err = resolve_scope_with_config(
             &["lang:rust".to_string()],

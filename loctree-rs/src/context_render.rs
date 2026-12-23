@@ -7,7 +7,7 @@
 /// alias on the producer CLI; packs and pills must spell `aicx read`.
 pub(crate) fn aicx_read_chunk_footer(n: usize) -> String {
     format!(
-        "_{n} unique chunk(s) reachable via `aicx read <chunk:ref>` (resolved against the operator's local aicx store; absolute paths intentionally redacted to keep this context-pack commitable)._"
+        "_{n} unique chunk(s) reachable via `aicx read <chunk:ref>` (resolved against the local AICX store, with absolute paths intentionally redacted)._"
     )
 }
 
@@ -30,7 +30,7 @@ pub(crate) fn chunk_ref(source_chunk: &str) -> String {
 
 /// Snapshot-global consumer-coverage notes, once per document.
 ///
-/// Band 4's [`crate::slicer::structured_coverage_lines`] already drops
+/// [`crate::slicer::structured_coverage_lines`] already drops
 /// repeated global notes. Renderers call this helper so a second projection
 /// cannot reintroduce a per-target copy of the same line.
 pub(crate) fn consumer_coverage_document_lines<'a>(

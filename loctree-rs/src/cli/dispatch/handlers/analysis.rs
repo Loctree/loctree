@@ -2375,7 +2375,7 @@ pub fn handle_focus_command(opts: &FocusOptions, global: &GlobalOptions) -> Disp
 /// Distinct known-file dependency degree rows for hotspot detection: `(path, in_degree,
 /// out_degree, loc)`, one row per file that exists in the snapshot.
 ///
-/// F8 fixes three quiet bugs in what used to be inlined directly in
+/// fixes three quiet bugs in what used to be inlined directly in
 /// `handle_hotspots_command`:
 /// - counts are now DISTINCT `(from, to)` pairs, not raw edges — two `use`
 ///   lines from the same file to the same target used to count as two
@@ -4008,7 +4008,7 @@ mod tests {
     use crate::snapshot::{GraphEdge, Snapshot};
     use crate::types::FileAnalysis;
 
-    /// F8 — two `use` lines from the same file to the same target must
+    /// two `use` lines from the same file to the same target must
     /// count as one importer, not two. `data.rs` had 122 raw edges vs 70
     /// distinct importers before this dedup.
     #[test]
@@ -4036,7 +4036,7 @@ mod tests {
         assert_eq!(*b_in_degree, 1);
     }
 
-    /// F8 — an edge endpoint that never resolved to a real snapshot file (a
+    /// an edge endpoint that never resolved to a real snapshot file (a
     /// phantom node, e.g. a bare `"scripts"` specifier) must never appear as
     /// a hotspot row and must never inflate a real file's degree.
     #[test]
@@ -4066,7 +4066,7 @@ mod tests {
         );
     }
 
-    /// F8 — `loc` rides along as an additive field on every row.
+    /// `loc` rides along as an additive field on every row.
     #[test]
     fn compute_hotspot_rows_carries_loc() {
         let mut snapshot = Snapshot::new(vec![".".to_string()]);
@@ -4148,7 +4148,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_06_dead_path_filter_is_honored() {
+    fn dead_path_filter_is_honored() {
         use super::filter_dead_by_path;
 
         let mut dead = vec![

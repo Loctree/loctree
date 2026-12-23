@@ -1,7 +1,7 @@
 //! Layer 3 semantic analyzer for Python.
 //!
-//! Inputs:  FileAnalysis (Layer 1 sensor) + IdiomRegistry (T0)
-//! Outputs: SemanticFacts (T0 contract)
+//! Inputs:  FileAnalysis (Layer 1 sensor) + IdiomRegistry
+//! Outputs: SemanticFacts
 //!
 //! Five passes:
 //!   1. Idiom classification (per-symbol, by name and alias)
@@ -18,11 +18,10 @@
 //! consume `FileAnalysis::exports` and re-read source content via the validated
 //! semantic I/O layer.
 //!
-//! Out-of-scope (deferred to later cuts):
+//! Out-of-scope:
 //!   - Type-aware reachability (Pyright / mypy integration)
 //!   - AsyncIO event-loop reachability beyond decorator surface
 //!   - Django URL conf parsing (urls.py path() / re_path())
-//!   - Tree-sitter migration (Cut 2.5+; current implementation is regex)
 
 use std::path::Path;
 
@@ -1597,7 +1596,7 @@ def runtime():
     }
 
     #[test]
-    fn h5a_dynamic_key_env_read_is_recorded_even_when_name_unresolved() {
+    fn dynamic_key_env_read_is_recorded_even_when_name_unresolved() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let content = r#"
 import os
@@ -1630,7 +1629,7 @@ def load(env_key):
     }
 
     #[test]
-    fn h5a_dynamic_key_forms_cover_getenv_and_subscript() {
+    fn dynamic_key_forms_cover_getenv_and_subscript() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let content = r#"
 import os

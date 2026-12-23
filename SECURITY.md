@@ -11,7 +11,8 @@ release on each distribution channel** (crates.io, npm, Homebrew, the signed
 | crates.io (`loctree`, `loctree-mcp`) | latest published version only |
 | npm (`@loctree/loctree`) | latest published version only |
 | `loct.io/install.sh` bundle | latest published version only |
-| Homebrew (`loctree/cli`, `loctree/mcp`) | latest published version only |
+| Homebrew (`loctree/tap/loct` or `loctree/tap/loctree`) | latest published version only |
+| Homebrew standalone servers (`loctree/tap/loct-mcp`, `loctree/tap/loct-lsp`) | latest published version only |
 
 Older release lines do not receive backported security fixes. Upgrading to
 the latest release is the supported remediation path.

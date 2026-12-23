@@ -48,7 +48,7 @@ fn swift_graph_correctness() {
     .unwrap();
     let root = root_dir.path();
 
-    // LCT-003 acceptance: query where-symbol WorkspaceCacheStore
+    // acceptance: query where-symbol WorkspaceCacheStore
     let mut cmd = Command::cargo_bin("loct").unwrap();
     cmd.current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())

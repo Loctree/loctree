@@ -133,7 +133,7 @@ fn usage_padding() -> String {
 }
 
 #[test]
-fn g9b_block_comment_names_create_no_edge() {
+fn block_comment_names_create_no_edge() {
     let mut past_cap = usage_padding();
     past_cap.push_str(WIDGET_ONLY_IN_COMMENTS);
     let deep = write_swift_fixture(&[
@@ -154,7 +154,7 @@ fn g9b_block_comment_names_create_no_edge() {
 }
 
 #[test]
-fn g9b_multiline_string_names_create_no_edge() {
+fn multiline_string_names_create_no_edge() {
     let copy = "\
 let help = \"\"\"\n\
 Open the Widget panel\n\
@@ -169,7 +169,7 @@ Open the Widget panel\n\
 }
 
 #[test]
-fn g9b_private_nested_type_is_not_a_target() {
+fn private_nested_type_is_not_a_target() {
     // Same program as `actor Reader { private struct Cursor { var n = 0 } }`.
     // `RE_SWIFT_DECL` is anchored at column 0, so a single physical line never
     // records `Cursor`. Split onto declaration lines so the private nested
@@ -193,7 +193,7 @@ actor Reader {\n\
 }
 
 #[test]
-fn g9b_fileprivate_type_is_not_a_target() {
+fn fileprivate_type_is_not_a_target() {
     let fixture = write_swift_fixture(&[
         ("A.swift", "fileprivate struct Helper {}\n"),
         ("B.swift", "let h = Helper()\n"),
@@ -202,7 +202,7 @@ fn g9b_fileprivate_type_is_not_a_target() {
 }
 
 #[test]
-fn g9b_private_twin_does_not_make_visible_type_ambiguous() {
+fn private_twin_does_not_make_visible_type_ambiguous() {
     let fixture = write_swift_fixture(&[
         ("A.swift", "private struct Token {}\n"),
         ("B.swift", "struct Token {}\n"),

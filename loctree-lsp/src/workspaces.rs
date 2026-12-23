@@ -180,7 +180,7 @@ pub fn estimated_snapshot_bytes(workspace_root: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// The workspace's snapshot publication, DB-first (cut 3.5): the per-checkout
+/// The workspace's snapshot publication, DB-first: the per-checkout
 /// SQLite store is the 0.16 authority; the in-tree and cached snapshot.json
 /// files remain as legacy fallbacks for projects scanned by older builds.
 fn checkout_store_exists(workspace_root: &Path) -> bool {

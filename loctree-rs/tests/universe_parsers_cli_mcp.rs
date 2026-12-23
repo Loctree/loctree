@@ -1,10 +1,4 @@
-//! Band 3 regression suite: text universe, parser accuracy, CLI flag contract.
-//!
-//! Everything here goes through the crate's PUBLIC surface. The TypeScript
-//! multiline `async` method canary lives next to the parser
-//! (`analyzer/ast_js/mod.rs`) because `analyze_js_file_ast` is `pub(crate)`.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! File discovery, parser accuracy and CLI arguments.
 
 use std::collections::HashSet;
 use std::fs;

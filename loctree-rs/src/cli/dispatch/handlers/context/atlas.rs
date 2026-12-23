@@ -83,7 +83,7 @@ pub struct ContextAtlasManifest {
     /// All scope-keyed atlases retained under this repository atlas root.
     #[serde(default)]
     pub atlases: Vec<ContextAtlasReference>,
-    /// Domain-ownership map (kanon v4, L1-02): every cross-card data domain
+    /// Domain-ownership map: every cross-card data domain
     /// has exactly ONE owner card. This map — not the section headers — is the
     /// source of truth; headers are its projection. Values are card stems
     /// (`01-structural-map`) so verifiers can match them against receipt paths.
@@ -207,10 +207,10 @@ impl ContextAtlasManifest {
 
 pub const ATLAS_REPO_DIR: &str = ".loctree";
 
-/// Kanon v4 (L1-02): one owner card per cross-card data domain. The manifest
+/// One owner card per cross-card data domain. The manifest
 /// map is the source of truth for ownership — section headers are only its
 /// projection, so a duplicate smuggled without a header still counts as a
-/// violation. `intent → 03-intent-map` since M1-01: the intent-card upgrade
+/// violation. `intent → 03-intent-map` since the intent-card upgrade
 /// took over the domain, the owner stays card 03.
 fn atlas_domain_owners() -> BTreeMap<String, String> {
     [
@@ -590,7 +590,7 @@ fn materialize_context_atlas_at(
         },
     ];
 
-    // M1-01 upgrade hygiene: karta 03 was renamed memory-trail → intent-map.
+    // upgrade hygiene: card 03 was renamed memory-trail → intent-map.
     // A leftover pre-upgrade artifact in the atlas dir would masquerade as a
     // live card — remove it before writing the current set.
     for legacy in ["03-memory-trail.md", "03-memory-trail.full.json"] {
@@ -1074,7 +1074,7 @@ struct CardSpec {
 
 /// Machine-reconstructable base-fact identifier (`kind:path[:detail]`).
 /// The grammar per card domain is frozen in `docs/contracts/atlas-card-format.md`
-/// (kanon v4, L1-02): `hub:` / `edge:` / `hotspots:` / `authority:` /
+/// `hub:` / `edge:` / `hotspots:` / `authority:` /
 /// `reachability:` / `entry:` / `env:` / `dispatch:` / `gate:` / `test:` /
 /// `thesis:`. The fact-id prefix names the data domain, so receipt-level
 /// ownership checks against manifest `domain_owners` are non-vacuous.
@@ -1194,7 +1194,7 @@ fn acquire_atlas_mirror_lock(atlas_root: &Path) -> io::Result<AtlasMirrorLock> {
         .create(true)
         .truncate(false)
         .open(&lock_path)?;
-    // Band 3 budget: writers wait at most 30s (or `LOCT_LOCK_TIMEOUT_MS`).
+    // budget: writers wait at most 30s (or `LOCT_LOCK_TIMEOUT_MS`).
     // A timeout is returned, not swallowed; `Drop` still unlocks a held file.
     crate::snapshot::lock_file_bounded(
         &file,
@@ -1343,9 +1343,9 @@ fn card_line_label(card: &ContextAtlasCard) -> String {
 
 /// Dispatch a card kind to its dense-markdown renderer. Unknown kinds fall
 /// back to the generic JSON card so a future card never ships silently empty
-/// (kanon v4: `render_json_card` stays as fallback, zero calls for 00-05).
+/// (`render_json_card` stays as fallback, zero calls for 00-05).
 /// Cards 00 (core) and 03 (intent) are rendered directly by
-/// `materialize_context_atlas` — both read the I1-01 overlay layer, not the
+/// `materialize_context_atlas` — both read the overlay layer, not the
 /// pack alone.
 fn render_card_body(pack: &ContextPack, kind: &str, filename: &str, title: &str) -> CardBody {
     match kind {
@@ -1602,7 +1602,7 @@ fn render_core_card(pack: &ContextPack, source: &IntentCardSource) -> CardBody {
     );
 
     md.push_str("\n## Risk Summary\n\n");
-    // Projection of the hotspots domain (owner: karta 01) — top-5 pointer
+    // Projection of the hotspots domain (owner: card 01) — top-5 pointer
     // lines only, never the full register.
     let mut ranked: Vec<&HighFanInFile> = pack.risk.high_fan_in.iter().collect();
     ranked.sort_by(|a, b| b.importers.cmp(&a.importers).then(a.file.cmp(&b.file)));
@@ -1727,8 +1727,8 @@ fn render_structural_card(pack: &ContextPack) -> CardBody {
         }
     }
 
-    // Hotspots share the Hubs section — karta 01 owns the hotspots domain
-    // (manifest `domain_owners`); karta 05 keeps a one-line reference only.
+    // Hotspots share the Hubs section — card 01 owns the hotspots domain
+    // (manifest `domain_owners`); card 05 keeps a one-line reference only.
     if pack.risk.hotspots.is_empty() {
         md.push_str(&empty_section_line("hotspots in pack", hubs.len()));
     } else {
@@ -1747,7 +1747,7 @@ fn render_structural_card(pack: &ContextPack) -> CardBody {
     }
 
     md.push_str("\n## Consumers per hub (DECISION-COMPLETE: all edges inline, grouped)\n\n");
-    // target -> importer-dir -> importer basenames. Grammar (kanon v4):
+    // target -> importer-dir -> importer basenames. Grammar:
     // `hub ← dir/{a,b}` expands deterministically to `edge:<hub>:<dir>/<a>` …
     let mut edges: BTreeMap<&str, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     let mut resolved_edges = 0usize;
@@ -1850,7 +1850,7 @@ fn render_structural_card(pack: &ContextPack) -> CardBody {
 
     md.push_str("\n## Reachability — domain owner: this card\n\n");
     // Reachability = import graph (this card) composed with runtime
-    // entrypoints; the domain lives here per manifest `domain_owners`, karta
+    // entrypoints; the domain lives here per manifest `domain_owners`, card
     // 02 keeps a one-line reference.
     let reachability = &pack.runtime.reachability;
     if reachability.is_empty() {
@@ -2125,7 +2125,7 @@ enum IntentLayerPolicy {
     DisabledByNoAicx,
 }
 
-/// I1-01 seam resolution for the intent card: the typed overlay document read
+/// seam resolution for the intent card: the typed overlay document read
 /// from the cache (never a producer spawn — the detached refresh owned by the
 /// CLI handler is the only road to the producer) plus an explicit staleness
 /// marker when the layer is degraded.
@@ -2567,7 +2567,7 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
     md.push_str("runtime execution, delivery acceptance, and verification results: not measured; structural freshness does not establish product health\n");
 
     md.push_str("\n## Actions\n\n");
-    // Command guidance is owned by karta 00 (Safe Next Commands) — a copy of
+    // Command guidance is owned by card 00 (Safe Next Commands) — a copy of
     // power_path here would duplicate the domain; 05 keeps the pointer plus
     // an honest corpus count.
     md.push_str(&format!(
@@ -2578,8 +2578,8 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
     md.push_str(&card_frame_footer(
         "This Risk Register does not include full source content. Use `loct slice`/`loct impact` for exact file-level surgery.",
     ));
-    // Receipt is empty since L1-02: the hotspots domain (with its fact ids)
-    // moved to karta 01 per manifest `domain_owners`. The machine payload
+    // Receipt is empty since the hotspots domain (with its fact ids)
+    // moved to card 01 per manifest `domain_owners`. The machine payload
     // still carries the risk slice — cross-card payload duplication is legal;
     // markdown-surface and receipt duplication is not.
     finish_card(
@@ -2681,8 +2681,8 @@ fn payload_is_empty(value: &serde_json::Value) -> bool {
     }
 }
 
-/// FactSet of karta 01 — the owner of the hubs/edges + hotspots + authority +
-/// reachability domains (manifest `domain_owners`, L1-02): one
+/// FactSet of card 01 — the owner of the hubs/edges + hotspots + authority +
+/// reachability domains (manifest `domain_owners`): one
 /// `edge:<target>:<importer>` per resolved import edge, `hub:<file>` per
 /// high-fan-in file, `hotspots:<file>` per hotspot, `authority:<Label>` per
 /// label with count > 0, and `reachability:<file>` per unreached surface.
@@ -2722,8 +2722,8 @@ fn structural_coverage_receipt(pack: &ContextPack) -> Vec<FactId> {
 }
 
 /// FactSet of the runtime payload: dispatch edges, env contracts per consumer
-/// file, and entrypoint hints (karta 02 grammar). Unreached surfaces moved to
-/// karta 01 with the reachability domain (L1-02).
+/// file, and entrypoint hints (card 02 grammar). Unreached surfaces moved to
+/// card 01 with the reachability domain.
 fn runtime_coverage_receipt(runtime: &RuntimeSlice) -> Vec<FactId> {
     let mut facts = Vec::new();
     for edge in &runtime.dispatch_edges {
@@ -2747,7 +2747,7 @@ fn runtime_coverage_receipt(runtime: &RuntimeSlice) -> Vec<FactId> {
 }
 
 /// FactSet of the verification payload: `gate:<command>` per verification gate
-/// and `test:<path>` per likely test (karta 04 grammar) — the payload now
+/// and `test:<path>` per likely test (card 04 grammar) — the payload now
 /// carries `verification_gates`, so the `gate:` facts are in.
 fn verification_coverage_receipt(action: &ActionSlice) -> Vec<FactId> {
     let mut facts: Vec<FactId> = action
@@ -2814,7 +2814,7 @@ mod tests {
 
     /// Test-side mirror of the verifier grammar (`tools/atlas_factset_check.py`):
     /// reconstruct base-fact ids from rendered card lines. Grammar frozen in
-    /// `docs/contracts/atlas-card-format.md` (kanon v4).
+    /// `docs/contracts/atlas-card-format.md`.
     fn parse_card_facts(md: &str) -> BTreeSet<String> {
         let mut facts = BTreeSet::new();
         for raw in md.lines() {
@@ -3766,7 +3766,7 @@ mod tests {
         );
     }
 
-    /// L1-00: the canonical serialization must not depend on object key
+    /// the canonical serialization must not depend on object key
     /// insertion order — otherwise "stable hash between regenerations" is a
     /// serde_json feature-flag lottery (`preserve_order` vs BTreeMap backend).
     #[test]
@@ -3797,7 +3797,7 @@ mod tests {
         assert!(alpha_pos < beta_pos, "keys must serialize sorted");
     }
 
-    /// L1-00 acceptance: two materializations of the SAME pack must produce
+    /// acceptance: two materializations of the SAME pack must produce
     /// identical payload hashes for every card — the hash is a regeneration
     /// contract, not a run fingerprint.
     ///
@@ -3833,10 +3833,10 @@ mod tests {
         }
     }
 
-    /// L1-00/L1-01/L1-02 acceptance: cards carry a filled coverage receipt
+    /// Cards carry a filled coverage receipt
     /// whose fact ids follow the frozen `kind:path[:detail]` grammar, with
     /// domain ownership per manifest `domain_owners` — hubs + hotspots +
-    /// authority + reachability on karta 01, gates on karta 04, karta 05
+    /// authority + reachability on card 01, gates on card 04, card 05
     /// receipt empty (reference-only card).
     #[test]
     fn coverage_receipts_cover_structural_runtime_and_risk_facts() {
@@ -3870,7 +3870,7 @@ mod tests {
         assert_eq!(
             fact_count_of("risk"),
             0,
-            "hotspots domain moved to karta 01 (L1-02) — risk receipt is empty"
+            "hotspots domain moved to card 01 — risk receipt is empty"
         );
 
         let receipts = receipt_fact_map(&atlas_dir);
@@ -3913,9 +3913,9 @@ mod tests {
         assert_eq!(facts_of("05-risk-register.md"), Vec::<String>::new());
     }
 
-    /// L1-02 acceptance: the manifest carries the `domain_owners` map — each
+    /// acceptance: the manifest carries the `domain_owners` map — each
     /// domain has exactly one owner card, `intent → 03` is forward-declared
-    /// for M1-01, and the map survives the JSON manifest (verifier surface).
+    /// for, and the map survives the JSON manifest (verifier surface).
     #[test]
     fn manifest_domain_owners_declare_single_owner_per_domain() {
         let tmp = TempDir::new().expect("temp dir");
@@ -3966,7 +3966,7 @@ mod tests {
         );
     }
 
-    /// L1-02 acceptance: cross-card domains render on exactly ONE card (the
+    /// acceptance: cross-card domains render on exactly ONE card (the
     /// owner), other cards carry a one-line reference — and the domain-prefixed
     /// fact ids appear only in the owner card's receipt (non-vacuously).
     #[test]
@@ -4021,7 +4021,7 @@ mod tests {
         }
     }
 
-    /// L1-01 acceptance: FactSet(markdown) == FactSet(coverage_receipt) for
+    /// acceptance: FactSet(markdown) == FactSet(coverage_receipt) for
     /// every card, set equality in both directions — a fact missing from the
     /// card AND a fact rendered without receipt coverage both fail.
     #[test]
@@ -4050,7 +4050,7 @@ mod tests {
         }
     }
 
-    /// L1-01 anti-teatr (kanon v4): removing ANY base-fact line from a card
+    /// verification: removing ANY base-fact line from a card
     /// must break FactSet parity. Iterates over 3 seeded-random fact lines —
     /// fixed seed, deterministic run.
     #[test]
@@ -4144,7 +4144,7 @@ mod tests {
         );
     }
 
-    /// M1-01 regression: the Identity section once hardcoded three
+    /// regression: the Identity section once hardcoded three
     /// `unavailable — …` excuse rows claiming the pack carries no intent-layer
     /// revisions. It does — `pack.memory.overlay` has carried all three since
     /// the overlay seam landed — so the card must read them, not apologize.
@@ -4215,11 +4215,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // M1-01 — 03-intent-map (upgrade of 03-memory-trail)
+    // 03-intent-map (upgrade of 03-memory-trail)
     // -----------------------------------------------------------------------
 
     /// Write a contract-valid `loctree.overlay.intent.v1` document into the
-    /// I1-01 cache location so the intent card has a producer emission to
+    /// cache location so the intent card has a producer emission to
     /// consume without spawning anything.
     fn write_mock_overlay(root: &Path, snapshot_commit: &str) {
         let dir = root.join(".loctree");
@@ -4298,7 +4298,7 @@ mod tests {
         .expect("mock overlay write");
     }
 
-    /// M1-01 feature path: a warm overlay cache yields spec-grammar theses
+    /// feature path: a warm overlay cache yields spec-grammar theses
     /// pinned per-hub, repo-wide entries, anti-recommendations, superseded
     /// history at the end — and the receipt carries `thesis:<intent_id>`
     /// exactly for what the card renders.
@@ -4400,7 +4400,7 @@ mod tests {
         );
     }
 
-    /// M1-01 resilience: a cold store still materializes the card with an
+    /// resilience: a cold store still materializes the card with an
     /// explicit stale line and explicit empty sections — the atlas never
     /// breaks, and the receipt carries no theses.
     #[test]
@@ -4427,7 +4427,7 @@ mod tests {
         assert!(receipts["03-intent-map.md"].is_empty());
     }
 
-    /// M1-01: local truth (snapshot commit) drifting from the cached overlay
+    /// local truth (snapshot commit) drifting from the cached overlay
     /// yields the explicit stale marker while the last correct theses keep
     /// rendering — last correct data beats silence.
     #[test]
@@ -4486,7 +4486,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_02_atlas_status_reflects_snapshot() {
+    fn atlas_status_reflects_snapshot() {
         let tmp = TempDir::new().expect("temp dir");
 
         let mut hollow = ContextPack::empty(ProjectIdentity {
@@ -4548,7 +4548,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_02_manifest_identity_list_bounded() {
+    fn manifest_identity_list_bounded() {
         let atlases: Vec<ContextAtlasReference> = (0..25)
             .map(|idx| ContextAtlasReference {
                 identity: ContextAtlasIdentity {
@@ -4634,7 +4634,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn w4_02_mirror_writes_are_atomic() {
+    fn mirror_writes_are_atomic() {
         let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
         let tmp = TempDir::new().expect("temp dir");
         let dest = tmp.path().join("card.md");

@@ -35,7 +35,7 @@
       "pattern": "^acr1:[0-9a-f]{64}$"
     },
     "producer_version": {
-      "description": "Version of the emitting loctree binary (L0-01).",
+      "description": "Version of the emitting loctree binary.",
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.+-]+)?$"
     },
@@ -46,7 +46,7 @@
   },
   "$defs": {
     "anchorId": {
-      "description": "Stable anchor identity: anc1:<hex>. Deterministic emission is L0-01's obligation; the id survives renames (rename history lives in aliases).",
+      "description": "Stable anchor identity: anc1:<hex>. The ID is deterministic and survives renames recorded as aliases.",
       "type": "string",
       "pattern": "^anc1:[0-9a-f]{16,64}$"
     },

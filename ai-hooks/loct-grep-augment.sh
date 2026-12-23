@@ -1,21 +1,7 @@
 #!/usr/bin/env bash
-# ============================================================================
-# loct-grep-augment.sh v18 - v17 + REDIRECTION SKIP from v15
-# ============================================================================
-# Purpose:
-#   PostToolUse hook for Claude Code that augments rg/grep searches with loctree
-#   context (slice/find/impact/focus/etc.).
-#
-# Key goals:
-#   - Claude receives HUMAN-READABLE loct output via hookSpecificOutput.additionalContext
-#   - User sees a small TEXT TABLE (systemMessage)
-#   - stdout stays VALID JSON (no mixed stderr/stdout issues)
-#   - All loct calls are logged to ~/.claude/logs/loct-grep.log (or LOCT_HOOK_LOG_FILE)
-#
-# NOTE:
-#   Claude Code only processes JSON output on stdout when exit code is 0.
-#   Avoid printing anything else to stdout.
-# ============================================================================
+# Add Loctree context to Claude search results. On success stdout must
+# contain only the hook JSON. Search excerpts and command output are logged
+# separately in LOCT_HOOK_LOG_FILE or ~/.claude/logs/loct-grep.log.
 
 set -uo pipefail
 
@@ -295,8 +281,7 @@ parse_rg_grep_command() {
   #   - path (last non-flag token after pattern, WITHOUT checking FS)
   # Uses python shlex for robust quoting.
   #
-  # NOTE: We do NOT check if path exists here — that's done AFTER cd to SESSION_CWD.
-  #       This fixes the cwd mismatch bug where relative paths weren't found.
+  # Resolve paths after changing to the session working directory.
   local cmd="$1"
 
   # Ignore everything after first pipe for token parsing
@@ -554,7 +539,7 @@ augment_directory() {
 }
 
 # Filters the Tauri command bridge listing for a name and exits on a hit.
-# Currently unreachable: the snake_case route that called it was disabled in v14.
+# The automatic router handles snake_case through symbol search.
 augment_tauri_command() {
   local cmd="$1"
 
@@ -603,21 +588,16 @@ if [[ -d "$PATTERN" || "$PATTERN" == */ ]]; then
   augment_directory "${PATTERN%/}"
 fi
 
-# 3) Tauri snake_case commands - DISABLED in v14
-# Snake_case patterns now go through loct find (step 6) for better results.
-# This was causing previous_response_id to hit loct commands instead of loct find.
-# Use `loct commands` directly if you need Tauri command bridge analysis.
-# if printf '%s' "$PATTERN" | grep -qE '^[a-z][a-z0-9]*(_[a-z0-9]+)+$'; then
-#   augment_tauri_command "$PATTERN"
-# fi
+# Use symbol search for snake_case names. A name alone does not establish
+# that a function is a Tauri command.
 
-# 4) File-like pattern (extension) -> try to resolve and slice
+# 3) File-like pattern (extension) -> try to resolve and slice
 if printf '%s' "$PATTERN" | grep -qE '\.(ts|tsx|rs|js|jsx|py|vue|svelte|css|scss)$'; then
   FOUND="$(find . -path "./.git" -prune -o -name "$PATTERN" -type f -print 2>/dev/null | head -1)"
   [[ -n "$FOUND" ]] && augment_file "$FOUND"
 fi
 
-# 5) Multi-term symbol search with | alternation or .* wildcards
+# 4) Multi-term symbol search with | alternation or .* wildcards
 # E.g., "ApiClient|send_request", "user_model.*fetch|fetch.*endpoint"
 # Transform: split on | and .* to extract individual terms
 if printf '%s' "$PATTERN" | grep -qE '\||\.\*|\.\+' && printf '%s' "$PATTERN" | grep -qE '[A-Z_]'; then
@@ -632,7 +612,7 @@ if printf '%s' "$PATTERN" | grep -qE '\||\.\*|\.\+' && printf '%s' "$PATTERN" | 
   fi
 fi
 
-# 6) Symbol-ish patterns -> loct find
+# 5) Symbol-ish patterns -> loct find
 if printf '%s' "$PATTERN" | grep -qE '^[A-Z][a-zA-Z0-9]{2,}$'; then augment_symbol "$PATTERN"; fi
 if printf '%s' "$PATTERN" | grep -qE '^[a-z]+[A-Z][a-zA-Z0-9]*$'; then augment_symbol "$PATTERN"; fi
 if printf '%s' "$PATTERN" | grep -qE '^use[A-Z][a-zA-Z0-9]+$'; then augment_symbol "$PATTERN"; fi
@@ -641,7 +621,7 @@ if printf '%s' "$PATTERN" | grep -qE '^[a-z][a-z0-9]*_[a-z_0-9]+$'; then augment
 if printf '%s' "$PATTERN" | grep -qE '^(is|has|can|should|will)[A-Z][a-zA-Z0-9]*$'; then augment_symbol "$PATTERN"; fi
 if printf '%s' "$PATTERN" | grep -qE '^[A-Z][A-Z0-9_]+$'; then augment_symbol "$PATTERN"; fi
 
-# 7) Path-like patterns -> try to resolve
+# 6) Path-like patterns -> try to resolve
 if [[ "$PATTERN" == *"/"* ]]; then
   FOUND="$(find . -path "./.git" -prune -o -path "*$PATTERN*" -type f -print 2>/dev/null | head -1)"
   [[ -n "$FOUND" ]] && augment_file "$FOUND"
@@ -650,12 +630,12 @@ if [[ "$PATTERN" == *"/"* ]]; then
   [[ -n "$FOUND_DIR" ]] && augment_directory "$FOUND_DIR"
 fi
 
-# 8) Health-related keywords -> health
+# 7) Health-related keywords -> health
 if printf '%s' "$PATTERN" | grep -qiE 'dead|unused|orphan|stale|deprecated|circular|cycle|duplicate|twin'; then
   augment_health
 fi
 
-# 9) FALLBACK: No pattern matched above - try loct find anyway
+# 8) FALLBACK: No pattern matched above - try loct find anyway
 # This catches cases like:
 #   - "assistive" (plain lowercase word)
 #   - "Config::load" (:: not handled by multi-term)

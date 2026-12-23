@@ -1,4 +1,4 @@
-//! N05 (audit audi-260927-162748-80858) — entity-first default `find`.
+//! (162748-80858) — entity-first default `find`.
 //!
 //! The recipe-C rollup existed but never reached the default `find` surface,
 //! printed every flat row again below itself, skipped single-identity groups,
@@ -87,7 +87,7 @@ fn explicit_literal_keeps_the_flat_per_hit_output() {
     );
 }
 
-/// N10 (audit): a quote-include is a `Local` edge only when the header
+/// (audit): a quote-include is a `Local` edge only when the header
 /// exists in the scanned universe; `missing.h` must not become a graph node.
 #[test]
 fn c_include_edges_require_an_existing_target() {
@@ -128,11 +128,11 @@ fn c_include_edges_require_an_existing_target() {
     );
 }
 
-/// H8 regression (post-audit): the pre-audit `focus tools/` consumers came
-/// from the bare-name call synthesis that N02 removed as fabrication. The
+/// regression (post-audit): the pre-audit `focus tools/` consumers came
+/// from the bare-name call synthesis that removed as fabrication. The
 /// honest replacement: a Makefile recipe line naming an explicit script path
 /// is a dispatch fact — but only when that script exists in the scanned
-/// universe (N10 parity).
+/// universe (parity).
 #[test]
 fn makefile_recipe_script_paths_become_call_edges_only_when_the_script_exists() {
     let fixture = fixtures_path().join("recipes_h8_makefile_dispatch");
@@ -178,7 +178,7 @@ fn makefile_recipe_script_paths_become_call_edges_only_when_the_script_exists() 
 /// persists the recipe resolution (`resolved_path`) into the cached analysis;
 /// `--fresh` reuses that analysis and used to re-derive the edge as a plain
 /// `import`, so `loct diff --auto-scan-base` reported every recipe edge as
-/// removed+added (exampleapp 2026-10-16: 62 Makefile edges flipping per diff).
+/// removed+added.
 #[test]
 fn makefile_recipe_call_edges_keep_their_label_across_an_incremental_rescan() {
     let fixture = fixtures_path().join("recipes_h8_makefile_dispatch");

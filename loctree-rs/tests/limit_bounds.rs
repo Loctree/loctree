@@ -85,7 +85,7 @@ export function gamma() { return 5; }
         cache.path(),
         &["twins", "--limit", "2", "--json", "."],
     );
-    // D18: every emitted top-level family spends the same global budget.
+    // every emitted top-level family spends the same global budget.
     let twins_returned = array_len(&twins, "/dead_parrots")
         + array_len(&twins, "/exact_twins")
         + array_len(&twins, "/route_twins")

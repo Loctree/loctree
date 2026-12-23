@@ -3,7 +3,7 @@
  *
  * Mirrors editors/vscode/src/commands.ts pickFileForCommand + per-command
  * handlers. IntelliJ CodeAction commands resolve to loctree.* action IDs
- * in loctree-lsp.xml, which delegate here (W3 parity).
+ * in loctree-lsp.xml, which delegate here (parity).
  *
  * 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents ⓒ 2025-2026 Vetcoders
  */

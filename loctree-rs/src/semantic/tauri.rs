@@ -589,7 +589,7 @@ mod tests {
         }));
     }
     #[test]
-    fn d30_receiver_spelling_and_unrelated_import_are_not_tauri_transport() {
+    fn receiver_spelling_and_unrelated_import_are_not_tauri_transport() {
         use crate::analyzer::ast_js::{CommandDetectionConfig, analyze_js_file_ast};
         use std::path::Path;
         let analyze = |content| {
@@ -611,10 +611,10 @@ mod tests {
         TauriSemantics
             .analyze(
                 &[foreign],
-                &IdiomRegistry::load_defaults().expect("D30 fixture contract"),
+                &IdiomRegistry::load_defaults().expect("load test fixture"),
                 &mut facts,
             )
-            .expect("D30 fixture contract");
+            .expect("load test fixture");
         assert!(
             !facts
                 .dispatch_edges
@@ -628,10 +628,10 @@ mod tests {
         TauriSemantics
             .analyze(
                 &[authored],
-                &IdiomRegistry::load_defaults().expect("D30 fixture contract"),
+                &IdiomRegistry::load_defaults().expect("load test fixture"),
                 &mut facts,
             )
-            .expect("D30 fixture contract");
+            .expect("load test fixture");
         assert!(
             facts
                 .dispatch_edges

@@ -1,6 +1,5 @@
 # Loctree Python idiom catalog (default).
 # Override via <workspace>/.loctree/idioms/python.toml.
-# Source of truth: docs/semantic-spec.md "Python idiom catalog" (Cut 3B T1).
 #
 # Schema mirrors shell.toml / make.toml:
 #   name           — exact symbol name as it appears in `def name` / `class Name` / `name = ...`

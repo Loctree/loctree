@@ -1,7 +1,7 @@
 //! Layer 3 semantic analyzer for shell scripts (bash/sh/zsh/fish).
 //!
-//! Inputs:  FileAnalysis (Layer 1 sensor) + IdiomRegistry (T0)
-//! Outputs: SemanticFacts (T0 contract)
+//! Inputs:  FileAnalysis (Layer 1 sensor) + IdiomRegistry
+//! Outputs: SemanticFacts
 //!
 //! Five passes:
 //!   1. Idiom classification (per-symbol, by name and alias)
@@ -12,10 +12,9 @@
 //!
 //! Layer 1 sensor at `analyzer/shell.rs` is read-only from this module.
 //!
-//! Out-of-scope (deferred to later cuts):
+//! Out-of-scope:
 //!   - Function-pointer dispatch beyond `var="handler"; "$var"` (detected, not resolved)
 //!   - Eval-string dispatch resolution (markers only)
-//!   - Tree-sitter migration (Cut 2.5+; current implementation is regex/state-machine)
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -210,7 +209,7 @@ impl ShellSemantics {
         registry: &IdiomRegistry,
         out: &mut SemanticFacts,
     ) {
-        // Assignment-scope predicate (W2-c): a `$VAR` read is an env contract
+        // Assignment-scope predicate: a `$VAR` read is an env contract
         // ONLY when the file (or a script it sources / runs after) never
         // assigns `VAR=` itself and VAR is not a shell/CI-managed builtin.
         // SHOUTING_CASE alone is a character class, not semantics —
@@ -1130,7 +1129,7 @@ esac
     #[test]
     fn dispatch_graph_skips_assignments() {
         // case "$kind" in prod) handler="deploy_impl" ;; esac — variable assignment,
-        // NOT a dispatch (this is function-pointer setup, T1 out of scope).
+        // NOT a dispatch (this is function-pointer setup, outside dispatch analysis).
         let tmp = tempfile::tempdir().unwrap();
         let path = write_tmp(
             tmp.path(),
@@ -1314,7 +1313,7 @@ echo "${LANG:-en_US.UTF-8}"
 
     #[test]
     fn env_contract_skips_locally_assigned_uppercase_vars() {
-        // W2-c regression (exampleapp 126 / suite 152 false orphans):
+        // regression (exampleapp 126 / suite 152 false orphans):
         // `APP_NAME=x` + `echo $APP_NAME` is a script-local variable, not an
         // env contract. Same for ANSI color locals and loop variables.
         let tmp = tempfile::tempdir().unwrap();

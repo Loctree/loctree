@@ -590,7 +590,7 @@ pub(super) fn has_sys_modules_injection(analysis: &FileAnalysis) -> bool {
 }
 
 // ============================================================================
-// Entry-point fence (W2-a): runtime entries never become delete candidates
+// Entry-point fence: runtime entries never become delete candidates
 // ============================================================================
 
 fn fence_norm_path(p: &str) -> String {
@@ -902,7 +902,7 @@ mod swiftpm_manifest_tests {
     use super::*;
     use crate::types::FileAnalysis;
 
-    // Band 2 Cut 2.3 atom ported from claude f17d083d: version-specific
+    // atom version-specific
     // SwiftPM manifests are fenced; lookalike filenames are not.
     #[test]
     fn swiftpm_manifests_are_fenced_but_lookalikes_are_not() {

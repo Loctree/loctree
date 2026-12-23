@@ -288,7 +288,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn d33_same_line_artifact_sites_do_not_replace_authored_sites() {
+    fn same_line_artifact_sites_do_not_replace_authored_sites() {
         let bundle = format!(
             "const padding = '{}'; emit('shared'); listen('shared', () => {{}});",
             "x".repeat(6000)
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn d33_inline_coordinates_are_physical_source_lines() {
+    fn inline_coordinates_are_physical_source_lines() {
         let script = "import { value } from './dep.js';\n\
 export { value as forwarded } from './dep.js';\n\
 export function transform(input: Payload): Payload { return input; }\n\
@@ -552,7 +552,7 @@ import('./lazy.js');";
         assert_eq!(blocks[0].line_offset, 4);
     }
 
-    /// H3(c) RED: a second script block's line_offset must not be inflated
+    /// a second script block's line_offset must not be inflated
     /// by newlines inside an earlier block's content getting counted twice
     /// (once explicitly, once again when the outer char loop re-walked
     /// content it had not actually skipped past).

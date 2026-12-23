@@ -169,7 +169,7 @@ pub enum Command {
     Cache(CacheOptions),
 
     /// Audit env-variable declaration sources for resolution-order drift
-    /// (Cut 8 / Lane 4). Surfaces dotenv, dockerfile, docker-compose, k8s,
+    ///. Surfaces dotenv, dockerfile, docker-compose, k8s,
     /// helm, GitHub Actions, npm, and sops-marker declarations and
     /// cross-references the read side from `semantic_facts.env_contracts`.
     EnvTruth(EnvTruthOptions),

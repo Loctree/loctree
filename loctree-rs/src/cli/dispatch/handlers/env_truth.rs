@@ -1,4 +1,4 @@
-//! Handler for `loct env-truth` (Cut 8 / Lane 4).
+//! Handler for `loct env-truth`.
 //!
 //! Builds an [`EnvTruthReport`] via [`crate::analyzer::env_truth::compute_env_truth`],
 //! cross-references the read side from `snapshot.semantic_facts.env_contracts`,
@@ -20,7 +20,7 @@ pub fn run(opts: &EnvTruthOptions, global: &GlobalOptions) -> DispatchResult {
     run_with_limit(opts, opts.limit, global)
 }
 
-/// Extended entry point accepting `--limit <N>` for W2 parser wiring.
+/// Extended entry point accepting `--limit <N>` for parser wiring.
 pub fn run_with_limit(
     opts: &EnvTruthOptions,
     limit: Option<usize>,

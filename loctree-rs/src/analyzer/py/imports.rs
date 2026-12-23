@@ -34,7 +34,7 @@ pub(super) fn resolve_python_import(
         return (resolved, kind);
     }
 
-    // G10.2: check stdlib BEFORE local filesystem resolution. `import os` in
+    // check stdlib BEFORE local filesystem resolution. `import os` in
     // a repo that also happens to have an unrelated `src/os/` directory used
     // to resolve locally first (resolve_python_absolute ran before this
     // check), silently misclassifying a stdlib import as a local one just
@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn g10_2_resolves_stdlib_over_colliding_local_dir() {
+    fn resolves_stdlib_over_colliding_local_dir() {
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         // An unrelated local package that happens to shadow the stdlib

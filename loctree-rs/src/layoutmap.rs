@@ -56,13 +56,13 @@ pub fn scan_css_layout(root: &Path, opts: &LayoutmapOptions) -> io::Result<Vec<L
     // Also scan JS/TS files for CSS-in-JS (styled-components, emotion, etc.)
     let js_extensions = ["js", "jsx", "ts", "tsx"];
 
-    // H6: Single File Components carry their layout CSS inside a `<style>`
+    // Single File Components carry their layout CSS inside a `<style>`
     // block, not as a whole-file CSS/CSS-in-JS document - the extension
     // lists above skipped them entirely, so a Svelte/Astro-only design
     // system produced zero layout findings no matter how much CSS it had.
     let sfc_style_extensions = ["svelte", "astro"];
 
-    // H6: best-effort `.gitignore` augmentation of the hardcoded ignore list
+    // best-effort `.gitignore` augmentation of the hardcoded ignore list
     // in `is_ignored` — see `gitignore_patterns` doc comment for why this is
     // additive-only, not a full replacement.
     let extra_ignore_patterns = gitignore_patterns(root);
@@ -204,15 +204,7 @@ pub fn detect_tailwind(root: &Path) -> bool {
     false
 }
 
-/// H6: best-effort `.gitignore`-aware augmentation of the hardcoded ignore
-/// list in [`is_ignored`]. Full gitignore semantics (negation, per-directory
-/// precedence, nested `.gitignore` files, `**` globs) are out of scope for a
-/// dependency-free implementation — adding the `ignore` crate would be the
-/// principled fix, but that is a `Cargo.toml` edit outside this executor's
-/// file-edit scope (COMPILE_EMBARGO), and `scan_css_layout`'s public
-/// signature can't grow a `Snapshot` parameter (the H5 fallback used in
-/// `env_truth/discovery.rs`) without breaking its caller
-/// (`cli/dispatch/handlers/analysis.rs`, also not owned by this executor).
+/// Extend the default exclusions with simple patterns from the root .gitignore.
 ///
 /// Reads `<root>/.gitignore` once and treats each plain (non-glob) line as
 /// an additional "path contains this segment" rule, layered ON TOP OF (never
@@ -230,7 +222,7 @@ fn gitignore_patterns(root: &Path) -> Vec<String> {
         .map(str::trim)
         // `!negation` lines are skipped by name: these rules only ever ADD
         // ignores on top of the baseline, so un-ignoring is out of scope
-        // (audit N08 names this boundary instead of silently mangling it).
+        // (names this boundary instead of silently mangling it).
         .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('!'))
         // Globs: the common `*.ext` form is honored below; any other glob is
         // skipped rather than misread as a substring.
@@ -245,7 +237,7 @@ fn gitignore_patterns(root: &Path) -> Vec<String> {
 }
 
 /// Does `pattern` match `path_str` on path-segment boundaries? A raw
-/// substring check let `cache` swallow `src/cachetools.css` (audit N08).
+/// substring check let `cache` swallow `src/cachetools.css`.
 fn pattern_matches_path(path_str: &str, pattern: &str) -> bool {
     if let Some(ext_pattern) = pattern.strip_prefix('*') {
         // `*.ext` — file-name suffix match.
@@ -295,7 +287,7 @@ struct StyleBlock {
 /// Mirrors `html_analyzer::extract_script_blocks`'s simple, regex-free
 /// tag-scanning approach (deliberately not a full HTML/template parser) but
 /// for `<style>` instead of `<script>`. Unlike that function before the
-/// H3(c) fix, this one advances the char iterator past content + closing
+/// fix, this one advances the char iterator past content + closing
 /// tag in a single step from the start, so it never double-counts a
 /// newline — line counting has exactly one owner here.
 fn extract_style_blocks(source: &str) -> Vec<StyleBlock> {
@@ -608,7 +600,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    /// H6 RED: a `.svelte` component's `<style>` block must be scanned for
+    /// a `.svelte` component's `<style>` block must be scanned for
     /// layout classes/selectors — the old css/js-only extension lists made
     /// Svelte/Astro-only design systems invisible to `loct layoutmap`.
     #[test]
@@ -658,7 +650,7 @@ mod tests {
         );
     }
 
-    /// H6: line numbers reported for a `<style>` block finding must map back
+    /// line numbers reported for a `<style>` block finding must map back
     /// to the REAL file line, not the offset-within-the-block line.
     #[test]
     fn svelte_style_block_finding_line_is_real_file_line() {
@@ -684,7 +676,7 @@ mod tests {
         assert_eq!(z, 8, "the z-index line inside <style> is real file line 8");
     }
 
-    /// H6: `.gitignore`-listed directories are ignored on top of the
+    /// `.gitignore`-listed directories are ignored on top of the
     /// hardcoded baseline, without needing the `ignore` crate or a signature
     /// change to `scan_css_layout`.
     #[test]
@@ -711,7 +703,7 @@ mod tests {
             "non-ignored app.css must still be scanned"
         );
     }
-    /// N08 (audit): gitignore-derived patterns match on path segments, not
+    /// (audit): gitignore-derived patterns match on path segments, not
     /// raw substrings, and the common `*.ext` glob works.
     #[test]
     fn gitignore_patterns_match_segments_not_substrings() {

@@ -1,4 +1,4 @@
-//! I1-01 acceptance gates for the C0-01 overlay seam on the bare
+//! acceptance gates for the overlay seam on the bare
 //! `loct context` path.
 //!
 //! - resilience gate: dead transport ⇒ explicit `intent layer stale (…) —
@@ -261,7 +261,7 @@ fn render_never_waits_for_a_slow_producer() {
     );
     assert!(
         out.contains("aicx overlay: stale (skipped in "),
-        "D5-A gate must skip stale deserialization and mark cache explicitly, got:\n{out}"
+        "The stale overlay check must skip stale deserialization and mark cache explicitly, got:\n{out}"
     );
 }
 

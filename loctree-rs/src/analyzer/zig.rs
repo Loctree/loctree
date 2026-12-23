@@ -8,9 +8,6 @@
 //! - Identifier usage occurrences (`symbol_usages`, `symbol_usage_names`, `local_uses`)
 //!   for `scan`, `body`, `slice`, `impact`, and `dead`.
 //!
-//! Upgrade path: if the Integrator enables a `tree-sitter-zig` crate in `Cargo.toml`
-//! (see `ast_query/languages.rs`), this module can delegate AST walking directly to
-//! tree-sitter while preserving the exact `FileAnalysis` outputs below.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -550,7 +547,7 @@ fn parse_imports(masked_content: &str) -> Vec<ImportEntry> {
 /// Resolve a Zig `@import("path.zig")` relative to the file's directory.
 /// `std`/`builtin`/`root` return None (stdlib).
 ///
-/// G6: every other resolver in this analyzer (JS/TS, Python, Rust) returns a
+/// every other resolver in this analyzer (JS/TS, Python, Rust) returns a
 /// path relative to `root` so impact/cycles can do exact keyed lookups
 /// against `FileAnalysis::path` (also root-relative). This resolver used to
 /// return the OS-canonical *absolute* path instead, so a resolved Zig edge's
@@ -663,7 +660,7 @@ const tree = @import("../shared/tree.zig");
 
     #[test]
     fn resolve_zig_import_returns_root_relative_path() {
-        // G6: resolve_zig_import used to return the OS-canonical *absolute*
+        // resolve_zig_import used to return the OS-canonical *absolute*
         // path while every other resolver (JS/TS, Python, Rust) returns a
         // path relative to `root` — impact/cycles key their lookups against
         // `FileAnalysis::path`, which is always root-relative, so an absolute

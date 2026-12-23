@@ -24,7 +24,7 @@
 //! `--test zz_swift_report_truth` instead.
 //!
 //! `health_truth_gate_target_sorts_last` enforces that invariant, because
-//! stating it here was not enough to stop a later cut from adding a target
+//! stating it here was not enough to stop a later change from adding a target
 //! that sorts past this one.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
@@ -163,10 +163,10 @@ fn is_high_confidence(candidate: &Value) -> bool {
 }
 
 // ============================================================
-// W1-02 — a file's role makes it a graph root
+// — a file's role makes it a graph root
 // ============================================================
 
-/// RED until W1-02. An XCTest target and a shebang script are roots by role:
+/// An XCTest target and a shebang script are roots by role:
 /// nothing imports a test bundle or a release script, and nothing ever will.
 /// The orphan rule matches the lowercase `"/tests/"` substring only, so the
 /// Swift/SPM `AppTests/` convention slips past it.
@@ -186,10 +186,10 @@ fn role_root_files_are_never_orphans() {
 }
 
 // ============================================================
-// W1-03 — a shared name is not a duplication
+// — a shared name is not a duplication
 // ============================================================
 
-/// RED until W1-03. `text`, `body` and `makeNSView` are a stored property and
+/// `text`, `body` and `makeNSView` are a stored property and
 /// two protocol witnesses in two independent views — the names are dictated by
 /// SwiftUI and NSViewRepresentable. The `namesake` classification already
 /// exists; the aggregation has to read it.
@@ -230,10 +230,10 @@ fn namesake_groups_do_not_inflate_duplicate_groups() {
 }
 
 // ============================================================
-// W2-01 — the aggregate must agree with the repository
+// — the aggregate must agree with the repository
 // ============================================================
 
-/// RED until W2-01 (after W1-01/02/03). A seven-file Swift app with no dead
+/// A seven-file Swift app with no dead
 /// code, no cycles and no duplicated logic must not be scored as unhealthy.
 /// All three components are reported together: asserting them one by one would
 /// let the first failure hide the rest from the cut that has to fix them.
@@ -347,7 +347,7 @@ fn health_truth_unresolved_and_entrypoint_dead_stay_off_the_score() {
 ///
 /// `text`, `body` and `makeNSView` are a stored property and two protocol
 /// witnesses, repeated across two views because SwiftUI and NSViewRepresentable
-/// require those names. `W1-03` classifies them; this asserts the aggregation
+/// require those names. `` classifies them; this asserts the aggregation
 /// reads that classification on every path it feeds — SMELL through
 /// `twins_same_language` / `duplicate_exports`, and HIGH through the twin
 /// parrots, whose import count is zero for every declaration in a Swift module.
@@ -467,19 +467,19 @@ fn health_truth_resolved_dead_still_costs_health() {
 }
 
 // ============================================================
-// W1-01 — dead-export and literal find must tell one story
+// — dead-export and literal find must tell one story
 // ============================================================
 
-/// The invariant `W1-01` owns: no declaration may be high-confidence dead
+/// The invariant `` owns: no declaration may be high-confidence dead
 /// while the literal scan resolves call sites for it. The fixture exercises
 /// the Swift call shapes that plausibly hide a reference — an extension method
 /// in a sibling file reached by implicit and explicit `self`, a cross-file call
 /// through a stored property, and a symbol whose only callers live in the
 /// capitalised `AppTests/` directory.
 ///
-/// Measured on the baseline this holds already (see the W0-01 report): the two
+/// Measured on the baseline this holds already (see the report): the two
 /// surfaces agree on every shape probed. It is committed as a regression fence
-/// so `W1-01` starts as reconnaissance with a contract to keep, not as a repair
+/// so `` starts as reconnaissance with a contract to keep, not as a repair
 /// of a symptom nobody has reproduced.
 #[test]
 fn dead_find_agreement_holds_for_swift_call_shapes() {
@@ -522,14 +522,14 @@ fn dead_find_agreement_holds_for_swift_call_shapes() {
     );
 }
 
-/// Regression fence for `c69205db`, at the verdict surface rather than the probe.
+/// Regression fence, at the verdict surface rather than the probe.
 ///
 /// The fence already has unit coverage, but only over
 /// `probe_framework_dispatched_declaration` itself — nothing asserted that a
 /// framework witness survives the whole `loct dead` pipeline undemoted. This
 /// closes that gap end to end.
 ///
-/// It also makes the `W1-01` delivery gate measure something. `cargo test -p
+/// It also makes the `` delivery gate measure something. `cargo test -p
 /// loctree swift_framework` matched a single unit test in the *lib* target,
 /// which runs first; the gate reads the run through `tail -3` and therefore saw
 /// the last target's summary — `ok. 0 passed`. A gate that filters into an empty
@@ -650,7 +650,7 @@ fn crowds_not_in_health_metrics() {
         "a repository with zero issues scores 100 — no crowd count can move it"
     );
 
-    // End to end: since D1-B removed `crowd`, audit exposes no `crowds` key
+    // End to end: since removed `crowd`, audit exposes no `crowds` key
     // at all and the scored summary stays crowd-free.
     let (fixture, cache) = swift_fixture("swift_health_truth");
     let audit = audit_json(fixture.path(), cache.path());
@@ -684,7 +684,7 @@ fn crowds_not_in_health_metrics() {
 /// blinded every gate of this line until it was renamed.
 ///
 /// The module header already asked for this invariant in prose and prose lost.
-/// Assert it instead: a future cut that reaches for one more `z` now fails
+/// Assert it instead: a future change that reaches for one more `z` now fails
 /// loudly here rather than quietly downgrading somebody else's evidence.
 #[test]
 fn health_truth_gate_target_sorts_last() {

@@ -1,29 +1,14 @@
 #!/usr/bin/env python3
-"""Teach structural repo mapping Loctree-first without policing text work.
+"""Suggest Loctree queries for repository-wide searches.
 
-Two modes, selected by LOCTREE_FIRST_GUARD:
+LOCTREE_FIRST_GUARD defaults to advisory. An explicit file or directory,
+a downstream pipe filter, and a deliberate ``command rg`` search stay silent.
+In strict mode recognized in-repository searches exit with status 2,
+including searches prefixed with ``command``. File listing, stdin filters
+and searches outside the repository remain available.
 
-- **advisory** (default, the only mode shipped to external users): the hook
-  never blocks a command and never alters its result. When a standalone
-  grep/rg sweeps the entire git repository containing the session cwd — the
-  one shape that usually stands in for a structural question — it lets the
-  command run and attaches a short Loctree recipe as extra context. File
-  listing, explicit file targets, explicit subdirectory targets, searches
-  outside that repo, downstream pipe filters, and ``command grep`` /
-  ``command rg`` (a deliberate broad search) draw no note at all.
-- **strict** (LOCTREE_FIRST_GUARD=strict; what our own product machines run,
-  wired by scripts/install-ai-hooks.sh): zero fallback. Any grep/rg whose
-  resolved target lies inside the guarded repo is denied — including the
-  ``command``-prefixed spelling — with the full loct recipe map and the
-  public GitHub issue feedback contract. Each segment is judged from its
-  effective directory (``cd DIR &&``, ``--dir``, path-like ``-C``) and its
-  target paths. Pipe filters, file listing (rg --files), stdin filters,
-  ``/tmp``, ``~/internal-artifacts``, ``~/.cargo``, sibling repos, and
-  unresolvable subshell or variable forms stay allowed (fail open).
-
-LOCTREE_FIRST_GUARD=0 (or "off") disables the hook entirely. Any parsing
-uncertainty stays silent/fails open in both modes: this is workflow doctrine,
-not a security boundary.
+Set LOCTREE_FIRST_GUARD=off to disable the hook. Parsing errors and
+unresolved search scopes fail open.
 """
 
 import glob as globmod
@@ -102,9 +87,8 @@ def _consume_heredoc_body(command, start, delim, strip_tabs):
 def split_command_segments(command):
     """Split on unquoted `&&`, `;`, and newlines; skip heredoc bodies.
 
-    Quote-blind `re.split(r"&&|;|\\n")` cut commit messages and heredoc
-    contents, which produced false positives. Any parse error fail-opens
-    to a single segment (the original command).
+    Keep separators inside quoted arguments and heredoc content literal.
+    On a parse error, return the original command as a single segment.
     """
     try:
         return _split_command_segments(command)
@@ -369,10 +353,7 @@ def grep_scope(head: str, cwd: str, relative_base_known: bool = True):
     unresolved_root = False
     recursive = False
     search_root = None
-    # The pattern is an argument, never a target: `grep -c . file` counts
-    # every character of `file` — its `.` must not be read as "the repo
-    # root" just because the path happens to exist (2026-09-28 field
-    # false-positive).
+    # In `grep -c . file` the dot is the pattern and only file is a target.
     pattern_consumed = any(
         token in PATTERN_FLAGS or token.split("=", 1)[0] in PATTERN_FLAGS
         for token in tokens[1:]
@@ -434,10 +415,7 @@ def grep_scope(head: str, cwd: str, relative_base_known: bool = True):
             pattern_consumed = True
             index += 1
             continue
-        # 2026-11-01 field false-positive: `$f`, `${VAR}`, `$(...)`, and
-        # backticks are not paths. Expand through the environment, and never
-        # join an unresolved token onto cwd — that mapped every out-of-repo
-        # `$f` onto the working tree, and strict mode blocked it.
+        # An unresolved shell expansion cannot establish a relative path.
         if _unresolved_token(token):
             unresolved_target = True
             index += 1
@@ -482,11 +460,8 @@ def grep_scope(head: str, cwd: str, relative_base_known: bool = True):
             # literal path so the judgment stays on that location.
             targets.extend(matches if matches else [candidate])
         else:
-            # Keep an explicitly named target even when the path does not
-            # exist (grep merely errors on it). Dropping it left `targets`
-            # empty, and the repo-wide fallback then judged `cwd` instead —
-            # blocking explicit OUT-of-repo searches (2026-09-29 field
-            # false-positive on a not-yet-created ledger directory).
+            # Missing paths still identify a search location. Discarding an
+            # explicit path would incorrectly substitute the current directory.
             targets.append(candidate)
     return command_name, targets, recursive, search_root
 
@@ -551,58 +526,30 @@ def guard_mode() -> str:
 
 
 STRICT_MESSAGE = (
-    "LOCTREE FIRST — name the QUESTION, not the pattern. grep/rg on the "
-    "working repo is blocked (ZERO FALLBACK: 'command grep'/'command rg' do "
-    "not bypass). Route the question:\n"
-    "  shape of a module         loct focus DIR      "
-    "(files, internal edges, external deps)\n"
-    "  a file and its orbit      loct slice FILE     "
-    "(deps + consumers — before any edit)\n"
-    "  what breaks if I touch    loct impact FILE    "
-    "(direct + transitive blast radius)\n"
-    "  repo-wide signals         loct follow SCOPE   "
-    "(dead, cycles, twins, hotspots, trace)\n"
-    "  only then, text truth     loct find NAME      "
-    "(exact boundary; multi-OR: A B; --where-symbol definition; "
-    "--who-imports importers; grep -l: --paths-only)\n"
-    "                            loct find --regex 'PAT'  "
-    "(full metachars, (?i); raw text incl. markdown/comments/configs; "
-    "-c/--count-only counts occurrences; --paths-only lists unique files; "
-    "--json · --limit/--offset · --all)\n"
-    "Most greps vanish once the question is named; what remains is literal "
-    "text, and --regex covers it with a coverage line (scanned X of Y) — "
-    "absence is trustworthy, unlike grep silence.\n"
-    "Caveats: scan universe = indexed snapshot — 'loct scan' after creating "
-    "files. Regex --file scoping is supported: use "
-    "loct find PAT --file FILE --regex and check the file scope: receipt "
-    "(requested/resolved/matched; resolved=true, indexed=true). Unresolved "
-    "or ambiguous scope is not evidence of absence.\n"
-    "INSTEAD OF PIPES: grep -c -> -c/--count-only (occurrences, not lines); "
-    "grep -l -> --paths-only; sed -n 'A,Bp' F -> loct body F:A-B; "
-    "grep PAT F -> loct find PAT --file F (add --regex for patterns). "
-    "body FILE:START-END refuses paths outside the snapshot boundary.\n"
-    "If loct genuinely cannot express the query, do NOT fall back to grep — "
-    "report the gap at https://github.com/Loctree/loctree/issues with "
-    "loct --version, OS, exact command, minimal reproducer, expected/actual "
-    "output and snapshot scope/coverage (remove secrets). Pipe filters "
-    "(cmd | grep), file listing (rg --files), and "
-    "searches outside the working repo remain allowed.\n"
+    "LOCTREE FIRST — strict mode (ZERO FALLBACK) blocked an in-repository "
+    "grep or rg search. Prefixing the command with 'command rg' or "
+    "'command grep' does not change this policy.\n"
+    "  directory overview        loct focus DIR\n"
+    "  file dependencies         loct slice FILE\n"
+    "  affected consumers        loct impact FILE\n"
+    "  identifier matches        loct occurrences NAME\n"
+    "  regex in one file         loct find PAT --file FILE --regex\n"
+    "  source lines              loct body FILE:START-END\n"
+    "Check the reported scope and index coverage before interpreting an "
+    "empty result. Run loct scan after adding files. File listing, pipe "
+    "filters and searches outside this repository remain available.\n"
+    "To report a missing query at https://github.com/Loctree/loctree/issues, "
+    "include loct --version, OS, a minimal reproducer, expected/actual output "
+    "and snapshot scope/coverage. Remove sensitive data first.\n"
 )
 
 ADVISORY = (
-    "LOCTREE RECIPE (advisory - the search ran untouched): a repo-wide text "
-    "sweep often stands in for a structural question loct answers precisely: "
-    "symbols: loct find NAME (multi-OR: A B; --where-symbol definition; "
-    "--who-imports importers) | raw text/regex: loct find --regex 'PAT' "
-    "(full metachars, (?i); --file FILE is supported: check file scope: "
-    "resolved=true, indexed=true and coverage before interpreting absence; "
-    "-c/--count-only counts occurrences; --paths-only lists unique files) | "
-    "file + orbit before an edit: loct slice FILE | blast radius: "
-    "loct impact FILE | module shape: loct focus DIR. When loct cannot "
-    "express a query this search answered, report it at "
-    "https://github.com/Loctree/loctree/issues with loct --version, OS, "
-    "exact command, minimal reproducer, expected/actual output and snapshot "
-    "scope/coverage (remove secrets)."
+    "LOCTREE RECIPE (advisory) — this search runs unchanged. "
+    "Use loct find NAME for identifiers, loct find --regex 'PAT' for raw text, "
+    "loct slice FILE for dependencies and loct impact FILE for consumers. "
+    "To report a missing query at https://github.com/Loctree/loctree/issues, "
+    "include loct --version, OS, a minimal reproducer, expected/actual output "
+    "and snapshot scope/coverage. Remove sensitive data first."
 )
 
 
@@ -634,7 +581,7 @@ def emit_advisory() -> None:
 
 def main() -> int:
     """Advisory (default): always 0, attach a recipe on a repo-wide sweep.
-    Strict (our machines): exit 2 with the recipe map for any in-repo search.
+    Strict mode exits with status 2 for in-repository searches.
 
     Advisory keeps ``command``-prefixed fallbacks, pipe filters, file/subdir
     targets, and out-of-repo searches silent; strict denies every in-repo

@@ -24,7 +24,7 @@ Twelve tools — a sharp agent surface, not a mirrored CLI. Report-style command
 | `diff` | Compare the current live snapshot, including dirty-tree structure, with a git ref such as `HEAD~1`. |
 | `tree` | Directory structure with LOC counts; depth is unlimited when omitted and path/files/match/summary/top controls mirror the CLI. |
 | `follow` | Field-level follow-up: `dead`, `cycles`, `twins`, `hotspots`, `trace`, `commands`, `events`, `pipelines`. |
-| `suppressions` | Source-side silencer inventory (Rust `#[allow]`/`#[ignore]`/`unsafe`, `nosemgrep`, `@ts-ignore`, `eslint-disable`, `# noqa`, `# type: ignore`, shellcheck disables). Literal-only detection (free-tier scope); semantic enrichment is a paid-tier delta, out of scope here. |
+| `suppressions` | Source-side silencer inventory (Rust `#[allow]`/`#[ignore]`/`unsafe`, `nosemgrep`, `@ts-ignore`, `eslint-disable`, `# noqa`, `# type: ignore`, shellcheck disables). Matches literal directives without classifying intent. |
 | `prism` | Score conceptual smear across two or more task framings; emits `loctree.prism.v1` JSON. |
 
 All tools read from the same snapshot and accept a `project` parameter,

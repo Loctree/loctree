@@ -1,6 +1,6 @@
 //! Local reference/call occurrences for symbols defined in the same file.
 //!
-//! Wave-B scope is intentionally file-local: identifiers matching a symbol
+//! Analysis scope is intentionally file-local: identifiers matching a symbol
 //! defined in this file become `Reference`/`Call` occurrences (confidence
 //! `Heuristic`). Identifiers matching nothing local are emitted as
 //! **unresolved candidates** (sentinel `unresolved::<name>` descriptor,

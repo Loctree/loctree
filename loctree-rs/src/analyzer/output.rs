@@ -226,7 +226,7 @@ fn build_cycle_edges(
         // #[cfg(test)]-only files (fixture loaders, a test module's own
         // `include_str!` self-reference, …) are not production coupling —
         // including their edges here manufactures cycles that only exist
-        // inside a test binary and never in the shipped module graph (F5).
+        // inside a test binary and never in the shipped module graph.
         if analysis.is_test {
             continue;
         }
@@ -1561,19 +1561,7 @@ Top duplicate exports (showing {} actionable, {} cross-lang silenced):",
             find_coverage_gaps(&snapshot)
         };
 
-        // One health vector, one number.
-        //
-        // This surface built its own `HealthMetrics` from the raw section
-        // counters, which is exactly the shape that made `--for-ai` read 13
-        // points below `findings --summary` before ffc13063's successor fixed
-        // those two. It was never fixed here, so on 257a5f82 the HTML gauge
-        // showed 71 while both CLI surfaces said 84 — the silent third number
-        // the one-scorer rule exists to prevent. Every disagreeing field was
-        // an ungated counter: every strict cycle scored as breaking, lazy
-        // cycles scored as structural (the canonical vector never scores
-        // them), raw dead-export sensor rows instead of graded defects, and
-        // ungated twin/duplicate groups.
-        //
+        // Raw section totals include ungraded exports and lazy cycles.
         // The vector is built by `health_inputs::structural_defects` now, from
         // the same snapshot material, with the same gates. Handler dimensions
         // stay out of the score for the same reason they do on the other two
@@ -1808,7 +1796,7 @@ mod tests {
         }
     }
 
-    /// F5 — a cycle formed only by `#[cfg(test)]`-only files (a fixture
+    /// a cycle formed only by `#[cfg(test)]`-only files (a fixture
     /// loader, a test module's own `include_str!` self-reference, …) must
     /// not surface any cycle-detection edges. `build_cycle_edges`'s fallback
     /// path (used when graph collection is off) had no `is_test` filter, so

@@ -6,7 +6,7 @@
 
 **[10:01:00] assistant:**
 
-> First handoff
+> First response
 
 **[10:00:00] user:**
 
@@ -14,11 +14,11 @@
 
 **[10:01:00] assistant:**
 
-> First handoff
+> First response
 
 **[10:02:00] user:**
 
-> CURRENT ASK: preserve the canonical direct-file contract
+> CURRENT ASK: list the sample files
 
 **[10:02:00] user:**
 
@@ -26,11 +26,11 @@
 
 **[10:03:00] assistant:**
 
-> CURRENT HANDOFF: fixtures are green and activation is next
+> CURRENT RESPONSE: the folder contains one file
 
 **[10:03:00] assistant:**
 
-> CURRENT HANDOFF: fixtures are green and activation is next
+> CURRENT RESPONSE: the folder contains one file
 
 **[10:04:00] assistant analysis:**
 

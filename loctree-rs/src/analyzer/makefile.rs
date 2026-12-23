@@ -68,16 +68,16 @@ pub fn is_recipe_script_source(source: &str) -> bool {
         .any(|ext| source.len() > ext.len() && source.ends_with(ext))
 }
 
-/// H8 (post-audit): extract explicit script paths from recipe lines.
+/// (post-audit): extract explicit script paths from recipe lines.
 ///
 /// `focus tools/` used to see the Makefile as a consumer only through the
-/// bare-name call synthesis that audit N02 removed as fabrication. The honest
+/// bare-name call synthesis that removed as fabrication. The honest
 /// replacement is textual: a tab-indented recipe line that spells out
 /// `tools/probe.py` names a concrete file. Tokens carrying unexpanded
 /// variables (`$(PY)`, `${DIR}/x.sh`) are skipped — they are not path facts.
 /// Existence is NOT checked here (no filesystem access in this parser);
 /// `root_scan` verifies each candidate against the scanned universe before
-/// granting `Local` resolution and a graph edge (N10 parity).
+/// granting `Local` resolution and a graph edge (parity).
 fn parse_recipe_script_refs(content: &str) -> Vec<ImportEntry> {
     let mut refs: Vec<ImportEntry> = Vec::new();
     for (idx, raw) in content.lines().enumerate() {
@@ -114,7 +114,7 @@ fn parse_recipe_script_refs(content: &str) -> Vec<ImportEntry> {
 
 /// Join a recipe-relative script path against the Makefile's directory,
 /// resolving `.`/`..` textually. `None` when the path climbs above the repo
-/// root — such a target is outside the scanned universe (N10 parity).
+/// root — such a target is outside the scanned universe (parity).
 pub fn join_recipe_path(dir: &str, spec: &str) -> Option<String> {
     let mut parts: Vec<&str> = if dir.is_empty() {
         Vec::new()

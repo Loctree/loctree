@@ -183,7 +183,7 @@ class FindLiteralOccurrencesAction : LoctreeProjectAction() {
 // File-scoped actions -------------------------------------------------------
 
 /**
- * Parity guard (W3): the LSP server (loctree-lsp/src/actions/refactor.rs) emits
+ * Parity guard: the LSP server (loctree-lsp/src/actions/refactor.rs) emits
  * these exact command strings in CodeActions. Both editors/vscode (package.json
  * + commands.ts) and editors/jetbrains (this file + loctree-lsp.xml) MUST
  * contribute handlers for every one of them, or "cannot execute" happens in one

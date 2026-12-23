@@ -198,7 +198,7 @@ pub enum OccurrenceRole {
 }
 
 /// Kind of a directed edge between two symbols. Exhaustive set required by the
-/// Wave-A acceptance contract; new kinds are additive (old snapshots never
+/// acceptance contract; new kinds are additive (old snapshots never
 /// carried them, so adding variants stays backward compatible).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

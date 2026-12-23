@@ -666,7 +666,7 @@ pub fn handle_query_command(opts: &QueryOptions, global: &GlobalOptions) -> Disp
 /// Execute an S-expression query.
 ///
 /// `loct query ast` is a parser seam: `QueryKind` does not yet carry an `Ast`
-/// variant (`options.rs` is outside this cut). Band 5 and Band 7 call
+/// variant (`options.rs` is handled separately).  callers use
 /// [`crate::ast_query::execute_ast_query`] directly. This handler is the CLI
 /// shape those bands dispatch once the subcommand is registered.
 #[allow(dead_code)]
@@ -1027,7 +1027,7 @@ pub struct DeepImpactCommandOptions {
 }
 
 /// `loct impact <file> --symbol <S>`: witness paths from every symbol that
-/// reaches `S`, merging snapshot bridges with extra Band 4 cross-boundary
+/// reaches `S`, merging snapshot bridges with extra cross-boundary
 /// edges (UniFFI, XPC, HTTP, DTO).
 pub fn handle_deep_impact_with_edges(
     opts: &DeepImpactCommandOptions,
@@ -1227,7 +1227,7 @@ mod project_root_tests {
 
     #[test]
     #[serial_test::serial]
-    fn w2_03_body_root_flag_scopes_lookup() {
+    fn body_root_flag_scopes_lookup() {
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
         let base = tempfile::tempdir().unwrap();
         let sibling_a = base.path().join("sibling-a");

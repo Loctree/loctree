@@ -1,14 +1,4 @@
-//! Band 4 deterministic regression suite:
-//! - Sealed E2E `pipelines` (Tauri + Python + convergence + CLI <32 KB)
-//! - Two-level Tauri anti-FP (`ClipDo` `has_tauri_stack == false`, `signpath-stages.mjs` local `invoke`, `logger.emit`)
-//! - `demo-next` `invoke` `camelCase <-> snake_case` / `rename_all` arg mismatch (`CLOSED -> OPEN`)
-//! - Swift Hummingbird (`use:`, trailing closures, `:param` vs `{param}` drift, `ServerAPIKeyMiddleware`, SSE), LoopbackHTTP, NSXPCProtocol
-//! - FastAPI `@websocket`, 2-level `APIRouter(prefix) + ""`, `BaseHTTPRequestHandler`, `[test]` exclusion
-//! - `EXTERNAL_BOUNDARY` vs `--roots` (Nginx/Caddy proxy rules + `services.yaml`)
-//! - Transparent `*_ffi.swift` UniFFI (`Object`/`impl`/`fn`/`Record`/`Enum`/`callback_interface`, `CLOSED -> OPEN` falsification, 0 sibling Rust leak, 0 dead parrot)
-//! - C/C++/ObjC bridging headers + Zig `@import`/`export fn`/`extern fn`
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Pipeline detection, route matching and cross-language calls.
 
 use std::collections::HashMap;
 use std::fs;
@@ -1011,7 +1001,7 @@ fn tauri_command_comments_and_channel_param_validation() {
 #[tauri::command]
 pub async fn proxy_localhost_stream_chunked(
     // aborting only broke the JS read loop while Ollama kept generating
-    /* issue 177: pass Channel directly from JS */
+    /* Pass Channel directly from JS */
     url: String,
     on_chunk: tauri::ipc::Channel<Vec<u8>>,
     _app: tauri::AppHandle,

@@ -184,7 +184,7 @@ pub fn server_capabilities(
                     "implemented_scopes": follow::IMPLEMENTED_SCOPES,
                     "stub_scopes": follow::STUB_SCOPES,
                     "stub_reason": {
-                        "trace": "handler-graph walker not yet portable from CLI; use `loct trace --handler <name>` until Stage 3+"
+                        "trace": "Use `loct trace --handler <name>` to trace a handler."
                     }
                 }),
             ),
@@ -1692,7 +1692,7 @@ impl Backend {
             data: None,
         })?;
 
-        // Mode: literal — the W1 exact-identifier truth layer. Intercept BEFORE
+        // Mode: literal — the exact-identifier truth layer. Intercept BEFORE
         // run_search so the fuzzy/AST engine never touches the literal answer.
         // Reuses the shared occurrences scanner via `find::scan_literal`, so the
         // file/line set is identical to `loct occurrences` and the MCP

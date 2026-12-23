@@ -303,7 +303,7 @@ fn rank_top_files(
     ordered
 }
 
-/// H7: `top_files` used to be `files.iter().take(limit)` straight off a
+/// `top_files` used to be `files.iter().take(limit)` straight off a
 /// `BTreeSet`, i.e. plain alphabetical order — a file's actual centrality
 /// (how many OTHER files import it) never factored in, so a
 /// lexicographically-early leaf could bump a heavily-depended-on hub out of
@@ -312,9 +312,7 @@ fn rank_top_files(
 /// carries — no need to reach back into a raw `Snapshot`) before
 /// truncating; ties break alphabetically so output stays deterministic.
 ///
-/// Demoting known-dead files is not implemented — `ContextPack` doesn't
-/// carry a cheap per-file "is dead" signal at this call site; flagged for
-/// the integrator.
+/// ContextPack has no per-file dead code signal, so this ranks by fan-in alone.
 fn rank_top_files_by_fan_in(
     files: &BTreeSet<String>,
     imports: &[StructuralImport],
@@ -814,7 +812,7 @@ mod tests {
         }
     }
 
-    /// H7 RED: `a_leaf.rs` sorts before `z_hub.rs` alphabetically, but
+    /// `a_leaf.rs` sorts before `z_hub.rs` alphabetically, but
     /// `z_hub.rs` has real fan-in (three importers) and `a_leaf.rs` has
     /// none - `z_hub.rs` must rank first.
     #[test]

@@ -1,7 +1,7 @@
 //! Layer 3 semantic analyzer for Rust source.
 //!
-//! Inputs:  FileAnalysis (Layer 1 sensor at `analyzer/rust/`) + IdiomRegistry (T0)
-//! Outputs: SemanticFacts (T0 contract)
+//! Inputs:  FileAnalysis (Layer 1 sensor at `analyzer/rust/`) + IdiomRegistry
+//! Outputs: SemanticFacts
 //!
 //! Five passes, all idempotent:
 //!   1. Idiom classification (per-symbol, by registry name lookup)
@@ -12,11 +12,10 @@
 //!
 //! Layer 1 sensor at `analyzer/rust/` is read-only from this module.
 //!
-//! Out of scope (deferred to later cuts):
+//! Out of scope:
 //!   - The default pass recognizes derives from syntax. Optional compiler evidence
 //!     is collected by `analyzer::rust::expand` before semantic classification.
-//!   - Tauri command detection (Cut 3B T3)
-//!   - Tree-sitter migration (Cut 2.5+; current implementation is regex/state-machine)
+//!   - Tauri command detection
 //!
 //! Known limitations of the regex/state-machine approach:
 //!   - Strings containing `{` or `}` inside an `impl` block can mislead the
@@ -34,12 +33,7 @@ use crate::semantic::{
 };
 use crate::types::{FileAnalysis, Language, Visibility};
 
-// H3(a): axum route detector. Declared here (not in `semantic/mod.rs`,
-// which this executor does not own) via an explicit `#[path]` so the
-// sibling file `semantic/rust_routes.rs` becomes reachable as
-// `semantic::rust::rust_routes` without touching any file outside this
-// executor's COMPILE_EMBARGO edit surface. See that module's doc comment
-// for the pipeline-wiring gap this leaves for the integrator.
+// Keep the Axum detector available through semantic::rust::rust_routes.
 #[path = "rust_routes.rs"]
 pub(crate) mod rust_routes;
 
@@ -735,8 +729,7 @@ fn byte_offset_to_line(content: &str, offset: usize) -> usize {
 /// Strip `// ... ` line comments and `/* ... */` block comments, replacing
 /// stripped chars with spaces so BYTE-offset semantics are preserved: each
 /// stripped char becomes as many spaces as its UTF-8 byte length, so byte
-/// offsets into the stripped text are byte offsets into the original (the
-/// declaration-offset contract from Band 1's UTF-8 fix).
+/// offsets into the stripped text are byte offsets into the original.
 ///
 /// Naive but adequate after Layer 1 has already filtered non-Rust content:
 ///   - Rust string literals and char literals are skipped intact.

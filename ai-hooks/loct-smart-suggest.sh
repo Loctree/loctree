@@ -1,7 +1,7 @@
 #!/bin/bash
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-# Quick exit if jq unavailable (has grep fallback but jq preferred)
+# jq is required for the tool payload.
 command -v jq >/dev/null 2>&1 || exit 0
 
 # ============================================================================
@@ -210,7 +210,7 @@ if kind:
 PY
 }
 
-# Track suggestions to avoid spam (max 3 per session)
+# By default, the counter is shared across sessions for the current day.
 SUGGEST_COUNT_FILE="${LOCT_SUGGEST_COUNT_FILE:-/tmp/.loct-suggest-count-$(date +%Y%m%d)}"
 SUGGEST_COUNT=$(cat "$SUGGEST_COUNT_FILE" 2>/dev/null || echo "0")
 [[ "$SUGGEST_COUNT" -ge 3 ]] && exit 0
@@ -222,7 +222,7 @@ if [[ "$TOOL_NAME" == "Grep" ]]; then
     GREP_PATTERN=$(echo "$INPUT" | jq -r '.tool_input.pattern // empty' 2>/dev/null)
     SHOWN="Grep"
     [[ -n "$GREP_PATTERN" ]] && SHOWN="$SHOWN $GREP_PATTERN"
-    emit_hint "I see you used \`$SHOWN\`. Loctree literal is now a quiet indexed lookup with curated context; use raw grep for raw filesystem truth." "$(loct_literal_command "$GREP_PATTERN")"
+    emit_hint "I see you used \`$SHOWN\`. Use Loctree for indexed matches or grep for files outside the index." "$(loct_literal_command "$GREP_PATTERN")"
     exit 0
 fi
 
@@ -235,9 +235,9 @@ if [[ -n "$COMMAND" ]] && is_text_search_command "$COMMAND"; then
     fi
 
     if [[ "$SEARCH_KIND" == "find" ]]; then
-        emit_hint "I see you used \`$COMMAND\`. Loctree tree can answer indexed file-list discovery without rescanning noise; use shell find for raw filesystem truth." "$(loct_tree_command "$SEARCH_PATTERN")"
+        emit_hint "I see you used \`$COMMAND\`. Use loct tree to list indexed files or find to search the filesystem." "$(loct_tree_command "$SEARCH_PATTERN")"
     else
-        emit_hint "I see you used \`$COMMAND\`. Loctree literal is now a quiet indexed lookup with curated context; use raw text search for raw filesystem truth." "$(loct_literal_command "$SEARCH_PATTERN")"
+        emit_hint "I see you used \`$COMMAND\`. Use Loctree for indexed matches or text search for files outside the index." "$(loct_literal_command "$SEARCH_PATTERN")"
     fi
     exit 0
 fi
@@ -259,21 +259,21 @@ suggest() {
 
 # Case 1: React Component or Type (PascalCase)
 if [[ "$PATTERN" =~ ^[A-Z][a-zA-Z0-9]{2,}$ ]]; then
-    suggest "Symbol search? loct finds definition + all usages" \
+    suggest "Symbol search? Check indexed occurrences" \
             "loct find $(shell_quote "$PATTERN")"
     exit 0
 fi
 
 # Case 2: React Hook (useXxx)
 if [[ "$PATTERN" =~ ^use[A-Z][a-zA-Z0-9]+$ ]]; then
-    suggest "Hook search? loct shows definition + import chain" \
+    suggest "Hook search? Check indexed occurrences" \
             "loct find $(shell_quote "$PATTERN")"
     exit 0
 fi
 
 # Case 3: Event Handler (handleXxx, onXxx)
 if [[ "$PATTERN" =~ ^(handle|on)[A-Z][a-zA-Z0-9]+$ ]]; then
-    suggest "Handler search? loct finds definition + prop passing" \
+    suggest "Handler search? Check indexed occurrences" \
             "loct find $(shell_quote "$PATTERN")"
     exit 0
 fi
@@ -287,8 +287,8 @@ fi
 
 # Case 5: Import/export analysis
 if [[ "$PATTERN" =~ ^import|^export|from.+import ]]; then
-    suggest "Import analysis? loct has full dependency graph" \
-            "loct q who-imports <file>"
+    suggest "Import analysis? Inspect importers" \
+            "loct query who-imports <file>"
     exit 0
 fi
 
@@ -301,7 +301,7 @@ fi
 
 # Case 7: Checking if something exists/is used
 if [[ "$PATTERN" =~ ^(is|has|can|should)[A-Z] ]]; then
-    suggest "Checking usage? loct can tell if it's dead code" \
+    suggest "Checking usage? Check indexed occurrences" \
             "loct find $(shell_quote "$PATTERN")"
     exit 0
 fi
@@ -322,7 +322,7 @@ fi
 
 # Case 10: Duplicate/twin patterns
 if [[ "$PATTERN" =~ duplicate|twin|copy|similar ]]; then
-    suggest "Finding duplicates? loct detected exact twins" \
+    suggest "Finding duplicates? Review the project health summary" \
             "loct health"
     exit 0
 fi

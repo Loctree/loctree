@@ -1434,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_02_parse_dead_workspace_closed() {
+    fn parse_dead_workspace_closed() {
         let result = parse_dead_command(&["--workspace-closed".into()]).unwrap();
         if let Command::Dead(opts) = result {
             assert!(opts.workspace_closed);
@@ -1443,7 +1443,7 @@ mod tests {
         }
     }
 
-    /// F9 RED: `loct dead <subpath>` used to push the bare positional into
+    /// `loct dead <subpath>` used to push the bare positional into
     /// `opts.roots`, silently narrowing the SCAN root (false-dead results +
     /// forced full rescan on the next wider-root call). It must become the
     /// `--path` display filter instead, with `roots` staying at the default.
@@ -1462,7 +1462,7 @@ mod tests {
         }
     }
 
-    /// F9: multi-root invocation stays available, just behind the explicit
+    /// multi-root invocation stays available, just behind the explicit
     /// `--root`/`--project` flag (matching `find`'s convention) instead of a
     /// bare positional.
     #[test]
@@ -1541,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_01_positional_dot_is_scan_root_not_pattern() {
+    fn positional_dot_is_scan_root_not_pattern() {
         // G-LITERAL-OVERMATCH residue: `loct find --literal runtime-install .`
         // used to treat `.` as a second literal (every period) instead of cwd.
         let err = parse_find_command(&["--literal".into(), "runtime-install".into(), ".".into()])
@@ -2020,7 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_01_impact_accepts_project_as_root_alias() {
+    fn impact_accepts_project_as_root_alias() {
         let result = parse_impact_command(&[
             "src/utils.ts".into(),
             "--project".into(),
@@ -2036,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_01_impact_refuses_markdown_with_did_you_mean() {
+    fn impact_refuses_markdown_with_did_you_mean() {
         let err = parse_impact_command(&["src/utils.ts".into(), "--markdown".into()]).unwrap_err();
         assert!(
             err.contains("did you mean"),

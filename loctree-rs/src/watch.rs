@@ -83,7 +83,7 @@ pub fn watch_and_rescan(mut config: WatchConfig, parsed_args: &ParsedArgs) -> an
     let mut fire_snapshot_updated = |label: &str| {
         if let Some(hook) = on_snapshot_updated.as_mut() {
             (hook)();
-            let _ = label; // reserved for verbose tracing in a future cut
+            let _ = label; // reserved for verbose tracing in a future change
         }
     };
 

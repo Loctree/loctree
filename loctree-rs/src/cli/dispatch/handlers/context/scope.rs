@@ -1,4 +1,4 @@
-//! Cut 11 — auto-scope discovery for `loct context` (zero-flag UX).
+//! auto-scope discovery for `loct context` (zero-flag UX).
 //!
 //! When the operator types `loct context` with no `--file` / `--task` /
 //! `--changed`, we still need to surface the most relevant slice. The
@@ -7,7 +7,7 @@
 //!
 //! Priority order:
 //! 1. Dirty worktree → use changed-file scope (treat as `--changed`).
-//! 2. Branch name carrying intent (e.g. `feat/cut11-context-pill`) → keep
+//! 2. Branch name carrying intent (e.g. `feat/compact-context-view`) → keep
 //!    as a hint (recorded in `AutoScope::branch_hint`).
 //! 3. Recent commits (last 5) → recorded in `AutoScope::commit_hints`.
 //! 4. Fall back to top-N hubs by importer count (the highest-leverage
@@ -204,7 +204,7 @@ fn recent_commit_subjects(root: &Path, count: usize) -> Vec<String> {
 }
 
 /// Branch hints encode the operator's current intent. Convert
-/// `feat/cut11-context-pill` → `Cut 11 context pill` for human consumption.
+/// `feat/compact-context-view` → `Compact Context View` for human consumption.
 fn parse_branch_hint(branch: &str) -> Option<String> {
     let payload = branch
         .split_once('/')
@@ -327,8 +327,8 @@ mod tests {
     #[test]
     fn parse_branch_hint_handles_feat_prefix() {
         assert_eq!(
-            parse_branch_hint("feat/cut11-context-pill").as_deref(),
-            Some("Cut11 Context Pill")
+            parse_branch_hint("feat/compact-context-view").as_deref(),
+            Some("Compact Context View")
         );
     }
 

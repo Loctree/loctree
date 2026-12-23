@@ -59,11 +59,11 @@ pub use shell::{
     timeout_from_overrides,
 };
 
-/// Hard wall-clock budget (Decision D5-A) for inspecting the AICX overlay
+/// Hard wall-clock budget for inspecting the AICX overlay
 /// header & mtime/TTL before deciding whether to parse or skip.
 pub const DEFAULT_OVERLAY_FRESHNESS_BUDGET_MS: u64 = 150;
 
-/// Return the default Decision D5-A freshness-gate budget (`150 ms`).
+/// Return the default Decision freshness-gate budget (`150 ms`).
 pub fn default_overlay_freshness_budget() -> Duration {
     Duration::from_millis(DEFAULT_OVERLAY_FRESHNESS_BUDGET_MS)
 }
@@ -310,7 +310,7 @@ pub fn is_aicx_available() -> bool {
     shell::is_aicx_available()
 }
 
-/// Transport probe for card renderers (M1-01 intent card): `false` when the
+/// Transport probe for card renderers (intent card): `false` when the
 /// producer binary is unreachable, so a card can flag that its cached layer
 /// cannot converge. In test builds without explicit opt-in this reports
 /// reachable — cold-store staleness is the deterministic test path; transport
@@ -408,7 +408,7 @@ pub struct AicxSearchResult {
     /// the parsers in [`shell::parse_search`] copy it onto every row so
     /// downstream callers can interrogate per-result without re-modelling
     /// the envelope shape. `None` when the wire payload predates oracle
-    /// envelopes (closes audit finding A8).
+    /// envelopes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_status: Option<OracleStatus>,
 }
@@ -642,7 +642,6 @@ impl AicxSearchOutcome {
 /// failing the whole parse.
 ///
 /// See `aicx/src/oracle.rs` for the canonical definition. Closes audit
-/// finding A8.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleStatus {
     /// e.g. `layer_1_canonical_corpus`. Free-form layer label.
@@ -1012,7 +1011,7 @@ type SteerCacheKey = (String, SteerFilters);
 /// invocation and pass the same reference to every slice composer that
 /// needs memory data.
 ///
-/// # Resilience contract (Plan L03 / Findings #6 #7 #8)
+/// # Resilience contract
 ///
 /// - **Mode contract**: `LOCT_AICX_MODE=mcp` is honored as **hard MCP**.
 ///   On timeout (or any MCP transport error) the client logs the
@@ -1065,13 +1064,8 @@ pub struct AicxClient {
     search_cache: Mutex<HashMap<SearchCacheKey, Vec<AicxSearchResult>>>,
 }
 
-/// Per-operation failure tracker for the MCP transport.
-///
-/// Replaces the legacy global `mcp_failed: Mutex<bool>` flag (Plan L03 /
-/// Finding #7). One timeout no longer trips the breaker — the budget
-/// counts consecutive failures within a rolling time window, trips only
-/// after the threshold is exceeded, and auto-resets when the window
-/// passes.
+/// Track consecutive transport failures per operation within a rolling time window.
+/// Reset the budget when the window expires.
 #[derive(Debug)]
 struct FailureBudget {
     state: Mutex<FailureBudgetState>,
@@ -1405,7 +1399,7 @@ impl AicxClient {
                     let stdout = match self.cli_fallback(&args) {
                         Some(s) => s,
                         None => {
-                            // Plan L03 / Finding #8 — do NOT cache failures.
+                            // do NOT cache failures.
                             // A transient AICX failure returning None must not
                             // poison the cache with `Vec::new()` for the
                             // lifetime of the client. Next call retries.
@@ -1494,7 +1488,7 @@ impl AicxClient {
         }
         match shell::run_aicx(&args) {
             Some(stdout) => shell::parse_steer(&stdout),
-            // Plan L03 / Finding #8 — do NOT cache failures. Caller side
+            // do NOT cache failures. Caller side
             // (`steer`) handles the empty-on-fail contract.
             None => Vec::new(),
         }
@@ -1545,7 +1539,7 @@ impl AicxClient {
                 let stdout = match self.cli_fallback(&args) {
                     Some(s) => s,
                     None => {
-                        // Plan L03 / Finding #8 — do NOT cache failures.
+                        // do NOT cache failures.
                         return Vec::new();
                     }
                 };
@@ -1822,7 +1816,7 @@ impl AicxClient {
                     ));
                     None
                 } else {
-                    // Plan L03 / Finding #6 — hard MCP mode does NOT
+                    // hard MCP mode does NOT
                     // silently fall back to CLI on timeout. Operator who
                     // explicitly chose `LOCT_AICX_MODE=mcp` must see the
                     // failure surface, not get a CLI substitute disguised
@@ -2759,7 +2753,7 @@ exit 0
     }
 
     // -----------------------------------------------------------------
-    // Plan L03 / Findings #6 #7 #8 — FailureBudget unit + cache hygiene
+    //  — FailureBudget unit + cache hygiene
     // + hard MCP mode contract. Unit-level coverage; AicxClient-level
     // contract validated through the existing mcp/cli mock harnesses.
     // -----------------------------------------------------------------
@@ -2816,7 +2810,7 @@ exit 0
     #[test]
     #[serial_test::serial(aicx_env)]
     fn cache_does_not_serve_failures_as_empty_success() {
-        // Plan L03 / Finding #8 — when `aicx` cannot run on call N,
+        // when `aicx` cannot run on call N,
         // call N+1 must retry and pick up a successful response. The
         // toxic-empty-cache bug would have memoised `Vec::new()` on
         // call N and then served it on call N+1.

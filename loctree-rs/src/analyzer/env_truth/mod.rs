@@ -3,7 +3,7 @@
 //! Shows **where** env vars are
 //! declared (dotenv, dockerfile, docker-compose, k8s, helm, GHA, npm,
 //! tauri.conf, sops markers) and cross-references the read side already
-//! produced by Cut 3B (`semantic_facts.env_contracts`).
+//! produced by semantic analysis (`semantic_facts.env_contracts`).
 //!
 //! Single rule that we never break: encrypted/sealed payloads are surfaced
 //! by **format markers only** — no decoding ever, even when local keys
@@ -93,7 +93,7 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         precedence::apply_override(&mut table, cfg, config.quiet);
     }
 
-    // H5: supplement the independent, gitignore-blind WalkDir with the main
+    // supplement the independent, gitignore-blind WalkDir with the main
     // scanner's own (properly gitignore-aware) file list when a snapshot is
     // reachable, so discovery can't silently disagree with the rest of
     // loctree about what's in scope. See `discovery::discover_candidates`.
@@ -113,7 +113,7 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
     let mut bucket: HashMap<String, Vec<EnvSource>> = HashMap::new();
     let mut env_file_chain: Vec<PathBuf> = Vec::new();
 
-    // TEMPLATE fence (W2-c): `.env.example` / `*.sample` / `*.template` are
+    // TEMPLATE fence: `.env.example` / `*.sample` / `*.template` are
     // shapes, never live sources. They are routed away from the precedence
     // ranking entirely and compared key-by-key in template-drift mode below.
     let mut template_keys: Vec<(String, Vec<String>)> = Vec::new();
@@ -803,13 +803,7 @@ fn render_template_drift(report: &EnvTruthReport, md: &mut String) {
 
 fn render_value_presence(v: &ValuePresence, show_hashes: bool) -> String {
     match v {
-        // Label EXPLICITLY as a hash so operators do not read the SHA-256
-        // first-12-hex as if it were the literal value. Past incident
-        // (Recorder 2026-05-18): `HEALTH_THRESHOLD: 50` rendered as
-        // `value: plain '1a6562590ef1'`, operator concluded the value was
-        // `1a6562590ef1`. The bytes never lied — the *label* did.
-        // W2-c: the hash now hides behind `--hashes` entirely; the default
-        // label is a bare `plain`.
+        // Label hashes explicitly so the displayed prefix cannot be mistaken for a value.
         ValuePresence::Plain { value_hash } => {
             if show_hashes {
                 format!("plain hash `sha256:{value_hash}`")
@@ -1320,7 +1314,7 @@ jobs:
     fn render_value_presence_labels_hash_explicitly() {
         let rendered = render_value_presence(
             &ValuePresence::Plain {
-                value_hash: "1a6562590ef1".into(),
+                value_hash: "abcdef123456".into(),
             },
             true,
         );
@@ -1334,20 +1328,20 @@ jobs:
         );
     }
 
-    /// W2-c: hashes hide behind `--hashes`; the default label is a bare
+    /// hashes hide behind `--hashes`; the default label is a bare
     /// `plain` so nobody mistakes 12 hex chars for the value.
     #[test]
     fn render_value_presence_hides_hash_by_default() {
         let rendered = render_value_presence(
             &ValuePresence::Plain {
-                value_hash: "1a6562590ef1".into(),
+                value_hash: "abcdef123456".into(),
             },
             false,
         );
         assert_eq!(rendered, "plain");
     }
 
-    /// W2-c: templates never rank as live sources; their keys are compared
+    /// templates never rank as live sources; their keys are compared
     /// in template-drift mode instead.
     #[test]
     fn template_files_excluded_from_ranking_and_drift_computed() {

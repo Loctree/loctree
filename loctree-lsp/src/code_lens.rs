@@ -18,9 +18,6 @@
 //! Closure: keep `command: Some(Command { title, command: "" })`. The
 //! empty `command.command` string is a deliberate no-op — clicks do
 //! nothing, but the title renders. This is the documented v1 contract.
-//! Future iteration (tracked as a follow-up) can register
-//! `loctree.showImporters` and wire click-through behaviour, mirroring
-//! how the server registered `loctree.openAtlasCard`.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 

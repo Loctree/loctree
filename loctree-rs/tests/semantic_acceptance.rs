@@ -106,7 +106,7 @@ fn benchmark_can_run() {
     // Proves the harness is wired correctly.
     let counts = run_findings(&fixture_path("shell_rich"));
     eprintln!("shell_rich counts: {:?}", counts);
-    // Expect SOME findings (the fixture is intentionally noisy at T4 baseline).
+    // Expect SOME findings (the fixture is intentionally noisy).
     assert!(
         counts.dead_parrots > 0 || counts.duplicate_groups > 0,
         "fixture must produce baseline findings before semantic suppression"
@@ -132,7 +132,6 @@ fn shell_rich_noise_drops_after_semantic() {
     );
 
     // Acceptance: high-confidence dead_parrots count should drop materially.
-    // Threshold to be set by T3 owner based on baseline benchmark.
     // assert!(counts.dead_parrots_high_confidence <= EXPECTED_THRESHOLD);
 }
 

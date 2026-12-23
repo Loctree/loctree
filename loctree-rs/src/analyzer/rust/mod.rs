@@ -648,7 +648,7 @@ pub(crate) fn analyze_rust_file(
 
         // Parse symbols from use statements like `use foo::{Bar, Baz}`
         if source.contains('{') && source.contains('}') {
-            // H4-brace: match the FIRST `{` against its balanced closing `}`,
+            // match the FIRST `{` against its balanced closing `}`,
             // not the LAST `}` in the string — `std::{fs, process::{Command,
             // Stdio}}` has two closing braces, and the previous
             // splitn(2,'{') + trim_end_matches('}') ate both, corrupting the
@@ -671,7 +671,7 @@ pub(crate) fn analyze_rust_file(
             }
         } else {
             // Single import like `use foo::Bar`, `use foo::*`, or
-            // `use foo::Bar as Baz`. G4.1: split off the `as` alias BEFORE
+            // `use foo::Bar as Baz`. split off the `as` alias BEFORE
             // segment-splitting and BEFORE it becomes `imp.source` — the
             // resolver takes `imp.source` verbatim (see
             // `resolve_rust_import`), and a raw `home_unix as platform` is
@@ -772,19 +772,9 @@ pub(crate) fn analyze_rust_file(
         }
     }
 
-    // W1.1 fix (cross-module `use crate::...` + inside-fn local uses): explicitly
-    // harvest `use` statements from the *full original* content (not production_content).
-    // This guarantees fn-body uses like `use crate::watch::{WatchConfig, watch_and_rescan};`
-    // inside run_watch_with_lock create an ImportEntry. Combined with 0ab00158
-    // CrateModuleMap resolution + our strip pass-through, this emits the true
-    // consumer edges so impact/slice/who-imports report the real importer set
-    // (e.g. the CLI handler for watch.rs). Dupe guard prevents double-count.
-    // `#[cfg(test)]` modules stay in this pass: crate-name imports such as
-    // `use loctree::types::...` live there and still produce file edges.
-    // `super` is counted from the inline module that contains the `use`, not
-    // from the file. A file-level `use super::*` is already on the first pass;
-    // the glob climber owns that parent edge.
-    // See regression tests:2900,3144 and AGENTS "fix the ENGINE".
+    // Scan function-local imports as well as file-level imports. Keep test modules
+    // so crate-qualified imports still produce edges. Resolve `super` relative to
+    // the containing module and deduplicate imports found by the first pass.
     for caps in regex_rust_use().captures_iter(content) {
         let original = caps
             .get(1)
@@ -966,7 +956,7 @@ pub(crate) fn analyze_rust_file(
         analysis.imports.push(imp);
     }
 
-    // W5-03: Extract include_str!, include_bytes!, include!, and build.rs reads
+    // Extract include_str!, include_bytes!, include!, and build.rs reads
     let stripped_for_includes = strip_comments(content);
     let includes = includes::extract_rust_includes(&stripped_for_includes, &relative);
     for inc in includes {
@@ -988,7 +978,7 @@ pub(crate) fn analyze_rust_file(
         }
     }
 
-    // A3: a fixture/test string body (e.g. an r#"..."# literal holding a
+    // a fixture/test string body (e.g. an r#"..."# literal holding a
     // sample source file) can contain text that LOOKS like a real
     // declaration (`pub fn hello() {}`). Scanning raw `content` registers it
     // as a real export/local symbol and, downstream, a bogus
@@ -1003,7 +993,7 @@ pub(crate) fn analyze_rust_file(
     // rust_pub_decl_regexes() returns [fn, struct, enum, trait, type, union] in order
     let kinds = ["function", "struct", "enum", "trait", "type", "union"];
 
-    // N1 (round-2): members of `extern "C" { ... }` blocks match the pub-fn
+    // members of `extern "C" { ... }` blocks match the pub-fn
     // regex but are FFI declarations, not Rust functions with a testable body.
     // Compute extern-block byte spans (string bodies are already blanked in
     // `decl_scan_content`, so braces inside literals cannot unbalance
@@ -1210,7 +1200,7 @@ pub(crate) fn analyze_rust_file(
         analysis.imports.push(imp);
     }
 
-    // H1-rust-events: run the event regexes against comment/cfg-test-stripped
+    // run the event regexes against comment/cfg-test-stripped
     // content so a doc comment (`/// window.emit("foo", ());`) or a
     // `#[cfg(test)] mod tests { ... }` body stops producing real events.
     // NOT string-stripped: a literal event name payload like `.emit("foo")`
@@ -1263,7 +1253,7 @@ pub(crate) fn analyze_rust_file(
             return true;
         }
 
-        // H1-rust-events: bare ALL_CAPS identifiers (PORT, MAX_RETRIES, ...)
+        // bare ALL_CAPS identifiers (PORT, MAX_RETRIES, ...)
         // are not string event names. By the time this closure runs,
         // `resolve_event` already checked `analysis.event_consts` for an
         // exact `const NAME: &str = "...";` match and found none — so an
@@ -1405,7 +1395,7 @@ pub(crate) fn analyze_rust_file(
         ))
     };
 
-    // H1-rust-events: the Tauri emit surface is exactly these four methods.
+    // the Tauri emit surface is exactly these four methods.
     // `regex_event_emit_rust` matches ANY `.emit[_a-z]*(` though, so a
     // domain method like `self.emit_committed_apply_layout(committed)` also
     // matches, and its bare-identifier argument (`committed`) is not a
@@ -1717,7 +1707,7 @@ pub(crate) fn analyze_rust_file(
     // as field types within the same file - they count as "local uses" of those types
     extract_struct_field_types(content, &mut analysis.local_uses);
 
-    // G9-harvest: `extract_identifier_usages` and `collect_identifier_mentions`
+    // `extract_identifier_usages` and `collect_identifier_mentions`
     // are raw token scanners with no string-literal awareness (and only
     // `collect_identifier_mentions` skips whole comment LINES — a `//!` doc
     // comment sharing a line with code, or any string literal, still leaks
@@ -1754,7 +1744,7 @@ pub(crate) fn analyze_rust_file(
 
     if !analysis.local_uses.is_empty() {
         let usage_names: HashSet<String> = analysis.local_uses.iter().cloned().collect();
-        // G9-harvest: scan the comment/string-stripped twin, not raw
+        // scan the comment/string-stripped twin, not raw
         // `content` — otherwise a token inside a `//!` doc comment or a
         // string literal (e.g. `tagmap`'s `pdu`/`length` junk) becomes a
         // SymbolUsage. Line numbers stay correct because both stripping
@@ -1991,7 +1981,7 @@ fn call_local() {
     }
 
     #[test]
-    fn w1_02_rust_pub_fn_without_callers_is_dead() {
+    fn rust_pub_fn_without_callers_is_dead() {
         let content = r#"
 pub fn orphan() {}
 pub fn live() {}
@@ -2124,7 +2114,7 @@ unsafe fn unsafe_helper() {}
 
     #[test]
     fn rust_pub_fn_modifiers_resolve_to_exports() {
-        // Regression (export-side twin of bc31b072): a `pub` fn carrying leading
+        // Regression: a `pub` fn carrying leading
         // modifiers must land in `exports`, not leak into `local_symbols` where it
         // would be mislabeled private. The `pub` fn regex's modifier group
         // `(?:(?:async|const|unsafe)\s+)*` had no `extern` branch, so
@@ -2166,7 +2156,7 @@ pub fn pub_plain_export() {}
         }
     }
 
-    /// N1 (round-2): members of an `extern "C" { ... }` block are FFI
+    /// members of an `extern "C" { ... }` block are FFI
     /// declarations - they export with `kind == "extern"` so coverage layers
     /// can exclude them from testable-export gaps. `pub extern "C" fn`
     /// (a real function WITH a body) keeps `kind == "function"`.
@@ -2217,7 +2207,7 @@ pub struct PlainStruct;
     }
 
     #[test]
-    fn w5_03_build_script_include_edges() {
+    fn build_script_include_edges() {
         use crate::analyzer::resolvers::resolve_rust_import;
         use crate::impact::{ImpactOptions, analyze_impact};
         use crate::snapshot::{GraphEdge, Snapshot};
@@ -2283,7 +2273,7 @@ fn main() {}
             resolve_rust_import(&imp_license.source, &main_rs_path, &src_dir, root);
         assert_eq!(resolved_license.as_deref(), Some("LICENSE"));
 
-        // Acceptance Check 2: Unresolved path with variable -> jawny unresolved, nie cicho brak
+        // Report a variable path as unresolved instead of dropping the import.
         let imp_dyn = analysis_main
             .imports
             .iter()
@@ -2435,7 +2425,7 @@ fn main() {
     }
 
     #[test]
-    fn a3_raw_string_fixture_pub_fn_is_not_a_real_export_or_local() {
+    fn raw_string_fixture_pub_fn_is_not_a_real_export_or_local() {
         // A `pub fn hello() {}` embedded in a raw-string fixture literal
         // (e.g. a test file holding a sample source) must never be treated
         // as a real declaration by the raw-content pub-decl regex loop.
@@ -2465,7 +2455,7 @@ pub fn hello() {}
     }
 
     #[test]
-    fn g4_1_use_as_alias_splits_symbol_name_and_alias() {
+    fn use_as_alias_splits_symbol_name_and_alias() {
         let content = r#"
 use crate::os::home_unix as platform;
 "#;
@@ -2494,7 +2484,7 @@ use crate::os::home_unix as platform;
     }
 
     #[test]
-    fn h4_brace_nested_use_group_has_no_brace_polluted_symbols() {
+    fn brace_nested_use_group_has_no_brace_polluted_symbols() {
         let content = r#"
 use std::{fs, process::{Command, Stdio}};
 "#;
@@ -2515,7 +2505,7 @@ use std::{fs, process::{Command, Stdio}};
     }
 
     #[test]
-    fn g9_doc_comment_and_string_literal_tokens_are_not_symbol_usages() {
+    fn doc_comment_and_string_literal_tokens_are_not_symbol_usages() {
         let content = r#"//! mentions pdu_helper
 fn pdu_helper() {}
 
@@ -2575,7 +2565,7 @@ fn other() {
     }
 
     #[test]
-    fn h1_non_canonical_emit_method_with_bare_ident_is_not_an_event() {
+    fn non_canonical_emit_method_with_bare_ident_is_not_an_event() {
         let content = r#"
 struct Layout;
 impl Layout {
@@ -2594,7 +2584,7 @@ fn apply(layout: &Layout, committed: bool) {
     }
 
     #[test]
-    fn h1_bare_all_caps_identifier_listen_arg_is_not_an_event() {
+    fn bare_all_caps_identifier_listen_arg_is_not_an_event() {
         let content = r#"
 struct Server;
 impl Server {
@@ -2614,7 +2604,7 @@ fn start(server: &Server) {
     }
 
     #[test]
-    fn h1_doc_comment_emit_call_is_not_an_event() {
+    fn doc_comment_emit_call_is_not_an_event() {
         let content = r#"
 /// window.emit("foo", ());
 fn noop() {}
@@ -2628,7 +2618,7 @@ fn noop() {}
     }
     #[test]
     fn non_canonical_emit_method_with_string_literal_is_not_an_event() {
-        // Audit N06: `self.emit_status("ready")` is a domain method, not the
+        // `self.emit_status("ready")` is a domain method, not the
         // Tauri emit surface — a string-literal argument must not promote it.
         let content = r#"
 struct S;
@@ -2647,7 +2637,7 @@ impl S {
         );
     }
     #[test]
-    fn d30_event_regex_source_is_not_runtime_calls() {
+    fn event_regex_source_is_not_runtime_calls() {
         let analysis =
             analyze_rust_file(include_str!("../regexes.rs"), "src/regexes.rs".into(), &[]);
         assert!(

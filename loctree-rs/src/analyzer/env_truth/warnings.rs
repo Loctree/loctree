@@ -39,7 +39,7 @@ pub fn compute_warnings(
     //    Mirrors the top-level `orphan_reads` collection. Runtime-provided
     //    names (OS user env, shell/CI builtins) are exempt — `$HOME` or
     //    `$GITHUB_ENV` exist without any declaration file, so flagging them
-    //    is pure noise (W2-c).
+    //    is pure noise.
     if decl.sources.is_empty()
         && !decl.reads.is_empty()
         && !is_runtime_provided_env(&decl.name)
@@ -174,7 +174,7 @@ const OS_STANDARD_ENV: &[&str] = &[
     "COLORTERM",
 ];
 
-/// H5: common shell terminal-color / ANSI escape constants
+/// common shell terminal-color / ANSI escape constants
 /// (`RED='\033[0;31m'`, `NC='\033[0m'`). These are self-contained shell
 /// script presentation locals, declared and read in the SAME script for
 /// output formatting - not environment variables any repo-wide declaration
@@ -183,12 +183,7 @@ const OS_STANDARD_ENV: &[&str] = &[
 /// every color-coded shell script prints a false `orphan-code-reference`
 /// for its own palette.
 ///
-/// This is a name-based exemption, not a true same-file declare-and-read
-/// correlation (no sensor exists yet for plain shell script `VAR=value`
-/// assignments as declarations - that would be a real new sensor in
-/// `discovery.rs`/a new parser, out of scope here and flagged for the
-/// integrator). It only ever suppresses noise for this specific, narrow,
-/// well-known name set - it can't hide a real gap for any other name.
+/// These names are exempt because shell variable assignments are not indexed.
 const SHELL_ANSI_COLOR_NAMES: &[&str] = &[
     "RED",
     "GREEN",
@@ -246,7 +241,7 @@ pub(super) fn is_runtime_provided_env(name: &str) -> bool {
 /// workspace's scripts): exempt from orphan evidence only when every
 /// read site is a shell script. A single-letter env var read from Rust or
 /// Python is a real contract — the old blanket `len() == 1` exemption
-/// erased genuine evidence by name alone (audit N08).
+/// erased genuine evidence by name alone.
 pub(super) fn is_single_letter_shell_shorthand(
     name: &str,
     reads: &[crate::analyzer::env_truth::types::EnvReadSite],
@@ -440,7 +435,7 @@ mod tests {
         );
     }
 
-    /// H5 RED: a same-file shell ANSI color read (`RED`, `NC`, `BLUE`, ...)
+    /// a same-file shell ANSI color read (`RED`, `NC`, `BLUE`, ...)
     /// must not register as an orphan-code-reference - it's a shell script's
     /// own presentation constant, not a repo environment variable.
     #[test]
@@ -494,7 +489,7 @@ mod tests {
                 .any(|w| matches!(w, EnvWarning::OrphanDeclaration { .. }))
         );
     }
-    /// N08 (audit): the one-letter exemption needs shell-read facts. `R`
+    /// (audit): the one-letter exemption needs shell-read facts. `R`
     /// read only from shell scripts is the colour shorthand; `R` read from
     /// Rust is a real contract and must stay orphan evidence.
     #[test]

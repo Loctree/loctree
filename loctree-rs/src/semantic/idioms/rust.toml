@@ -1,6 +1,5 @@
 # Loctree Rust idiom catalog (default).
 # Override via <workspace>/.loctree/idioms/rust.toml.
-# Source of truth: docs/semantic-spec.md "Rust idiom catalog" (Cut 3B T2).
 # 23 entries — keep in sync with the spec doc.
 
 # ---- Lifecycle / entrypoint idioms -----------------------------------------

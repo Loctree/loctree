@@ -1,5 +1,5 @@
 //! Query receipt identity — binds every query answer to the exact repo,
-//! snapshot, and binary state that produced it (Trust Repair W1-A).
+//! snapshot, and binary state that produced it.
 //!
 //! # Schema — `loctree.receipt.v1`
 //!
@@ -18,8 +18,7 @@
 //! `authority` is the fail-closed verdict: `fresh` is only granted when the
 //! live HEAD and the snapshot's recorded commit are identity-compatible.
 //! Mismatch → `stale`. No snapshot → `refused`. Missing git identity →
-//! `unknown`. Wrong-commit receipts can never claim `fresh` (audit class
-//! LCT-D / LCT-E / LCT-L).
+//! `unknown`. Wrong-commit receipts can never claim `fresh`.
 
 use std::path::Path;
 use std::process::Command;
@@ -220,8 +219,8 @@ mod tests {
     #[test]
     fn identity_receipt_verdict_fresh_on_mutual_prefix() {
         let (authority, diag) = identity_verdict(
-            Some("aeada272868478e7e0a1c61090326694b46ed85d"),
-            Some("aeada272"),
+            Some("abcd5678abcd5678abcd5678abcd5678abcd5678"),
+            Some("abcd5678"),
         );
         assert_eq!(authority, ReceiptAuthority::Fresh);
         assert!(diag.is_none());
@@ -229,9 +228,8 @@ mod tests {
 
     #[test]
     fn identity_receipt_verdict_stale_on_wrong_commit() {
-        // Audit LCT-D class: fresh receipt named develop@1cb669d4 while live
-        // HEAD was 5132faae — that pair must never grade `fresh`.
-        let (authority, diag) = identity_verdict(Some("5132faae"), Some("1cb669d4"));
+        // A snapshot from a different commit cannot be fresh.
+        let (authority, diag) = identity_verdict(Some("deaf5678"), Some("abcd1234"));
         assert_eq!(authority, ReceiptAuthority::Stale);
         assert!(diag.unwrap().contains("does not match live HEAD"));
     }
@@ -290,11 +288,11 @@ mod tests {
     fn identity_receipt_serde_roundtrip() {
         let mut receipt = QueryReceipt::unbound();
         receipt.root = Some("/tmp/repo".to_string());
-        receipt.head_full = Some("aeada272868478e7e0a1c61090326694b46ed85d".to_string());
+        receipt.head_full = Some("abcd5678abcd5678abcd5678abcd5678abcd5678".to_string());
         receipt.dirty_fingerprint = Some("clean".to_string());
         receipt.snapshot_fingerprint =
             Some("sha256:loctree-snapshot-authority-v1:deadbeef".to_string());
-        receipt.snapshot_commit = Some("aeada272".to_string());
+        receipt.snapshot_commit = Some("abcd5678".to_string());
         receipt.authority = ReceiptAuthority::Fresh;
 
         let json = serde_json::to_string(&receipt).expect("serialize");

@@ -872,13 +872,7 @@ pub fn is_allowed_hidden(name: &str) -> bool {
     ) || is_hidden_truth_config_filename(&lower)
 }
 
-/// Directory names the gather walk never descends into unless `--scan-all`.
-///
-/// Besides the classic dependency/VCS dirs this carries the build-artifact
-/// roots that dominate cold scans of mixed Swift/JS/Python repos: SwiftPM
-/// (`.build`, `.swiftpm`), Xcode (`DerivedData`), Next.js (`.next`). Field
-/// incident 2026-12 (`mlx-swift-lm-audio-graph`): an untracked `.build/` with
-/// checked-out dependency sources pushed the first scan past 30 s.
+/// Skip untracked build directories before descending into generated files.
 pub fn is_heavy_dir_name(name: &str) -> bool {
     matches!(
         name,
@@ -992,7 +986,7 @@ pub fn should_ignore(
     false
 }
 
-/// N4 (round-2): why the scan walk dropped a path. Recorded per reason into
+/// why the scan walk dropped a path. Recorded per reason into
 /// [`GatherDiagnostics`] so universe accounting can name what fell outside
 /// the index instead of a bare "outside_snapshot" boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1053,7 +1047,7 @@ impl GatherExclusionReason {
 
 /// Max sample paths kept per exclusion reason. Beyond the cap only the exact
 /// count grows - full excluded lists on huge repos would be a payload-budget
-/// DoS (N4 boundary 4).
+/// DoS.
 pub const GATHER_SAMPLE_CAP: usize = 50;
 
 /// One reason bucket: exact count plus a capped path sample.
@@ -1131,8 +1125,7 @@ impl GatherDiagnostics {
 
 /// Process-local handoff of gather diagnostics from the scan walk to
 /// snapshot assembly, keyed by canonical scan root. This avoids changing the
-/// `gather_files` signature for callers outside this cut's write scope
-/// (`root_scan.rs`); the snapshot builder drains entries via
+/// `gather_files` signature; the snapshot builder drains entries via
 /// [`take_gather_diagnostics`]. At most one entry per distinct scanned root
 /// lives here, and only until the snapshot build drains it.
 static GATHER_DIAGNOSTICS: std::sync::OnceLock<
@@ -1210,13 +1203,7 @@ pub fn gather_files(
     Ok(())
 }
 
-/// A subdirectory that carries its own `.git` (directory, or file for
-/// submodules/worktrees) is another project's checkout, not content of the
-/// scanned repo. Field incident 2026-08-14: an untracked Xcode `build-local/`
-/// held `SourcePackages/checkouts/*` — dozens of full dependency repos — and
-/// walking into them ballooned a scan of a mid-size app to 2.9 GB RSS and
-/// minutes of allocator churn, twice over because `context` and `scan` ran
-/// concurrently. The walk must stop at nested repo boundaries.
+/// Skip generated build directories and avoid indexing nested checkouts twice.
 fn is_nested_git_repo(dir: &Path) -> bool {
     // `.git` is a dir in normal checkouts and a file in submodules/worktrees;
     // either form marks a repo boundary.
@@ -1494,7 +1481,7 @@ mod tests {
         assert!(!as_strings.contains(&".hidden.rs".to_string()));
     }
 
-    /// N4 (round-2): the walk records excluded paths with reasons so universe
+    /// the walk records excluded paths with reasons so universe
     /// accounting can name what fell outside the index.
     #[test]
     fn gather_records_exclusion_diagnostics() {
@@ -2015,7 +2002,7 @@ mod tests {
 
     #[test]
     fn test_is_allowed_hidden_accepts_devcontainer() {
-        // H9: `.devcontainer/` is a tracked, agent-relevant dot-dir (devcontainer.json,
+        // `.devcontainer/` is a tracked, agent-relevant dot-dir (devcontainer.json,
         // Dockerfile) that was silently dropped by the hidden-dir filter like any
         // other dotfile. It belongs in the allowlist alongside `.github`/`.cargo`.
         assert!(is_allowed_hidden(".devcontainer"));
@@ -2197,9 +2184,7 @@ mod tests {
 
     #[test]
     fn gather_files_stops_at_nested_git_repos() {
-        // Field incident 2026-08-14: untracked build-local/ carrying
-        // SourcePackages/checkouts/* (full dependency repos) blew a scan up to
-        // 2.9 GB. A dir with its own .git is another project — prune it.
+        // Skip generated build directories and avoid indexing nested checkouts twice.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).expect("src");

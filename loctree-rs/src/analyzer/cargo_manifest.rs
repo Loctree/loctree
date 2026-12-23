@@ -401,7 +401,7 @@ fn workspace_deps_for(
 /// A `path = "../foo"` style dependency declared in a crate's own manifest
 /// (`[dependencies]` / `[dev-dependencies]` / `[build-dependencies]`).
 ///
-/// G3: `resolve_cross_crate_import` only ever consulted `[workspace].members`,
+/// `resolve_cross_crate_import` only ever consulted `[workspace].members`,
 /// so a crate pulled in purely via a path dependency (wezterm-style: termwiz,
 /// mux, codec are never listed under `[workspace].members`) never resolved —
 /// `use codec::SetPaneZoomed;` stayed Unknown. This carries the identifier a
@@ -551,7 +551,7 @@ name = "b"
     }
 
     #[test]
-    fn g3_parses_path_dependency_not_listed_as_workspace_member() {
+    fn parses_path_dependency_not_listed_as_workspace_member() {
         let dir = tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("crates/a/src")).expect("a");
         fs::create_dir_all(dir.path().join("crates/b/src")).expect("b");

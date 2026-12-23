@@ -492,11 +492,7 @@ impl GitRepo {
         })?;
         crate::snapshot::record_lock_owner(&lock_file);
 
-        // `confined-v1-` namespaces exports produced by this validation
-        // generation. Pre-migration trees (bare `<oid>` directories and their
-        // `<oid>.complete` markers) were never revalidated after symlink
-        // installation, so they are deliberately not reused (ported from
-        // codex `aa85a6db`).
+        // Use a distinct cache namespace so older, unvalidated trees cannot be reused.
         let dest = cache_dir.join(format!("confined-v1-{oid_str}"));
         let marker = cache_dir.join(format!("confined-v1-{oid_str}.complete"));
         if dest.is_dir() && marker.is_file() {
@@ -598,7 +594,7 @@ impl GitRepo {
         // link can change the meaning of a target that looked confined while
         // the stage was still empty (e.g. `p/q/x -> ../..` then
         // `p/q/y -> x/..` — both pass the lexical check, yet `y` resolves
-        // through `x` to outside the export). Ported from codex `aa85a6db`;
+        // through `x` to outside the export).
         // the escaping link is removed and reported, the export survives.
         #[cfg(unix)]
         for (path, rel, target) in installed_links {
@@ -1079,14 +1075,8 @@ fn symlink_target_stays_inside(rel: &Path, target: &str) -> bool {
     true
 }
 
-/// Post-installation check of one installed symlink against the final export
-/// tree. The lexical check above runs against an empty stage, so it cannot
-/// see that a target path travels *through another symlink* whose own target
-/// shifts the resolution outside the export (`p/q/x -> ../..` then
-/// `p/q/y -> x/..`). Walking the real tree closes that chain escape (ported
-/// from codex `aa85a6db`, `validate_export_link`): any symlink met along the
-/// target path, and any `..` that would climb past `root`, disqualifies the
-/// link.
+/// Validate installed symlinks against the final tree. Reject any target that
+/// traverses a symlink or escapes the export root.
 #[cfg(unix)]
 fn export_link_resolves_inside(root: &Path, parent: &Path, target: &Path) -> bool {
     use std::path::Component;
@@ -1752,11 +1742,11 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
-    /// W5-02: `--since <ref>` baseline is an exported tree, not a git worktree.
+    /// `--since <ref>` baseline is an exported tree, not a git worktree.
     /// File hashes of the export must match the blobs at that ref.
     #[test]
     #[serial]
-    fn w5_02_diff_since_ref_uses_export_tree() {
+    fn diff_since_ref_uses_export_tree() {
         let (temp_dir, repo) = create_test_repo();
         let path = temp_dir.path();
         let first_oid = repo.resolve_ref("HEAD").unwrap();

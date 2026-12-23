@@ -1,6 +1,6 @@
-//! W1-03 — shapeless name collisions in a single-module SwiftPM target.
+//! — shapeless name collisions in a single-module SwiftPM target.
 //!
-//! Sensor (`loct twins`) still lists every group. The new fields tell W2-01
+//! Sensor (`loct twins`) still lists every group. The new fields tell
 //! which groups must not feed the score.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
@@ -73,7 +73,7 @@ fn twins_json(root: &Path, cache: &Path) -> Value {
 }
 
 /// Single-module Package.swift: shapeless namesakes stay visible and are
-/// flagged so W2-01 can skip them. Group count must not shrink.
+/// flagged so can skip them. Group count must not shrink.
 #[test]
 fn namesake_single_module_fixture_flags_shapeless_groups() {
     let (fixture, cache) = namesake_fixture();

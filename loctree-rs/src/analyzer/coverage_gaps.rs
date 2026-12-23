@@ -41,7 +41,7 @@ fn import_is_local_repo_symbol(import: &ImportEntry, local_paths: &HashSet<&str>
     }
 }
 
-/// N1 (round-2): which export kinds have behavior a test could cover.
+/// which export kinds have behavior a test could cover.
 ///
 /// `export_without_test` gaps and the `coverage_percent` denominator only
 /// apply to functions/methods, including the Python `def` and Swift `func`
@@ -49,7 +49,7 @@ fn import_is_local_repo_symbol(import: &ImportEntry, local_paths: &HashSet<&str>
 /// `union`), constants (`decl`), re-exports (`reexport`) and FFI `extern`
 /// declarations carry no executable behavior of their own - flagging them
 /// as "untested" produced pure noise (e.g. extern `AXUIElementCopyAttributeValue`
-/// fired a medium gap). Integrator decision, round 2 cut V: those kinds are
+/// fired a medium gap). Those kinds are
 /// removed from this surface entirely (no new Info severity).
 pub(crate) fn is_testable_export_kind(kind: &str) -> bool {
     matches!(kind, "function" | "method" | "def" | "func")
@@ -68,7 +68,7 @@ pub struct CoverageGap {
     pub context: Option<String>,
     /// File paths involved
     pub files: Vec<String>,
-    /// N2 (round-2): number of production (non-test) files that import this
+    /// number of production (non-test) files that import this
     /// symbol. `Some(n)` on `TestedButUnused` gaps means the "not used in
     /// production" claim was NOT made - the symbol is referenced, only the
     /// literal emit/call bridge evidence is missing.
@@ -256,7 +256,7 @@ fn build_test_import_index(
     index
 }
 
-/// H4(d): drop artifact-class (vendored/minified/generated/fixture)
+/// drop artifact-class (vendored/minified/generated/fixture)
 /// locations from a bridge's evidence list before it becomes gap evidence,
 /// UNLESS that would empty the list entirely — in which case the original
 /// (all-artifact) locations are kept so the caller's whole-gap
@@ -361,7 +361,7 @@ fn find_event_gaps(
         let is_tested = test_imports.contains_key(&bridge.name);
 
         if !is_tested {
-            // H4(d): event bridges are merged by bare name upstream (snapshot
+            // event bridges are merged by bare name upstream (snapshot
             // construction), so a generic event name can combine a real
             // product-code emit with an unrelated match inside a vendored/
             // minified bundle under ONE bridge. The old all-or-nothing
@@ -420,7 +420,7 @@ fn find_export_gaps(
     let mut gaps = Vec::new();
     let local_paths: HashSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
 
-    // N1 (round-2): name -> is-a-testable-kind map, built from snapshot
+    // name -> is-a-testable-kind map, built from snapshot
     // exports. Only functions/methods can have a "missing test" gap; types,
     // consts, re-exports and FFI externs are excluded from this gap kind.
     // A name exported as a function anywhere stays eligible even if another
@@ -471,7 +471,7 @@ fn find_export_gaps(
 
         let is_tested = test_imports.contains_key(&symbol);
 
-        // N1 (round-2): symbols whose exports are all non-testable kinds
+        // symbols whose exports are all non-testable kinds
         // (struct/enum/trait/type/union/decl/reexport/extern) never produce
         // this gap. A missing export is not evidence of callable behavior:
         // e.g. Python values may be imported without an ExportSymbol entry.
@@ -510,7 +510,7 @@ fn find_export_gaps(
 
 /// Find handlers/events that are tested but not used in production
 ///
-/// N2 (round-2): absence of production usage must be proven against actual
+/// absence of production usage must be proven against actual
 /// production references, not only against bridge-name membership. A symbol
 /// imported by non-test files IS referenced in production even when no
 /// literal `.emit()`/command bridge names it (e.g. an enum passed to a
@@ -546,7 +546,7 @@ fn find_tested_but_unused(
         }
     }
 
-    // N2: symbols imported by production (non-test) files - same collection
+    // symbols imported by production (non-test) files - same collection
     // technique as `find_export_gaps` (local-repo imports only).
     let mut production_refs: HashMap<String, HashSet<String>> = HashMap::new();
     for file in files {
@@ -685,7 +685,7 @@ pub fn gaps_to_quick_wins(gaps: &[CoverageGap]) -> Vec<crate::analyzer::for_ai::
                     "easy",
                 ),
                 GapKind::TestedButUnused => match gap.production_refs {
-                    // N2 (round-2): symbol IS referenced from production
+                    // symbol IS referenced from production
                     // files - the honest claim is "no literal emit/call
                     // evidence", not "dead code".
                     Some(n) => (
@@ -871,7 +871,7 @@ mod tests {
         );
     }
 
-    /// Artifact fence (w1-b / W2-02): event tokens parsed out of minified
+    /// Artifact fence: event tokens parsed out of minified
     /// vendored JS (cytoscape.min.js) must not surface as coverage gaps.
     #[test]
     fn coverage_fence_cuts_minified_vendor_event_gaps() {
@@ -922,7 +922,7 @@ mod tests {
         assert!(fence_all.is_empty());
     }
 
-    /// H4(d) RED: when one bridge (merged upstream by bare event name)
+    /// when one bridge (merged upstream by bare event name)
     /// combines a real product-code emit with an unrelated vendored/minified
     /// match, the vendored location must not ride along as evidence in the
     /// surviving product gap's `files` list.
@@ -1004,7 +1004,7 @@ mod tests {
         file
     }
 
-    /// N1 (round-2): struct/const/extern exports used by multiple production
+    /// struct/const/extern exports used by multiple production
     /// files must NOT produce `export_without_test` gaps - only functions and
     /// methods have testable behavior. Guard: a real untested function still
     /// fires medium.
@@ -1048,7 +1048,7 @@ mod tests {
         assert_eq!(real.severity, Severity::Medium);
     }
 
-    /// D20 supersedes the speculative N1 fallback: import spelling alone
+    /// Import spelling alone
     /// cannot prove callable behavior. The parser-backed Python VALUE control
     /// in coverage_callable_cli covers the real constant false positive.
     #[test]
@@ -1065,7 +1065,7 @@ mod tests {
         );
     }
 
-    /// N2 (round-2): an event-ish symbol imported by tests AND referenced
+    /// an event-ish symbol imported by tests AND referenced
     /// from production files must not be claimed "not emitted in
     /// production" - only the missing literal emit evidence may be stated.
     #[test]
@@ -1110,7 +1110,7 @@ mod tests {
         assert!(wins[0].why.contains("referenced from 1 production file"));
     }
 
-    /// N2 (round-2) true positive: an event imported ONLY by a test and
+    /// true positive: an event imported ONLY by a test and
     /// referenced nowhere in production keeps the "not emitted in
     /// production" verdict.
     #[test]

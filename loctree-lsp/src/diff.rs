@@ -17,9 +17,7 @@
 //!   most recently. Advances on every successful response so calls
 //!   chain.
 //! - any other value (intended for git revs, e.g. `HEAD~1`) → typed
-//!   `unsupported_since` error. v1 deliberately defers git-rev
-//!   diffing to a follow-up cut so the wire shape doesn't ship a
-//!   half-baked promise.
+//!   `unsupported_since` error.
 //!
 //! ## Wire shape
 //!

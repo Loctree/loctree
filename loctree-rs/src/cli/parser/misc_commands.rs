@@ -552,7 +552,7 @@ pub(super) fn parse_doctor_command(args: &[String]) -> Result<Command, String> {
     Ok(Command::Doctor(opts))
 }
 
-/// Parse `loct env-truth [options]` command — Cut 8 declaration-side env audit.
+/// Parse `loct env-truth [options]` command — declaration-side env audit.
 pub(super) fn parse_env_truth_command(args: &[String]) -> Result<Command, String> {
     if args.iter().any(|a| a == "--help" || a == "-h")
         && let Some(help) = Command::format_command_help("env-truth")
@@ -1419,9 +1419,9 @@ mod tests {
         );
     }
 
-    /// W4-04 / G-CACHE-GC: empty `--project` is a parser error, not cwd.
+    /// G-CACHE-GC: empty `--project` is a parser error, not cwd.
     #[test]
-    fn w4_04_cache_clean_empty_project_refused() {
+    fn cache_clean_empty_project_refused() {
         for empty in ["", "   ", "\t"] {
             let args = vec![
                 "clean".into(),

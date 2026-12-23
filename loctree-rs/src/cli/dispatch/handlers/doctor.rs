@@ -159,7 +159,7 @@ pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
                 &default_storage
             }
             DefaultMode::NoProject { hint } => {
-                // Audit class H: no implicit global cache walk. The historical
+                // Cache limits: no implicit global cache walk. The historical
                 // fallback (`--list` over every bucket) is exactly the
                 // enumeration that peaked at 20.8 GiB RSS; global inspection
                 // now requires the explicit `--list` opt-in.
@@ -348,7 +348,7 @@ enum DefaultMode {
     PerProject(PathBuf),
     /// No snapshot near the cwd. Emit the hint and walk NOTHING — the
     /// historical implicit fallback to the global `--list` violated the
-    /// no-global-walk-without-opt-in contract (audit class H).
+    /// no-global-walk-without-opt-in contract.
     NoProject { hint: String },
 }
 
@@ -385,15 +385,7 @@ fn infer_default_mode(_opts: &DoctorOptions) -> DefaultMode {
 }
 
 fn build_report(opts: &DoctorOptions) -> Result<DoctorReport> {
-    // Resolve --project upward to the actual snapshot root (matches scan's behavior).
-    // Without this, a sub-directory PATH would hash to a project_id that doesn't
-    // exist in the cache, even when the parent project is fully scanned.
-    //
-    // Audit class H (LCT-E01): `--cache`/`--scope` without `--project` used to
-    // enumerate the ENTIRE global cache — 20.8 GiB RSS on a temp clone. They
-    // are project-local by default now: the cwd project is resolved, and when
-    // none exists the command fails closed with a hint instead of silently
-    // walking every bucket. The global walk requires the explicit `--list`.
+    // Fail closed outside a project when no explicit target was supplied.
     let resolved_project: Option<PathBuf> = if let Some(project) = &opts.project {
         if opts.scope {
             Some(resolve_snapshot_root(std::slice::from_ref(project)))
@@ -777,7 +769,7 @@ fn purge_flat_fallback(entry: &CacheEntry) -> Result<()> {
 /// itself, not a function parameter). This is what keeps the
 /// path-traversal taint analyzer satisfied without `nosemgrep` annotations.
 ///
-/// Resource discipline (audit class H, LCT-E01): the whole pass carries a
+/// Resource discipline: the whole pass carries a
 /// wall-clock budget, snapshot metadata is stream-parsed behind a size
 /// ceiling instead of whole-file `fs::read`, and per-bucket size walks are
 /// entry-capped. Every ceiling or filesystem error lands in
@@ -1319,7 +1311,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Scope validation tests (Cut 2 T1)
+    // Scope validation tests
     // ------------------------------------------------------------------
 
     /// Build a minimal but well-formed snapshot.json at the legacy path
@@ -1582,9 +1574,7 @@ mod tests {
         assert!(fix.contains(&*canonical_root.display().to_string()));
     }
 
-    /// Audit class H (LCT-E01): `--scope`/`--cache` without `--project`
-    /// outside a project must fail closed with a hint — never expand into
-    /// the global cache walk.
+    /// Fail closed outside a project when no explicit target was supplied.
     #[test]
     #[serial]
     fn build_report_scope_without_project_fails_closed_outside_repo() {
@@ -1629,7 +1619,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // JSON schema + --fix tests (Cut 2 T2)
+    // JSON schema + --fix tests
     // ------------------------------------------------------------------
 
     /// Build a `CacheEntry` with a fixed scope state for purge-mode tests.
@@ -1640,7 +1630,7 @@ mod tests {
             project_id: project_id.to_string(),
             canonical_root: Some(root.display().to_string()),
             last_scan_branch: Some("develop".to_string()),
-            last_scan_commit: Some("9d563ff".to_string()),
+            last_scan_commit: Some("abc1234".to_string()),
             last_scan_mtime: Some("2026-04-25T11:00:00Z".to_string()),
             cache_size_bytes: Some(1024),
             scope_state: Some(state),
@@ -1665,7 +1655,7 @@ mod tests {
                     project_id: "abc123def4567890".to_string(),
                     canonical_root: Some("/Users/foo/bar".to_string()),
                     last_scan_branch: Some("develop".to_string()),
-                    last_scan_commit: Some("9d563ff".to_string()),
+                    last_scan_commit: Some("abc1234".to_string()),
                     last_scan_mtime: Some("2026-04-25T11:00:00Z".to_string()),
                     cache_size_bytes: Some(1_024),
                     scope_state: Some(ScopeState::Fresh),
@@ -1796,7 +1786,7 @@ mod tests {
         let flat_snapshot = cache_dir.join("snapshot.json");
         std::fs::write(&flat_snapshot, "{}").expect("write flat snapshot");
         // Per-scan history (must remain after --fix).
-        let scan_dir = cache_dir.join("develop@9d563ff");
+        let scan_dir = cache_dir.join("develop@abc1234");
         std::fs::create_dir_all(&scan_dir).expect("create scan dir");
         let scan_snapshot = scan_dir.join("snapshot.json");
         std::fs::write(&scan_snapshot, "{}").expect("write scan snapshot");
@@ -1942,7 +1932,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // L4-A: per-project default mode
+    // per-project default mode
     // ------------------------------------------------------------------
 
     #[test]

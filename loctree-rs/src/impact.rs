@@ -1,16 +1,4 @@
-//! Impact analysis module for understanding consequences of file changes.
-//!
-//! Provides "what breaks if you modify/remove this file" analysis by traversing
-//! the reverse dependency graph to find all direct and transitive consumers.
-//!
-//! Honesty contract (trust-repair W2-A): a zero-consumer result is *absence of
-//! evidence*, not evidence of absence. Removal advice is fail-closed behind
-//! [`GraphCoverage`] — until every removal-relevant surface (package manifests,
-//! build scripts, CI workflows, test harnesses, framework dispatch) is proven
-//! accounted for, the zero-consumer path emits
-//! [`COVERAGE_INCOMPLETE_DIAGNOSTIC`] instead of removal advice. Fixtures
-//! encode "coverage incomplete" simply by using `GraphCoverage::default()`
-//! (all surfaces `false`); "coverage proven" fixtures set every flag `true`.
+//! Return unknown when the graph does not cover all consumers.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -759,7 +747,7 @@ impl SymbolRef {
 ///
 /// Direction is *consumer → provider*: `from_*` is the side that calls,
 /// `to_*` the side that serves. `deep_impact` walks the edge backwards, from
-/// the provider to the caller. Band 4's extractors produce these; the type
+/// the provider to the caller. The extractors produce these; the type
 /// lives here so impact can be exercised without them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CrossBoundaryEdge {
@@ -956,7 +944,7 @@ fn snake_label(debug: &str) -> String {
 
 /// Cross-boundary edges the snapshot already carries: Tauri command bridges
 /// (frontend `invoke` → `#[tauri::command]` handler) and Layer-3 dispatch
-/// edges. Band 4's extractors add UniFFI / XPC / HTTP edges on top; callers
+/// edges. The extractors add UniFFI / XPC / HTTP edges on top; callers
 /// pass those to [`deep_impact`] explicitly.
 pub fn bridge_edges_from_snapshot(snapshot: &Snapshot) -> Vec<CrossBoundaryEdge> {
     let by_path: HashMap<String, &FileAnalysis> = snapshot

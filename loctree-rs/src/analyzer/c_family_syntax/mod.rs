@@ -25,7 +25,7 @@ pub fn analyze_c_family_file(content: &str, relative: String, ext: &str) -> File
     let lang = detect_language_id(ext, content);
 
     // Swift keeps its established regex analyzer for imports/exports so the
-    // pre-Wave-B behavior (import graph, dead exports, twins) is unchanged.
+    // existing behavior (import graph, dead exports, twins) is unchanged.
     let mut analysis = match lang {
         LanguageId::Swift => crate::analyzer::swift::analyze_swift_file(content, relative.clone()),
         _ => {

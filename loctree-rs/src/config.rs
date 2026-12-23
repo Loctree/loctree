@@ -85,7 +85,7 @@ pub struct LoctreeConfig {
     /// `oxc` until a corresponding extractor lands.
     #[serde(default)]
     pub analyzer: AnalyzerConfig,
-    /// Event emit/listen wrapper function names (W3-b).
+    /// Event emit/listen wrapper function names.
     ///
     /// Functions whose first string-literal argument is an event name, e.g.
     /// `event_wrappers = ["emit_compat", "emitCompat"]`. Calls like
@@ -152,8 +152,7 @@ impl Default for CacheConfig {
 
 /// Cold-scan parser strategy. `oxc` is the default and tracks current
 /// behavior; `ts` switches JS/TS dispatch over to the
-/// tree-sitter extractor pipeline. Per-language opt-in is intentionally
-/// deferred to Stage 2 — Stage 1 is workspace-wide on/off.
+/// tree-sitter pipeline. This setting applies to the whole workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalyzerConfig {

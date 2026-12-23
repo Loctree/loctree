@@ -233,7 +233,7 @@ fn paths_match(edge_to: &str, target: &str) -> bool {
 /// vendored copy at `lua-api-crates/mux/src/pane.rs` legitimately ends with
 /// `/mux/src/pane.rs`, but that suffix hit is a name collision with someone
 /// else's ancestors, not a relative/absolute spelling of the genuine
-/// `mux/src/pane.rs` (G10.1, regression tests). Once `target` resolves to one
+/// `mux/src/pane.rs` (regression tests). Once `target` resolves to one
 /// concrete file in the snapshot, only an exact match to THAT file counts;
 /// the folder-to-index heuristic stays available regardless, since it names
 /// a resolution formality (folder import -> its index file), never a
@@ -846,7 +846,7 @@ fn query_where_symbol_exact(
             // node whose span contains an already-matched line in the same
             // file is the same physical declaration seen from a second
             // surface, not a second definition — emitting it would duplicate
-            // the body downstream (LCT-F01).
+            // the body downstream.
             let same_declaration = results.iter().any(|m| {
                 m.file == file
                     && (m.line == line
@@ -1106,7 +1106,7 @@ fn context_rank(context: &Option<String>) -> u8 {
 /// false-positive triage. It only inspects spans that look like Swift type
 /// positions: annotation clauses after `:`, inheritance/conformance lists,
 /// generic argument lists, `->` return types, and `as`/`is` casts. It is not a
-/// parser and can miss multiline or syntactically exotic types; later cuts can
+/// parser and can miss multiline or syntactically exotic types; later changes can
 /// replace the extractor while keeping this result shape.
 pub fn classify_swift_type_references(
     snapshot: &Snapshot,
@@ -1744,7 +1744,7 @@ mod tests {
         );
     }
 
-    /// G2 companion: glob/star imports (`use m::*;`) cannot prove absence of
+    /// companion: glob/star imports (`use m::*;`) cannot prove absence of
     /// the symbol, so they must stay counted even though no `ImportEntry`
     /// names the symbol directly.
     #[test]
@@ -1787,7 +1787,7 @@ mod tests {
         );
     }
 
-    /// G2 companion: `lazy_import`-labelled edges must remain distinguishable
+    /// `lazy_import`-labelled edges must remain distinguishable
     /// in `who-imports` output after the symbol-precision filter — the edge
     /// label stays embedded in `context` for both file- and symbol-mode
     /// queries.
@@ -1845,7 +1845,7 @@ mod tests {
         );
     }
 
-    /// G10.1 companion: the legitimate case must still work — a bare/partial
+    /// companion: the legitimate case must still work — a bare/partial
     /// query name with exactly one real owner still suffix-matches.
     #[test]
     fn who_imports_still_suffix_matches_when_target_has_one_real_owner() {

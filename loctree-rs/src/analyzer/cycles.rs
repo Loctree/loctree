@@ -199,7 +199,7 @@ fn determine_compilability(
         // it survives the diamond check. `findings::classify_cycles` reads
         // this same `compilability` and has always labeled WildcardImport
         // "structural"; keeping it out of the Breaking arm here is what
-        // keeps the two surfaces agreeing (F5/F6).
+        // keeps the two surfaces agreeing.
         CycleClassification::WildcardImport => {
             if is_diamond_pattern(nodes, edges) {
                 CycleCompilability::DiamondDependency
@@ -254,8 +254,7 @@ fn is_rust_mod_use_pattern(nodes: &[String], edges: &[(String, String, String)])
         // real edge in this graph carries — it made this function true for
         // nearly any cycle regardless of path, which in turn made
         // `determine_compilability`'s hard-bidirectional arm fall through to
-        // `Structural` unconditionally (loct cycles always said 0 breaking;
-        // see F5). The path relationship is the actual signal.
+        // `Structural` unconditionally (loct cycles always said 0 breaking). The path relationship is the actual signal.
         let is_use_to_parent = (kind == "use" || kind == "import")
             && (is_parent_child_module(from, to) || is_parent_child_module(to, from));
 
@@ -433,7 +432,7 @@ fn check_has_wildcard(nodes: &[String], edges: &[(String, String, String)]) -> b
 /// unreachable from real scans; it only fires in tests that hand-craft a
 /// "cfg" label. Wiring real `#[cfg]` detection through the edge builders
 /// would make this reachable — until then this is aspirational taxonomy,
-/// not a live signal (F5).
+/// not a live signal.
 fn check_is_cfg_gated(nodes: &[String], edges: &[(String, String, String)]) -> bool {
     let node_set: HashSet<&str> = nodes.iter().map(|s| s.as_str()).collect();
     edges.iter().any(|(from, to, kind)| {
@@ -580,7 +579,7 @@ pub fn find_cycles_with_lazy(
     let strict_cycles = find_cycles(&strict_edges);
 
     // For lazy cycle detection, filter out type imports and mod declarations.
-    // `call` edges (G1: path-qualified call sites) are excluded from BOTH
+    // `call` edges (path-qualified call sites) are excluded from BOTH
     // passes: cycles here mean *import* cycles, and mutual calls are ordinary
     // recursion — including them also densifies the graph enough to make
     // cycle enumeration blow up on real repos (aicx hung >900s).
@@ -956,7 +955,7 @@ fn find_cycles_normalized(edges: &[(String, String)]) -> Vec<Vec<String>> {
 
             const MAX_CYCLES_PER_SCC: usize = 10;
             // The cycle cap alone does not bound the WORK: on a large, dense
-            // SCC (ghostty's Zig graph, visible since G6) the DFS explores
+            // SCC the DFS explores
             // exponentially many simple paths while the dedup keeps
             // cycles.len() below the cap, so enumeration never terminates.
             // A per-SCC step budget keeps the result partial but bounded;
@@ -1514,7 +1513,7 @@ mod tests {
     /// Graph-only classification must not promote mutual imports to failure.
     #[test]
     fn call_edges_never_form_cycles() {
-        // G1 call edges densify the graph enough to make cycle enumeration
+        // call edges densify the graph enough to make cycle enumeration
         // explode on real repos (aicx: >900s); mutual calls are ordinary
         // recursion, not import cycles, so both passes must skip them.
         let edges = vec![
@@ -1583,7 +1582,7 @@ mod tests {
         assert!(classified[0].has_wildcard);
     }
 
-    /// F5 — this pins the classifier's own contract in isolation, NOT
+    /// this pins the classifier's own contract in isolation, NOT
     /// real-world reachability: no production edge builder in this crate
     /// ever emits a "cfg" or "conditional" label (see
     /// `output::build_cycle_edges`'s vocabulary — `mod | type_import |

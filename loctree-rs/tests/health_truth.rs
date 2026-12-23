@@ -1,19 +1,5 @@
-//! One number, one truth — cross-surface health contract.
-//!
-//! Three surfaces published three health numbers for the same commit
-//! (df35a677): `loct findings --summary` said 85, `loct --for-ai` said 72,
-//! `audit_report.md` said something else again. All three already called the
-//! one canonical scorer — ffc13063 made sure of that — so the drift could only
-//! be in the argument, and it was: every defect gate a later wave added landed
-//! in `findings.rs` alone.
-//!
-//! The pre-existing test for this (`audit_report::test_audit_health_matches_
-//! canonical_scorer`) compared `audit_health(f)` against
-//! `calculate_health_score(health_metrics_from_audit(f))` — the definition of
-//! `audit_health`. A tautology cannot catch a split-brain. These tests compare
-//! surfaces against *each other*, which is the only comparison that can.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Compare scores from separate commands on the same fixtures. Recomputing a
+//! score from one command's own inputs would miss collector differences.
 
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
@@ -104,7 +90,7 @@ fn findings_summary_and_agent_bundle_report_the_same_health() {
 ///
 /// A behavioural assertion catches today's drift. This catches tomorrow's: a
 /// producer that hand-rolls its own `HealthMetrics` from local counters is
-/// exactly how W1-03 and W2-01 hardened one surface and left the other
+/// exactly how and hardened one surface and left the other
 /// scoring ungated sensor rows. Building the vector anywhere but
 /// `health_inputs.rs` is the defect, whatever number it happens to produce.
 #[test]
@@ -145,19 +131,7 @@ fn every_scored_surface_builds_its_vector_in_health_inputs() {
     );
 }
 
-/// The allowlist is the leak.
-///
-/// `every_scored_surface_builds_its_vector_in_health_inputs` names the three
-/// producers it knows about. That is the same shape as the bug it guards: the
-/// fix travels to the surfaces someone remembered, and a fourth one keeps
-/// scoring raw counters. `analyzer/output.rs` was exactly that — it fed the
-/// HTML report's health gauge from ungated section counts, so on 257a5f82 the
-/// gauge read 71 while `findings --summary` and `--for-ai` both said 84.
-///
-/// So this test inverts the default: building a `HealthMetrics` anywhere under
-/// `analyzer/` is a defect unless the file is on a list of *justified*
-/// exceptions. A new producer fails this test on the day it is written, which
-/// is the only moment the split is cheap to prevent.
+/// Require new producers to use the shared metric builder unless explicitly exempted.
 #[test]
 fn no_unlisted_analyzer_surface_builds_its_own_health_vector() {
     // Why each exception is allowed to construct the vector directly:

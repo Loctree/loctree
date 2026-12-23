@@ -1,19 +1,4 @@
-//! Band 5 deterministic regression suite:
-//! - `deep impact`: 5-hop witness paths, `--reverse` prod vs test reachers (`Vault::open` / `delete_audio`),
-//!   and Band 4 -> Band 5 `CrossBoundaryEdge` traversal (Tauri + UniFFI)
-//! - `twins --subsystems`: O(N) positive clusters (`memory_governor`/`arbiter`/`guard`,
-//!   `OverlayConversationView` <-> `DirectPeerConversationView`, `patient`/`pet`),
-//!   non-transitive `session` guard (`auth` NEVER merges with `visit`),
-//!   negative pipeline-layer anti-FP guards (`apple_live_session.rs -> speech_anchor.rs`,
-//!   `MlxMediaSettings.tsx -> mlx-image.ts -> mlx.rs`)
-//! - `suppressions`: `prod`/`test`, `missing-reason`, `--since`, `--fail-on`, blast-radius ranking,
-//!   forgotten gems `(code_hits, test_hits, doc_hits)`
-//! - `env-truth` + `context --file`: `COMFY_URL` vs `COMFY_PORT`, `scripts/*.sh`
-//!   (`APPLE_SIGNING_IDENTITY` kept, `_`/`ZIEL`/`WURZEL` filtered), `env!()`/`Info.plist`,
-//!   `services.yaml` + Pydantic `BaseSettings`, `context --file` env surfacing
-//! - AICX `< 150 ms` pre-deser freshness gate on synthetic `4.3 MB` stale overlay
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Transitive dependencies, suppressions and environment analysis.
 
 use std::fs;
 use std::path::Path;
@@ -239,7 +224,7 @@ export function onDeleteClick(id: string) {
     let json_inc: Value = serde_json::from_slice(&out_inc.stdout).unwrap();
     assert!(!json_inc["test_reachers"].as_array().unwrap().is_empty());
 
-    // Also verify Band 4 UniFFI -> Band 5 `deep_impact` seam on a Swift + Rust fixture
+    // Also verify  UniFFI ->  `deep_impact` seam on a Swift + Rust fixture
     let u_tmp = TempDir::new().unwrap();
     let u_cache = TempDir::new().unwrap();
     let u_root = u_tmp.path();
@@ -274,7 +259,7 @@ final class LicenseGate {
 }
 "#,
     );
-    // End-to-end CLI check of Band 4 UniFFI -> Band 5 `deep_impact` seam
+    // End-to-end CLI check of  UniFFI ->  `deep_impact` seam
     let u_out = run_ok(
         u_root,
         u_cache.path(),
@@ -453,7 +438,7 @@ export function getVisitSession() { return VISIT_URL; }
 
     // 5. Negative anti-FP pipeline-layer guard A: apple_live_session.rs -> speech_anchor.rs
     // Both live under `src-tauri/src/speech/audio/` and share `SPEECH_LOCALE` + `speech_types`
-    // so the lexical+structural scorer pairs them in the `speech` bucket, and the C10 layer
+    // so the lexical+structural scorer pairs them in the `speech` bucket, and the layer
     // veto MUST reject them because `apple_live_session` imports `speech_anchor`.
     write(
         root,

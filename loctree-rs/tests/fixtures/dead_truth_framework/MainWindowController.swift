@@ -1,7 +1,7 @@
 import AppKit
 
 /// AppKit-owned delegate surface: AppKit invokes toolbar/table methods
-/// dynamically. Identifier scan sees zero refs; protocol-gated credit (W9-B)
+/// dynamically. Identifier scan sees zero refs; protocol-gated credit
 /// must keep them off high-confidence dead — including multi-line
 /// inheritance clauses common in real AppKit controllers.
 final class MainWindowController: NSWindowController,

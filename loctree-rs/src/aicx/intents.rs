@@ -1,4 +1,4 @@
-//! Cut 5 T1 — relevance scoring + authority mapping for AICX intents.
+//! relevance scoring + authority mapping for AICX intents.
 //!
 //! The `loct context --with-aicx` memory slice composer feeds in the
 //! structural and runtime slices it has already built and asks this module
@@ -131,7 +131,7 @@ pub enum IntentAuthority {
 /// Variants are intentionally ordered from highest to lowest authority. The
 /// actual prioritization happens in [`resolve_authority`] via an explicit
 /// match — never by if-chain ordering. Re-ordering the match arms below
-/// would be visible in the diff, eliminating the cut-12 regression risk
+/// would be visible in the diff, eliminating the cache regression risk
 /// where someone could silently flip semantics by reordering branches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthorityResolution {
@@ -213,7 +213,7 @@ pub fn resolve_authority(intent: &AicxIntent) -> AuthorityResolution {
     }
 }
 
-/// Resolve the intent's authority bucket per Cut 5 T1 spec.
+/// Resolve the intent's authority bucket per the intent kind.
 ///
 /// Thin wrapper over [`resolve_authority`] that flattens to the
 /// consumer-facing [`IntentAuthority`] enum. Existing call sites in
@@ -566,7 +566,7 @@ mod tests {
         bag.insert_symbol("compose_memory_slice");
         let intent = make_intent(
             "decision",
-            "Cut 5 T1: introduce compose_memory_slice in the context handler",
+            "Introduce compose_memory_slice in the context handler",
         );
         let score = score_intent(&intent, &bag);
         assert!(score >= 3, "expected at least 3 overlaps, got {score}");
@@ -681,7 +681,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // L01 / Findings #2 #3 #4 — word-boundary, unless-guard,
+    // word-boundary, unless-guard,
     // explicit-metadata and AuthorityResolution priority tests.
     // -----------------------------------------------------------------
 

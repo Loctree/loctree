@@ -92,7 +92,7 @@ pub fn analyze_test_coverage(snapshot: &Snapshot) -> TestCoverageReport {
     // Build map: production_symbol -> test_files_that_import_it
     let mut symbol_coverage = build_symbol_coverage_map(&test_files, &prod_files, &prod_exports);
 
-    // H4(c): credit files with an inline `#[cfg(test)]` module (or Zig
+    // credit files with an inline `#[cfg(test)]` module (or Zig
     // `test "…"` block) as covering their own exports - see
     // `credit_inline_test_coverage` for the per-symbol inline-test credit,
     // not a per-symbol one.
@@ -105,7 +105,7 @@ pub fn analyze_test_coverage(snapshot: &Snapshot) -> TestCoverageReport {
     let exports_without_tests = find_uncovered_exports(&prod_files, &symbol_coverage);
 
     // Calculate overall coverage percentage.
-    // N1 (round-2): both sides of the ratio count only testable export kinds
+    // both sides of the ratio count only testable export kinds
     // (function/method, including parser spellings def/func). Types, consts,
     // re-exports and FFI externs have no behavior to cover; counting them in
     // the denominator type-inflated the percentage.
@@ -292,7 +292,7 @@ fn analyze_handler_coverage(
     handlers
 }
 
-/// H4(b): `pub use` targets whose source root is a well-known stdlib/core
+/// `pub use` targets whose source root is a well-known stdlib/core
 /// crate (`pub use std::process::Command;`) are not a symbol this repo
 /// defines - they're forwarding an external item. `ExportSymbol` (the type
 /// `file.exports` holds) carries no origin field, but the matching
@@ -327,7 +327,7 @@ fn external_reexport_names(file: &FileAnalysis) -> HashSet<&str> {
     names
 }
 
-/// H4(c): does this file carry its own inline test module/blocks? Rust
+/// does this file carry its own inline test module/blocks? Rust
 /// `#[cfg(test)] mod ... { ... }` and Zig `test "…" { ... }` both put tests
 /// in the SAME file as the production code they exercise, so a purely
 /// path/kind-based test/prod partition (see `partition_files`) never
@@ -337,11 +337,7 @@ fn external_reexport_names(file: &FileAnalysis) -> HashSet<&str> {
 ///
 /// This is a best-effort, FILE-granularity signal only: it does not attempt
 /// to map a specific inline test to the specific export it exercises -
-/// `FileAnalysis` carries no such per-symbol data today, and adding a
-/// dedicated sensor field is out of this executor's edit scope (`types.rs`
-/// and the Layer 1 Rust/Zig sensors are owned elsewhere). Flagged for the
-/// integrator: the principled fix is Layer 1 recording this once per file
-/// instead of every downstream consumer re-reading the file from disk.
+/// FileAnalysis has no per-symbol test data.
 fn inline_test_region(file: &FileAnalysis, content: &str) -> Option<String> {
     match file.language.as_str() {
         "rs" => {
@@ -430,7 +426,7 @@ fn identifier_in_region(region: &str, name: &str) -> bool {
 /// "this symbol is exercised by a test" are different facts: crediting every
 /// export for the mere presence of `#[cfg(test)]` text handed coverage to
 /// untouched functions, empty test modules, and even a marker inside a
-/// comment (audit N07).
+/// comment.
 fn credit_inline_test_coverage(
     prod_files: &[&FileAnalysis],
     symbol_coverage: &mut HashMap<String, HashSet<PathBuf>>,
@@ -470,10 +466,7 @@ fn find_uncovered_exports(
     for file in prod_files {
         let external_reexports = external_reexport_names(file);
         for export in &file.exports {
-            // N1 (round-2): only functions/methods are testable exports;
-            // types, consts, re-exports and FFI externs are excluded from
-            // this list entirely (integrator decision - supersedes the
-            // round-1 H4(b) guard that kept local re-exports visible here).
+            // Only functions and methods are testable exports.
             if !super::coverage_gaps::is_testable_export_kind(&export.kind) {
                 continue;
             }
@@ -630,7 +623,7 @@ mod tests {
         assert!(!uncovered[0].is_covered);
     }
 
-    /// H4(b) RED: `pub use std::process::Command;` surfaces in
+    /// `pub use std::process::Command;` surfaces in
     /// `file.exports` as `kind == "reexport"`, but it forwards a stdlib item
     /// - it must not be reported as an untested app export.
     #[test]
@@ -664,11 +657,7 @@ mod tests {
         );
     }
 
-    /// N1 (round-2): re-exports (local or stdlib) no longer appear in
-    /// `exports_without_tests` at all - the kind allowlist
-    /// (function/method only) supersedes the round-1 H4(b) guard that kept
-    /// local `pub use` re-exports visible. The H4(b) stdlib filter stays as
-    /// defense-in-depth for any future kind the allowlist might admit.
+    /// Only functions and methods count as testable exports. Exclude re-exports.
     #[test]
     fn find_uncovered_exports_skips_reexports_by_kind() {
         let mut prod_file = make_prod_file(
@@ -695,12 +684,12 @@ mod tests {
 
         assert!(
             !uncovered.iter().any(|u| u.symbol == "PublicThing"),
-            "reexports are outside the testable-kind allowlist (round-2 N1), found: {:?}",
+            "reexports are outside the testable-kind allowlist, found: {:?}",
             uncovered
         );
     }
 
-    /// N1 (round-2): struct/decl/extern exports are not "uncovered exports";
+    /// struct/decl/extern exports are not "uncovered exports";
     /// an uncovered function still fires.
     #[test]
     fn find_uncovered_exports_skips_non_function_kinds() {
@@ -731,7 +720,7 @@ mod tests {
         );
     }
 
-    /// N1 (round-2): the coverage percentage denominator counts only
+    /// the coverage percentage denominator counts only
     /// function/method exports - types must not inflate or deflate it.
     #[test]
     fn coverage_percent_counts_only_testable_kinds() {
@@ -759,7 +748,7 @@ mod tests {
         );
     }
 
-    /// H4(c) RED: a Rust file with an inline `#[cfg(test)]` module must not
+    /// a Rust file with an inline `#[cfg(test)]` module must not
     /// read as 0% covered / all-exports-uncovered just because no separate
     /// test FILE imports it.
     #[test]
@@ -833,7 +822,7 @@ mod tests {
         assert_eq!(report.coverage_percent, 100.0);
         assert_eq!(report.exports_without_tests.len(), 0);
     }
-    /// N07 (audit): a file with an inline test module exercising ONLY `add`
+    /// (audit): a file with an inline test module exercising ONLY `add`
     /// must not hand coverage to the untouched `other` export.
     #[test]
     fn inline_test_credit_is_per_symbol_not_per_file() {
@@ -886,7 +875,7 @@ mod tests {
         );
     }
 
-    /// N07 (audit): an EMPTY `#[cfg(test)] mod tests {}` proves nothing.
+    /// (audit): an EMPTY `#[cfg(test)] mod tests {}` proves nothing.
     #[test]
     fn empty_inline_test_module_credits_nothing() {
         let tmp = tempfile::tempdir().unwrap();

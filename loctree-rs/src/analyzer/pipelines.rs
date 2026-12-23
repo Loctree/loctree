@@ -1338,7 +1338,7 @@ mod tests {
         );
     }
     #[test]
-    fn d30_gaps_are_review_evidence_and_artifacts_do_not_close_product_gaps() {
+    fn gaps_are_review_evidence_and_artifacts_do_not_close_product_gaps() {
         let mut app = FileAnalysis::new("src/events.ts".into());
         app.event_emits
             .push(mk_event("ready", 1, "emit_literal", false));
@@ -1371,9 +1371,7 @@ mod tests {
             &empty_payloads,
         );
         let events = &summary["events"];
-        let ghosts = events["ghostEmits"]
-            .as_array()
-            .expect("D30 fixture contract");
+        let ghosts = events["ghostEmits"].as_array().expect("load test fixture");
         assert_eq!(ghosts.len(), 1, "{summary}");
         assert_eq!(ghosts[0]["name"], "ready");
         assert_eq!(ghosts[0]["recommendation"], "verify_runtime_consumers");
@@ -1382,14 +1380,14 @@ mod tests {
         assert_eq!(
             events["orphanListeners"]
                 .as_array()
-                .expect("D30 fixture contract")
+                .expect("load test fixture")
                 .len(),
             1
         );
         assert!(
             events["items"]
                 .as_array()
-                .expect("D30 fixture contract")
+                .expect("load test fixture")
                 .iter()
                 .any(|e| e["name"] == "paired" && e["status"] == "ok")
         );

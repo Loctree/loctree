@@ -1889,7 +1889,7 @@ pub fn neighbor() { let other = 1; other }
         assert!(!b.truncated, "a closed indent block is not truncated");
     }
 
-    // ── AST-extent controls (audit class B / MATRIX LCT-B*) ──────────────
+    // ── AST-extent controls  ──────────────
 
     #[test]
     fn test_extract_python_def_indent_extent_excludes_siblings() {
@@ -2349,7 +2349,7 @@ pub fn neighbor() { let other = 1; other }
     }
 
     #[test]
-    fn w2_03_body_returns_full_extent_for_ref_slice() {
+    fn body_returns_full_extent_for_ref_slice() {
         // Multi-line ref-slice (&[...]) must not spill or fall into a truncated window
         let src = "pub const FAILURE_PHRASES: &[&str] = &[\n    \"failed\",\n    \"failure\",\n    \"timeout\",\n];\n\npub fn next_helper() -> bool {\n    true\n}";
         let lines: Vec<&str> = src.lines().collect();

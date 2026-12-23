@@ -1,7 +1,7 @@
 {
   "schema": "loctree.overlay.intent.v1",
   "repo_id": "Loctree/loctree",
-  "snapshot_commit": "48a9526d",
+  "snapshot_commit": "abcd1234",
   "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
   "store_revision": "sr1:5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a",
   "overlay_revision": "ov1:9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b",

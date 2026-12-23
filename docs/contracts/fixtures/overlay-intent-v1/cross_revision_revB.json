@@ -1,7 +1,7 @@
 {
   "schema": "loctree.overlay.intent.v1",
   "repo_id": "Loctree/loctree",
-  "snapshot_commit": "48a9526d",
+  "snapshot_commit": "abcd1234",
   "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
   "store_revision": "sr1:6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b",
   "overlay_revision": "ov1:8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d",
@@ -25,7 +25,7 @@
         {
           "kind": "superseded_by",
           "intent_id": "int1:bbbb444455556666",
-          "evidence_ref": "chunk:d9100591-0007",
+          "evidence_ref": "chunk:aaaaa123-0007",
           "confidence": 0.92,
           "observed_at": "2026-06-05T09:05:00Z"
         }
@@ -57,7 +57,7 @@
         {
           "kind": "supersedes",
           "intent_id": "int1:cccc777788889999",
-          "evidence_ref": "chunk:d9100591-0007",
+          "evidence_ref": "chunk:aaaaa123-0007",
           "confidence": 0.92,
           "observed_at": "2026-06-05T09:05:00Z"
         }
@@ -65,7 +65,7 @@
       "refs": [
         {
           "evidence_event_id": "ev1:codex:55555555-1111-2222-3333-445566778899:000117:function_call:89abcdef01234567",
-          "ref": "chunk:d9100591-0007"
+          "ref": "chunk:aaaaa123-0007"
         },
         {
           "evidence_event_id": "ev1:claude:77777777-aaaa-bbbb-cccc-ddddeeeeffff:000203:text:1122334455667788",

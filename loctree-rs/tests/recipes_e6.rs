@@ -1,13 +1,4 @@
-//! E6 recipe-round RED tests (F1, F2b, F2c) for the dead-parrots engine.
-//!
-//! F2c (Zig synthetic `test#N` exports never dead) and F3/F4/F9 are covered
-//! by inline/unit tests in their own modules (twins.rs, barrels.rs,
-//! cli/parser/analysis_commands.rs) per the COMPILE_EMBARGO file scope for
-//! this pass. This file covers the two findings that need a real CLI-driven
-//! fixture (F1, F2b) plus a direct-call regression for F2c that does not
-//! need a fixture at all.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! CLI fixtures for unused exports and Zig test declarations.
 
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
@@ -76,7 +67,7 @@ fn dead_json(root: &Path, cache: &Path) -> Vec<Value> {
         .clone()
 }
 
-/// F1 RED: `hf_cache.rs` has one genuinely dead fn. An UNRELATED string
+/// `hf_cache.rs` has one genuinely dead fn. An UNRELATED string
 /// literal elsewhere (a log message) merely contains the file's stem
 /// ("hf_cache"), with no spawn/exec call anywhere near it. Before the fix,
 /// ANY string literal matching a candidate's file-stem — anywhere in the
@@ -85,7 +76,7 @@ fn dead_json(root: &Path, cache: &Path) -> Vec<Value> {
 /// returned 0 where `--full` found genuinely dead fns: the noise degraded
 /// every export sharing that file's stem, not just real spawn targets.
 #[test]
-fn f1_stem_noise_without_spawn_context_does_not_degrade_confidence() {
+fn stem_noise_without_spawn_context_does_not_degrade_confidence() {
     let (fixture, cache) = dead_truth_fixture("recipes_e6_stem_noise");
     let dead = dead_json(fixture.path(), cache.path());
 
@@ -109,7 +100,7 @@ fn f1_stem_noise_without_spawn_context_does_not_degrade_confidence() {
     );
 
     // The candidate must also survive `--confidence high` filtering — the
-    // whole point of F1 is that this class of false-positive degrade is why
+    // whole point of is that this class of false-positive degrade is why
     // `--confidence high` under-reported real dead code.
     let output = loct()
         .current_dir(fixture.path())
@@ -139,7 +130,7 @@ fn f1_stem_noise_without_spawn_context_does_not_degrade_confidence() {
 /// vanished: `loct dead` reported 0 where every member was actually unused
 /// (false negative).
 #[test]
-fn f2b_default_object_members_become_individual_dead_candidates() {
+fn default_object_members_become_individual_dead_candidates() {
     let (fixture, cache) = dead_truth_fixture("recipes_e6_default_object_members");
     let dead = dead_json(fixture.path(), cache.path());
 
@@ -160,7 +151,7 @@ fn f2b_default_object_members_become_individual_dead_candidates() {
 /// unit-style call — no fixture/CLI round-trip needed since the bug and fix
 /// are both in the candidate-loop's kind-based skip list.
 #[test]
-fn f2c_synthetic_test_kind_export_is_never_a_dead_candidate() {
+fn synthetic_test_kind_export_is_never_a_dead_candidate() {
     use loctree::analyzer::dead_parrots::{DeadFilterConfig, find_dead_exports};
     use loctree::types::{ExportSymbol, FileAnalysis};
 

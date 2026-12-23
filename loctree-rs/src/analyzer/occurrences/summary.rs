@@ -453,7 +453,7 @@ pub struct GroupedEntity {
     pub label: String,
     /// Definition sites in this group, as `(file, line)`. A definition is
     /// where the entity lives, not somebody calling it — counting it among
-    /// "production caller(s)" overstated fan-in by one everywhere (N05).
+    /// "production caller(s)" overstated fan-in by one everywhere.
     pub definitions: Vec<(String, usize)>,
     /// Production-scope non-definition hits in this group, as
     /// `(file, line, role)`, in the order they appear in the input

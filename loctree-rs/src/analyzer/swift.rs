@@ -834,14 +834,14 @@ pub(crate) fn protocol_witness_credits(
 }
 
 /// Credit framework-reached declarations the identifier scan cannot see
-/// (LCT-G01 class G false-dead family, W9-A + W9-B + W3-05):
+/// Protocol witnesses:
 /// - a type conforming to [`SWIFT_ENUMERATED_CONFORMANCES`] plus its
 ///   requirement members (`previews`, `test*`/lifecycle methods),
 /// - `var body` when the file declares a conformance to a
 ///   [`SWIFT_BODY_REQUIREMENT_PROTOCOLS`] protocol (directly or via
 ///   `extension`),
 /// - `func`/`var`/`let` members matching requirements of protocols
-///   declared in the snapshot (W3-05) **or** curated AppKit/UIKit
+///   declared in the snapshot  **or** curated AppKit/UIKit
 ///   delegate/datasource lists ([`SWIFT_PROTOCOL_DISPATCH_REQUIREMENTS`])
 ///   as fallback when the protocol is outside the snapshot.
 ///
@@ -1131,12 +1131,8 @@ fn collect_binding_exports(
                 {
                     continue;
                 }
-                // `fn new` is the default constructor: generated Swift
-                // exposes it as the `Owner(...)` initializer. A named factory
-                // marked #[uniffi::constructor] (`fn create`) is generated as
-                // a static `Owner.create(...)` and must link as a method on
-                // the owner, never via the initializer (ported from claude
-                // 1c690726).
+                // A default constructor maps to the Swift initializer. Named constructors
+                // produce static methods on the owner instead.
                 if symbol == "new" {
                     UniffiKind::Constructor
                 } else {
@@ -2573,7 +2569,7 @@ func perform(_ payload: Payload, _ state: State, _ callback: Listener, _ error: 
                 ("load_item", 3, 3),
                 // `Worker()` reaches the type and its default constructor
                 // `fn new`; the named factory links only through the
-                // generated static `Worker.create()` (claude 1c690726).
+                // generated static `Worker.create()`.
                 ("Worker", 5, 4),
                 ("new", 9, 4),
                 ("Worker", 5, 5),
@@ -2616,7 +2612,7 @@ func perform(_ payload: Payload, _ state: State, _ callback: Listener, _ error: 
     }
 
     #[test]
-    fn g8_string_literal_words_are_not_symbol_usages() {
+    fn string_literal_words_are_not_symbol_usages() {
         let src = r#"
 struct Sidebar {
     func title() -> String {
@@ -2638,7 +2634,7 @@ struct Sidebar {
     }
 
     #[test]
-    fn g8_string_with_escaped_quote_still_blanks_fully() {
+    fn string_with_escaped_quote_still_blanks_fully() {
         // An escaped quote inside the literal must not end the blanked span
         // early and let the trailing word ("Editor") leak through as a
         // usage.
@@ -2651,7 +2647,7 @@ struct Sidebar {
     }
 
     #[test]
-    fn g8_code_outside_strings_still_scans_normally() {
+    fn code_outside_strings_still_scans_normally() {
         let src = r#"
 struct Sidebar {
     func run() {
@@ -2803,7 +2799,7 @@ extension WorkspaceCacheStore: Searchable {}
 
     #[test]
     fn credits_preview_provider_type_and_previews_requirement() {
-        // LCT-G01 family (W9-A): Xcode enumerates PreviewProvider
+        // Protocol witness: Xcode enumerates PreviewProvider
         // conformances; neither the type nor its `previews` requirement is
         // ever referenced by identifier, yet both are live.
         let src = "import SwiftUI\n\nstruct ContentView_Previews: PreviewProvider {\n    static var previews: some View {\n        ContentView()\n    }\n}\n";
@@ -3126,7 +3122,7 @@ import struct Module.MyStruct
     }
 
     #[test]
-    fn w3_05_swift_protocol_witness_not_dead() {
+    fn swift_protocol_witness_not_dead() {
         // Custom protocol is not on the curated AppKit/SwiftUI lists.
         // Witness lives in a different file so same-file identifier
         // coincidence (parse_local_uses seeing the impl as a "use" of the
@@ -3237,7 +3233,7 @@ extension PanelWitness: PayloadMatching {
     }
 
     #[test]
-    fn w3_05_swift_same_module_call_not_dead() {
+    fn swift_same_module_call_not_dead() {
         let callee = analyze_swift_file(
             "func runtimePackMatchesCarrier(_ pack: String) -> Bool { true }\nfunc unusedScratch() {}\n",
             "Sources/App/RuntimePackMenuPolicy.swift".to_string(),

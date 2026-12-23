@@ -53,12 +53,10 @@ pub struct FindParams {
     ///   only `cross_matches` (files where 2+ terms meet); the other
     ///   match buckets are emptied so callers don't reason on partial OR
     ///   hits.
-    /// - `literal`: the W1 exact-identifier truth layer. Scans raw source
-    ///   bytes for identifier-boundary occurrences and returns them in
-    ///   `literal_matches`; the AST/fuzzy buckets are emptied. At parity
-    ///   with `loct occurrences` / `loct find --literal` — same multi-
-    ///   literal engine (`NameA|NameB` → `match_mode: multi_literal`).
-    ///   "Not found" means not found.
+    /// - `literal` scans source bytes for whole identifiers and returns
+    ///   the matches in `literal_matches`. The AST and fuzzy result lists
+    ///   are empty. As with `loct find --literal`, separate multiple names
+    ///   with `|` to select `match_mode: multi_literal`.
     #[serde(default = "default_mode")]
     pub mode: String,
     /// Optional language tag filter (`rust`, `typescript`, `python`, ...).
@@ -146,7 +144,7 @@ pub struct FindResponse {
     /// behavior (current value: `"v1-string"`).
     pub symbol_id_version: &'static str,
     /// **Literal mode only.** Exact identifier-boundary occurrences from the
-    /// W1 truth layer, byte-for-byte identical to `loct occurrences` /
+    /// truth layer, byte-for-byte identical to `loct occurrences` /
     /// `loct find --literal`. Absent (omitted from JSON) for every other mode,
     /// so existing clients are unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -441,7 +439,7 @@ fn paginate_response(
 /// Scan the snapshot's files for literal identifier-boundary occurrences of
 /// `ident`, reading raw bytes from disk relative to `base`.
 ///
-/// This is the LSP surface of the W1 literal truth layer. It reuses the shared
+/// This is the LSP surface of the literal truth layer. It reuses the shared
 /// [`loctree::analyzer::occurrences::scan_files_for_literal_query`] path — the
 /// same multi-literal-aware engine `loct occurrences` / `loct find --literal`
 /// and the MCP `find(mode=literal)` use — so every surface reports the

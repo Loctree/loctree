@@ -489,7 +489,7 @@ pub(crate) fn resolve_python_candidate(
             return canonical_rel(&candidate, root).or_else(|| canonical_abs(&candidate));
         }
 
-        // G5: this directory is neither a regular package (`__init__.py`)
+        // this directory is neither a regular package (`__init__.py`)
         // nor a qualifying namespace package — refuse it outright instead of
         // falling through to resolve_with_extensions_hint below. That
         // function's directory branch unconditionally resolves ANY existing
@@ -505,7 +505,7 @@ pub(crate) fn resolve_python_candidate(
     resolve_with_extensions_hint(candidate, root, exts, Some("py"))
 }
 
-/// G5: a namespace package (PEP 420 — no `__init__.py`) is only a real import
+/// a namespace package (PEP 420 — no `__init__.py`) is only a real import
 /// target when `dir` (a) is actually reachable from one of the registered
 /// `py_roots` and (b) directly looks package-shaped: it either holds a `.py`/
 /// `.pyi` file itself, or a direct child subdirectory that is a regular
@@ -1542,7 +1542,7 @@ pub(crate) fn resolve_rust_import(
         return module_path.and_then(|p| canonical_rel(&p, root));
     }
 
-    // W5-03: Handle filesystem paths (include_str!, include_bytes!, build.rs reads, rerun-if-changed)
+    // Handle filesystem paths (include_str!, include_bytes!, build.rs reads, rerun-if-changed)
     if let Some(resolved) = resolve_rust_filesystem_path(source, file_path, crate_root, root) {
         return Some(resolved);
     }
@@ -1666,7 +1666,7 @@ pub(crate) fn resolve_rust_import(
         if !source.contains("::") {
             return None;
         }
-        // G4.3: a bare `use foo::Bar;` that didn't resolve as a workspace
+        // a bare `use foo::Bar;` that didn't resolve as a workspace
         // member or a `path = "../foo"` dependency above still isn't
         // automatically a *local* module. If `foo` is a dependency this
         // crate's own manifest actually declares (registry or otherwise) and
@@ -1800,7 +1800,7 @@ pub(crate) fn resolve_cross_crate_import(
         return canonical_rel(&file, root);
     }
 
-    // G3: crate pulled in via a `path = "../foo"` dependency declared on the
+    // crate pulled in via a `path = "../foo"` dependency declared on the
     // importing crate's OWN manifest, without being listed under
     // `[workspace].members` (wezterm-style: termwiz, mux, codec are wired
     // together purely through path deps). `get_workspace_members` above only
@@ -1826,7 +1826,7 @@ pub(crate) fn resolve_cross_crate_import(
 }
 
 /// Resolve `crate_ident::remainder` against the path dependencies declared on
-/// the nearest Cargo.toml above `crate_root` — the G3 fallback for crates
+/// the nearest Cargo.toml above `crate_root` — the fallback for crates
 /// that participate via `path = "../foo"` without being workspace members.
 fn resolve_path_dependency_import(
     crate_ident: &str,
@@ -1891,7 +1891,7 @@ fn get_declared_dependencies(manifest_path: &Path) -> Arc<HashSet<String>> {
     arc
 }
 
-/// G4.3: does the importing crate's own manifest declare `ident` as a
+/// does the importing crate's own manifest declare `ident` as a
 /// dependency (registry or path — either way, the identifier belongs to an
 /// external crate, not a local module)?
 pub(crate) fn is_declared_external_dependency(ident: &str, crate_root: &Path, root: &Path) -> bool {
@@ -1927,7 +1927,7 @@ fn get_local_mod_declarations(crate_root: &Path) -> Arc<HashSet<String>> {
     arc
 }
 
-/// G4.3: is there an explicit `mod <ident>;` (or `pub mod <ident>;` /
+/// is there an explicit `mod <ident>;` (or `pub mod <ident>;` /
 /// `pub(crate) mod <ident>;`) declaration in one of the crate's likely
 /// module-tree entry files? A real local module is always brought into scope
 /// this way; a bare filesystem coincidence (a local file sharing a
@@ -3922,7 +3922,7 @@ mod tests {
     }
 
     #[test]
-    fn g5_namespace_package_rejects_bare_dir_with_only_deep_py_file() {
+    fn namespace_package_rejects_bare_dir_with_only_deep_py_file() {
         // A `scripts` dir with no package shape at all: only non-Python
         // content at the top, and a single .py file buried several levels
         // down. Nothing about this directory looks like a namespace package
@@ -3946,7 +3946,7 @@ mod tests {
     }
 
     #[test]
-    fn g5_namespace_package_accepts_directly_package_shaped_dir() {
+    fn namespace_package_accepts_directly_package_shaped_dir() {
         // Sanity check: a directory that DOES directly look like a namespace
         // package (holds a .py file itself, or a direct child that is a
         // regular/namespace package) must still resolve — the fix bounds the
@@ -4105,7 +4105,7 @@ mod tests {
     }
 
     #[test]
-    fn g4_4_module_file_then_subdirectory_resolves_to_submodule() {
+    fn module_file_then_subdirectory_resolves_to_submodule() {
         // store.rs declares `pub mod entry;` backed by a store/entry.rs file
         // living *alongside* store.rs (not inside a store/mod.rs facade).
         // `crate::store::entry::KvEntry` must resolve to store/entry.rs, not
@@ -4197,7 +4197,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_03_crosslang_resolution_deterministic() {
+    fn crosslang_resolution_deterministic() {
         let dir = TempDir::new().unwrap();
         let src = dir.path().join("src");
         fs::create_dir_all(&src).unwrap();
@@ -4268,7 +4268,7 @@ mod tests {
         assert_eq!(query("Unique"), ["src/b.rs"]);
     }
 
-    fn band1_glob_crate(root: &Path, files: &[(&str, &str)]) {
+    fn glob_crate(root: &Path, files: &[(&str, &str)]) {
         fs::write(
             root.join("Cargo.toml"),
             "[package]\nname = \"globs\"\nversion = \"0.1.0\"\n",
@@ -4284,10 +4284,10 @@ mod tests {
     }
 
     #[test]
-    fn band1_glob_prelude_chain_resolves_item_to_defining_file() {
+    fn glob_prelude_chain_resolves_item_to_defining_file() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
-        band1_glob_crate(
+        glob_crate(
             root,
             &[
                 (
@@ -4313,10 +4313,10 @@ mod tests {
     }
 
     #[test]
-    fn band1_explicit_item_shadows_glob_and_conflicting_globs_are_ambiguous() {
+    fn explicit_item_shadows_glob_and_conflicting_globs_are_ambiguous() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
-        band1_glob_crate(
+        glob_crate(
             root,
             &[
                 (
@@ -4347,7 +4347,7 @@ mod tests {
     }
 
     #[test]
-    fn band1_glob_cycles_terminate_and_long_chains_hit_the_cap() {
+    fn glob_cycles_terminate_and_long_chains_hit_the_cap() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         let mut files: Vec<(String, String)> = vec![
@@ -4376,7 +4376,7 @@ mod tests {
             .iter()
             .map(|(rel, body)| (rel.as_str(), body.as_str()))
             .collect();
-        band1_glob_crate(root, &borrowed);
+        glob_crate(root, &borrowed);
 
         assert_eq!(
             resolve_glob_reexported_item(&root.join("src/cyc_a.rs"), "Anything", Some(root)),
@@ -4400,8 +4400,8 @@ mod tests {
     }
 
     #[test]
-    fn band1_path_dependency_outside_scan_root_stays_unresolved() {
-        // Named semantic delta of the Band 1 codex base: the `canonical_abs`
+    fn path_dependency_outside_scan_root_stays_unresolved() {
+        // Named semantic delta of the resolver: the `canonical_abs`
         // fallback was removed from the Rust resolver, so files that live
         // outside the scan root are no longer resolution targets. This test
         // is the falsifier: if someone reintroduces out-of-root resolution,
@@ -4495,7 +4495,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_03_cross_crate_reexport_consumers_visible() {
+    fn cross_crate_reexport_consumers_visible() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
 
@@ -4617,7 +4617,7 @@ mod tests {
     }
 
     #[test]
-    fn g3_path_dependency_resolves_without_workspace_membership() {
+    fn path_dependency_resolves_without_workspace_membership() {
         // Crate A depends on Crate B via `path = "../b"`, but there is NO
         // `[workspace]` manifest at all (wezterm-style: some crates are wired
         // together purely through path deps, never registered as workspace
@@ -4655,9 +4655,9 @@ mod tests {
     }
 
     #[test]
-    fn g4_3_dependency_name_never_falls_back_to_coincidental_local_file() {
+    fn dependency_name_never_falls_back_to_coincidental_local_file() {
         // `rmp` is declared as a REGISTRY dependency (no path — this is not a
-        // G3 path-dep scenario), and an unrelated local file `rmp.rs` happens
+        // path-dep scenario), and an unrelated local file `rmp.rs` happens
         // to share the name. `use rmp::Serializer;` must not coincidentally
         // resolve to that local file: there is no `mod rmp;` anywhere
         // bringing it into the module tree, so it is not actually reachable
@@ -4684,7 +4684,7 @@ mod tests {
     }
 
     #[test]
-    fn g4_3_local_module_with_matching_mod_declaration_still_resolves() {
+    fn local_module_with_matching_mod_declaration_still_resolves() {
         // Sanity check for the gate above: a *genuine* local module that
         // happens to share a dependency's name (declared via `mod rmp;`)
         // must still resolve locally — the gate only refuses the

@@ -5,23 +5,8 @@
 //! `# mypy:`, and `# shellcheck disable` directive in the repo as a structured
 //! record (kind / file / line / snippet / rule_id).
 //!
-//! # Tier boundary (LITERAL-ONLY, free-tier scope)
-//!
-//! This module ships in the **free tier** of Loctree. It performs **regex /
-//! literal string matching only**. There is NO embedding-based similarity,
-//! NO LLM classification, NO "this suppression looks suspicious because
-//! semantically similar ones in other files were fixed" scoring. Every match
-//! is reported verbatim with the exact line snippet that triggered it.
-//!
-//!
-//! Why this matters: the silencer surface is one of the highest-leverage
-//! "forgotten gems" detectors in any repo (parked `#[allow(dead_code)]`
-//! frequently flags real work the team forgot about). Keeping it free-tier
-//! means every operator can run `loct suppressions --summary` on day one
-//! without paying for semantic infrastructure. Semantic add-ons later are
-//! pure delta value, never the gate.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Matches are lexical. The inventory includes the source snippet so callers
+//! can review a directive in context without inferring the author's intent.
 
 use regex::Regex;
 use serde::Serialize;
@@ -536,7 +521,7 @@ enum RustCarry {
 /// scanners from matching `#[allow(...)]` / `unsafe { }` / `#[ignore]` tokens
 /// that live inside multi-line help-text string constants or block comments
 /// (the most common false positive when a tool documents the very directives it
-/// detects). It is still literal/lexical (free-tier); no semantic enrichment.
+/// detects). It is still literal/lexical; no semantic enrichment.
 fn rust_scan_line(line: &str, start: RustCarry, until: usize) -> (RustCarry, bool) {
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -2168,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_05_suppressions_respect_gitignore() {
+    fn suppressions_respect_gitignore() {
         let tmp = TempDir::new().unwrap();
         init_git_fixture(tmp.path());
         write(tmp.path(), ".gitignore", "tmp/\n");
@@ -2222,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_05_suppressions_respect_loctignore() {
+    fn suppressions_respect_loctignore() {
         let tmp = TempDir::new().unwrap();
         init_git_fixture(tmp.path());
         write(tmp.path(), ".loctignore", "parked/\n");

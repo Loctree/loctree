@@ -1,6 +1,6 @@
 import AppKit
 
-/// The three syntactic shapes `c69205db` fenced, declared the way AppKit code
+/// The three syntactic shapes, declared the way AppKit code
 /// usually declares them — in an extension, in a sibling file. None of them has
 /// a Swift call site anywhere, and none ever will: the framework reaches them by
 /// selector, by protocol witness, or from the superclass. "No references" is

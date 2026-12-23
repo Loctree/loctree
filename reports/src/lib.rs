@@ -427,9 +427,7 @@ mod tests {
     }
 
     // ────────────────────────────────────────────────────────────────────
-    // Editorial styling discipline (plan 24) — assert the polished surface.
-    // These tests guard the loctree-com /cloud styling alignment so future
-    // refactors do not silently regress the public artifact's identity.
+    // Check that report styles survive rendering.
     // ────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -449,11 +447,11 @@ mod tests {
         assert!(html.contains("report-identity-badge"));
         assert!(
             !html.contains("Checkout"),
-            "no SaaS checkout copy in artifact"
+            "no hosted checkout copy in artifact"
         );
         assert!(
             !html.contains("Buy now"),
-            "no SaaS purchase CTA in artifact"
+            "no hosted purchase CTA in artifact"
         );
     }
 
@@ -558,11 +556,11 @@ mod tests {
         );
         assert!(
             !html.contains("/api/checkout"),
-            "no SaaS checkout endpoints"
+            "no hosted checkout endpoints"
         );
         assert!(
             !html.contains("Add Cloud Sync"),
-            "no SaaS purchase CTAs in static artifact"
+            "no hosted purchase CTAs in static artifact"
         );
     }
 

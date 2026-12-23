@@ -32,7 +32,7 @@ fn compile_path_filter_for_platform(
     pattern
         .map(|pattern| {
             let trimmed = pattern.trim_start_matches("./").trim_matches('/');
-            // Segment test ported from codex `aa85a6db` (tree.rs:19-31):
+            // Segment test (tree.rs:19-31):
             // `-` and `_` are plain path characters, not regex syntax, so
             // `my-dir` anchors on whole segments instead of degrading to a
             // substring regex.
@@ -117,7 +117,7 @@ struct WalkContext<'a> {
 /// Enumerate the entries of a directory after re-asserting that its
 /// canonical form is a descendant of `allowed_root`.
 ///
-/// SaaS-safety helper for [`walk`]: callers have typically already
+/// Path validation helper for [`walk`]: callers have typically already
 /// validated `dir` against `allowed_root` upstream, but Semgrep's
 /// `tainted-path` analysis only follows local data-flow. The
 /// [`crate::fs_utils::SanitizedPath`] gate inside `read_dir_within`
@@ -143,7 +143,7 @@ fn walk(
         return Ok(false);
     }
 
-    // SaaS-safety: `ctx.root_canon` arrives from `--root`, `LOCT_CACHE_DIR`,
+    // Path validation: `ctx.root_canon` arrives from `--root`, `LOCT_CACHE_DIR`,
     // or the MCP payload, so even though `dir_canon` was checked against it
     // a few lines above, that guard is invisible to Semgrep's local
     // `tainted-path` data-flow analysis. `read_dir_within_root` re-runs

@@ -216,7 +216,7 @@
       <button id="cta" class="cta">Copy Agent Context</button>`;
   }
 
-  // ── Literal scope (Task 6) ──────────────────────────────────────────────
+  // ── Literal scope  ──────────────────────────────────────────────
   // A literal pill is a string-match surface: header + grouped occurrence list
   // + optional Load more. No blast/exports/body/findings (not applicable).
 
@@ -314,7 +314,7 @@
     }));
   }
 
-  // ── Scope-switcher resolution surfaces (Task 5) ─────────────────────────
+  // ── Scope-switcher resolution surfaces  ─────────────────────────
 
   // Render an inline candidate list (many bodies) IN PLACE of the normal pill.
   function renderCandidates(query, items) {

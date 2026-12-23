@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// Read a Rust module file after re-asserting that its canonical form is a
 /// descendant of `allowed_root` (the crate root).
 ///
-/// SaaS-safety helper for [`CrateModuleMap::scan_module`]: although the
+/// Path validation helper for [`CrateModuleMap::scan_module`]: although the
 /// recursive scanner only ever builds module paths via `PathBuf::join` on
 /// `self.crate_root`, the crate root itself originates from operator input
 /// (`--root`, `LOCT_CACHE_DIR`, MCP payload). The
@@ -26,7 +26,7 @@ fn read_module_file_within_root(allowed_root: &Path, file_path: &Path) -> std::i
 }
 
 /// Split a `use {...}` group body on top-level commas, respecting nested
-/// `{}` groups (H4-brace). A naive `.split(',')` cuts nested groups like
+/// `{}` groups. A naive `.split(',')` cuts nested groups like
 /// `process::{Command, Stdio}` apart at the inner comma too.
 fn split_top_level_commas(raw: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -52,7 +52,7 @@ fn split_top_level_commas(raw: &str) -> Vec<&str> {
 /// string. `std::{fs, process::{Command, Stdio}}` has two closing braces;
 /// a naive `.trim_end_matches('}')` on the tail after the first `{` eats
 /// both, corrupting the nested group into `{Command` / `Stdio` fragments
-/// (H4-brace). Returns `None` when the group is unbalanced.
+/// Returns `None` when the group is unbalanced.
 pub(crate) fn split_use_prefix_and_braces(source: &str) -> Option<(&str, &str)> {
     let open = source.find('{')?;
     let prefix = source[..open].trim().trim_end_matches("::");
@@ -82,7 +82,7 @@ pub(crate) fn split_use_prefix_and_braces(source: &str) -> Option<(&str, &str)> 
 /// prefix (`process::`) is intentionally dropped, matching the existing
 /// last-segment semantics used for a plain nested path like `models::Visit`.
 /// Any item whose extracted name would still contain `{`/`}` (unbalanced or
-/// otherwise malformed input) is dropped rather than emitted (H4-brace).
+/// otherwise malformed input) is dropped rather than emitted.
 pub(crate) fn parse_rust_brace_names(raw: &str) -> Vec<(String, String)> {
     expand_use_brace_paths("", raw)
         .into_iter()
@@ -198,7 +198,7 @@ impl CrateModuleMap {
 
     /// Recursively scan a module file and register its submodules.
     ///
-    /// SaaS-safety: `file_path` arrives either as the operator-supplied crate
+    /// Path validation: `file_path` arrives either as the operator-supplied crate
     /// entry point (lib.rs / main.rs under `crate_root`) or as a value derived
     /// from `PathBuf::join` over `self.crate_root` further down the recursion.
     /// Both flows ultimately trace back to `crate_root`, which itself arrives
@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn h4_brace_nested_group_yields_flat_names_without_braces() {
+    fn brace_nested_group_yields_flat_names_without_braces() {
         // `use std::{fs, process::{Command, Stdio}};` — the nested group must
         // expand to its own names, not `{Command` / `Stdio}` fragments.
         let result = parse_rust_brace_names("fs, process::{Command, Stdio}");
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn h4_brace_unbalanced_nested_group_is_dropped_not_corrupted() {
+    fn brace_unbalanced_nested_group_is_dropped_not_corrupted() {
         // Defensive: even if a caller hands in an already-mangled/truncated
         // group, no emitted name may contain a stray `{`/`}`.
         let result = parse_rust_brace_names("fs, process::{Command, Stdio");

@@ -668,7 +668,7 @@ mod tests {
     /// register a git worktree.
     #[test]
     #[serial]
-    fn w5_02_auto_scan_base_does_not_register_worktree() {
+    fn auto_scan_base_does_not_register_worktree() {
         let temp = TempDir::new().unwrap();
         let path = temp.path();
         Command::new("git")

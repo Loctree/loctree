@@ -388,7 +388,7 @@ fn context_has_identifier(context: &str, ident: &str) -> bool {
         .any(|token| token.eq_ignore_ascii_case(ident))
 }
 
-/// Environment variable that holds the SaaS-mode tenant root allowlist.
+/// Environment variable that holds the server tenant root allowlist.
 ///
 /// Format: one or more absolute paths separated by the platform path
 /// separator (`:` on Unix, `;` on Windows). When set, every resolved
@@ -512,7 +512,7 @@ fn assemble_lexical_path(input: &str) -> io::Result<PathBuf> {
 ///
 /// `loctree-mcp` exposes filesystem-rooted tools (`context`, `slice`,
 /// `find`, `impact`, ...) to a calling agent over the MCP wire. The
-/// `project` parameter is therefore **untrusted input** in the SaaS
+/// `project` parameter is therefore **untrusted input** in the hosted
 /// posture: a hosted client, a misbehaving local agent, or a prompt
 /// injection inside otherwise-trusted agent traffic can put arbitrary
 /// strings into it. Without validation, `PathBuf::from(project)` would
@@ -987,7 +987,7 @@ fn read_literal_universe_contents(
 /// Run the literal occurrence scan over a snapshot's files, reading raw bytes
 /// from disk relative to `base`.
 ///
-/// This is the MCP surface of the W1 literal truth layer. It deliberately
+/// This is the MCP surface of the literal truth layer. It deliberately
 /// reuses [`loctree::analyzer::occurrences::scan_files_for_literal_query`] — the
 /// *same* multi-literal-aware scanner path `loct occurrences` /
 /// `loct find --literal` use — so MCP results are byte-for-byte identical to
@@ -2089,7 +2089,7 @@ impl LoctreeServer {
     /// Every MCP tool funnels its caller-supplied `project` string through this
     /// helper before any filesystem operation. The validation below sits in
     /// front of `PathBuf::from`/`canonicalize` precisely so the MCP server is
-    /// safe under the SaaS threat model where the calling agent (Claude,
+    /// safe on a shared server where the calling agent (Claude,
     /// Codex, Gemini, or a hosted client) is NOT trusted to stay inside the
     /// repo. See `validate_project_path` for the rule set and rejection model.
     ///
@@ -3358,7 +3358,7 @@ impl LoctreeServer {
             return tool_json_response("find", Some(&project), payload);
         }
 
-        // Mode: literal - exact identifier-boundary scan (W1 literal truth layer).
+        // Mode: literal - exact identifier-boundary scan (literal truth layer).
         // Reuses the shared multi-literal scanner, so `matches` is
         // byte-for-byte identical to `loct occurrences` / `loct find --literal`
         // for the same snapshot (including agent pipe-OR `A|B`). Fuzzy
@@ -3846,8 +3846,7 @@ impl LoctreeServer {
                 "files": transitive.iter().map(|entry| &entry.file).collect::<Vec<_>>(),
                 "entries": transitive
             },
-            // Fail closed: the graph cannot prove removal safety until
-            // GraphCoverage surfaces are accounted for (trust-repair W2-A).
+            // Return unknown when the graph does not cover all consumers.
             "safe_to_delete": false,
             "removal_assessment": removal_assessment,
             // Walk accounting: `mod` declarers listed but not expanded,
@@ -4706,10 +4705,10 @@ impl LoctreeServer {
         tool_json_response("follow", Some(&project), result)
     }
 
-    /// Inventory source-side silencers across the project (literal-only, free tier).
+    /// Inventory source-side silencers across the project (literal-only).
     #[tool(
         name = "suppressions",
-        description = "Source-side silencer inventory. LITERAL-ONLY detection (free-tier scope): surfaces every Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (with Rust 2024 env-var boilerplate triaged as 'unsafe-env-var'), Semgrep nosemgrep comments, TypeScript @ts-ignore, @ts-expect-error, @ts-nocheck, ESLint eslint-disable, Python # noqa, Python # type: ignore, Python # pylint: disable, Python # mypy:, Shell # shellcheck disable. Returns structured JSON: { matches: [{ kind, file, line, snippet, rule_id }], counts: { kind: count }, files_per_kind: { kind: file_count }, total, total_files }. Filter with kinds=[...]. The inventory does not classify suppressions by intent. Distinct from .loctree/suppressions.toml (that's loctree's OWN finding-suppression file; different concept, similar name)."
+        description = "Source-side silencer inventory. LITERAL-ONLY detection: surfaces every Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (with Rust 2024 env-var boilerplate triaged as 'unsafe-env-var'), Semgrep nosemgrep comments, TypeScript @ts-ignore, @ts-expect-error, @ts-nocheck, ESLint eslint-disable, Python # noqa, Python # type: ignore, Python # pylint: disable, Python # mypy:, Shell # shellcheck disable. Returns structured JSON: { matches: [{ kind, file, line, snippet, rule_id }], counts: { kind: count }, files_per_kind: { kind: file_count }, total, total_files }. Filter with kinds=[...]. The inventory does not classify suppressions by intent. Distinct from .loctree/suppressions.toml (that's loctree's OWN finding-suppression file; different concept, similar name)."
     )]
     async fn suppressions(&self, Parameters(params): Parameters<SuppressionsParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -4839,7 +4838,7 @@ const INSTRUCTIONS_BODY: &str = "Loctree MCP provides one sharp agent surface: 1
                  - tree(project) - Directory structure with LOC counts.\n\
                  - follow(scope) - Pursue signals: dead, cycles, twins, hotspots, trace, commands, events, pipelines.\n\n\
                  SILENCER SURFACE:\n\
-                 - suppressions(project, kinds?) - Source-side silencer inventory: Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (env-var boilerplate split out), Semgrep nosemgrep, TypeScript @ts-ignore, ESLint eslint-disable, Python # noqa, Python # type: ignore, Shell # shellcheck disable. Literal-only detection (free-tier). No semantic classification.\n\n\
+                 - suppressions(project, kinds?) - Source-side silencer inventory: Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (env-var boilerplate split out), Semgrep nosemgrep, TypeScript @ts-ignore, ESLint eslint-disable, Python # noqa, Python # type: ignore, Shell # shellcheck disable. Literal-only detection. No semantic classification.\n\n\
                  POLARIZATION GATE:\n\
                  - prism(task=[a, b, ...]) - Score conceptual smear across task framings. Emits loctree.prism.v1 JSON.\n\n\
                  Reports such as health/findings/audit/coverage stay in the `loct` CLI, not the MCP tool list.\n\
@@ -5351,7 +5350,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_03_activity_tracker_advances() {
+    fn activity_tracker_advances() {
         touch_activity();
         let elapsed1 = time_since_last_activity();
         std::thread::sleep(Duration::from_millis(15));
@@ -5364,7 +5363,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_03_single_instance_lock_unit() {
+    fn single_instance_lock_unit() {
         let temp = TempDir::new().expect("tempdir");
         let project = temp.path();
 
@@ -6577,10 +6576,7 @@ pub fn public_entry() {
             results.iter().all(|item| item["file"] == "src/handler.rs"),
             "file filter should remove same-name symbols in other files: {output}"
         );
-        // `fn find`, not `fn find_helper`: the exact anchor wins over the
-        // substring match. The label is Rust-native since 70f8e9f3 — the
-        // generic, JS-shaped `function {name}` this used to assert no longer
-        // exists for `.rs` paths (see `rust_where_symbol_context`).
+        // An exact Rust declaration should outrank a longer name with the same prefix.
         assert_eq!(
             results[0]["context"].as_str().unwrap_or_default(),
             "fn find",
@@ -6808,7 +6804,7 @@ pub fn public_entry() {
                 obj.insert("universe".to_string(), universe.clone());
             }
         }
-        // Recipes round (E1, MCP parity): the MCP surface now runs the same
+        // The MCP surface now runs the same
         // `enrich_with_snapshot` pass the CLI applies, so snapshot-joined
         // fields exist on top of the raw scanner rows. Assert the enrichment
         // is present, then strip those keys and byte-compare the scanner core.
@@ -7806,7 +7802,7 @@ pub fn page() {
     #[test]
     fn enforce_allowed_root_is_noop_when_unset() {
         // No allowlist configured -> any canonical path passes; this
-        // preserves the pre-SaaS local-trust behavior for operators
+        // preserves the local-trust behavior for operators
         // running the server locally without setting LOCTREE_MCP_ALLOWED_ROOTS.
         enforce_allowed_root(Path::new("/anywhere"), None)
             .expect("unset allowlist must be a no-op");
@@ -8134,7 +8130,7 @@ pub fn page() {
     }
 
     #[test]
-    fn public_mcp_tool_surface_is_polarized_to_twelve_tools() {
+    fn public_mcp_tool_surface_is_limited_to_twelve_tools() {
         // The MCP surface stays intentionally bounded to the library-backed
         // agent workflow. `body` and `diff` close the consumer-parity gap;
         // report commands still belong in the `loct` CLI
@@ -8183,7 +8179,7 @@ pub fn page() {
     }
 
     #[test]
-    fn suppressions_mcp_tool_description_advertises_literal_only_free_tier() {
+    fn suppressions_mcp_tool_description_advertises_literal_matching() {
         let source = include_str!("main.rs");
         // Find the tool-description block for `name = "suppressions"`.
         let mut found = false;
@@ -8217,13 +8213,11 @@ pub fn page() {
         assert!(
             desc_lower.contains("literal"),
             "suppressions tool description MUST advertise 'literal' detection \
-             to keep the free-tier boundary explicit. Found: {description_line}"
+             to describe how matches are selected. Found: {description_line}"
         );
         assert!(
-            desc_lower.contains("free-tier") || desc_lower.contains("paid-tier"),
-            "suppressions tool description MUST name the tier boundary \
-             explicitly (literal or semantic matching). \
-             Found: {description_line}"
+            desc_lower.contains("does not classify suppressions by intent"),
+            "Describe the limits of literal matching. Found: {description_line}"
         );
     }
 
@@ -8476,7 +8470,7 @@ pub fn page() {
     }
 
     #[tokio::test]
-    async fn band3_find_occurrences_alias_reads_tracked_config_and_marks_more() {
+    async fn find_occurrences_alias_reads_tracked_config_and_marks_more() {
         // `mode: "occurrences"` is the CLI spelling of the literal scan and must
         // read the same universe as the CLI: snapshot files PLUS tracked
         // non-AST config/infra text (`*.conf`, ...). Two hits with `limit: 1`

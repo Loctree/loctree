@@ -125,7 +125,7 @@ struct SingleRootResult {
 const MAX_PARALLEL_ROOTS: usize = 4;
 
 /// True for a Makefile recipe line naming a script path (`$(PY) tools/x.py`):
-/// the H8 dispatch class, labelled `call` whichever pass resolved it.
+/// the dispatch class, labelled `call` whichever pass resolved it.
 pub(crate) fn is_makefile_recipe_ref(path: &str, import: &ImportEntry) -> bool {
     let file_name = std::path::Path::new(path)
         .file_name()
@@ -424,7 +424,7 @@ fn scan_single_root(
         .unwrap_or_else(|_| root_path.to_path_buf());
 
     // Ensure core language extensions are always included even if user provided a custom list.
-    // The trailing text-resource group (properties/xml/svg/txt) is the W2-02
+    // The trailing text-resource group (properties/xml/svg/txt) is the
     // literal-truth guarantee: detect-narrowed universes (e.g. Cargo root →
     // rs+toml) must still index the resources rg matches, or
     // `find --literal/--regex` under-reports on auto-detected repos.
@@ -721,13 +721,13 @@ fn scan_single_root(
                         .as_ref()
                         .and_then(|r| r.resolve(spec, options.extensions.as_ref()))
                 } else if ext == "rs" {
-                    // G4.2: this match had no "rs" arm, so Rust `pub use
+                    // this match had no "rs" arm, so Rust `pub use
                     // crate::a::Foo;` reexports (`re.resolved` is already
                     // `None` from the parser — see rust/mod.rs) fell straight
                     // through to `None` forever. Reuse the same Rust import
                     // resolver the import loop below already calls; it
                     // already strips trailing item/brace segments down to the
-                    // owning module file (G4.3/G4.4).
+                    // owning module file.
                     let crate_root = super::resolvers::find_rust_crate_root(&file)
                         .unwrap_or_else(|| root_path.to_path_buf());
                     resolve_rust_import(spec, &file, &crate_root, root_path)
@@ -860,7 +860,7 @@ fn scan_single_root(
                 });
                 if let Some(target) = resolved {
                     // A Makefile recipe script ref is a dispatch fact, not an
-                    // include. H8 below labels it `call` on a fresh scan and
+                    // include. The classifier below labels it `call` on a fresh scan and
                     // persists the resolution; the cached analysis must
                     // re-derive the same label on an incremental scan, or
                     // `loct diff` reports every recipe edge as removed+added.
@@ -1051,7 +1051,7 @@ fn scan_single_root(
 
     resolve_event_constants_across_files(&mut analyses);
 
-    // N10 (audit): a C-family quote-include is `Local` only when its
+    // (audit): a C-family quote-include is `Local` only when its
     // lexically joined target actually exists in the scanned universe.
     // parse_includes_resolved has no root to probe, so the existence check
     // happens here, against the indexed file set: a missing header (or a
@@ -1086,11 +1086,11 @@ fn scan_single_root(
         }
     }
 
-    // H8 (post-audit): a Makefile recipe line naming an explicit script path
+    // (post-audit): a Makefile recipe line naming an explicit script path
     // (`$(PY) tools/probe.py`) is a dispatch fact — the honest replacement
-    // for the bare-name call synthesis N02 removed as fabrication. The
+    // for the bare-name call synthesis removed as fabrication. The
     // parser records candidates as `Dynamic`+`Unknown`; here each one is
-    // verified against the scanned universe (N10 parity) before it earns a
+    // verified against the scanned universe (parity) before it earns a
     // `Local` resolution and a `call` edge.
     {
         let indexed: HashSet<String> = analyses.iter().map(|a| a.path.clone()).collect();
@@ -1153,7 +1153,7 @@ fn scan_single_root(
                     .map(|export| (export.name.clone(), analysis.path.clone()))
             })
             .collect();
-        // G8: path -> language lookup so a bare-name usage can only ever
+        // path -> language lookup so a bare-name usage can only ever
         // resolve to a same-language exporter. Without this, a Swift bare
         // `Foundation` usage could match a same-named `class Foundation`
         // that happens to live in a Python file elsewhere in the repo (probe
@@ -1223,7 +1223,7 @@ fn scan_single_root(
         }
     }
 
-    // G1: Qualified Rust calls can bypass `use`. Require an actual callee
+    // Qualified Rust calls can bypass `use`. Require an actual callee
     // leaf and its module/type owner; global name uniqueness is not identity.
     if cfg.collect_edges
         || (cfg.parsed.graph && options.report_path.is_some())

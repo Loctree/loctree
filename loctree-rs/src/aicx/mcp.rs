@@ -457,7 +457,7 @@ mod tests {
                     "date": "2026-04-28",
                     "kind": "reports",
                     "run_id": "impl-1",
-                    "prompt_id": "cut5",
+                    "prompt_id": "sample",
                     "model": "gpt",
                     "path": "/tmp/chunk.md"
                 }

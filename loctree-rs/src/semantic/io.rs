@@ -87,7 +87,7 @@ fn validate_and_canonicalize_from_root(root: &Path, path: &str) -> anyhow::Resul
 ///
 /// Strict variant: any I/O or validation failure is fatal. Use this when
 /// the analyzer treats unreadable inputs as a bug (`MakeSemantics` does so
-/// by design — see commit `e7a7579`).
+/// by design).
 pub(crate) fn read_validated_semantic_input(path: &str) -> anyhow::Result<String> {
     let canonical = validate_and_canonicalize(path)?;
     std::fs::read_to_string(&canonical)

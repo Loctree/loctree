@@ -1,4 +1,4 @@
-//! Axum route detector (finding H3(a) — recipes round, executor E8).
+//! Detect Axum routes in Rust files.
 //!
 //! This module detects axum's
 //! `.route("path", get(handler))` registration pattern (typically chained
@@ -7,7 +7,6 @@
 //!
 //! ## Wiring
 //!
-//! The integrator closed the original wiring gap on the Layer 1 side:
 //! `analyzer/rust/mod.rs` calls [`detect_axum_routes`] per file at scan
 //! time on original source, so syntax spans retain truthful line numbers.
 //! Comments, string examples and `#[cfg(test)]` items do not count. It assigns the result to
@@ -187,7 +186,7 @@ fn axum_route(call: Node<'_>, source: &str) -> Option<RouteInfo> {
 mod tests {
     use super::*;
 
-    /// H3(a) RED: a Rust fixture with `Router::new().route("/api/x",
+    /// A Rust fixture with `Router::new().route("/api/x",
     /// get(handler))` must produce a non-empty route list.
     #[test]
     fn detects_single_route_with_get_handler() {

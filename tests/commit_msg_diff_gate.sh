@@ -4,9 +4,7 @@
 # FIRE  = gate must emit findings (and exit 1 under STRICT=1)
 # QUIET = gate must be silent and exit 0
 #
-# 060b4e0-shaped failure: subject type=test + production module staged.
-# Honest fleet subjects ([agent/workflow] type:) must parse — Claude's draft
-# almost shipped without that; we lock it here.
+# A test-only subject must not mask a staged production change.
 #
 # 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
@@ -81,7 +79,7 @@ assert_case() {
 # FIRE fixtures
 # ---------------------------------------------------------------------------
 
-# [F1] 060b4e0-shaped: test(example) + production overlay module
+# [F1] test-only subject: test(example) + production overlay module
 write_msg "$tmpdir/f1.msg" \
     '[grok/vc-workflow] test(example): A/B value eval — live model + judge' \
     '' \
@@ -95,7 +93,7 @@ write_staged "$tmpdir/f1.staged" \
     'loctree-rs/src/overlay.rs' \
     'loctree-rs/src/pack.rs' \
     'loctree-rs/tests/example_ab.rs'
-assert_case 'F1 060b4e0-shaped test+prod+no-touch' 1 "$tmpdir/f1.msg" "$tmpdir/f1.staged"
+assert_case 'F1 test-only subject test+prod+no-touch' 1 "$tmpdir/f1.msg" "$tmpdir/f1.staged"
 
 # [F2] type=chore with production Rust
 write_msg "$tmpdir/f2.msg" \
@@ -176,7 +174,7 @@ write_staged "$tmpdir/q2.staged" \
     'loctree-rs/tests/fixtures/example/repo1/src/lib.rs'
 assert_case 'Q2 test type + tests only' 0 "$tmpdir/q2.msg" "$tmpdir/q2.staged"
 
-# [Q3] pack fix honesty (1d58fb4c shape): feat/fix + 1 file + no false no-touch
+# [Q3] pack fix honesty: feat/fix + 1 file + no false no-touch
 write_msg "$tmpdir/q3.msg" \
     '[grok/vc-workflow] fix(pack): emit Hotspots once in context md' \
     '' \

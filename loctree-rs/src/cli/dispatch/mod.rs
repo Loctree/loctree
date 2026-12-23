@@ -18,7 +18,7 @@ pub use handlers::context::atlas::{
     ContextAtlasManifest, atlas_dir_for_project, materialize_context_atlas,
 };
 pub use handlers::context::render_context_pack_markdown;
-// Cache/doctor resource contract (audit class H): ceilings are re-exported so
+// Cache/doctor resource contract: ceilings are re-exported so
 // the test harness (`tests/cache_rss_bounds.rs`) enforces the same constants
 // the handlers document, instead of duplicating magic numbers.
 pub use handlers::resource_limits::{
@@ -578,7 +578,7 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
         }
 
         Command::EnvTruth(_) => {
-            // EnvTruth is handled specially in dispatch_command (Cut 8)
+            // EnvTruth is handled specially in dispatch_command
         }
 
         Command::Doctor(_) => {

@@ -79,7 +79,7 @@ impl From<io::Error> for ExpansionOutcome {
     }
 }
 
-// B1->B3 seam (landed at integration): the macro expansion cache lives inside
+// The macro expansion cache lives inside
 // the canonical per-checkout bucket (`snapshot_db::checkout_dir`), next to
 // `snapshot.db`, never in the legacy `projects/<id>/` layout. `loct cache
 // clean --project` removes the checkout bucket as a whole, so the macro cache

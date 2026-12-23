@@ -182,7 +182,7 @@ pub(crate) fn analyze_js_file_ast(
 
     visitor.visit_program(&ret.program);
 
-    // N06 (audit): import evidence pass. A file importing any @tauri-apps
+    // (audit): import evidence pass. A file importing any @tauri-apps
     // API (or the legacy `tauri` module) confirms its wrapper-shaped command
     // calls; without that import, a `*Command*`-named wrapper stays an
     // unconfirmed smell, and member-call events on receivers that are not a
@@ -486,18 +486,14 @@ impl<'a> Visit<'a> for JsVisitor<'a> {
                 } else if tpl.expressions.is_empty() && tpl.quasis.len() == 1 {
                     self.push_string_literal(&tpl.quasis[0].value.raw, tpl.span);
                 } else if !tpl.expressions.is_empty() {
-                    // H3(b): a template literal WITH interpolations (e.g.
+                    // a template literal WITH interpolations (e.g.
                     // `/api/manual-analyze/${markerId}`) used to vanish entirely
                     // from string_literals because only the empty-expressions
                     // branch above ever recorded anything. Record a
                     // pattern-form literal instead — each `${...}` collapsed to
                     // `*` — so route-shaped dynamic literals stay visible to
                     // downstream consumers (e.g. route/endpoint detection).
-                    // NOTE: `StringLiteral` (types.rs) has no `is_dynamic` flag
-                    // and types.rs is outside this executor's edit surface, so
-                    // the pattern form is recorded via the plain `value` field;
-                    // flagged for the integrator in case a dedicated marker is
-                    // wanted later.
+                    // StringLiteral stores dynamic patterns in its value field.
                     let mut pattern = String::new();
                     for (i, quasi) in tpl.quasis.iter().enumerate() {
                         pattern.push_str(&quasi.value.raw);
@@ -1110,7 +1106,7 @@ let count = $state(0);
 
     #[test]
     fn test_class_method_multiline_async_promise_is_local_symbol() {
-        // Band 3 canary: a multiline `async verifySession(...): Promise<...>`
+        // canary: a multiline `async verifySession(...): Promise<...>`
         // class method must resolve as a symbol (`where-symbol` / `body`
         // depend on `local_symbols`). Constructors are noise and TS overload
         // signatures are bodiless, so only the implementation is recorded.
@@ -1381,7 +1377,7 @@ export default class HeroSection {}
         );
     }
 
-    /// H3(b) RED: a template literal WITH interpolations must still surface
+    /// a template literal WITH interpolations must still surface
     /// as a (pattern-form) string literal instead of vanishing entirely.
     #[test]
     fn test_dynamic_template_literal_recorded_as_pattern() {

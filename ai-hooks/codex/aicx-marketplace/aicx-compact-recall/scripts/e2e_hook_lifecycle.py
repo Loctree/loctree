@@ -266,7 +266,7 @@ def main() -> int:
     if shutil.which("tmux") is None:
         raise SystemExit("tmux is required for the real Codex TUI lifecycle test")
 
-    operator_home = Path.home()
+    source_home = Path.home()
     version = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text())["version"]
 
     with tempfile.TemporaryDirectory(prefix="aicx-codex-lifecycle-") as tmp_name:
@@ -274,7 +274,7 @@ def main() -> int:
         work = home / "workspace"
         work.mkdir()
         subprocess.run(["git", "init", "-q", str(work)], check=True)
-        auth = operator_home / ".codex" / "auth.json"
+        auth = source_home / ".codex" / "auth.json"
         if auth.exists():
             (home / "auth.json").symlink_to(auth)
 

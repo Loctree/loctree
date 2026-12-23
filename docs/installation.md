@@ -61,6 +61,13 @@ loctree-lsp --version
 > AICX (`aicx` / `aicx-mcp`) is owned by the sibling [`Loctree/aicx`](https://github.com/Loctree/aicx) repo and
 > publishes separately as `@loctree/aicx`. The full `curl | bash` bundle includes both AICX binaries too.
 
+### Switching npm wrapper names
+
+Run `npm ls -g --depth=0` to identify the installed wrapper. If you have
+`loctree`, run `npm uninstall -g loctree`. If you have `@loctree/loct`, run
+`npm uninstall -g @loctree/loct`. Then run `npm install -g @loctree/loctree`.
+Removing the previous wrapper first prevents conflicts over command names.
+
 ## Homebrew
 
 Install via the official Homebrew taps:

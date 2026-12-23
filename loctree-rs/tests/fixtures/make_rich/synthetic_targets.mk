@@ -33,6 +33,6 @@ release: build
 	@cp $(ARTIFACTS) dist/
 	@tar -czf dist/release-$(VERSION).tar.gz dist/
 
-# Private/internal target — prefix `_` convention; T2 must classify as Internal.
+# Private/internal target — prefix `_` convention; classified as Internal.
 _internal-cleanup:
 	@find . -name '*.tmp' -delete

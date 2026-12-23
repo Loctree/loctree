@@ -257,7 +257,7 @@ fn typed_errors_for_bad_query_and_unsupported_language() {
 
     // `ruby` is not in `loctree-ast`'s default Parsers (js/ts/tsx/python) — this
     // is the canonical `language_unsupported` shape. (Python used to sit here, but
-    // it gained a real extractor — see W1-01.)
+    // it gained a real extractor — see.)
     let unsupported = params("ruby", "(program) @m");
     let err = ast_query::compute(&snapshot, &root, &unsupported)
         .expect_err("ruby has no parser registered");

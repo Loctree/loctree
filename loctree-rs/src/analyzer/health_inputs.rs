@@ -1,71 +1,10 @@
-//! One health vector, one number.
+//! Shared inputs for structural health scores.
 //!
-//! [`super::health_score::calculate_health_score`] has been the single scoring
-//! formula since ffc13063 ("polarize markdown report onto one scorer"). The
-//! split-brain came back anyway, and the reason is structural: the formula is
-//! pure, so the drift cannot live in it — it lives in the *argument*.
-//!
-//! Every wave that hardened a defect gate landed in exactly one producer:
-//!
-//! * W1-03 — namesake duplicate groups stop counting (`findings.rs` only).
-//! * W2-01 — twin parrots score only where the graded dead detector
-//!   independently calls the symbol a defect (`findings.rs` only).
-//! * `counts_as_dead_defect` — the confidence/entrypoint fence, copied
-//!   verbatim into `audit_report.rs`, never into `for_ai.rs`.
-//!
-//! `for_ai.rs` kept scoring the ungated sensor rows. Measured on df35a677 over
-//! one snapshot of this repository: `loct findings --summary` said 85,
-//! `loct --for-ai` said 72. Same commit, same files, same formula — five
-//! disagreeing input fields:
-//!
-//! | field                 | findings (gated) | for-ai (raw) |
-//! |-----------------------|------------------|--------------|
-//! | `breaking_cycles`     | 5 (classified)   | 16 (every strict cycle) |
-//! | `structural_cycles`   | 1 (classified)   | 0 (lazy cycles) |
-//! | `duplicate_exports`   | 56 (class-gated) | 183 |
-//! | `twins_same_language` | class-gated      | ungated |
-//! | `twins_dead_parrots`  | evidence-gated   | ungated |
-//!
-//! So the gates live here, once. Every surface that reports a health number
-//! builds its [`HealthMetrics`] through this module, from the snapshot — which
-//! means the next gate a wave adds cannot land on one surface only.
-//!
-//! Surfaces whose collector genuinely cannot observe the full vector (the audit
-//! collector sees cycles, dead exports and twins — not barrels, cascades or
-//! duplicate exports) do not get to emit a silent third number: they carry
-//! [`AUDIT_BASIS`] next to the figure so the difference is named, not guessed.
-//!
-//! # What this module does *not* guarantee
-//!
-//! One layer of the same lesson is still open, and measuring it is cheaper than
-//! rediscovering it. This module makes every surface apply the same *gates*. It
-//! does not make them read the same *inputs*: `dead_candidates`,
-//! `raw_duplicate_symbols` and `cascade_imports` arrive as arguments, collected
-//! by whichever scan the calling surface ran.
-//!
-//! Measured on 257a5f82 over one snapshot of this repository, after
-//! `analyzer/output.rs` (the HTML report gauge) was moved onto this module:
-//!
-//! | field                 | findings | report gauge | agrees? |
-//! |-----------------------|---------:|-------------:|---------|
-//! | `breaking_cycles`     |        5 |            5 | computed here |
-//! | `structural_cycles`   |        1 |            1 | computed here |
-//! | `twins_same_language` |        2 |            2 | computed here |
-//! | `barrel_chaos_count`  |       99 |           99 | computed here |
-//! | `dead_exports`        |        0 |            4 | **passed in** |
-//! | `twins_dead_parrots`  |        0 |            4 | **passed in** |
-//! | `duplicate_exports`   |       56 |           46 | **passed in** |
-//! | `cascade_imports`     |       23 |          145 | **passed in** |
-//!
-//! The split falls exactly along that line: every field this module derives
-//! from the snapshot agrees, and every field handed to it as an argument does
-//! not. `findings.rs` reads a persisted snapshot; `output.rs` runs inside a
-//! scan and reaches the canonical builder with its own dead-export scan (a
-//! different [`DeadFilterConfig`](crate::analyzer::dead_parrots::DeadFilterConfig))
-//! and its own notion of a cascade. 85 vs 79 on that commit.
-//!
-//! Closing it means giving the collectors one origin, not adding another gate
-//! here — a gate cannot repair a disagreement about what was counted.
+//! Compute cycle and twin classifications from the same snapshot. Callers
+//! supply dead-export candidates, raw duplicates and cascade imports. A
+//! difference in file scope or filtering can change those counts even when
+//! two callers use the same scoring formula. Audit results identify their
+//! narrower set of metrics with [`AUDIT_BASIS`].
 
 use std::collections::HashSet;
 
@@ -90,7 +29,7 @@ use crate::types::FileAnalysis;
 /// `analysis_reports.rs`, the CLI `analysis.rs` handlers — must apply BOTH
 /// steps over the SAME `files`/`include_tests` input, or the twin count
 /// drifts by which surface happened to skip the idiom filter or read a
-/// stale/partial file slice (F6: `detect_exact_twins` was called from 9+
+/// stale/partial file slice (`detect_exact_twins` was called from 9+
 /// sites, each choosing its own `include_tests` and its own file slice —
 /// `findings.rs` read `scan_results.global_analyses` while this module read
 /// `snapshot.files`, two different views of what should be one sensor).
@@ -259,7 +198,7 @@ pub fn structural_defects(
         .collect();
 
     // === Twins: shape evidence gates both the SMELL and the HIGH dimension ===
-    // W2-01: the same evidence that keeps a group out of `duplicate_groups`
+    // the same evidence that keeps a group out of `duplicate_groups`
     // keeps it out of the SMELL dimension. `text` on two SwiftUI views is a
     // name the framework dictates; scoring it as a smell scores the parser.
     let exact_twins = canonical_exact_twins_with_sources(
@@ -280,7 +219,7 @@ pub fn structural_defects(
         .filter(|twin| matches!(categorize_twin(twin), TwinCategory::SameLanguage(_)))
         .count();
 
-    // W2-01: HIGH must not answer "is this symbol unused" twice — once with
+    // HIGH must not answer "is this symbol unused" twice — once with
     // evidence and once without. `find_dead_parrots` knows only the import
     // count, and in a module-scoped language that number carries no signal:
     // Swift `import` is module-level, so every declaration inside the module
@@ -434,7 +373,7 @@ mod tests {
         }
     }
 
-    /// F6 — `canonical_exact_twins` is the one computation every twin-reading
+    /// `canonical_exact_twins` is the one computation every twin-reading
     /// surface must share, but `output::process_root_context` builds its
     /// report-scoped `Snapshot` before semantic facts exist in that stage of
     /// the pipeline (it sets `semantic_facts: None` explicitly). Routing that
@@ -459,11 +398,11 @@ mod tests {
             raw.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
         );
     }
-    /// N13 (audit): every twins-reporting surface goes through
+    /// (audit): every twins-reporting surface goes through
     /// [`canonical_exact_twins`]. A direct `detect_exact_twins(` call
-    /// anywhere else re-opens the F6 drift this module exists to close.
+    /// anywhere else re-opens the drift this module exists to close.
     #[test]
-    fn n13_no_surface_calls_detect_exact_twins_directly() {
+    fn no_surface_calls_detect_exact_twins_directly() {
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let allowed = ["analyzer/twins.rs", "analyzer/health_inputs.rs"];
         let mut offenders = Vec::new();

@@ -968,7 +968,7 @@ pub fn handle_coverage_command(opts: &CoverageOptions, global: &GlobalOptions) -
     DispatchResult::Exit(0)
 }
 
-/// H4(a): "[OK] No coverage gaps found - all production code is tested!"
+/// "[OK] No coverage gaps found - all production code is tested!"
 /// used to print whenever `gaps.is_empty()`, but a repo with ZERO detected
 /// handlers/events (a non-Tauri codebase, or a scan that simply found
 /// nothing to bridge) also produces an empty gap list - and that's not a
@@ -997,7 +997,7 @@ mod coverage_message_tests {
     use super::coverage_gaps_ok_message;
     use crate::snapshot::{CommandBridge, EventBridge, Snapshot};
 
-    /// H4(a) RED: zero handlers AND zero events must not read as "all
+    /// zero handlers AND zero events must not read as "all
     /// production code is tested" - there was nothing to test.
     #[test]
     fn zero_handlers_and_events_is_not_reported_as_full_coverage() {
@@ -1010,7 +1010,7 @@ mod coverage_message_tests {
     }
 
     /// Guard: a real, called, tested handler with no gaps must still read as
-    /// genuine full coverage - the H4(a) fix must not over-fire.
+    /// genuine full coverage - the fix must not over-fire.
     #[test]
     fn real_handler_with_no_gaps_is_reported_as_full_coverage() {
         let mut snapshot = Snapshot::new(vec![".".to_string()]);

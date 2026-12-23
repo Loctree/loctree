@@ -3840,7 +3840,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 /* =============================================================================
- * W2-C: Atlas + Tools sidebar views
+ * Atlas + Tools sidebar views
  * Mirrors the panel/card chrome of cycles + audit so the new sidebar tabs
  * feel native to the existing report.
  * ============================================================================= */
@@ -4163,7 +4163,7 @@ input[type="range"]::-webkit-slider-thumb {
     border-color: rgba(230, 126, 34, 0.30);
 }
 
-.tools-card-section-polarize {
+.tools-card-section-scoring {
     background: rgba(155, 89, 182, 0.14);
     color: #8e44ad;
     border-color: rgba(155, 89, 182, 0.30);

@@ -1,4 +1,4 @@
-//! G9 recipe tests — Swift shapes that drop `implicit_symbol` edges.
+//! recipe tests — Swift shapes that drop `implicit_symbol` edges.
 //!
 //! Each fixture is a temporary directory of `.swift` files, copied from a
 //! real Swift app. Positive tests require the using file's `implicit_symbol`
@@ -135,7 +135,7 @@ fn slice_json(fixture: &std::path::Path, target: &str) -> Value {
 /// The declaration regex never records `actor`, so the constructing file
 /// grows no `implicit_symbol` edge.
 #[test]
-fn g9_actor_is_a_consumer_target() {
+fn actor_is_a_consumer_target() {
     let fixture = write_swift_fixture(&[
         (
             "VoiceLabRuntime.swift",
@@ -154,7 +154,7 @@ fn g9_actor_is_a_consumer_target() {
 /// `is_implicit_symbol_export` drops kind `protocol`, so the view model
 /// that stores `any OnboardingEngine` grows no edge.
 #[test]
-fn g9_protocol_is_a_consumer_target() {
+fn protocol_is_a_consumer_target() {
     let fixture = write_swift_fixture(&[
         (
             "OnboardingEngine.swift",
@@ -177,7 +177,7 @@ fn g9_protocol_is_a_consumer_target() {
 /// regex accepts only `@objc` there, so both types are invisible and the
 /// file that constructs them grows no edges.
 #[test]
-fn g9_attribute_on_declaration_line_is_exported() {
+fn attribute_on_declaration_line_is_exported() {
     let fixture = write_swift_fixture(&[
         (
             "HarnessModel.swift",
@@ -204,7 +204,7 @@ fn g9_attribute_on_declaration_line_is_exported() {
 /// `SettingsSection` only as `extension SettingsSection`, and that name is
 /// recorded as the file's own export, so the usage scan skips it.
 #[test]
-fn g9_extension_uses_the_extended_type() {
+fn extension_uses_the_extended_type() {
     let fixture = write_swift_fixture(&[
         (
             "SettingsViewModel.swift",
@@ -284,7 +284,7 @@ fn assert_big_swift_stored_cap(fixture: &std::path::Path) {
 /// returns before `(name, line)` dedup) gets no edge. This is the shape of
 /// a 3507-line store file.
 #[test]
-fn g9_type_named_after_1500_tokens_gets_edge() {
+fn type_named_after_1500_tokens_gets_edge() {
     let source = big_swift_source();
     assert_late_type_past_stored_cap(&source);
 
@@ -302,7 +302,7 @@ fn g9_type_named_after_1500_tokens_gets_edge() {
 /// `Dictionary`, so it is neither an edge target nor a symbol consumer of
 /// `PromptPanel.swift`.
 #[test]
-fn g9_extension_of_stdlib_type_creates_no_consumers() {
+fn extension_of_stdlib_type_creates_no_consumers() {
     let fixture = write_swift_fixture(&[
         (
             "PromptPanel.swift",
@@ -342,7 +342,7 @@ fn g9_extension_of_stdlib_type_creates_no_consumers() {
 /// no `implicit_symbol` edge to either file: exactly one same-language
 /// exporter is required for protocols too.
 #[test]
-fn g9_ambiguous_protocol_gets_no_edge() {
+fn ambiguous_protocol_gets_no_edge() {
     let fixture = write_swift_fixture(&[
         ("A/Engine.swift", "protocol Engine {}\n"),
         ("B/Engine.swift", "protocol Engine {}\n"),
@@ -354,12 +354,12 @@ fn g9_ambiguous_protocol_gets_no_edge() {
 
 /// `who-imports` for `Late.swift` must list `Big.swift`.
 ///
-/// Same fixture as `g9_type_named_after_1500_tokens_gets_edge`: `LateType`
+/// Same fixture as `type_named_after_1500_tokens_gets_edge`: `LateType`
 /// is first named after the stored usage cap. The graph edge can exist
 /// while `query_who_imports` still drops it, because file-mode confirmation
 /// searches the stored `symbol_usages` list and not the uncapped name set.
 #[test]
-fn g9_who_imports_confirms_edge_past_1500_tokens() {
+fn who_imports_confirms_edge_past_1500_tokens() {
     let source = big_swift_source();
     assert_late_type_past_stored_cap(&source);
     let fixture = write_swift_fixture(&[
@@ -376,10 +376,10 @@ fn g9_who_imports_confirms_edge_past_1500_tokens() {
 
 /// `who-imports` for `SettingsViewModel.swift` must list `SettingsTab.swift`.
 ///
-/// Same fixture as `g9_extension_uses_the_extended_type`. The extension
+/// Same fixture as `extension_uses_the_extended_type`. The extension
 /// file is the consumer of `SettingsSection`.
 #[test]
-fn g9_who_imports_confirms_extension_use() {
+fn who_imports_confirms_extension_use() {
     let fixture = write_swift_fixture(&[
         (
             "SettingsViewModel.swift",
@@ -413,7 +413,7 @@ fn git(root: &std::path::Path, args: &[&str]) {
 /// A later command in one cache must keep an `implicit_symbol` edge when it
 /// rescans after another file changes.
 ///
-/// The fixture is the actor pair from `g9_actor_is_a_consumer_target`, plus
+/// The fixture is the actor pair from `actor_is_a_consumer_target`, plus
 /// `Other.swift`. The temp dir is a git checkout because a non-git root
 /// never reports dirty: the second command would serve the first snapshot
 /// and would not rebuild edges. Appending to `Other.swift` trips
@@ -421,7 +421,7 @@ fn git(root: &std::path::Path, args: &[&str]) {
 /// Swift files. The `App.swift` → `VoiceLabRuntime.swift` edge has to
 /// survive that reuse.
 #[test]
-fn g9_rescan_with_shared_cache_keeps_implicit_edges() {
+fn rescan_with_shared_cache_keeps_implicit_edges() {
     let fixture = write_swift_fixture(&[
         (
             "VoiceLabRuntime.swift",

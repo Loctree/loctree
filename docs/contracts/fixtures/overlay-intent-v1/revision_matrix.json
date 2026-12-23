@@ -1,6 +1,6 @@
 {
   "schema": "loctree.overlay.intent.v1/revision-matrix.test.v1",
-  "doc": "Four-variant revision matrix (C0-01 acceptance): attribution_version-only change mutates overlay_revision but NEVER store_revision; a source-event change mutates both. Each variant embeds a full, schema-valid loctree.overlay.intent.v1 document. The verifier asserts: (1) rerun_identical == baseline on both revisions; (2) attribution_bump keeps store_revision, changes overlay_revision; (3) source_event_change changes both; (4) no variant pair may show a changed store_revision with an unchanged overlay_revision.",
+  "doc": "Four-variant revision matrix: attribution_version-only change mutates overlay_revision but NEVER store_revision; a source-event change mutates both. Each variant embeds a full, schema-valid loctree.overlay.intent.v1 document. The verifier asserts: (1) rerun_identical == baseline on both revisions; (2) attribution_bump keeps store_revision, changes overlay_revision; (3) source_event_change changes both; (4) no variant pair may show a changed store_revision with an unchanged overlay_revision.",
   "variants": {
     "baseline": {
       "inputs": {
@@ -10,7 +10,7 @@
       "overlay": {
         "schema": "loctree.overlay.intent.v1",
         "repo_id": "Loctree/loctree",
-        "snapshot_commit": "48a9526d",
+        "snapshot_commit": "abcd1234",
         "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
         "store_revision": "sr1:5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a",
         "overlay_revision": "ov1:9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b",
@@ -43,7 +43,7 @@
       "overlay": {
         "schema": "loctree.overlay.intent.v1",
         "repo_id": "Loctree/loctree",
-        "snapshot_commit": "48a9526d",
+        "snapshot_commit": "abcd1234",
         "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
         "store_revision": "sr1:5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a",
         "overlay_revision": "ov1:9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b9e3b",
@@ -76,7 +76,7 @@
       "overlay": {
         "schema": "loctree.overlay.intent.v1",
         "repo_id": "Loctree/loctree",
-        "snapshot_commit": "48a9526d",
+        "snapshot_commit": "abcd1234",
         "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
         "store_revision": "sr1:5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a5f0a",
         "overlay_revision": "ov1:7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c7b4c",
@@ -118,7 +118,7 @@
       "overlay": {
         "schema": "loctree.overlay.intent.v1",
         "repo_id": "Loctree/loctree",
-        "snapshot_commit": "48a9526d",
+        "snapshot_commit": "abcd1234",
         "anchor_catalog_revision": "acr1:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
         "store_revision": "sr1:6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b6a1b",
         "overlay_revision": "ov1:8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d8c2d",

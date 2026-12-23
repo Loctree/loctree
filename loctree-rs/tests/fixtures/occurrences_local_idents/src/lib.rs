@@ -11,7 +11,7 @@ pub struct EngineEvent {
     pub text: String,
 }
 
-/// Final event shape used by the W2-B classifier acceptance fixture.
+/// Final event shape used by the classifier acceptance fixture.
 pub struct UtteranceFinal {
     pub utterance_id: u64,
     pub text: String,
@@ -76,7 +76,7 @@ pub fn count(events: &[EngineEvent]) -> usize {
     events.len()
 }
 
-/// Single-line struct-literal emission so the local W2-B classifier can see the
+/// Single-line struct-literal emission so the local classifier can see the
 /// enclosing `{` on the *same* line. The multiline `events.push(EngineEvent {
 /// utterance_id, ... })` above keeps its shorthand sites `unknown` on purpose —
 /// the opening brace is a line up, and the classifier never guesses past the

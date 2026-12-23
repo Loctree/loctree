@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# W2-c fixture: locally-assigned SHOUTING_CASE vars + ANSI colors + shell
+# fixture: locally-assigned SHOUTING_CASE vars + ANSI colors + shell
 # builtins must produce ZERO orphan env reads; $DEPLOY_TOKEN stays a real one.
 set -euo pipefail
 

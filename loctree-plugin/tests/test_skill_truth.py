@@ -17,18 +17,16 @@ def test_main_skill_separates_literal_truth_from_discovery() -> None:
 def test_find_skill_carries_real_regression_examples() -> None:
     text = (PLUGIN_ROOT / "skills/loctree-find/SKILL.md").read_text(encoding="utf-8")
     assert "LOCT_OPEN_BROWSER_ENV" in text
-    assert "38/38" in text
-    assert "22/22" in text
+    assert "hotspots" in text
+    assert "re-export" in text
     assert "--where-symbol" in text
 
 
 def test_compatibility_stub_points_at_canonical_truth() -> None:
-    # 521b42a4 collapsed the legacy ./plugin loader into a deprecation stub;
-    # the stub's only remaining truth is the pointer at the canonical plugin.
     text = (REPO_ROOT / "plugin/README.md").read_text(encoding="utf-8")
-    assert "DEPRECATED" in text
+    assert "Deprecated plugin path" in text
     assert "loctree-plugin/" in text
-    assert "one canonical plugin" in text
+    assert "claude --plugin-dir ./loctree-plugin" in text
 
 
 def test_all_plugin_skills_respect_size_cap_and_have_references() -> None:

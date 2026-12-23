@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Synthetic edge cases for shell semantic analyzer.
-# Each block exercises a class of false positives that T1 ShellSemantics must handle.
+# Each block exercises a class of false positives that ShellSemantics must handle.
 
 set -euo pipefail
 

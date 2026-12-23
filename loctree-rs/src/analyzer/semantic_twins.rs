@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! [memory] 4 members
-//!   services/a/memory_governor.py   services/b/memory_arbiter.py
-//!   services/c/resource_guard.py    services/d/memory_guard.py
+//!   services/a/memory_governor.py services/b/memory_arbiter.py
+//!   services/c/resource_guard.py services/d/memory_guard.py
 //!   why: shared env MEMORY_LIMIT_GB x4, shared import psutil x4
 //! ```
 //!
@@ -23,7 +23,7 @@
 //!   — and (2) structural — a shared env var / IPC command / HTTP route / event,
 //!   or at least two shared imports, or a shared parent directory plus one
 //!   shared import. Either signal alone is silent.
-//! * **Layers are not twins (C10).** Two members connected by a directed
+//! * **Layers are not twins.** Two members connected by a directed
 //!   import / call / boundary path of at most [`REACH_DEPTH`] hops, in either
 //!   direction, are collaborating layers (`apple_live_session.rs ->
 //!   speech_anchor.rs`, `Settings.tsx -> mlx-image.ts -> mlx.rs`). A shared
@@ -891,7 +891,7 @@ fn strip_prefix_label(key: &str) -> &str {
 
 /// Detect subsystem twin groups.
 ///
-/// `boundary` are cross-language edges (Band 4 extractors); the Tauri
+/// `boundary` are cross-language edges; the Tauri
 /// bridges and dispatch edges already in the snapshot are merged in, so a UI
 /// caller and the handler it invokes are layers, never twins.
 pub fn detect_subsystem_twins(

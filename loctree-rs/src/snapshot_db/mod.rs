@@ -1,10 +1,10 @@
-//! Per-checkout SQLite WAL snapshot store and point-query reader (Band 3).
+//! Per-checkout SQLite WAL snapshot store and point-query reader.
 //!
 //! Layout under the cache base (`LOCT_CACHE_DIR` or the platform cache):
 //!
 //! ```text
-//! checkouts/<checkout_id>/snapshot.db        sealed, one writer, WAL readers
-//! blobs/<ANALYSIS_GENERATION>/analyses.db    shared content-addressed seeds
+//! checkouts/<checkout_id>/snapshot.db sealed, one writer, WAL readers
+//! blobs/<ANALYSIS_GENERATION>/analyses.db shared content-addressed seeds
 //! projects/<project_id>/...                  0.15.x JSON layout (read fallback)
 //! ```
 //!
@@ -13,14 +13,13 @@
 //! `-wal`, `-shm`) are never hard-linked or shared between checkouts; only
 //! the append-only seed store is shared, and only by content address.
 //!
-//! Frozen public surface (consumed by later bands): [`CheckoutStore`],
+//! Public API: [`CheckoutStore`],
 //! [`StoreStatus`], [`checkout_dir`], [`SNAPSHOT_DB_FILE`].
 //!
-//! B1→B3 seam (landed at integration): Band 1's proc-macro expansion cache
+//! The proc-macro expansion cache
 //! (`analyzer/rust/expand.rs`) lives at
 //! `checkout_dir(root).join("proc_macro_cache")`, inside the per-checkout
-//! bucket next to `snapshot.db`. [`checkout_dir`] is the stable API the seam
-//! landed on; the legacy `projects/<id>/proc_macro_cache` location is dead.
+//! bucket next to `snapshot.db`. [`checkout_dir`] returns this bucket.
 
 pub mod blobs;
 mod checkout;

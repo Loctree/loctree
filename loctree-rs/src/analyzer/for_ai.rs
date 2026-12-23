@@ -449,7 +449,7 @@ fn compute_summary(
     };
     let dead_exports: usize = dead_candidates.len();
     let duplicate_exports: usize = sections.iter().map(|s| s.ranked_dups.len()).sum();
-    // N06 (audit): only import-confirmed gaps (confidence None) may drive
+    // (audit): only import-confirmed gaps (confidence None) may drive
     // the CRITICAL priority; wrapper-spelling smells stay visible in the
     // sections but never claim "runtime errors at invoke".
     let missing_handlers: usize = sections
@@ -626,7 +626,7 @@ fn compute_summary(
 
     let mut health = calculate_health_score(&health_metrics);
 
-    // Coverage warning gate (marbles L5, 2026-05-25): if the analyzed
+    // Coverage warning gate: if the analyzed
     // surface has zero semantic-code-language files, the health number
     // below is structurally meaningless — it scored a CSS/Markdown
     // subset, not the repo. Cap health at 50 and emit a loud warning so
@@ -686,7 +686,7 @@ fn compute_summary(
 /// - `files_analyzed == 0` — empty/unscanned input (G-VACUOUS-HEALTH).
 ///   Returns `kind: no_files_analyzed` so callers render unknown, not HEALTHY.
 /// - `files_analyzed > 0` AND zero semantic-code-language files. Catches the
-///   2026-05-22 `editor-example` case (4 analyzed files, all
+///   `editor-example` case (4 analyzed files, all
 ///   CSS/Markdown, 36 unparsed `.h`/`.m`).
 fn coverage_warning_for(
     analyses: &[FileAnalysis],
@@ -1678,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_04_for_ai_zero_files_json_is_null_not_100() {
+    fn for_ai_zero_files_json_is_null_not_100() {
         let summary = compute_summary(&[], &[], None);
         let json = serde_json::to_value(&summary).unwrap();
         assert!(
@@ -2001,7 +2001,7 @@ mod tests {
         }];
 
         let sections = vec![section];
-        // Tauri marker required after 2026-05-25 non-Tauri gate.
+        // Tauri marker required after non-Tauri gate.
         let analyses = vec![tauri_stack_marker()];
         let wins = extract_quick_wins(&sections, &analyses, None);
 
@@ -2337,7 +2337,7 @@ mod tests {
 
         let sections = vec![section];
         // Tauri marker required for handler quick-wins to be emitted after
-        // the 2026-05-25 non-Tauri gate; without it priorities 1-2 would
+        // the non-Tauri gate; without it priorities 1-2 would
         // be filtered out as Recorder-class false positives.
         let analyses = vec![tauri_stack_marker()];
         let wins = extract_quick_wins(&sections, &analyses, None);
