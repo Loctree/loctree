@@ -210,7 +210,7 @@ impl<'a> JsVisitor<'a> {
                 // fails this (hyphenated event-style label) and is skipped
                 // entirely here, at detection time, so this data can never
                 // surface downstream as a CRITICAL missing-handler finding
-                // (see for_ai.rs, not owned by this executor).
+                // (see for_ai.rs).
                 // `customCommandWrapper("another_cmd", ...)` style wrappers
                 // keep working: "another_cmd" is identifier-shaped.
                 if !name_lower.contains("invoke") && !looks_like_command_identifier(&actual_cmd) {

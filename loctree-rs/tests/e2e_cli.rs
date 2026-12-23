@@ -10546,7 +10546,7 @@ mod dead_truth {
         }
     }
 
-    /// wiftUI owns an `@main App` through framework dispatch. The
+    /// SwiftUI owns an `@main App` through framework dispatch. The
     /// declaration has no ordinary identifier references, but it must never
     /// be presented as high-confidence dead on dead/follow/health surfaces.
     #[test]

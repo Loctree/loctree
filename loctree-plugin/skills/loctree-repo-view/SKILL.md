@@ -1,6 +1,6 @@
 ---
 name: loctree-repo-view
-description: One-shot repository overview — file count, LOC by language, top hubs, health summary. Use at first contact with an unfamiliar repo, when the agent needs the 30-second elevator pitch of "what is this codebase". Triggers on phrases "repo overview", "what is this repo", "/loctree:repo-view", "loct repo-view", "show me the codebase", "repository summary", "loctree repo-view".
+description: Summarize an unfamiliar repository by file count, total lines of code, languages, heavily imported files and structural findings. Use when asked for a repository overview.
 argument-hint: "[no arguments]"
 allowed-tools:
   - mcp__loctree-mcp__repo-view
@@ -8,33 +8,29 @@ allowed-tools:
 
 # /loctree:repo-view — repository overview
 
-Call `mcp__loctree-mcp__repo-view` with the current project (no arguments needed).
+Call `mcp__loctree-mcp__repo-view` with `project` set to the repository
+root. Omit it only when the server already uses that directory.
+See [parameters](references/flags.md).
 
-## What you get
+## Report the overview
 
-- **File count** + total LOC
-- **Language distribution** — bytes/LOC per language (TS/JS/Rust/Python/Shell/Make/Astro/Svelte/Vue/Zig/CSS/etc.)
-- **Top hubs** — files by importer count (`>10` = high fan-in).
-- **Quick wins (`dead_to_remove`)** — full high-confidence dead-export list (not truncated to 3).
-- **Health summary** — cycles, dead exports, twin counts.
-- **Languages list** — flat array (`ts`, `rs`, `shell`, `make`, …). See [references/flags.md](references/flags.md).
+- Summarize `summary.files`, `summary.total_loc`, `summary.edges` and
+  `summary.languages`. The language list describes indexed files. The line
+  count covers the whole scan.
+- List the most imported files from `top_hubs` with their importer counts.
+- Give cycle, dead export and twin counts from `health`. Check snapshot
+  freshness before interpreting them.
+- Use `quick_wins.dead_to_remove` as candidates for review. Check
+  `dead_to_remove_total` and `dead_to_remove_truncated` before describing the
+  list as complete. Verify external and dynamic uses before suggesting edits.
 
-## When to use this vs context
+For example, summarize a small project as *Three Rust files, four lines of
+code and two dependency edges. One export needs a usage check.* Include
+only figures present in the current response. If the server cannot load
+a snapshot, check `loct snapshot-path --json` and run `loct scan` if needed.
 
-- `repo-view` is a **flat overview** — quick read, ~30 lines
-- `context` is a **full Atlas** — six structured cards, ~1KB JSON or ~80 lines markdown
-
-For first-contact orientation: `repo-view` first (cheap), then `context` if more depth needed. The `context` orchestrator already calls repo-view-equivalent under the hood, so don't double-call when you already invoked `/loctree:context`.
-
-## Reporting
-
-Structure as a one-paragraph elevator pitch + a small table:
-
-Report the language, file count, entry points and most imported modules.
-
-Then a 3-column table: Language | Files | LOC.
-
-If the repo has no `.loctree` snapshot yet, call surfaces `not_measured` everywhere — recommend `loct` first scan via the orchestrator.
+Use `context` for entry points, runtime evidence and verification commands.
+Skip a separate overview if the context already answers the question.
 
 ## Pair with
 

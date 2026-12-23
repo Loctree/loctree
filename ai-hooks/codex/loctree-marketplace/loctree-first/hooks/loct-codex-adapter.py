@@ -228,15 +228,20 @@ def _pipeline_head(segment):
     return segment
 
 
-GUIDE = """LOCTREE FIRST — use loct context before searching across a repository. Use loct slice for dependencies and loct impact for consumers."""
-
-ADVISORY = (
-    "LOCTREE RECIPE (advisory) — the command runs unchanged. "
-    "Use loct repo-view for the project, loct focus DIR for a directory, "
-    "loct slice FILE for dependencies and loct impact FILE for consumers. "
-    "Use loct find NAME for literal matches or loct find --regex 'PAT' "
-    "for patterns. This reminder appears once per session and repository."
+RECIPE = (
+    "Use loct context or loct repo-view for the project, loct focus DIR "
+    "for a directory, loct slice FILE before editing and loct impact FILE "
+    "for consumers. Try loct find NAME or loct occurrences NAME for identifiers, "
+    "loct body NAME for source, loct find --regex 'PAT' for raw text and "
+    "loct follow cycles for import cycles. This reminder appears once per "
+    "session and repository. Use a local tool for details Loctree cannot show. "
+    "Report missing queries at https://github.com/Loctree/loctree/issues with "
+    "loct --version, OS, the exact command, a minimal reproducer, expected/actual "
+    "output and snapshot scope/coverage. Remove sensitive data first."
 )
+
+GUIDE = "LOCTREE FIRST — check the repository structure before retrying this search. " + RECIPE
+ADVISORY = "LOCTREE RECIPE (advisory) — the command runs unchanged. " + RECIPE
 
 
 def guard_mode():
@@ -525,7 +530,7 @@ def record_structure(payload):
 
 CONTEXT_TIMEOUT = 4
 SOURCE_MANIFESTS = ("Cargo.toml", "pyproject.toml", "package.json", "go.mod", "Package.swift", "CMakeLists.txt")
-DATA_ROOT_NAMES = frozenset({"internal-artifacts", ".codex", ".claude", ".aicx", ".ai-memories"})
+DATA_ROOT_NAMES = frozenset({"internal-artifacts", "local-artifacts", ".codex", ".claude", ".aicx", ".ai-memories"})
 
 
 def context_command(args, repo, deadline):

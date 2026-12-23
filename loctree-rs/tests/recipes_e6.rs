@@ -100,7 +100,7 @@ fn stem_noise_without_spawn_context_does_not_degrade_confidence() {
     );
 
     // The candidate must also survive `--confidence high` filtering — the
-    // whole point of is that this class of false-positive degrade is why
+    // original downgrade of these candidates explains why
     // `--confidence high` under-reported real dead code.
     let output = loct()
         .current_dir(fixture.path())

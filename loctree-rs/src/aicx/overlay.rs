@@ -148,7 +148,7 @@ pub struct OverlayRef {
 // Full cache key
 // ---------------------------------------------------------------------------
 
-/// The FULL cache key per the brief: every component carried explicitly for
+/// The full cache key includes every component explicitly for
 /// diagnostics. Any single component changing means the cached document and
 /// a fresh emission are different worlds — a cache miss, never a silent reuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

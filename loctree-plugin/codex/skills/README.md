@@ -1,15 +1,11 @@
-# Codex skill mirrors
+# Codex skills
 
-This directory is intentionally empty in v0.1.0. The 9 skills live under `../../skills/<name>/SKILL.md` as canonical Claude Code skill bodies. Codex consumers read the SKILL.md files directly via the path map in `../AGENTS.md` — no duplication.
+The [Codex guide](../AGENTS.md#skills) maps ten workflows to the shared
+[skill files](../../skills/). Read the matching `SKILL.md` and resolve any
+reference files from that skill's directory. This directory contains the
+guide to those files only. Linking it as a skill collection will not
+install the workflows.
 
-If you need codex-specific skill variants (e.g., to strip Claude Code-only frontmatter fields like `allowed-tools` and `argument-hint`), generate them here with a build step:
-
-```bash
-# Example: strip Claude Code frontmatter, write codex-flat skills
-for skill in ../../skills/*/SKILL.md; do
-  name=$(basename "$(dirname "$skill")")
-  awk '/^---$/{f++;next} f==2{print}' "$skill" > "${name}.md"
-done
-```
-
-Until codex shows it cannot parse SKILL.md frontmatter cleanly, this directory stays empty.
+If you linked the guide into your Codex home, resolve the symlink to
+locate the original checkout. For example, from `loctree-plugin/codex/`
+the entry point is [the main skill](../../skills/loctree/SKILL.md).

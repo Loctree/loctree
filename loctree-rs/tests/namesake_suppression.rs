@@ -73,7 +73,7 @@ fn twins_json(root: &Path, cache: &Path) -> Value {
 }
 
 /// Single-module Package.swift: shapeless namesakes stay visible and are
-/// flagged so can skip them. Group count must not shrink.
+/// flagged so callers can skip them. Group count must not shrink.
 #[test]
 fn namesake_single_module_fixture_flags_shapeless_groups() {
     let (fixture, cache) = namesake_fixture();

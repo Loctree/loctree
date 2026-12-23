@@ -372,10 +372,8 @@ export async function assembleViewModel(gw: PillGateway, scope: Scope): Promise<
     };
   }
 
-  // Literal scope: occurrence-list pill . It does NOT use the shared
-  // impact/health sections (blast/findings/exports/body all stay empty) — a
-  // literal is a string match, not a structural target. Assemble from the first
-  // page of `literal_matches`, grouped by file.
+  // Group the first page of literal matches by file. A string match has no
+  // structural target, so the shared impact and health sections stay empty.
   if (scope.kind === 'literal') {
     // NOTE: reference the module-private value, NOT the exported binding — the
     // exported `LITERAL_FIRST_PAGE_LIMIT` compiles to `exports.LITERAL_...`,

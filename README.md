@@ -35,6 +35,9 @@ language server.
 
 **Homebrew**
 
+If you use the old `loctree/tools` tap, run `brew untap loctree/tools` before
+installing from the current tap.
+
 ```sh
 brew install loctree/tap/loct
 ```
@@ -53,7 +56,8 @@ same commands. npm checks who owns those commands before a package's `preinstall
 Use `npm ls -g --depth=0` to identify your installed package. If you have
 `loctree`, run `npm uninstall -g loctree`. If you have `@loctree/loct`, run
 `npm uninstall -g @loctree/loct`. Then run `npm install -g @loctree/loctree`.
-Avoid overwriting executables installed by another package manager.
+If you already use `@loctree/loctree`, reinstall it directly. Avoid
+`--force` or deleting executables managed by Cargo or Homebrew.
 
 </details>
 
@@ -77,6 +81,12 @@ Run these commands from the repository root.
 cargo build --locked --release --workspace
 cargo test --locked --workspace
 ```
+
+To try the npm wrapper with your local binaries, run
+[`distribution/npm/install-local.sh`](distribution/npm/install-local.sh)
+with `--native-bin-dir target/release --dry-run` from the repository root.
+Remove `--dry-run` to install globally. Use `--legacy-names` only if you
+want to uninstall a previous wrapper that owns the same commands.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute. Loctree is licensed
 under [BUSL-1.1](LICENSE). See [NOTICE.md](NOTICE.md) for attribution.

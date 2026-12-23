@@ -8,7 +8,7 @@
   "interface": {
     "displayName": "Loctree First",
     "shortDescription": "Route structural repo questions through Loctree.",
-    "longDescription": "By default, the hook suggests Loctree queries for broad grep or rg searches. Set LOCTREE_FIRST_GUARD=strict to block recognized in-repository content searches.",
+    "longDescription": "By default, broad repository searches run unchanged with a Loctree suggestion. Explicit file and subdirectory searches, file listings and pipe filters stay silent. Set LOCTREE_FIRST_GUARD=strict to block recognized in-repository content searches.",
     "developerName": "VetCoders",
     "category": "Productivity",
     "capabilities": [

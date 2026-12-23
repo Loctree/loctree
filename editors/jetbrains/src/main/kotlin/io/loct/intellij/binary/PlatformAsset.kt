@@ -22,8 +22,7 @@ enum class Arch { ARM64, X64, OTHER }
 
 object PlatformAsset {
 
-    // Public releases repo — loctree is private and must never be
-    // referenced by shipped surfaces (downloads there 404 for every user).
+    // The release repository hosts the server binaries and checksum files.
     const val DEFAULT_REPO_URL: String = "https://github.com/Loctree/loctree-release"
 
     /** Detect the current OS family from `os.name`. */

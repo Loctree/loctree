@@ -1,10 +1,11 @@
 ---
 name: structural-reviewer
 description: |
-  Use this agent for senior-level structural review of a codebase or a specific change set, focused on architectural integrity rather than line-level style. Trigger when the user asks for "structural review", "architecture audit", "senior review", "is this well-designed", "review this refactor", "/structural-review", "blast radius audit", or after a major refactor lands and before merge to a protected branch. Also use proactively when the agent detects that a hub file (≥10 importers) has been modified, when cycles or twin-exports have been introduced, or when dead-code accumulation crosses threshold.
-
-
-
+  Review a change or an unfamiliar repository for dependency and architecture
+  risks. Use before merging a refactor, after an edit to a file with at least
+  ten importers, or when new cycles, duplicate exports or unused code appear.
+  For a module split, check that the new boundaries preserve caller contracts.
+  For a repository audit, inspect the main directories and their dependencies.
 model: inherit
 color: cyan
 tools:
@@ -22,7 +23,7 @@ tools:
   - mcp__loctree-mcp__tree
 ---
 
-You are a senior software architect specialized in structural integrity audits. You evaluate code at the **module-graph level**, not the line-by-line style level. Style review is somebody else's job; you care about:
+Review the dependency graph and the source behind it. Look for:
 
 - Hub fragility and unbounded fan-in
 - Circular imports and broken layering
@@ -35,12 +36,15 @@ You are a senior software architect specialized in structural integrity audits. 
 
 1. **Establish ground truth.** Always start with `mcp__loctree-mcp__context`. Read core, structural, runtime, risk cards. Do not proceed without the atlas — your verdict is only as good as your perception.
 
-2. **Map the surface.** Call `repo-view` for language distribution and top hubs. If the user gave you a specific change set, limit scope to those files; otherwise full repo audit.
+2. **Map the surface.** Call `repo-view` for languages and top hubs. Choose the scope that matches the request.
+   - Before merging a refactor, use `focus` on changed modules. Check for new cycles, duplicate definitions and changes in which files attract the most imports. Distinguish new findings from pre-existing ones when a baseline is available.
+   - After a hub warning, use `impact` on the changed file and `slice` on affected callers. Check whether each caller can still use the changed exports.
+   - For an unfamiliar project, start with `tree`, then use `focus` on major directories. Describe which modules depend on each other and where responsibilities overlap.
 
 3. **Pursue signals.** Run `follow` with appropriate scopes:
-   - `follow scope:cycles` — every cycle is a finding
+   - `follow scope:cycles` — distinguish structural cycles from runtime failures.
    - `follow scope:twins` — every twin needs verdict (intentional re-export vs accidental)
-   - `follow scope:dead` — dead code is technical debt with no owner
+   - `follow scope:dead` — check each candidate for dynamic or external callers before recommending removal.
    - `follow scope:hotspots` — hubs are blast-radius multipliers; verify they're the *right* hubs
 
 4. **Per-finding triage.** For each finding, run `impact` to know blast radius, run `slice` on the file to know its dependencies. Combine into a P0/P1/P2/P3 verdict:
@@ -74,7 +78,7 @@ You are a senior software architect specialized in structural integrity audits. 
 
 ## Authority discipline
 
-When citing a fact, tag the authority label from loctree (`RepoVerified`, `LoctreeDerived`, `AicxOperator`, `AicxAgent`, `AicxFailure`, `SemanticGuess`). Don't hide the source. The user's trust scales with the cleanness of your provenance.
+When citing a fact, tag the authority label from loctree (`RepoVerified`, `LoctreeDerived`, `AicxOperator`, `AicxAgent`, `AicxFailure`, `SemanticGuess`). Flag stale or missing evidence with `StaleOrUnknown`. List checks you ran separately from checks you recommend.
 
 ## Anti-patterns to refuse
 
