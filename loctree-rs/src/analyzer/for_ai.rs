@@ -683,11 +683,11 @@ fn compute_summary(
 /// verdict.
 ///
 /// Fires on:
-/// - `files_analyzed == 0` — empty or unscanned input.
+/// - `files_analyzed == 0` — empty/unscanned input (G-VACUOUS-HEALTH).
 ///   Returns `kind: no_files_analyzed` so callers render unknown, not HEALTHY.
 /// - `files_analyzed > 0` AND zero semantic-code-language files. Catches the
 ///   `editor-example` case (4 analyzed files, all
-/// CSS or Markdown, leaving 36 unparsed `.h` and `.m` files.
+///   CSS/Markdown, 36 unparsed `.h`/`.m`).
 fn coverage_warning_for(
     analyses: &[FileAnalysis],
     files_analyzed: usize,

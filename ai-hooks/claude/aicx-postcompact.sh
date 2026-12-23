@@ -26,7 +26,7 @@ agent="${AICX_HOOK_AGENT:-claude}"
 
 # Report missing or unusable extracts even when compaction can continue.
 emit_fallback() {
-  printf 'POSTCOMPACT RECALL DEGRADED — %s.\nCheck the conversation transcript before relying on earlier context. Expected extract: %s\n' "$1" "${extract:-<none>}"
+  printf 'POSTCOMPACT RECALL DEGRADED — %s.\nBefore acting on earlier instructions, read the original conversation transcript and any saved session notes. The summary alone may omit details. Expected extract: %s\n' "$1" "${extract:-<none>}"
 }
 
 # Prefer the conversation export and support the older filename as a fallback.
@@ -177,13 +177,13 @@ breadcrumb=$(
 # Put the latest request before the transcript paths.
 build_digest() {
   printf 'AICX RECALL — session %s\n' "$session_id"
-  printf 'This digest summarizes the conversation before compaction. Check the transcript for details.\n'
+  printf 'Read the recovered turns before resuming work. Check the transcript for details missing from the summary.\n'
 
   printf '\n▓▓▓ [P0] LATEST ASK — latest user request ▓▓▓\n'
   render_turn "$last_user" "$ASK_LINES" \
     || printf '   (no user turn parsed — see the transcript below)\n'
 
-  printf '\n▓▓▓ STATE — latest assistant response ▓▓▓\n'
+  printf '\n▓▓▓ STATE — latest assistant response (check decisions, changes and next steps) ▓▓▓\n'
   render_turn "$last_asst" "$STATE_LINES" \
     || printf '   (no assistant turn parsed — see the transcript below)\n'
 

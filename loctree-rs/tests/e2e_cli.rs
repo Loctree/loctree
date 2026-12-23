@@ -10453,7 +10453,7 @@ mod dead_truth {
     }
 
     /// Empiria: exampleapp stt-bridge — runtime entry files spawned only by
-    /// string literal. The fixture carries both a Cargo [[bin]]
+    /// string. The fixture carries BOTH a Cargo [[bin]]
     /// (`src/bin/stt_bridge.rs`) and a package.json bin
     /// (`daemon/voice_daemon.js`, spawned via `spawn('voice-daemon')`).
     /// Neither file may ever get a delete quick-win, and the literal

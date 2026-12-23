@@ -1,7 +1,7 @@
 //! Dead Parrots Module - Janitor tools for code analysis and cleanup
 //!
 //! Named after the Monty Python sketch and the example-app project's "Dead Parrot Protocol"
-//! unused code that appears to be "just resting".
+//! for identifying unused/dead code that "just resting" but is actually dead.
 //!
 //! This module contains:
 //! - Symbol search (`--symbol`)

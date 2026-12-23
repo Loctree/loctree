@@ -1,7 +1,7 @@
 {
   "name": "loctree",
   "version": "0.14.1",
-  "description": "CANONICAL loctree agent plugin (suite). Structural perception — slice before edit, impact before delete, find before create (incl. multi-literal OR A|B on MCP/LSP/CLI), prism before task review. Powered by loctree-mcp + loctree-lsp. Deprecated peer path: suite ./plugin/ (redirect only).",
+  "description": "Explore dependencies, check consumers before refactoring, find definitions and compare proposed changes. Includes skills, review agents and hooks for Loctree.",
   "author": {
     "name": "VetCoders",
     "email": "agents@vetcoders.io",

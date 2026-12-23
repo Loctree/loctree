@@ -1,96 +1,28 @@
-# Codex Hooks
+# Codex search hook
 
-Updated: 2026-06-06
+Install the optional Loctree search guard from the repository root.
 
-Codex now supports native hook wiring through `~/.codex/hooks.json` when
-`features.hooks = true` is enabled in `~/.codex/config.toml`.
-
-The Loctree Codex hook surface is intentionally smaller than the Claude Code
-auto-augmentation surface. It provides informative `PostToolUse` hints instead
-of running heavy augmentation on every search.
-
-## Native PostToolUse Hint
-
-Install through the top-level hook installer:
-
-```bash
+```sh
 make ai-hooks CLI=codex HOOKS=loctree
 ```
 
-This copies:
+The [installer](../../../scripts/install-ai-hooks.sh) registers the local
+Loctree marketplace and installs `loctree-first@loctree-local`. Keep the
+checkout available for updates. This selection installs the Loctree hook
+without the optional AICX recall plugin. Restart Codex after installation.
 
-```text
-ai-hooks/loct-smart-suggest.sh -> ~/.codex/hooks/loct-smart-suggest.sh
-ai-hooks/loct-mcp-transport-hint.py -> ~/.codex/hooks/loct-mcp-transport-hint.py
-```
+The [hook registration](../../../ai-hooks/codex/loctree-marketplace/loctree-first/hooks/hooks.json)
+runs a Python 3 guard before Bash commands. In advisory mode a broad
+repository search can proceed and the agent receives a suggested Loctree
+query. A search limited to a specific file can proceed without a hint.
 
-and registers:
+Set `LOCTREE_FIRST_GUARD=strict` in the environment before launching Codex
+to block matching broad searches. Set it to `0` to turn the guard off.
+For a missing hint, inspect the plugin list with `codex plugin list` and
+check the environment of the process that started Codex.
 
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "LOCT_SMART_SUGGEST_OUTPUT=json bash \"$HOME/.codex/hooks/loct-smart-suggest.sh\"",
-            "timeout": 3
-          }
-        ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$HOME/.codex/hooks/loct-mcp-transport-hint.py\"",
-            "timeout": 3
-          }
-        ]
-      }
-    ]
-  }
-}
-```
+If an MCP call fails, retry tool discovery or run the corresponding
+[CLI command](../AGENTS.md#mcp-configuration-and-tools). Use direct text
+search when you need files outside the indexed snapshot.
 
-## What It Hints
-
-MCP transport recovery:
-
-```text
-MCP transport likely went stale/down. Refresh tool discovery with tool_search for the affected MCP, then rerun your call. Fallback to CLI <command> if still broken.
-```
-
-Raw text-search fallback:
-
-```text
-I see you used `rg <options> <args>`. Loctree literal is now a quiet indexed lookup with curated context; use raw text search for raw filesystem truth. Try `loct find <pattern> --literal --group-by-file --count-only` next time.
-```
-
-File-list fallback:
-
-```text
-I see you used `find <args>`. Loctree tree can answer indexed file-list discovery without rescanning noise; use shell find for raw filesystem truth. Try `loct tree --files --match <regex>` next time.
-```
-
-## Behavior
-
-- Non-blocking: hooks never deny or mutate tool calls.
-- Quiet by default: unrelated tool calls emit no hint or return `{"continue": true}`.
-- Codex-native: no prelude shim is required for current Codex hook runtimes.
-- Honest scope: Loctree hints are for indexed/context lookup, not a promise of
-  byte-for-byte equivalence with raw `rg` or filesystem `find`.
-- CLI fallback friendly: if MCP transport remains broken after tool discovery
-  refresh, the agent should use the equivalent `loct` command.
-
-## Troubleshooting
-
-```bash
-python3 -m json.tool ~/.codex/hooks.json
-ls -la ~/.codex/hooks/loct-smart-suggest.sh ~/.codex/hooks/loct-mcp-transport-hint.py
-grep -n "hooks = true" ~/.codex/config.toml
-```
-
-Restart Codex after changing hook configuration.
+See the [hook guide](../../../ai-hooks/README.md) for other installations.

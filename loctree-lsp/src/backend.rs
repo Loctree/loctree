@@ -844,7 +844,7 @@ impl Backend {
 
     /// Custom request handler for `loctree/astQuery`.
     ///
-    /// Reparses snapshot files on demand through `loctree-ast`. The handler
+    /// Reparses snapshot files on demand through `loctree-ast`. As of
     /// this implementation, the handler
     /// also consults the per-URI [`LiveAstStore`] before falling back to
     /// disk — open JS/TS/TSX documents query their live (possibly

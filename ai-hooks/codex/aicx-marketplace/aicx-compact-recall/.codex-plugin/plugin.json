@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "Aicx Compact Recall",
     "shortDescription": "AICX extract before compact and recall after compact.",
-    "longDescription": "Saves the current transcript before compaction and restores recent context when the compacted session resumes.",
+    "longDescription": "Saves the current transcript before compaction and restores recent context only when a compacted session resumes. A normal session start adds no recall context.",
     "developerName": "VetCoders",
     "category": "Productivity",
     "capabilities": [

@@ -525,31 +525,47 @@ def guard_mode() -> str:
     return "advisory"
 
 
+REPORT_GAP = (
+    "To report a missing query at https://github.com/Loctree/loctree/issues, "
+    "include loct --version, OS, the exact command, a minimal reproducer, "
+    "expected/actual output and snapshot scope/coverage. Remove sensitive data first."
+)
+
 STRICT_MESSAGE = (
     "LOCTREE FIRST — strict mode (ZERO FALLBACK) blocked an in-repository "
-    "grep or rg search. Prefixing the command with 'command rg' or "
-    "'command grep' does not change this policy.\n"
+    "grep or rg search. This applies to 'command rg' and 'command grep' too.\n"
     "  directory overview        loct focus DIR\n"
-    "  file dependencies         loct slice FILE\n"
+    "  dependencies before edits loct slice FILE\n"
     "  affected consumers        loct impact FILE\n"
+    "  cycles or duplicates      loct follow cycles or loct follow twins\n"
     "  identifier matches        loct occurrences NAME\n"
+    "  either identifier         loct find A B\n"
+    "  definition                loct find NAME --where-symbol\n"
+    "  importers                 loct find FILE --who-imports\n"
+    "  raw text                  loct find --regex 'PAT'\n"
     "  regex in one file         loct find PAT --file FILE --regex\n"
-    "  source lines              loct body FILE:START-END\n"
-    "Check the reported scope and index coverage before interpreting an "
-    "empty result. Run loct scan after adding files. File listing, pipe "
-    "filters and searches outside this repository remain available.\n"
-    "To report a missing query at https://github.com/Loctree/loctree/issues, "
-    "include loct --version, OS, a minimal reproducer, expected/actual output "
-    "and snapshot scope/coverage. Remove sensitive data first.\n"
+    "  indexed source lines      loct body FILE:START-END\n"
+    "For literal or regex searches use -c/--count-only to count occurrences "
+    "(multiple matches on one line count separately) or --paths-only for "
+    "unique paths. Use --limit and --offset to page through literal results.\n"
+    "Check coverage before interpreting an empty result. For --file check "
+    "that the requested path resolves to the intended file and reports "
+    "resolved=true and indexed=true. Run loct scan after adding files.\n"
+    "File listing (rg --files), stdin and pipe filters, and searches outside "
+    "this repository remain available.\n"
+    + REPORT_GAP + "\n"
 )
 
 ADVISORY = (
     "LOCTREE RECIPE (advisory) — this search runs unchanged. "
-    "Use loct find NAME for identifiers, loct find --regex 'PAT' for raw text, "
-    "loct slice FILE for dependencies and loct impact FILE for consumers. "
-    "To report a missing query at https://github.com/Loctree/loctree/issues, "
-    "include loct --version, OS, a minimal reproducer, expected/actual output "
-    "and snapshot scope/coverage. Remove sensitive data first."
+    "Use loct focus DIR for a directory, loct slice FILE before edits and "
+    "loct impact FILE for consumers. Use loct find A B for either identifier, "
+    "loct find NAME --where-symbol for definitions or loct find FILE --who-imports "
+    "for importers. For raw text use loct find --regex 'PAT'. Add --file FILE "
+    "to restrict scope, -c/--count-only to count occurrences or --paths-only "
+    "to list unique paths. Check coverage and the resolved, indexed file "
+    "before interpreting an empty result. "
+    + REPORT_GAP
 )
 
 

@@ -2090,7 +2090,7 @@ impl LoctreeServer {
     /// helper before any filesystem operation. The validation below sits in
     /// front of `PathBuf::from`/`canonicalize` precisely so the MCP server is
     /// safe on a shared server where the calling agent (Claude,
-    /// or a hosted client) is not trusted to stay inside the
+    /// Codex, Gemini, or a hosted client) is NOT trusted to stay inside the
     /// repo. See `validate_project_path` for the rule set and rejection model.
     ///
     /// If the path has no snapshot yet, `get_snapshot()` will auto-scan it.

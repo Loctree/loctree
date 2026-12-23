@@ -13,33 +13,21 @@ Works in VS Code, Cursor, Windsurf, and other VS Code-compatible editors.
 
 ## Install
 
-**Not yet on the VS Code Marketplace or Open VSX.** The extension builds and
-tests cleanly on every commit (`.github/workflows/vscode-extension.yml`), but
-no release has been published through the manual publish workflow yet — see
-[Release downloads](https://github.com/Loctree/loctree/releases).
-`code --install-extension libraxis.loctree` will fail until that happens.
-
-Until then, install from a locally built VSIX:
+To install the extension from source, start at the repository root.
+Use Node.js and npm for the extension. The packager also needs a
+`loctree-lsp` binary for your platform. It can build one with Cargo or
+use the executable you specify in `LOCTREE_LSP_PATH`.
 
 ```bash
 cd editors/vscode
+npm ci
 npm run package
-code --install-extension loctree-<version>.vsix
 ```
 
-Or download a platform-tagged VSIX artifact from a `VSCode Extension` GitHub
-Actions run and install it via **Extensions → Install from VSIX…** in VS Code.
-
-Once published, the intended install path is simply:
-
-```bash
-code --install-extension libraxis.loctree
-```
-
-The extension ships platform-specific builds for **macOS (Apple Silicon and
-Intel)** and **Linux x64** — the matching `loctree-lsp` binary is bundled, so
-there is nothing to download on first run. Windows and Linux arm64 are not
-published yet.
+In VS Code, choose **Extensions → Install from VSIX…** and select the
+generated `.vsix` file. Alternatively, run `code --install-extension`
+with the file path. The VSIX includes the server binary, so install it
+on a machine with the same operating system and CPU architecture.
 
 ## Features
 
@@ -68,16 +56,15 @@ loctree's cache) — the extension does not depend on files in your workspace.
 
 ## Requirements
 
-The extension bundles `loctree-lsp` and also downloads the right per-platform binary
-on first activation (when `loctree.autoDownload` is on), so no manual install is
-required to get started. To produce analysis, scan your project once with the CLI:
+The extension uses the bundled `loctree-lsp` by default. To prepare a
+snapshot with the CLI, follow these steps.
 
 1. Install the `loct` CLI (prebuilt binary — no Rust toolchain required):
    ```bash
-   # Recommended: signed bundle (loct + loctree + loctree-mcp + aicx + aicx-mcp)
+   # Signed bundle
    curl -fsSL https://loct.io/install.sh | bash
 
-   # Or via npm (CLI only)
+   # Or via npm
    npm install -g @loctree/loctree
 
    # Or via Homebrew
@@ -88,15 +75,13 @@ required to get started. To produce analysis, scan your project once with the CL
 2. Scan your project:
    ```bash
    cd your-project
-   loct
+   loct scan
    ```
    Artifacts land in your OS cache dir by default (override via `LOCT_CACHE_DIR`).
 
-The extension activates automatically when a `.loctree/` folder is detected, on
-startup, or when you run any Loctree command. On activation it starts
-`loctree-lsp` immediately with `--root <workspace>` and the workspace as the
-server process working directory, so sidebar/status/custom requests have a root
-before any source file is opened.
+When you open a project with a `.loctree/` directory or cached snapshot,
+the extension starts the server automatically. Otherwise, run
+**Loctree: Initialize/Scan** or enable `loctree.autoScanOnStartup`.
 
 The runtime resolver uses: configured path → bundled binary → verified cache /
 download → `~/.local/bin/loctree-lsp` → `PATH`. Hovering the status entry shows
@@ -170,20 +155,10 @@ make editors-vscode
 ```
 
 Press `F5` to launch the Extension Development Host. The bundled `loctree-lsp`
-binary (`bin/`) is a build artifact — `scripts/prepare-bins.js` copies
-`LOCTREE_LSP_PATH` when set, otherwise runs `cargo build -p loctree-lsp --release`
-and bundles `../../target/release/loctree-lsp`, so it is not committed.
-
-## Packaging (VSIX)
-
-```bash
-cd editors/vscode
-npm run package
-```
-
-The packager fails closed if it cannot bundle `loctree-lsp`. Set
-`LOCTREE_LSP_PATH` only when you intentionally want to package a specific server
-binary.
+binary (`bin/`) is a build artifact. The packager checks `LOCTREE_LSP_PATH`,
+then the repository's release binary. If neither exists, it tries to build
+the server with Cargo and finally looks on `PATH`. Packaging fails if it
+cannot bundle a server.
 
 ## License
 
