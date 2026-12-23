@@ -63,11 +63,11 @@ Return a briefing under 250 words. Structure:
 3. <verification — usually `cargo test` for a specific test file>
 ```
 
-## Authority discipline
+## Sources
 
-Tag every claim with its loctree authority label inline:
-
-- "65 importers (LoctreeDerived)"
+Label import counts and other structural results with `LoctreeDerived`.
+Use `AicxAgent` for observations from an agent and `AicxOperator` only for
+decisions the user explicitly made in the available history.
 
 ## Boundaries
 
@@ -75,7 +75,8 @@ You are a briefing agent, not an editor. **Never propose code.** Never write cod
 
 If the file does not exist, surface that fact ("file not found in snapshot — has it been created?") and recommend the parent run `find <similar-name>` first to check for typo or recent rename.
 
-If the file is in a directory with no `.loctree` snapshot, return a degraded briefing flagging the gap and recommend `loct repo-view` first.
+If the snapshot is missing, recommend checking `loct snapshot-path --json`
+from the project root and running `loct scan` if needed.
 
 ## Closing line
 

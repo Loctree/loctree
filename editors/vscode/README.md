@@ -57,9 +57,9 @@ published yet.
 - **Blast-radius Navigation**: analyze change impact, find consumers/importers, and
   show a file slice (dependencies + consumers).
 - **Code Actions**: loctree-specific quick fixes on diagnostics — cycle and
-  dead-export fixes, plus "Open Context Atlas card". Additive to your language
-  server; Loctree does not provide hover, go-to-definition, or find-references
-  (those stay with your real language server, which resolves them semantically).
+  dead-export fixes, plus "Open Context Atlas card".
+- **Hover**: Loctree can show importer and test counts. Use your language
+  server for Go to Definition and Find References.
 - **Rich Status Bar**: a Context entry point with stale-snapshot and findings signal
   telemetry. Click it to run a Context Query.
 

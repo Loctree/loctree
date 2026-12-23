@@ -1,42 +1,30 @@
-# JetBrains Plugin
+# JetBrains plugin
 
-Loctree for JetBrains is a native IntelliJ Platform plugin powered by
-`loctree-lsp`. It mirrors the VS Code integration with diagnostics,
-navigation, custom Loctree actions, a findings tool window, and a status bar
-surface inside JetBrains IDEs.
+The Loctree plugin requires an IDE with the native
+`com.intellij.modules.lsp` module and a platform build of at least
+`252.1`. See the [plugin descriptor](../../editors/jetbrains/src/main/resources/META-INF/plugin.xml)
+and [build settings](../../editors/jetbrains/gradle.properties).
 
-## Installation Status
+## Build and install
 
-The plugin is not yet published to JetBrains Marketplace. Build it from source
-while the Marketplace listing, signing, and verifier matrix are being finished.
+Run these commands from the Loctree repository.
 
-```bash
+```sh
 cd editors/jetbrains
-./gradlew test
-./gradlew buildPlugin
+./gradlew test buildPlugin
 ```
 
-The distributable ZIP is written under `editors/jetbrains/build/distributions/`.
-Install it from the IDE with **Settings > Plugins > Install Plugin from Disk**.
+In **Settings > Plugins**, choose **Install Plugin from Disk** and select
+the ZIP from `editors/jetbrains/build/distributions/`.
 
-## Compatibility
+## Select a server
 
-- Target IDE line: IntelliJ Platform **2025.2.1+** (`since-build=252.1`).
-- Required platform module: `com.intellij.modules.lsp`.
-- Runtime: `loctree-lsp`, resolved from settings, SHA256-verified IDE cache,
-  verified release download, or `PATH`.
+Under **Settings > Tools > Loctree**, set **Loctree-LSP Path** to the
+[server executable](../integrations/lsp-server.md) to use a specific build.
+Without an override, the plugin checks for a bundled binary and a cached
+copy before trying a download, local installation directories and `PATH`.
+Automatic downloads are enabled by default and can be disabled in the
+same settings panel.
 
-## Source Layout
-
-- `editors/jetbrains/src/main/kotlin/` — plugin code.
-- `editors/jetbrains/src/main/resources/META-INF/plugin.xml` — Marketplace
-  descriptor and module dependencies.
-- `editors/jetbrains/src/test/kotlin/` — unit tests for binary resolution,
-  protocol decoding, findings parsing, and workspace-safe writes.
-
-See `editors/jetbrains/README.md` for the full build, settings, and release
-notes.
-
----
-
-*Vibecrafted with AI Agents by Vetcoders (c)2024-2026 LibraxisAI*
+Open the project root and use the Loctree tool window to inspect findings.
+For Go to Definition and Find References, use the IDE's language support.

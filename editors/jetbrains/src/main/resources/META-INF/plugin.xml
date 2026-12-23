@@ -24,9 +24,8 @@
         surfaces pushed diagnostics, advertised code actions and opt-in
         code lenses, plus Loctree-specific tooling: Context Pack cards,
         literal occurrences, symbol bodies, impact analysis, holographic
-        slices, and secondary findings. Standard hover, go-to-definition and
-        references remain owned by the IDE's native language providers;
-        loctree-lsp does not advertise those providers.
+        slices, and secondary findings. The server offers importer and test counts
+        on hover. Use the IDE's language providers for definitions and references.
         <br/><br/>
         <b>Requires a paid JetBrains IDE on the 2025.2.1+ line</b> —
         IntelliJ IDEA Ultimate, WebStorm, PyCharm Professional, GoLand,
