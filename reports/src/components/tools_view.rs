@@ -1,14 +1,4 @@
-//! Tools sidebar view — first-class surface for the twelve Loctree MCP tools.
-//!
-//! The tool LIST tracks `loctree-mcp/src/main.rs::LoctreeServer::get_info`
-//! (same twelve tools, same order), but the descriptions here are curated
-//! operator-facing copy — the server's `instructions` string is written for
-//! agents and carries internal tiering/roadmap language that has no place in
-//! a report a human reads.
-//!
-//! This is the second of the two MCP-first sidebar surfaces — pair it with
-//! [`super::atlas_view::AtlasView`] to show *what loctree precomputes* (atlas)
-//! and *what an agent calls into* (tools) side by side.
+//! Display the server tools alongside the context atlas, using short descriptions.
 
 use crate::components::icons::{ICON_TOOLBOX, Icon};
 use leptos::prelude::*;
@@ -139,7 +129,7 @@ fn section_slug(section: &str) -> &'static str {
         // Display labels were de-jargoned ("Silencer surface" -> "Hygiene",
         // "Polarization gate" -> "Scoring"); slugs stay stable for the CSS.
         "Hygiene" => "silencer",
-        "Scoring" => "polarize",
+        "Scoring" => "scoring",
         _ => "default",
     }
 }

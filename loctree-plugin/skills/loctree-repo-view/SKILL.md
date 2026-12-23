@@ -1,6 +1,6 @@
 ---
 name: loctree-repo-view
-description: One-shot repository overview — file count, LOC by language, top hubs, health summary. Use at first contact with an unfamiliar repo, when the agent needs the 30-second elevator pitch of "what is this codebase". Triggers on phrases "repo overview", "what is this repo", "/loctree:repo-view", "loct repo-view", "show me the codebase", "repository summary", "loctree-suite repo-view".
+description: One-shot repository overview — file count, LOC by language, top hubs, health summary. Use at first contact with an unfamiliar repo, when the agent needs the 30-second elevator pitch of "what is this codebase". Triggers on phrases "repo overview", "what is this repo", "/loctree:repo-view", "loct repo-view", "show me the codebase", "repository summary", "loctree repo-view".
 argument-hint: "[no arguments]"
 allowed-tools:
   - mcp__loctree-mcp__repo-view
@@ -30,7 +30,7 @@ For first-contact orientation: `repo-view` first (cheap), then `context` if more
 
 Structure as a one-paragraph elevator pitch + a small table:
 
-> "vc-operator: Rust workspace, 11 files, 4281 LOC, edition 2024. TUI dispatcher console. Top hub `src/launch.rs` (3 importers). Worktree dirty, 1 commit ahead origin. No cycles, no twins detected."
+Report the language, file count, entry points and most imported modules.
 
 Then a 3-column table: Language | Files | LOC.
 

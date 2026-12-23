@@ -1,4 +1,4 @@
-//! High-confidence diagnostics that read public Wave A carriers.
+//! High-confidence diagnostics that read public extraction carriers.
 //!
 //! Tauri gaps use `FileAnalysis` command fields and ignore
 //! `unconfirmed_import`. Python LEGB uses `loctree::analyzer::py::legb_findings_in_workspace`.

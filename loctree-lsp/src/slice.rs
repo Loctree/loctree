@@ -2,7 +2,7 @@
 //!
 //! Returns a holographic slice (core + deps + consumers) for a target file
 //! using `loctree::slicer::HolographicSlice`. Paths-only — no inline
-//! content. Plan 05 of the LSP roadmap.
+//! content.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
@@ -31,11 +31,10 @@ pub struct SliceParams {
     /// (currently 2) when omitted.
     #[serde(default)]
     pub depth: Option<usize>,
-    /// Workspace project root override. Reserved for Plan 13
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Opaque Plan 12 cursor returned by `deps.next_cursor` or
+    /// Opaque cursor returned by `deps.next_cursor` or
     /// `consumers.next_cursor`.
     #[serde(default)]
     pub cursor: Option<String>,

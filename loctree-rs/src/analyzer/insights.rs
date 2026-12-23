@@ -27,7 +27,7 @@ fn find_cross_lang_stem_matches(files: &[FileAnalysis]) -> Vec<(String, Vec<(Str
 
         let path = Path::new(&file.path);
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            // Skip common generic names that would create noise. H11(b):
+            // Skip common generic names that would create noise.
             // "version"/"config"/"cli"/"app"/"settings" are extremely
             // common, boilerplate module names in EVERY stack — a
             // `version.py` and a `version.rs` sharing a stem is essentially
@@ -74,7 +74,7 @@ fn find_cross_lang_stem_matches(files: &[FileAnalysis]) -> Vec<(String, Vec<(Str
     matches
 }
 
-/// H11(a): does this snapshot look like a JS/TS project with an actual
+/// does this snapshot look like a JS/TS project with an actual
 /// bundler in play? Requires BOTH JS/TS file presence AND a recognizable
 /// bundler/toolchain config file — either signal alone is too weak (a repo
 /// can have a stray `.ts` fixture with no bundler, or a `package.json` that
@@ -172,7 +172,7 @@ pub fn collect_ai_insights(
         });
     }
 
-    // H11(a): "tree-shaking/bundling" is a JS/TS-toolchain concept. Without
+    // "tree-shaking/bundling" is a JS/TS-toolchain concept. Without
     // a gate, a pure-Rust (or Python) repo with 20+ re-export cascades — a
     // perfectly ordinary Rust `pub use` pattern — fired a "this might
     // affect tree-shaking/bundling" insight that made no sense for that
@@ -189,12 +189,6 @@ pub fn collect_ai_insights(
         });
     }
 
-    // Gate Tauri-specific insight on actual Tauri stack presence.
-    // private contributor feedback hak 2026-05-18 Screenscribe HAK 2: pure Python/JS
-    // projects with custom JS event dispatch were getting false HIGH
-    // severity "Missing Tauri Handlers" because the gap-detector picks
-    // up any `invoke('foo')`-like call. Reuse the `has_tauri_stack`
-    // heuristic from `for_ai` (already powering `extract_quick_wins`).
     if !gap_missing.is_empty() && has_tauri_stack(files) {
         insights.push(AiInsight {
             title: "Missing Tauri Handlers".to_string(),
@@ -287,7 +281,7 @@ mod tests {
         assert!(matches.is_empty(), "Should not match same language");
     }
 
-    /// H11(b) RED: `version.py` and `version.rs` are almost never a real
+    /// `version.py` and `version.rs` are almost never a real
     /// cross-language binding pair - just two unrelated files that both
     /// happen to have a version module. Must not surface a stem-pair
     /// insight.
@@ -313,7 +307,7 @@ mod tests {
         );
     }
 
-    /// H11(a) RED: a pure-Rust snapshot with 25 re-export cascades must not
+    /// a pure-Rust snapshot with 25 re-export cascades must not
     /// get a "tree-shaking/bundling" insight - that's a JS/TS toolchain
     /// concept with no bearing on a Rust `pub use` pattern.
     #[test]
@@ -337,7 +331,7 @@ mod tests {
     }
 
     /// Guard: with a real JS/TS + bundler stack present, the insight still
-    /// fires - the H11(a) fix must not over-fire in the other direction.
+    /// fires - the fix must not over-fire in the other direction.
     #[test]
     fn test_collect_ai_insights_tree_shaking_fires_with_js_bundler_stack() {
         let files = vec![
@@ -429,7 +423,7 @@ mod tests {
 
     /// Tauri-stack proxy fixture for tests that exercise the
     /// `Missing Tauri Handlers` insight. Matches the `has_tauri_stack`
-    /// heuristic in `for_ai.rs` so the post-2026-05-25 gate is
+    /// heuristic in `for_ai.rs` so the gate is
     /// satisfied. Mirrors `for_ai::tests::tauri_stack_marker()`.
     fn tauri_stack_marker() -> FileAnalysis {
         FileAnalysis {
@@ -464,12 +458,6 @@ mod tests {
 
     #[test]
     fn test_collect_ai_insights_skips_missing_handlers_when_no_tauri_stack() {
-        // private contributor feedback hak 2026-05-18 Screenscribe HAK 2 regression
-        // guard: pure Python/JS repo with custom JS event dispatch
-        // produces non-empty `gap_missing`, but no `tauri.conf.json`,
-        // no `src-tauri/`, no `@tauri-apps/` imports. The insight must
-        // be suppressed — otherwise every non-Tauri project gets a
-        // false HIGH severity recommendation to add a Tauri handler.
         let files = vec![
             mock_file("src/cli.py", "py", 200),
             mock_file("src/frontend.js", "js", 80),

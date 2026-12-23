@@ -1,4 +1,4 @@
-//! Integration test for the "Open Context Atlas card" code action (Plan 04).
+//! Integration test for the "Open Context Atlas card" code action.
 //!
 //! Covers the public surface used by clients: command name constant,
 //! diagnostic-to-card mapping, atlas-missing zero-state, and arg

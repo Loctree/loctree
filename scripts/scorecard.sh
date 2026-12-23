@@ -309,7 +309,7 @@ probes = [
         "cwd": fixture_root,
     },
     {
-        "suite": "loctree-suite",
+        "suite": "loctree",
         "class": "identifier",
         "kind": "literal",
         "query": "OccurrenceKind",
@@ -318,7 +318,7 @@ probes = [
         "cwd": root,
     },
     {
-        "suite": "loctree-suite",
+        "suite": "loctree",
         "class": "prose",
         "kind": "literal",
         "query": "literal mode must be self-describing",
@@ -327,7 +327,7 @@ probes = [
         "cwd": root,
     },
     {
-        "suite": "loctree-suite",
+        "suite": "loctree",
         "class": "regex",
         "kind": "regex",
         "query": "Occurrence[A-Za-z]+",
@@ -336,7 +336,7 @@ probes = [
         "cwd": root,
     },
     {
-        "suite": "loctree-suite",
+        "suite": "loctree",
         "class": "symbol-definition",
         "kind": "where-symbol",
         "query": "OccurrenceKind",
@@ -345,7 +345,7 @@ probes = [
         "cwd": root,
     },
     {
-        "suite": "loctree-suite",
+        "suite": "loctree",
         "class": "who-imports",
         "kind": "who-imports",
         "query": "loctree-rs/src/analyzer/occurrences.rs",

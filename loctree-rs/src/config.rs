@@ -77,7 +77,7 @@ pub struct LoctreeConfig {
     /// Additional glob patterns for library example files
     #[serde(default)]
     pub library_example_globs: Vec<String>,
-    /// Plan 19 Stage 1 — analyzer parser knob.
+    /// analyzer parser knob.
     ///
     /// `oxc` (default) keeps the existing OXC-backed JS/TS cold-scan path.
     /// `ts` opts in to the tree-sitter extractor surface from `loctree-ast`.
@@ -85,7 +85,7 @@ pub struct LoctreeConfig {
     /// `oxc` until a corresponding extractor lands.
     #[serde(default)]
     pub analyzer: AnalyzerConfig,
-    /// Event emit/listen wrapper function names (W3-b).
+    /// Event emit/listen wrapper function names.
     ///
     /// Functions whose first string-literal argument is an event name, e.g.
     /// `event_wrappers = ["emit_compat", "emitCompat"]`. Calls like
@@ -111,7 +111,7 @@ pub struct LoctreeConfig {
 /// ```toml
 /// [semantic_twins]
 /// # Two spellings of one concept, compared only with each other.
-/// aliases = [["LU_LOCAL_API_BASE", "HOUSE_MEDIA_BASE"], ["codescribe", "x9bus"]]
+/// aliases = [["LOCAL_API_BASE", "REMOTE_MEDIA_BASE"], ["exampleapp", "a1bus"]]
 /// # A named domain bucket of its own.
 /// [semantic_twins.synonyms]
 /// media_base = ["media_base", "house_media", "local_api"]
@@ -151,9 +151,8 @@ impl Default for CacheConfig {
 }
 
 /// Cold-scan parser strategy. `oxc` is the default and tracks current
-/// behavior; `ts` switches JS/TS dispatch over to the Plan 19 Stage 1
-/// tree-sitter extractor pipeline. Per-language opt-in is intentionally
-/// deferred to Stage 2 — Stage 1 is workspace-wide on/off.
+/// behavior; `ts` switches JS/TS dispatch over to the
+/// tree-sitter pipeline. This setting applies to the whole workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalyzerConfig {
@@ -363,7 +362,7 @@ impl LoctreeConfig {
         !self.tauri.command_macros.is_empty()
     }
 
-    /// Plan 19 Stage 1 — resolve the cold-scan parser strategy.
+    /// resolve the cold-scan parser strategy.
     ///
     /// Order of precedence:
     /// 1. `LOCTREE_PARSER` env var (operator override / smoke testing).
@@ -577,8 +576,6 @@ pub fn parse_cache_age(s: &str) -> Option<u64> {
 /// because they want ~1 billion bytes, not 1_073_741_824. Whitespace
 /// is stripped; case is folded.
 ///
-/// Source hak: 2026-05-23 div0 system-cleanup (~16.6 GB cache without
-/// retention policy; operator could not free disk). See private contributor feedback (not exported).
 pub fn parse_cache_size(s: &str) -> Option<u64> {
     let trimmed: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     if trimmed.is_empty() {

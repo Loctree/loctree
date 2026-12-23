@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Agent PostToolUse hint for stale MCP transports.
 
-Updated: 2026-06-06
-
 This hook is intentionally informative-only. It watches tool results for MCP
 transport failure signatures and tells the agent how to recover without
 blocking or mutating the tool call.

@@ -83,7 +83,7 @@ pub fn watch_and_rescan(mut config: WatchConfig, parsed_args: &ParsedArgs) -> an
     let mut fire_snapshot_updated = |label: &str| {
         if let Some(hook) = on_snapshot_updated.as_mut() {
             (hook)();
-            let _ = label; // reserved for verbose tracing in a future cut
+            let _ = label; // reserved for verbose tracing in a future change
         }
     };
 
@@ -790,12 +790,6 @@ mod tests {
         );
     }
 
-    /// Regression for private contributor feedback hak 2026-05-23 #4 (L9 closure): when the
-    /// cached `infra.git_context.commit` differs from the live git HEAD,
-    /// `patch_snapshot` MUST refresh the cache and stamp the snapshot with
-    /// the fresh commit. Before this fix, every incremental patch between
-    /// two periodic full-rescans stamped the stale daemon-start commit
-    /// even though file contents and `generated_at` were fresh.
     #[test]
     fn test_patch_snapshot_refreshes_stale_git_commit() {
         let temp = TempDir::new().unwrap();

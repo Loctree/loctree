@@ -71,8 +71,8 @@ fn sample_graph() -> SymbolGraph {
             language: LanguageId::Swift,
             kind: SymbolKind::Class,
             name: "DocumentStore".to_string(),
-            qualified_name: Some("Pensieve.DocumentStore".to_string()),
-            module: Some("Pensieve".to_string()),
+            qualified_name: Some("Notebook.DocumentStore".to_string()),
+            module: Some("Notebook".to_string()),
             usr: None,
             file: Some(PathBuf::from("swift/DocumentStore.swift")),
             range: Some(TextRange {
@@ -93,8 +93,8 @@ fn sample_graph() -> SymbolGraph {
             kind: SymbolKind::Protocol,
             name: "DocumentPersisting".to_string(),
             qualified_name: None,
-            module: Some("Pensieve".to_string()),
-            usr: Some("s:8Pensieve18DocumentPersistingP".to_string()),
+            module: Some("Notebook".to_string()),
+            usr: Some("s:8Notebook18DocumentPersistingP".to_string()),
             file: Some(PathBuf::from("swift/DocumentStore.swift")),
             range: None,
             signature: None,
@@ -254,7 +254,7 @@ fn old_golden_snapshot_deserializes_without_symbol_graph() {
 }
 
 /// A snapshot without a symbol graph serializes **without** the key — existing
-/// consumers see the exact same wire shape they saw before Wave A.
+/// consumers see the exact same wire shape they saw before extraction.
 #[test]
 fn snapshot_without_symbol_graph_omits_the_key() {
     let snap: Snapshot =

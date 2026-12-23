@@ -1,4 +1,4 @@
-//! Plan 19 Stage 1 — `LangExtractor` smoke tests for TS/JS/Python.
+//! `LangExtractor` smoke tests for TS/JS/Python.
 
 use loctree_ast::{JsExtractor, LangExtractor, Parsers, PyExtractor, TsExtractor};
 use std::path::Path;

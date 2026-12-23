@@ -1,6 +1,6 @@
-//! C0-01 consumer seam: `aicx overlay` transport, full-key cache, detached refresh.
+//! consumer seam: `aicx overlay` transport, full-key cache, detached refresh.
 //!
-//! # Architecture (I1-01, substrate-makieta v4 plan B)
+//! # Architecture
 //!
 //! The bare `loct context` render NEVER waits for the producer. It reads the
 //! last validated overlay document from `.loctree/aicx-overlay.v1.json`,
@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Hard wall-clock budget (Decision D5-A) for checking overlay freshness.
+/// Hard wall-clock budget for checking overlay freshness.
 pub const OVERLAY_FRESHNESS_BUDGET: Duration = Duration::from_millis(150);
 const HEADER_PROBE_BYTES: usize = 16 * 1024;
 const UNVERIFIED_HEADER_SKIP_BYTES: u64 = 64 * 1024;
@@ -59,7 +59,7 @@ const OVERLAY_TTL_DEFAULT: Duration = Duration::from_secs(300);
 const REFRESH_LOCK_TTL: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------------------
-// Wire types — loctree.overlay.intent.v1 (docs/contracts/, C0-01)
+// Wire types — loctree.overlay.intent.v1 (docs/contracts/)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,7 +94,7 @@ pub struct OverlayEntry {
     #[serde(default)]
     pub refs: Vec<OverlayRef>,
     // content_hash / relations / attributions / valid_to belong to the atlas
-    // card body (M1-01), not the mandatory-read pill line.
+    // card body, not the mandatory-read pill line.
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -593,7 +593,7 @@ fn probe_overlay_header(
 }
 
 /// Extract a top-level JSON string field from a header prefix without parsing
-/// the full document (Decision D5-A). Stops scanning once `"entries"` begins.
+/// the full document. Stops scanning once `"entries"` begins.
 fn extract_json_header_string(prefix: &str, key: &str) -> Option<String> {
     let scope = match prefix.find("\"entries\"") {
         Some(idx) => &prefix[..idx],
@@ -764,7 +764,7 @@ impl OverlayRenderState {
     }
 
     /// The explicit degradation marker (resilience gate grammar):
-    /// `intent layer stale (<reason>) — refresh: <command>`, or the D5-A
+    /// `intent layer stale (<reason>) — refresh: <command>`, or the
     /// bounded skip line `aicx overlay: stale (skipped in <N>ms; run aicx refresh or --with-aicx)`.
     pub fn stale_marker(&self) -> Option<String> {
         let reason = match &self.freshness {
@@ -794,7 +794,7 @@ pub fn refresh_command(root: &Path) -> String {
 }
 
 /// Compose the overlay render state for one bare `loct context` run under the
-/// Decision D5-A `< 150 ms` freshness gate.
+/// Decision `< 150 ms` freshness gate.
 ///
 /// Inspects mtime/TTL and header prefix before full JSON deserialization; if
 /// stale or over budget, skips full parse and emits
@@ -1153,8 +1153,8 @@ mod tests {
         format!(
             r#"{{
   "schema": "{OVERLAY_SCHEMA_VERSION}",
-  "repo_id": "Loctree/loctree-suite",
-  "snapshot_commit": "176fdba9",
+  "repo_id": "Loctree/loctree",
+  "snapshot_commit": "abcd1234",
   "anchor_catalog_revision": "acr1:{acr}",
   "store_revision": "sr1:{sr}",
   "overlay_revision": "ov1:{ov}",
@@ -1171,8 +1171,8 @@ mod tests {
       "valid_from": "2026-07-13T16:13:24.877Z",
       "refs": [
         {{
-          "evidence_event_id": "ev1:claude:49a84e4c:002279:user:7dd32539a72ba6fc",
-          "ref": "session:49a84e4c#turn-888"
+          "evidence_event_id": "ev1:claude:aaaaaaaa:000001:user:aaaaaaaaaaaaaaaa",
+          "ref": "session:aaaaaaaa#turn-1"
         }}
       ]
     }},
@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn parse_accepts_contract_shaped_document() {
         let doc = valid_doc();
-        assert_eq!(doc.repo_id, "Loctree/loctree-suite");
+        assert_eq!(doc.repo_id, "Loctree/loctree");
         assert_eq!(doc.entries.len(), 2);
         assert_eq!(doc.key().schema_version, OVERLAY_SCHEMA_VERSION);
     }
@@ -1237,7 +1237,7 @@ mod tests {
             parse_overlay("not json { ["),
             Err(OverlayError::Parse(_))
         ));
-        let raw = valid_overlay_json().replace("176fdba9", "NOTHEX");
+        let raw = valid_overlay_json().replace("abcd1234", "NOTHEX");
         assert!(matches!(
             parse_overlay(&raw),
             Err(OverlayError::Contract(_))
@@ -1394,8 +1394,8 @@ mod tests {
     fn staleness_is_local_truth_driven() {
         let key = valid_doc().key();
         let matching = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
-            snapshot_commit: Some("176fdba9".into()),
+            repo_id: Some("Loctree/loctree".into()),
+            snapshot_commit: Some("abcd1234".into()),
             anchor_catalog_revision: Some(format!("acr1:{}", "3".repeat(64))),
         };
         assert_eq!(staleness_reason(&key, &matching), None);
@@ -1426,7 +1426,7 @@ mod tests {
             current.starts_with("✓[U] 2026-07-13 · "),
             "lifecycle+evidence+date grammar, got: {current}"
         );
-        assert!(current.contains("(session:49a84e4c#turn-888)"), "{current}");
+        assert!(current.contains("(session:aaaaaaaa#turn-1)"), "{current}");
 
         let superseded = thesis_line(&doc.entries[1]);
         assert!(
@@ -1460,8 +1460,8 @@ mod tests {
         fs::write(&cache, valid_overlay_json()).unwrap();
 
         let local = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
-            snapshot_commit: Some("176fdba9".into()),
+            repo_id: Some("Loctree/loctree".into()),
+            snapshot_commit: Some("abcd1234".into()),
             anchor_catalog_revision: Some(format!("acr1:{}", "3".repeat(64))),
         };
         let state = compose_overlay_state(dir.path(), &local);
@@ -1486,7 +1486,7 @@ mod tests {
         fs::write(&cache, valid_overlay_json()).unwrap();
 
         let local = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
+            repo_id: Some("Loctree/loctree".into()),
             snapshot_commit: Some("beefbeef".into()),
             anchor_catalog_revision: None,
         };
@@ -1495,7 +1495,7 @@ mod tests {
         assert!(state.refresh_recommended);
         assert!(
             state.theses.is_empty(),
-            "D5-A skips full parse on stale overlay without --with-aicx"
+            "Skip full parse on stale overlay without --with-aicx"
         );
         let marker = state.stale_marker().expect("stale must emit skip line");
         assert!(
@@ -1532,7 +1532,7 @@ mod tests {
         fs::write(&cache, &big).unwrap();
 
         let stale_local = LocalTruth {
-            repo_id: Some("Loctree/loctree-suite".into()),
+            repo_id: Some("Loctree/loctree".into()),
             snapshot_commit: Some("deadbeef".into()),
             anchor_catalog_revision: None,
         };

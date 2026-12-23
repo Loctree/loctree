@@ -1,4 +1,4 @@
-//! Namespace security configuration for future SaaS HTTP wiring.
+//! Namespace configuration for HTTP requests.
 //!
 //! NOT wired into the runtime. The HTTP transport (`crate::http::auth`)
 //! enforces authentication and the `context-read` scope, but it does not map a
@@ -18,7 +18,7 @@ use serde::Deserialize;
 /// Security configuration for namespace-aware bearer auth.
 ///
 /// Parked: parsed and unit-tested, with no runtime call site yet. See the
-/// module docs for why the HTTP wave stopped short of namespace enforcement.
+/// module docs for why HTTP support stops short of namespace enforcement.
 #[allow(
     dead_code,
     reason = "parked config type; no namespace seam in the HTTP surface yet"
@@ -46,10 +46,7 @@ impl Default for NamespaceSecurityConfig {
     reason = "parked config parser; no namespace seam in the HTTP surface yet"
 )]
 impl NamespaceSecurityConfig {
-    /// Load security config from a TOML file.
-    ///
-    /// Runtime wiring is intentionally left to the HTTP wave; this helper keeps
-    /// parsing local to the security module and gives that wave a typed seam.
+    /// Read namespace settings from a TOML file.
     pub(crate) fn from_toml_str(contents: &str) -> Result<Self> {
         let mut config = Self::default();
 

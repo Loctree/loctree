@@ -792,7 +792,7 @@ foo_bar
     }
 
     #[test]
-    fn w1_03_shell_process_substitution_callsite_counted() {
+    fn shell_process_substitution_callsite_counted() {
         let src = r#"
 collect_stats() {
     echo "stats"
@@ -846,7 +846,7 @@ main() {
     }
 
     #[test]
-    fn w1_03_dynamic_source_var_expansion_creates_edge() {
+    fn dynamic_source_var_expansion_creates_edge() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let lib_dir = root.join("lib");

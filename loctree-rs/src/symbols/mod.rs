@@ -1,11 +1,6 @@
 //! Symbol graph schema — the semantic-topology layer that lives **beside**
 //! `import_graph`, not inside it.
 //!
-//! This is the Wave-A foundation for C-family (Swift / ObjC / ObjC++ / C / C++)
-//! awareness described in `docs/research/2026-05-29-loctree-c-family-awareness.md`
-//! (§4 schema, §7 integration blueprint). Wave B (tree-sitter extraction) and
-//! Wave C (usage edges / deep-mode SCIP+IndexStore import) populate these types;
-//! Wave A only lands the **shape**, the round-trip guarantee, and fixtures.
 //!
 //! ## Why a new module instead of `types.rs`
 //!
@@ -203,7 +198,7 @@ pub enum OccurrenceRole {
 }
 
 /// Kind of a directed edge between two symbols. Exhaustive set required by the
-/// Wave-A acceptance contract; new kinds are additive (old snapshots never
+/// acceptance contract; new kinds are additive (old snapshots never
 /// carried them, so adding variants stays backward compatible).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -5,7 +5,7 @@
 /loctree-rs/target
 
 # Subcrate Cargo.lock files are orphans — workspace uses root Cargo.lock only
-# (deleted in cut9 security sweep; prevent accidental re-creation)
+# Ignore any generated lockfiles.
 /loctree-rs/Cargo.lock
 /loctree-mcp/Cargo.lock
 /landing/Cargo.lock
@@ -36,7 +36,6 @@ loctree-rs/tarpaulin-report.json
 !/README.md
 !/CHANGELOG.md
 !/CONTRIBUTING.md
-!/LOCTREE_NEXT.md
 !/replit.md
 !AGENTS.md
 !/SECURITY.md
@@ -102,7 +101,6 @@ SeniorDev/
 
 # AI Context (local tooling)
 .ai-context/
-/.vibecrafted
 /*.py
 /*.rs
 /logs
@@ -119,7 +117,7 @@ SeniorDev/
 # Glama.ai claim manifest — must live at repo root and reach the public
 # mirrors, so it has to survive the broad *.json ignore.
 !/glama.json
-# Frozen contracts + golden fixtures (substrate-makieta C0-01) are the
+# Frozen contracts + golden fixtures are the
 # source of truth for producers/consumers in both repos — they must be
 # tracked despite the broad *.json ignore.
 !/docs/contracts/**/*.json
@@ -131,10 +129,6 @@ SeniorDev/
 # swallowed dead_truth_spawn/package.json (its test passed only where the
 # file survived untracked on disk). Fixtures must never depend on local dirt.
 !/loctree-rs/tests/fixtures/**/*.json
-# Makieta eval control fixtures are source inputs for the live A/B harness,
-# not run artifacts. Keep generated results outside this directory.
-!/tools/makieta-eval/tasks.json
-!/tools/makieta-eval/canaries.json
 
 # npm platform-package staged binaries: published to the npm registry by the
 # publish flow, never committed (each is ~38 MB; the tracked contract is the

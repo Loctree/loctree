@@ -22,13 +22,6 @@ pub(super) fn find_balanced_bracket(s: &str) -> usize {
     0
 }
 
-/// Pass-through for function bodies (previously stripped inner `use` stmts).
-/// Inner `use crate::...` (even inside fn) ARE real module consumers for impact/slice/
-/// who-imports. Stripping them produced false "safe to remove" and invisible importers
-/// (see private contributor feedback (not exported):2900, 3144). Local uses still participate in the import graph;
-/// cycles pass can tolerate or filter length-1/self if needed.
-/// KNOWN-GAP: if future cycle FP appears from this, filter in cycles.rs not by
-/// stripping declarations here.
 pub(super) fn strip_function_body_uses(content: &str) -> String {
     // Do not strip `use` statements from fn bodies: they establish real consumer
     // edges (e.g. CLI handler `use crate::watch::{...};` inside fn must make the
@@ -939,7 +932,7 @@ pub(super) fn strip_cfg_attributes(s: &str) -> String {
     result
 }
 
-/// Strip both line comments (//) and block comments (/* */) from Rust source code.
+/// Strip both line comments and block comments (/* */) from Rust source code.
 /// This prevents false positives where type names are mentioned in comments.
 pub(super) fn strip_comments(content: &str) -> String {
     let mut result = String::new();
@@ -1013,7 +1006,7 @@ pub(crate) fn strip_string_spans(content: &str) -> String {
         let ch = chars[i];
 
         // Comments pass through verbatim: a quote inside `//` or `/* */`
-        // must never flip the lexer into string state (audit N03). Their
+        // must never flip the lexer into string state. Their
         // content is strip_comments' job downstream, not this pass's.
         if ch == '/' && chars.get(i + 1) == Some(&'/') {
             while i < n && chars[i] != '\n' {
@@ -1103,7 +1096,7 @@ pub(crate) fn strip_string_spans(content: &str) -> String {
                 if escaped {
                     escaped = false;
                     // A `\` + newline continuation must keep the newline —
-                    // the whole pass is line-preserving (audit N03).
+                    // the whole pass is line-preserving.
                     push_masked_char(&mut out, c);
                     i += 1;
                     continue;
@@ -1681,7 +1674,7 @@ fn main() {}
     }
     #[test]
     fn quote_in_line_comment_does_not_open_a_string() {
-        // Audit N03: a lone `"` inside a comment used to flip the lexer into
+        // a lone `"` inside a comment used to flip the lexer into
         // string state and blank every following declaration.
         let src = "// a lone \" in a comment\npub fn real() {}\n";
         let out = strip_string_spans(src);
@@ -1714,7 +1707,7 @@ fn main() {}
 
     #[test]
     fn escaped_newline_in_string_keeps_the_line_count() {
-        // Audit N03: the escape branch replaced `\\` + newline with a space,
+        // the escape branch replaced `\\` + newline with a space,
         // breaking the documented line-preserving contract.
         let src = "let s = \"a\\\n b\";\npub fn real() {}\n";
         let out = strip_string_spans(src);

@@ -103,7 +103,7 @@ pub fn server_capabilities(
         text_document_sync: Some(TextDocumentSyncCapability::Options(
             TextDocumentSyncOptions {
                 open_close: Some(true),
-                // Plan 17 v2: INCREMENTAL sync — `did_change` now
+                // INCREMENTAL sync — `did_change` now
                 // translates each `TextDocumentContentChangeEvent` into a
                 // tree-sitter `InputEdit` and feeds them to
                 // `Parsers::parse_incremental`. Range-less events still
@@ -175,7 +175,7 @@ pub fn server_capabilities(
                 schemars::schema_for!(ContextPackParams)
             ),
             "loctree/openAtlasCard": { "available": true },
-            // Plan 15 + Stage 2 truth pass: split advertised vocabulary from the
+            // Split advertised vocabulary from the
             // actually-wired subset so clients can probe without round-tripping.
             "loctree/follow": request_capability_with(
                 schemars::schema_for!(FollowParams),
@@ -184,7 +184,7 @@ pub fn server_capabilities(
                     "implemented_scopes": follow::IMPLEMENTED_SCOPES,
                     "stub_scopes": follow::STUB_SCOPES,
                     "stub_reason": {
-                        "trace": "handler-graph walker not yet portable from CLI; use `loct trace --handler <name>` until Stage 3+"
+                        "trace": "Use `loct trace --handler <name>` to trace a handler."
                     }
                 }),
             ),
@@ -209,7 +209,7 @@ pub fn server_capabilities(
                     "supported_scopes": ["file", "project"],
                     "deferred_scopes": ["symbol"],
                     "deferral_reason": {
-                        "symbol": "tree-sitter substrate not yet integrated (Plan 16 prerequisite for stable byte-range SymbolId - Plan 18 v2)"
+                        "symbol": "Symbol scope requires stable byte-range identifiers."
                     }
                 }),
             ),
@@ -256,7 +256,7 @@ pub struct Backend {
     workspace_root: RwLock<Option<String>>,
     /// Loaded snapshot state for the **root workspace**.
     ///
-    /// Plan 13 keeps this as the canonical handle for the LSP root —
+    /// Canonical handle for the LSP root —
     /// every doc-sync, navigation, and diagnostics path that does not
     /// carry a `project` field still goes here. Sub-projects discovered
     /// under the root live in the bounded [`Self::workspaces`] registry.
@@ -270,22 +270,22 @@ pub struct Backend {
     /// Startup classification. Mega-roots never load or watch the container
     /// root; only routed subprojects become resident.
     workspace_mode: RwLock<WorkspaceMode>,
-    /// Discovery depth honored at `initialized` (Plan 13). Default
+    /// Discovery depth honored at `initialized`. Default
     /// [`workspaces::DEFAULT_MAX_DEPTH`]; clamped to
     /// [`workspaces::MAX_DEPTH_CEILING`].
     workspaces_max_depth: RwLock<usize>,
-    /// Per-workspace diff history (Plan 11). Keyed by canonical
+    /// Per-workspace diff history. Keyed by canonical
     /// project root (the same key as [`Self::workspaces`] plus the LSP
     /// root). Tracks the previous-scan and last-query
     /// snapshots so `loctree/diff` can compute session-local deltas
     /// without re-running the analyzer.
     diff_sessions: Arc<RwLock<HashMap<PathBuf, Arc<RwLock<DiffSession>>>>>,
-    /// Default chunk size from initializationOptions (Plan 12),
-    /// reused by Plan 14's `scope=project` paginator.
+    /// Default chunk size from initializationOptions,
+    /// reused by `scope=project` paginator.
     default_chunk_size: RwLock<usize>,
     /// Watcher configuration parsed from `initializationOptions`.
     watcher_config: RwLock<WatcherConfig>,
-    /// Handle to the spawned watcher task (Plan 10). `None` until the
+    /// Handle to the spawned watcher task. `None` until the
     /// watcher starts, dropped on `shutdown`.
     watcher_task: RwLock<Option<tokio::task::JoinHandle<()>>>,
     /// Feed observed publications into the same coalescer as filesystem events.
@@ -293,12 +293,12 @@ pub struct Backend {
     /// Dynamic filesystem subscription control. Used only after the watcher
     /// task starts; mega-root LRU transitions send their new resident scope.
     watcher_scope_tx: RwLock<Option<tokio_watch::Sender<BTreeSet<PathBuf>>>>,
-    /// Plan 17 MVP: per-URI live tree-sitter cache for open JS/TS/TSX
+    /// per-URI live tree-sitter cache for open JS/TS/TSX
     /// documents. Populated on `did_open` / `did_change`, drained on
     /// `did_close`. Consumed by [`Self::ast_query`] before it falls
     /// back to the on-disk reparse path.
     live_ast: LiveAstStore,
-    /// Plan 18 v2: per-URI symbol tracker. Keyed by document URI;
+    /// per-URI symbol tracker. Keyed by document URI;
     /// inner map keys symbols by [`SymbolIdV1`] (`<file>::<symbol>`)
     /// for back-compat with the v1 wire contract. The cache feeds the
     /// `loctree/symbolChanged` diff classifier on every INCREMENTAL
@@ -598,7 +598,7 @@ impl Backend {
             .map(PathBuf::from)
     }
 
-    /// Custom request handler for `loctree/workspaces` (Plan 13).
+    /// Custom request handler for `loctree/workspaces`.
     ///
     /// Returns the root workspace plus every sub-project the daemon
     /// knows about. Each row carries `has_snapshot`, `files`,
@@ -635,7 +635,7 @@ impl Backend {
     }
 
     /// Look up (or lazily create) the [`DiffSession`] for a routed
-    /// workspace (Plan 11). Sessions live in `Backend::diff_sessions`
+    /// workspace. Sessions live in `Backend::diff_sessions`
     /// and are keyed by canonical path so `lastQuery` continues to
     /// resolve across requests within the same daemon process.
     async fn diff_session_for(&self, key: &Path) -> Arc<RwLock<DiffSession>> {
@@ -647,7 +647,7 @@ impl Backend {
             .clone()
     }
 
-    /// Custom request handler for `loctree/diff` (Plan 11).
+    /// Custom request handler for `loctree/diff`.
     ///
     /// Returns session-local structural deltas for the routed
     /// workspace. `since` accepts `epoch`, `lastScan`, `lastQuery`,
@@ -728,7 +728,7 @@ impl Backend {
         Ok(response)
     }
 
-    /// Custom request handler for `loctree/semantic` (Plan 14).
+    /// Custom request handler for `loctree/semantic`.
     ///
     /// Routes to per-workspace snapshot, validates `scope`, and
     /// delegates to [`crate::semantic`] for the actual composer call.
@@ -812,7 +812,7 @@ impl Backend {
         }
     }
 
-    /// Custom request handler for `loctree/aicx` (Plan 08).
+    /// Custom request handler for `loctree/aicx`.
     ///
     /// Read-only AICX memory continuity for the routed workspace.
     /// Always succeeds at the LSP-error level — if AICX is missing,
@@ -842,10 +842,10 @@ impl Backend {
         ))
     }
 
-    /// Custom request handler for `loctree/astQuery` (Plan 20).
+    /// Custom request handler for `loctree/astQuery`.
     ///
     /// Reparses snapshot files on demand through `loctree-ast`. As of
-    /// the P0 Stage 2 cut on top of Plan 16's substrate, the handler
+    /// this implementation, the handler
     /// also consults the per-URI [`LiveAstStore`] before falling back to
     /// disk — open JS/TS/TSX documents query their live (possibly
     /// unsaved) tree-sitter tree, while closed files keep the on-disk
@@ -1091,7 +1091,7 @@ impl Backend {
         *self.rss_sentinel_task.write().await = Some(task);
     }
 
-    /// Start the background filesystem watcher (Plan 10 of the LSP roadmap).
+    /// Start the background filesystem watcher.
     ///
     /// Subscribes to `root` recursively, debounces fs events per the
     /// configured window, and triggers an incremental rescan + snapshot
@@ -1115,7 +1115,7 @@ impl Backend {
         let client = self.client.clone();
         let snapshot = self.snapshot.clone();
         let workspaces = self.workspaces.clone();
-        // Plan 11: the watcher rotates each workspace's last_scan
+        // the watcher rotates each workspace's last_scan
         // baseline before the reload — the previous "current"
         // snapshot becomes the new lastScan baseline.
         let diff_sessions = self.diff_sessions.clone();
@@ -1475,7 +1475,7 @@ impl Backend {
         *self.watcher_task.write().await = Some(task);
     }
 
-    /// Custom request handler for `loctree/contextAtlas` (Plan 02 of the LSP roadmap).
+    /// Custom request handler for `loctree/contextAtlas`.
     ///
     /// Returns a typed pointer to the Context Atlas materialized at
     /// `<workspace_root>/.loctree/context-atlas/manifest.json`. Cards
@@ -1483,7 +1483,7 @@ impl Backend {
     /// When the atlas is missing, the response carries `status: "missing"`
     /// and `next_action: "loct auto"` so the caller can decide.
     pub async fn context_atlas(&self, params: ContextAtlasParams) -> Result<ContextAtlasResponse> {
-        // Plan 13: route via `params.project` when present.
+        // route via `params.project` when present.
         let routed = self.routed_root(params.project.as_deref()).await;
         let workspace_root = routed.ok_or_else(|| tower_lsp::jsonrpc::Error {
             code: tower_lsp::jsonrpc::ErrorCode::ServerError(-32001),
@@ -1550,7 +1550,7 @@ impl Backend {
         })
     }
 
-    /// Custom request handler for `loctree/health` (Plan 09 of the LSP roadmap).
+    /// Custom request handler for `loctree/health`.
     ///
     /// Repo-readiness gate. Returns 0-100 score, status (green/yellow/red),
     /// cycle/dead-export/twin/hotspot counts, snapshot freshness, and
@@ -1560,7 +1560,7 @@ impl Backend {
     /// Errors:
     /// - `ServerError(-32001)` when no snapshot has loaded yet.
     pub async fn health(&self, params: HealthParams) -> Result<HealthResponse> {
-        // Plan 13: route to per-workspace snapshot when `project` is set.
+        // route to per-workspace snapshot when `project` is set.
         let routed = self.routed_snapshot(params.project.as_deref()).await;
         let guard = routed
             .get()
@@ -1585,7 +1585,7 @@ impl Backend {
         ))
     }
 
-    /// Custom request handler for `loctree/follow` (Plan 15 of the LSP roadmap).
+    /// Custom request handler for `loctree/follow`.
     ///
     /// Consolidates the analyzer's structural-signal surface (cycles,
     /// dead exports, twins, hotspots, ...) under one verb. Mirrors
@@ -1668,7 +1668,7 @@ impl Backend {
         Ok(response)
     }
 
-    /// Custom request handler for `loctree/find` (Plan 07 of the LSP roadmap).
+    /// Custom request handler for `loctree/find`.
     ///
     /// Semantic-aware symbol search. Delegates to
     /// `loctree::analyzer::search::run_search` and applies LSP-side filters
@@ -1692,7 +1692,7 @@ impl Backend {
             data: None,
         })?;
 
-        // Mode: literal — the W1 exact-identifier truth layer. Intercept BEFORE
+        // Mode: literal — the exact-identifier truth layer. Intercept BEFORE
         // run_search so the fuzzy/AST engine never touches the literal answer.
         // Reuses the shared occurrences scanner via `find::scan_literal`, so the
         // file/line set is identical to `loct occurrences` and the MCP
@@ -1759,7 +1759,7 @@ impl Backend {
         })
     }
 
-    /// Custom request handler for `loctree/impact` (Plan 06 of the LSP roadmap).
+    /// Custom request handler for `loctree/impact`.
     ///
     /// Returns blast-radius analysis (direct + optional transitive consumers)
     /// for a target file using `loctree::impact::analyze_impact`. Severity is
@@ -1791,7 +1791,7 @@ impl Backend {
         Ok(ImpactResponse::from_impact(&result, params.transitive))
     }
 
-    /// Custom request handler for `loctree/slice` (Plan 05 of the LSP roadmap).
+    /// Custom request handler for `loctree/slice`.
     ///
     /// Returns a holographic slice (core + deps + optional consumers) for the
     /// target file using `loctree::slicer::HolographicSlice`. Paths-only by
@@ -1993,9 +1993,9 @@ impl Backend {
         })
     }
 
-    /// Plan 17 MVP: parse `content` through [`LiveAstStore`] and emit
+    /// parse `content` through [`LiveAstStore`] and emit
     /// the `loctree/documentChanged` notification when the parse
-    /// produced a tree. Plan 18 v2: also runs the symbol-set diff and
+    /// produced a tree. Also run the symbol-set diff and
     /// emits `loctree/symbolChanged` when the parse changed the
     /// top-level function / class set.
     ///
@@ -2011,11 +2011,11 @@ impl Backend {
         }
     }
 
-    /// Plan 17 v2: feed INCREMENTAL `TextDocumentContentChangeEvent`s
+    /// feed INCREMENTAL `TextDocumentContentChangeEvent`s
     /// through [`LiveAstStore::apply_change`], emit
     /// `loctree/documentChanged`, and keep [`Self::documents`] in sync
     /// with the post-edit content so existing handlers (goto_def,
-    /// references) still see what the editor is showing. Plan 18 v2
+    /// references) still see what the editor is showing.
     /// also runs the symbol-set diff after the parse and emits
     /// `loctree/symbolChanged` when the top-level function / class set
     /// changed.
@@ -2048,7 +2048,7 @@ impl Backend {
         }
     }
 
-    /// Plan 18 v2: extract symbols from the live tree for `uri`, diff
+    /// extract symbols from the live tree for `uri`, diff
     /// against the cached metadata in [`Self::symbol_tracker`], and
     /// emit `loctree/symbolChanged` when the diff is non-empty.
     ///
@@ -2258,7 +2258,7 @@ impl LanguageServer for Backend {
             }
         }
 
-        // Plan 10: read watcher config from initializationOptions.
+        // read watcher config from initializationOptions.
         let watcher_cfg = config_from_options(params.initialization_options.as_ref());
         tracing::debug!(
             "watcher config: enabled={} debounce_ms={}",
@@ -2269,7 +2269,7 @@ impl LanguageServer for Backend {
         *self.severity.write().await =
             diagnostics::policy_from_options(params.initialization_options.as_ref());
 
-        // Plan 13: read multi-workspace discovery depth.
+        // read multi-workspace discovery depth.
         let depth = max_depth_from_options(params.initialization_options.as_ref());
         *self.workspaces_max_depth.write().await = depth;
         tracing::debug!("workspaces config: max_depth={}", depth);
@@ -2284,7 +2284,7 @@ impl LanguageServer for Backend {
             residency.memory_budget_bytes
         );
 
-        // Plan 12: read default chunk size for paginated handlers.
+        // read default chunk size for paginated handlers.
         let chunk = chunk_size_from_options(params.initialization_options.as_ref());
         *self.default_chunk_size.write().await = chunk;
         tracing::debug!("protocol config: default_chunk_size={}", chunk);
@@ -2340,7 +2340,7 @@ impl LanguageServer for Backend {
 
         self.spawn_rss_sentinel().await;
 
-        // Plan 10: kick off the background watcher once the initial
+        // kick off the background watcher once the initial
         // routing inventory is available. Mega-roots begin with an empty
         // subscription set and are re-armed by lazy hydration.
         if let Some(root) = root {
@@ -2365,10 +2365,10 @@ impl LanguageServer for Backend {
         }
         self.watcher_reload.write().await.take();
         self.watcher_scope_tx.write().await.take();
-        // Plan 17 MVP: drop every cached live tree on shutdown so the
+        // drop every cached live tree on shutdown so the
         // process exit doesn't leak the parser arenas.
         self.live_ast.clear();
-        // Plan 18 v2: drop the symbol tracker so the next process
+        // drop the symbol tracker so the next process
         // start sees a clean baseline.
         self.symbol_tracker.write().await.clear();
         Ok(())
@@ -2414,7 +2414,7 @@ impl LanguageServer for Backend {
         // Store document content
         self.documents.insert(uri.clone(), content.clone());
 
-        // Plan 17 MVP: parse the just-opened buffer through
+        // parse the just-opened buffer through
         // `loctree-ast` and emit `loctree/documentChanged` so agents
         // tracking edits don't have to poll for a fresh tree.
         self.update_live_ast(&uri, version, &content).await;
@@ -2436,7 +2436,7 @@ impl LanguageServer for Backend {
             return;
         }
 
-        // Plan 17 v2: INCREMENTAL sync. Each event carries either a
+        // INCREMENTAL sync. Each event carries either a
         // `range`-scoped delta (per-edit `InputEdit` translation +
         // tree-sitter incremental reparse) or a range-less full-text
         // replacement (the store falls back to a full parse). The
@@ -2482,11 +2482,11 @@ impl LanguageServer for Backend {
         // Remove from document cache
         self.documents.remove(&uri);
 
-        // Plan 17 MVP: drop the live tree so future `astQuery` calls
+        // drop the live tree so future `astQuery` calls
         // for this file fall back to the on-disk reparse path.
         self.live_ast.remove(&uri);
 
-        // Plan 18 v2: drop the symbol tracker entry so a future open
+        // drop the symbol tracker entry so a future open
         // diffs against an empty baseline (every symbol fires `added`).
         {
             let mut tracker = self.symbol_tracker.write().await;
@@ -2570,7 +2570,7 @@ impl LanguageServer for Backend {
                 }
             }
 
-            // Plan 04: offer "Open Context Atlas card" for any diagnostic
+            // offer "Open Context Atlas card" for any diagnostic
             // whose code maps to a card. Atlas-missing → silent (no broken
             // link). Resolves the workspace root each iteration so we
             // don't hold the lock across the whole `for` body.
@@ -2704,7 +2704,7 @@ fn is_snapshot_stale(snapshot: &Snapshot, project: &Path) -> bool {
 /// nesting that gives each workspace independent locking.
 type DiffSessionMap = Arc<RwLock<HashMap<PathBuf, Arc<RwLock<DiffSession>>>>>;
 
-/// Plan 11 helper: lift the current snapshot out of `state` and
+/// helper: lift the current snapshot out of `state` and
 /// install it as the `last_scan` baseline for the workspace at `root`
 /// before the watcher reloads. No-op when the workspace currently has
 /// no loaded snapshot — the next reload will bootstrap the baseline

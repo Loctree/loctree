@@ -34,7 +34,7 @@ class LoctreeFirstGuardTests(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
-    def run_guard(self, command):
+    def run_guard(self, command, mode="advisory"):
         payload = {
             "session_id": "test-session",
             "cwd": str(self.repo),
@@ -42,24 +42,23 @@ class LoctreeFirstGuardTests(unittest.TestCase):
             "tool_name": "Bash",
             "tool_input": {"command": command},
         }
-        # Supervisor PATH may bind `python3` to a stub that exits 127
-        # unless VIBECRAFTED_PYTHON is set. Drive the guard with the same
-        # interpreter as the delivery-verifier.
+        # Run the hook with the interpreter used for this test.
         return subprocess.run(
             [sys.executable, str(GUARD)],
+            env={**os.environ, "LOCTREE_FIRST_GUARD": mode},
             input=json.dumps(payload),
             text=True,
             capture_output=True,
             check=False,
         )
 
-    def test_first_choice_rg_is_paused_and_teaches_the_contract(self):
-        result = self.run_guard("rg -n main src")
+    def test_strict_search_lists_alternative_commands(self):
+        result = self.run_guard("rg -n main src", mode="strict")
         self.assertEqual(result.returncode, 2)
         self.assertIn("LOCTREE FIRST", result.stderr)
         self.assertIn("loct occurrences", result.stderr)
         self.assertIn("command rg", result.stderr)
-        self.assertIn("loctree-fail.md", result.stderr)
+        self.assertIn("https://github.com/Loctree/loctree/issues", result.stderr)
 
     def test_deliberate_command_fallbacks_are_allowed(self):
         for command in ("command rg -n main src", "command grep -R main src"):
@@ -71,32 +70,32 @@ class LoctreeFirstGuardTests(unittest.TestCase):
         result = self.run_guard("git status --short | grep '^ M'")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_w2_05_guard_split_respects_quotes(self):
-        # [x] git commit -m "fix: grep && rg" is not blocked (quoted &&).
-        quoted = self.run_guard('git commit -m "fix: grep && rg"')
+    def test_guard_split_respects_quotes(self):
+        # git commit -m "fix: grep && rg" is not blocked (quoted &&).
+        quoted = self.run_guard('git commit -m "fix: grep && rg"', mode="strict")
         self.assertEqual(quoted.returncode, 0, quoted.stderr)
 
-        # [x] A heredoc whose body contains the word grep is not blocked.
-        heredoc = self.run_guard("cat <<'EOF'\ngrep -n main src/main.rs\nEOF")
+        # A heredoc whose body contains the word grep is not blocked.
+        heredoc = self.run_guard("cat <<'EOF'\ngrep -n main src/main.rs\nEOF", mode="strict")
         self.assertEqual(heredoc.returncode, 0, heredoc.stderr)
 
-        escaped = self.run_guard("cat <<\\EOF\ngrep -n main src/main.rs\nEOF")
+        escaped = self.run_guard("cat <<\\EOF\ngrep -n main src/main.rs\nEOF", mode="strict")
         self.assertEqual(escaped.returncode, 0, escaped.stderr)
 
-        # [x] Real in-repo `grep -n` stays blocked; out-of-repo stays allowed.
-        real = self.run_guard("grep -n main src/main.rs")
+        # Real in-repo `grep -n` stays blocked; out-of-repo stays allowed.
+        real = self.run_guard("grep -n main src/main.rs", mode="strict")
         self.assertEqual(real.returncode, 2, real.stderr)
         self.assertIn("LOCTREE FIRST", real.stderr)
 
-        quoted_pattern = self.run_guard('grep -n "a && b" src/main.rs')
+        quoted_pattern = self.run_guard('grep -n "a && b" src/main.rs', mode="strict")
         self.assertEqual(quoted_pattern.returncode, 2, quoted_pattern.stderr)
 
-        quoted_pipe = self.run_guard('grep -n "a | b" src/main.rs')
+        quoted_pipe = self.run_guard('grep -n "a | b" src/main.rs', mode="strict")
         self.assertEqual(quoted_pipe.returncode, 2, quoted_pipe.stderr)
 
         outside = self.root / "outside.txt"
         outside.write_text("needle\n")
-        out_of_repo = self.run_guard(f"grep -n needle {outside}")
+        out_of_repo = self.run_guard(f"grep -n needle {outside}", mode="strict")
         self.assertEqual(out_of_repo.returncode, 0, out_of_repo.stderr)
 
 

@@ -1,6 +1,6 @@
 # Loctree shell idiom catalog (default).
 # Override via <workspace>/.loctree/idioms/shell.toml.
-# Source of truth: docs/semantic-spec.md "Shell idiom catalog" (Cut 3A).
+# Source of truth: docs/semantic-spec.md "Shell idiom catalog".
 # 25 entries — keep in sync with the spec doc.
 
 # ---- CLI / entrypoint idioms ------------------------------------------------

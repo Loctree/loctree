@@ -20,9 +20,6 @@ use crate::progress::Spinner;
 pub fn handle_follow_command(opts: &FollowOptions, global: &GlobalOptions) -> DispatchResult {
     use std::path::PathBuf;
 
-    // File paths are scope filters under the enclosing git (or parent) root —
-    // never scan roots. Passing a file used to force a refresh with
-    // "Not a directory (os error 20)" (private contributor feedback 2026-08-11).
     let default_root = [PathBuf::from(".")];
     let requested = if opts.roots.is_empty() {
         default_root.as_slice()
@@ -2333,10 +2330,6 @@ pub fn handle_focus_command(opts: &FocusOptions, global: &GlobalOptions) -> Disp
     let focus = match HolographicFocus::from_path(&snapshot, &target, &config) {
         Some(f) => f,
         None => {
-            // Distinguish a genuine wrong path from a correct path that is simply
-            // parked outside the snapshot by .loctignore (private contributor feedback (not exported): example-app
-            // docs/). When the latter, lead with the precise cause instead of
-            // telling the user to "check the path".
             let ignore_hint = crate::fs_utils::loctignore_exclusion_hint(root, &opts.target);
             if let Some(s) = spinner {
                 s.finish_error(&format!("No files found in directory '{}'", opts.target));
@@ -2382,7 +2375,7 @@ pub fn handle_focus_command(opts: &FocusOptions, global: &GlobalOptions) -> Disp
 /// Distinct known-file dependency degree rows for hotspot detection: `(path, in_degree,
 /// out_degree, loc)`, one row per file that exists in the snapshot.
 ///
-/// F8 fixes three quiet bugs in what used to be inlined directly in
+/// fixes three quiet bugs in what used to be inlined directly in
 /// `handle_hotspots_command`:
 /// - counts are now DISTINCT `(from, to)` pairs, not raw edges — two `use`
 ///   lines from the same file to the same target used to count as two
@@ -3186,12 +3179,6 @@ pub fn handle_health_command(opts: &HealthOptions, global: &GlobalOptions) -> Di
 
     // Output results
     if global.json {
-        // private contributor feedback hak 2026-05-18 Screenscribe #1: `loct health` must
-        // not return silent `OK` while `loct findings`, `loct insights`,
-        // and broad `loct twins` (barrel chaos + missing index.ts +
-        // inconsistent paths) report real issues in the same snapshot.
-        // JSON consumers get an explicit `scope` block enumerating what
-        // is and is not measured by this command.
         let json = serde_json::json!({
             "cycles": {
                 "total": total_cycles,
@@ -3267,10 +3254,6 @@ pub fn handle_health_command(opts: &HealthOptions, global: &GlobalOptions) -> Di
         }
 
         println!();
-        // private contributor feedback hak 2026-05-18 Screenscribe #1: `health` must
-        // tell the operator what it did NOT check, so a green narrow-OK
-        // never reads as a green broad-OK. Footer enumerates the broader
-        // surfaces explicitly.
         println!(
             "{}",
             p.dim("Scope: this summary measures cycles, dead exports, and exact-twin groups only.")
@@ -4025,7 +4008,7 @@ mod tests {
     use crate::snapshot::{GraphEdge, Snapshot};
     use crate::types::FileAnalysis;
 
-    /// F8 — two `use` lines from the same file to the same target must
+    /// two `use` lines from the same file to the same target must
     /// count as one importer, not two. `data.rs` had 122 raw edges vs 70
     /// distinct importers before this dedup.
     #[test]
@@ -4053,7 +4036,7 @@ mod tests {
         assert_eq!(*b_in_degree, 1);
     }
 
-    /// F8 — an edge endpoint that never resolved to a real snapshot file (a
+    /// an edge endpoint that never resolved to a real snapshot file (a
     /// phantom node, e.g. a bare `"scripts"` specifier) must never appear as
     /// a hotspot row and must never inflate a real file's degree.
     #[test]
@@ -4083,7 +4066,7 @@ mod tests {
         );
     }
 
-    /// F8 — `loc` rides along as an additive field on every row.
+    /// `loc` rides along as an additive field on every row.
     #[test]
     fn compute_hotspot_rows_carries_loc() {
         let mut snapshot = Snapshot::new(vec![".".to_string()]);
@@ -4165,7 +4148,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_06_dead_path_filter_is_honored() {
+    fn dead_path_filter_is_honored() {
         use super::filter_dead_by_path;
 
         let mut dead = vec![

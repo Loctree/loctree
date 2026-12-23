@@ -470,12 +470,6 @@ pub(super) fn identifier_finder() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("valid identifier regex"))
 }
 
-/// Collect all identifier mentions from content, excluding common keywords and standard types.
-/// This is a catch-all for identifiers not picked up by more specific extraction functions.
-/// W2.2 fix: exclude comment tokens (///, //) and definition-site tokens (the `pub fn NAME`
-/// or `pub struct NAME` line itself, and its doc comment) from local_uses. Otherwise a Rust
-/// `pub fn` is structurally never dead (its own def line + docs always "use" the name).
-/// See private contributor feedback (not exported):2928 (collect_identifier_mentions).
 pub(super) fn collect_identifier_mentions(content: &str, local_uses: &mut Vec<String>) {
     const SKIP: &[&str] = &[
         "if", "else", "while", "for", "loop", "match", "return", "break", "continue", "fn", "let",
@@ -493,7 +487,7 @@ pub(super) fn collect_identifier_mentions(content: &str, local_uses: &mut Vec<St
             || t.starts_with("///")
             || t.starts_with("//!")
         {
-            continue; // skip comment tokens entirely for local_uses (W2.2)
+            continue; // skip comment tokens entirely for local_uses
         }
         // Definition sites (including `async fn`, `pub(crate) fn`, attr-wrapped
         // methods in `impl`) must not count the declared name as a local use.
@@ -1257,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_02_async_fn_def_line_not_a_use() {
+    fn async_fn_def_line_not_a_use() {
         let content = r#"
 #[inline]
 async fn sleeper() {}

@@ -311,7 +311,7 @@ test('a -32001 snapshot-warming rejection on slice keeps state:ready', async () 
   assert.strictEqual(vm.state, 'ready');
 });
 
-// ── Task 6 — literal scope ─────────────────────────────────────────────────
+// ── literal scope ─────────────────────────────────────────────────
 
 test('literal scope assembles groups by file + total + hasMore', async () => {
   const vm = await assembleViewModel(fakeGateway, { kind: 'literal', value: 'TODO' });
@@ -364,7 +364,7 @@ test('mergeLiteralGroups appends new pages without duplicating (file, line)', ()
   ]);
 });
 
-// ── Task 5 — symbol resolution ─────────────────────────────────────────────
+// ── symbol resolution ─────────────────────────────────────────────
 
 test('resolveSymbol classifies one / many / zero bodies', () => {
   assert.deepStrictEqual(resolveSymbol([]), { kind: 'zero', candidates: [] });

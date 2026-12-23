@@ -30,4 +30,3 @@ file_patterns = ["**/pages/**/*.astro", "**/src/pages/**/*.astro"]
 # No configuration needed for these - they work out of the box!
 
 # Vibecrafted with AI Agents by VetCoders (c)2025 The LibraxisAI Team
-# Co-Authored-By: [Maciej](void@div0.space) & [Klaudiusz](the1st@whoai.am)

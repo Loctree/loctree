@@ -69,7 +69,7 @@ release-binaries: setup-protoc
 				echo "  codesign skipped (set CODESIGN=1 and MACOS_DEVELOPER_ID_APPLICATION for release)"; \
 			fi ;; \
 	esac
-	@python3 -c 'import json, pathlib, sys; staging=pathlib.Path(sys.argv[1]); version=sys.argv[2]; commit=sys.argv[3]; data={"source":"loctree-suite","commit":commit,"components":[{"name":"loct","version":version,"source":"loctree-suite"},{"name":"loctree","version":version,"source":"loctree-suite"},{"name":"loctree-mcp","version":version,"source":"loctree-suite"},{"name":"loctree-lsp","version":version,"source":"loctree-suite"}]}; path=staging/"components"/"loctree-suite.json"; path.write_text(json.dumps(data, indent=2)+"\n", encoding="utf-8"); print(f"  metadata -> {path}")' "$(STAGING_DIR)" "$$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')" "$$(git rev-parse --short=12 HEAD)"
+	@python3 -c 'import json, pathlib, sys; staging=pathlib.Path(sys.argv[1]); version=sys.argv[2]; commit=sys.argv[3]; data={"source":"loctree","commit":commit,"components":[{"name":"loct","version":version,"source":"loctree"},{"name":"loctree","version":version,"source":"loctree"},{"name":"loctree-mcp","version":version,"source":"loctree"},{"name":"loctree-lsp","version":version,"source":"loctree"}]}; path=staging/"components"/"loctree.json"; path.write_text(json.dumps(data, indent=2)+"\n", encoding="utf-8"); print(f"  metadata -> {path}")' "$(STAGING_DIR)" "$$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')" "$$(git rev-parse --short=12 HEAD)"
 
 release-bundles:
 	@if [ -z "$(VERSION)" ]; then \
@@ -84,7 +84,7 @@ release-bundles:
 	fi; \
 	bash distribution/build-bundle.sh "$(VERSION)" "$$@" $(if $(AICX_VERSION),--aicx-version "$(AICX_VERSION)") $(if $(DIST_DIR),--dist-dir "$(DIST_DIR)") $(if $(WORK_DIR),--work-dir "$(WORK_DIR)") $(if $(LOCT_IO_ROOT),--loct-io-root "$(LOCT_IO_ROOT)") $(if $(NO_SYNC),--no-sync) $(if $(MAKE_CURRENT),--make-current) $(if $(DRY_RUN),--dry-run)
 
-# Determine install root. dragon keeps ~/.cargo/bin as rustup proxy space, so
+# Determine install root. Some installations keep ~/.cargo/bin as rustup proxy space, so
 # first-party Loctree binaries must install outside it by default.
 CARGO_INSTALL_ROOT ?= $(HOME)/.local
 CARGO_BIN ?= $(CARGO_INSTALL_ROOT)/bin
@@ -98,7 +98,7 @@ RELEASE_BINARIES := loct loctree loctree-mcp loctree-lsp
 RELEASE_BINARY_SUFFIX := $(if $(findstring -windows-,$(TARGET)),.exe,)
 
 # Glibc (gnu) Linux binaries must run on OLDER distros (ubuntu-22.04 = glibc 2.35,
-# debian-12 = 2.36), not just the build host (ops-linux = glibc 2.39, which made
+# debian-12 = 2.36), not just the build host (e.g. glibc 2.39, which made
 # `loct` require GLIBC_2.39 and fail everywhere older). cargo-zigbuild links against
 # a pinned older glibc via the `.<ver>` target suffix — 2.28 covers debian-10 /
 # ubuntu-18.04 and everything newer. musl uses zigbuild too for an honest

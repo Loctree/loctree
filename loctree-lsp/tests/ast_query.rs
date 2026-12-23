@@ -1,8 +1,8 @@
-//! Integration tests for the `loctree/astQuery` LSP request (Plan 20).
+//! Integration tests for the `loctree/astQuery` LSP request.
 //!
 //! Unit tests next to `loctree-lsp::ast_query` cover params parsing,
 //! glob scope, the live-document overlay, and capability shape. This
-//! file completes Plan 20's last open acceptance criterion: at least
+//! file completes last open acceptance criterion: at least
 //! three *real* tree-sitter queries run end-to-end against on-disk
 //! TS/JS/TSX fixtures, exercising the same `compute` path the LSP
 //! handler calls.
@@ -168,7 +168,7 @@ fn tsx_jsx_element_query_captures_button_markup() {
 }
 
 /// (4) Curated `@library/lexical_declarations` query — the only library
-/// shipped at Stage 1 of Plan 20. Confirms it loads from
+/// in the test workspace. Confirms it loads from
 /// `loctree-lsp/queries/typescript/lexical_declarations.scm` and the
 /// capture name advertised in the .scm file (`declaration`) round-trips
 /// through the response.
@@ -257,7 +257,7 @@ fn typed_errors_for_bad_query_and_unsupported_language() {
 
     // `ruby` is not in `loctree-ast`'s default Parsers (js/ts/tsx/python) — this
     // is the canonical `language_unsupported` shape. (Python used to sit here, but
-    // it gained a real extractor — see W1-01.)
+    // it gained a real extractor — see.)
     let unsupported = params("ruby", "(program) @m");
     let err = ast_query::compute(&snapshot, &root, &unsupported)
         .expect_err("ruby has no parser registered");

@@ -190,7 +190,7 @@ pub struct HolographicSlice {
     #[serde(default)]
     pub consumer_coverage: ConsumerCoverage,
     /// Files that use symbols defined in the target without importing it —
-    /// the symbol-graph consumer layer (Wave C-1). Catches the Swift
+    /// the symbol-graph consumer layer. Catches the Swift
     /// intra-module case where the import graph is structurally silent.
     /// Heuristic confidence: name+scope resolution, not compiler truth.
     #[serde(default)]
@@ -993,7 +993,7 @@ impl HolographicSlice {
             }
         }
 
-        // Symbol-graph consumer layer (Wave C-1): files using symbols defined
+        // Symbol-graph consumer layer: files using symbols defined
         // in the target without importing it. Included with consumers — this
         // is the only consumer surface for same-module Swift, where
         // `include_consumers` over import edges finds nothing.
@@ -1758,11 +1758,6 @@ mod tests {
 
     #[test]
     fn test_slice_empty_target_is_absent_not_ambiguous() {
-        // An empty / whitespace target must resolve to None WITHOUT tripping the
-        // "Ambiguous slice target" branch. Regression for the 2026-06-26
-        // private contributor feedback report: `loct context --full --markdown` composed an empty
-        // default target, `path.ends_with("")` matched every file, and the slicer
-        // spammed the whole repo list as an ambiguity warning.
         let snapshot = create_test_snapshot();
         let config = SliceConfig::default();
 

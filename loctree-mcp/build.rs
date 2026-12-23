@@ -1,14 +1,5 @@
 //! Build-time identity stamp for `loctree-mcp`.
 //!
-//! Captures the git commit (short SHA + dirty flag + `git describe`) of the
-//! checkout the binary is built from and exports it via `cargo:rustc-env` so
-//! the running server can announce it. The point is drift detection: two
-//! binaries at the same crate version (e.g. `0.13.0`) but different commits are
-//! otherwise indistinguishable, so an agent talking to a STALE MCP server reads
-//! the same `serverInfo.version` as a fresh one and never notices the binary
-//! lags source HEAD. Stamping the commit into the `initialize` handshake makes
-//! that gap loud — see `private contributor feedback (not exported)` ("live binary predates the committed
-//! fix").
 //!
 //! Robustness: every git call is best-effort. Outside a git checkout (crates.io
 //! tarball, vendored source) the stamp degrades to the plain crate version with

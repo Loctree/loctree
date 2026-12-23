@@ -295,7 +295,7 @@ fn detect_inconsistent_paths(snapshot: &Snapshot) -> Vec<InconsistentImport> {
     let mut source_targets: HashMap<(String, String), HashMap<String, Option<String>>> =
         HashMap::new();
 
-    // N11 (audit): the definition identity must be the symbol's ORIGIN, not
+    // (audit): the definition identity must be the symbol's ORIGIN, not
     // the direct import target. Keying on `resolved_path` alone split the
     // barrel spelling and the definition spelling of the SAME symbol into
     // two one-source groups, hiding exactly the inconsistency this pass
@@ -786,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_02_directory_language_gate_is_per_directory() {
+    fn directory_language_gate_is_per_directory() {
         assert_eq!(
             directory_dominant_language(&[
                 "rust/src/lib.rs".into(),
@@ -821,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_02_rust_crate_with_stray_ts_gets_zero_rust_barrel_advice() {
+    fn rust_crate_with_stray_ts_gets_zero_rust_barrel_advice() {
         // Acceptance: Rust crate + one stray .ts elsewhere → zero barrel advice for Rust dirs.
         let snapshot = rust_crate_plus_stray_ts();
         assert!(
@@ -856,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_02_ts_directory_without_index_still_advises_create_index_ts() {
+    fn ts_directory_without_index_still_advises_create_index_ts() {
         // Acceptance: TS directory without index.ts → "create index.ts" still fires.
         let snapshot = ts_dir_without_index();
         let analysis = analyze_barrel_chaos(&snapshot);
@@ -881,10 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_02_barrel_advice_respects_directory_language() {
-        // Mixed repo: both acceptance fixtures in one snapshot (the original hak).
-        // Repo-wide is_pure_rust_project is false because of the .ts files, so
-        // the old guard would advise "create index.ts" for rust/src and pkg.
+    fn barrel_advice_respects_directory_language() {
         let snapshot = snapshot_with(
             vec![
                 file("rust/src/lib.rs"),
@@ -934,7 +931,7 @@ mod tests {
                 .missing_barrels
                 .iter()
                 .all(|b| b.directory != "pkg"),
-            "Python dirs stay silent (W3-06 owns __init__): {:?}",
+            "Python dirs stay silent (owns __init__): {:?}",
             analysis.missing_barrels
         );
         assert!(
@@ -971,12 +968,12 @@ mod tests {
         );
     }
 
-    /// F4 RED: a bare-name grouping merges `std::process::Command` (external,
+    /// a bare-name grouping merges `std::process::Command` (external,
     /// unresolvable) with `crate::cli::Command` (resolves internally to
     /// `src/cli/mod.rs`, imported via two different textual paths). They
     /// must never collapse into one InconsistentImport group by name alone.
     #[test]
-    fn w4_inconsistent_paths_never_merges_different_definitions_by_bare_name() {
+    fn inconsistent_paths_never_merges_different_definitions_by_bare_name() {
         use crate::types::{ImportEntry, ImportKind, ImportSymbol};
 
         fn command_import(source: &str, resolved: Option<&str>) -> ImportEntry {
@@ -1043,11 +1040,11 @@ mod tests {
         );
     }
 
-    /// F4 RED: parser artifacts (`*`, `}`) from a namespace/brace import that
+    /// parser artifacts (`*`, `}`) from a namespace/brace import that
     /// failed to parse cleanly must never surface as an inconsistent-path
     /// symbol.
     #[test]
-    fn w4_inconsistent_paths_filters_non_identifier_parser_artifacts() {
+    fn inconsistent_paths_filters_non_identifier_parser_artifacts() {
         use crate::types::{ImportEntry, ImportKind, ImportSymbol};
 
         fn bad_import(source: &str, symbol_name: &str) -> ImportEntry {
@@ -1078,12 +1075,12 @@ mod tests {
              symbol: {inconsistent:?}"
         );
     }
-    /// N11 (audit): the SAME symbol imported via its barrel and via its
+    /// (audit): the SAME symbol imported via its barrel and via its
     /// defining file is ONE group with the definition as canonical — even
     /// when the barrel spelling has more imports. Direct-target grouping
     /// split them into two invisible one-source groups.
     #[test]
-    fn n11_barrel_and_direct_spellings_group_and_definition_wins() {
+    fn barrel_and_direct_spellings_group_and_definition_wins() {
         use crate::types::{ImportEntry, ImportKind, ImportSymbol, ReexportEntry, ReexportKind};
 
         fn widget_import(source: &str, resolved: &str) -> ImportEntry {

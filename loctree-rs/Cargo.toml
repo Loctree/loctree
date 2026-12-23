@@ -51,7 +51,7 @@ urlencoding = "2.1"
 once_cell = "1.19"
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 
-# AST Parsing (TypeScript/JavaScript) - OXC + tree-sitter (Plan 19 Stage 1)
+# AST Parsing (TypeScript/JavaScript) - OXC + tree-sitter
 loctree-ast = { workspace = true }
 oxc_allocator = "0.128"
 oxc_parser = "0.128"
@@ -93,7 +93,7 @@ notify-debouncer-full = "0.7"
 # `loct watch` so a SIGKILL-ed holder self-heals on fd close.
 fs4 = "0.13"
 
-# C-family (Swift / ObjC / C / C++) symbol extraction — Wave B tree-sitter
+# C-family (Swift / ObjC / C / C++) symbol extraction — tree-sitter
 # grammars feeding the snapshot symbol_graph (loctree.symbol_graph.v1).
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24.2"

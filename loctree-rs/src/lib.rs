@@ -401,7 +401,7 @@ pub mod semantic;
 
 /// Symbol graph schema — semantic-topology layer beside `import_graph`.
 ///
-/// Wave-A foundation for C-family (Swift / ObjC / ObjC++ / C / C++) awareness.
+/// foundation for C-family (Swift / ObjC / ObjC++ / C / C++) awareness.
 /// Holds [`SymbolGraph`](symbols::SymbolGraph) and its node/edge/occurrence
 /// types with per-node provenance and per-occurrence/-edge confidence. Attached
 /// to [`Snapshot`](snapshot::Snapshot) as an optional section. Leaf module: it
@@ -411,7 +411,7 @@ pub mod symbols;
 /// Read-only consumer wrapper around the external `aicx` CLI.
 ///
 /// Provides typed access to `aicx intents`, `aicx steer`, and `aicx search`
-/// for the agent-context pipeline (Cut 5 memory slice). Degrades gracefully
+/// for the agent-context pipeline (memory slice). Degrades gracefully
 /// to empty results when the binary is missing — see [`aicx::AicxClient`].
 pub mod aicx;
 

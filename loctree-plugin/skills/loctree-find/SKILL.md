@@ -64,9 +64,7 @@ Useful demonstrated behavior:
 
 - `LOCT_OPEN_BROWSER` does not collapse into `LOCT_OPEN_BROWSER_ENV`.
 - `hotspot` does not collapse into `hotspots`.
-- In live checks, `BruteForceAdapter` matched an independent 38/38 exact-word
-  count and `ScaffoldArtifactStore` matched 22/22; `where-symbol` then returned
-  the two meaningful definition/re-export sites.
+- Use `loct query where-symbol NAME` to distinguish a definition from a re-export.
 
 Do not claim global absence from an indexed-scope result. Do not claim that
 `--discover --limit` globally bounds every output section unless the installed

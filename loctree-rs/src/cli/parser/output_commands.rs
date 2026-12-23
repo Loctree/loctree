@@ -627,9 +627,6 @@ EXAMPLES:
 
 /// Parse `loct suppressions [OPTIONS] [ROOT]` — source-side silencer inventory.
 ///
-/// Literal-only detection wrapper. See
-/// `loctree::analyzer::suppression_inventory` module docs for the tier
-/// boundary (semantic enrichment lives in paid-tier Wave 7+, NOT here).
 pub(super) fn parse_suppressions_command(args: &[String]) -> Result<Command, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         return Err(

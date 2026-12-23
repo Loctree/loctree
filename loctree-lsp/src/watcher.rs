@@ -1,5 +1,5 @@
 //! Background filesystem watcher with debounced rescan + scan-progress
-//! notifications. Plan 10 of the LSP roadmap.
+//! notifications.
 //!
 //! Design:
 //! - A single `notify::RecommendedWatcher` subscribes to the workspace
@@ -822,7 +822,7 @@ mod tests {
         for path in [
             "logs/trace.json",
             "scratch/temp.rs",
-            ".vibecrafted/log.txt",
+            ".hidden/log.txt",
             ".loctree/snapshot.json",
             "local-cache/objects/123/snapshot.json",
         ] {
@@ -1211,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_05_lsp_rescan_backs_off_on_enospc() {
+    fn lsp_rescan_backs_off_on_enospc() {
         let t0 = Instant::now();
         let mut backoff = RescanBackoff::default();
         assert!(backoff.allow(t0));

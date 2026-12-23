@@ -387,7 +387,7 @@ pub fn detect_stack(root: &Path) -> DetectedStack {
         }
     }
 
-    // NOTE (W1-a snapshot authority): dev/test noise directories (e2e,
+    // NOTE (snapshot authority): dev/test noise directories (e2e,
     // scripts, mobile, __mocks__, __fixtures__) are intentionally NOT added
     // as scan-level ignores anymore. Hiding them removed real files (e.g.
     // `scripts/*.sh`) from the snapshot universe, so slice/find could not see
@@ -564,7 +564,7 @@ pub fn apply_detected_stack(
         eprintln!("[loctree][detect] {}", detected.description);
     }
 
-    // NOTE (W1-a snapshot authority): detected extensions are intentionally
+    // NOTE (snapshot authority): detected extensions are intentionally
     // NOT applied anymore. Narrowing the scan universe to the detected stack
     // (e.g. rs+toml on a Cargo root) made the initial scan disagree with
     // every internal drift-rescan (default extensions), so the snapshot
@@ -780,7 +780,7 @@ mod tests {
 
         let detected = detect_stack(tmp.path());
 
-        // W1-a snapshot authority: only build artifacts are ignored at scan
+        // snapshot authority: only build artifacts are ignored at scan
         // level. Dev/test noise dirs stay in the snapshot universe so
         // slice/find can see them; reports filter them downstream.
         for noise in [
@@ -870,7 +870,7 @@ mod tests {
         );
 
         assert!(tauri);
-        // W1-a snapshot authority: detection no longer narrows the scan
+        // snapshot authority: detection no longer narrows the scan
         // universe — extensions stay None so the default analyzer set is
         // used by initial scan and rescan alike.
         assert!(extensions.is_none());

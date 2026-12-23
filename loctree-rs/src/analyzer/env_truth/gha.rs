@@ -164,29 +164,8 @@ fn walk_strings<F: FnMut(&str)>(value: &Value, f: &mut F) {
     }
 }
 
-/// Scan a GitHub Actions workflow's shell `run:` blocks for `$VAR` /
-/// `${VAR}` references. Returns `(name, EnvReadSite)` pairs that the
-/// orchestrator merges into the declaration read index so an env var
-/// declared in the same workflow's `env:` block does not trigger a false
-/// `orphan-declaration` warning.
-///
-/// Past incident (Screenscribe 2026-05-18): `HEALTH_THRESHOLD` declared at
-/// `env:` line 16 of `loctree-ci.yml` and read three times in the same
-/// file's shell `run:` block (lines 72/73/76). `env-truth` reported
-/// `orphan-declaration: declared but never read` because read-detection
-/// only walked `semantic_facts.env_contracts` (code-side reads). Cross-block
-/// same-file references in shell `run:` steps were invisible.
-///
-/// Stays literal: only matches `$NAME` and `${NAME}` shell expansion. Does
-/// not attempt to track `GITHUB_ENV` / `$GITHUB_OUTPUT` propagation across
-/// steps — that is out of scope and architectural.
-///
-/// W2-c assignment-scope predicate (example-app CI-vars regression): a `$VAR`
-/// reference counts as a read ONLY when no `run:` block in the same workflow
-/// assigns `VAR=` itself and VAR is not a runner-provided builtin
-/// (`GITHUB_*`, `RUNNER_*`, `CI`, ...). `BASE_REF="${1:-main}"` followed by
-/// `$BASE_REF` is shell-local data flow, and `$GITHUB_ENV` exists on every
-/// runner regardless of any declaration file.
+/// Inspect workflow shell blocks for environment reads. Workflow-level
+/// settings can be overridden by jobs and steps.
 pub fn parse_workflow_shell_reads(path: &Path, root: &Path) -> Vec<(String, EnvReadSite)> {
     let raw = match std::fs::read_to_string(path) {
         Ok(r) => r,
@@ -358,10 +337,6 @@ jobs:
         assert!(names.contains(&"STEP_FLAG"));
     }
 
-    /// Regression for the 2026-05-18 Screenscribe hak: shell `$VAR` /
-    /// `${VAR}` references in workflow `run:` blocks count as legitimate
-    /// reads, while GHA template expressions `${{ env.VAR }}` are
-    /// excluded (those are evaluated by Actions, not POSIX shell).
     #[test]
     fn shell_reads_include_dollar_and_brace_forms_skip_gha_expr() {
         let tmp = TempDir::new().unwrap();
@@ -417,7 +392,7 @@ jobs:
         );
     }
 
-    /// W2-c regression (example-app CI-vars): `BASE_REF` assigned inside the same
+    /// regression (example-app CI-vars): `BASE_REF` assigned inside the same
     /// workflow's `run:` block must not count as an env read, and runner
     /// builtins (`GITHUB_ENV`, `GITHUB_OUTPUT`, `RUNNER_OS`, `CI`) are
     /// never reads regardless of declarations.

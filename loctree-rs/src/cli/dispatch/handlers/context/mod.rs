@@ -4,7 +4,7 @@
 //! CLI argument handling, stdout rendering, and materialized artifact side
 //! effects only.
 //!
-//! Cut 11 — the brand-defining pill is the default no-flag output. Pill
+//! the brand-defining pill is the default no-flag output. Pill
 //! rendering, auto-scope discovery, budget enforcement and measurement-
 //! honesty enums live in dedicated submodules:
 //!
@@ -115,7 +115,7 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
         opts.clean_legacy_atlas,
     );
 
-    // I1-01 plan B: when the overlay cache is missing, stale, or beyond its
+    // When the overlay cache is missing, stale, or beyond its
     // TTL, refresh it in a DETACHED process whose output lands in the cache
     // for the next invocation. The render itself never waits on the
     // producer — spawning is fire-and-forget (~1 ms) and only happens on
@@ -167,12 +167,7 @@ fn should_write_context_html_artifacts(opts: &ContextOptions, human_status: bool
         return false;
     }
 
-    // A bare `loct context` is the latency-sensitive session-start path
-    // (27065f7e, re-landed by I1-01). Rendering the full HTML report clones
-    // the snapshot into report-shaped structures and can add tens of seconds
-    // on a large repository. Keep that product artifact behind the existing
-    // explicit `--full` request; the lightweight Context Atlas cards are
-    // still materialized for every run.
+    // Keep the interactive context command responsive by skipping synchronous HTML rendering.
     opts.full
 }
 
@@ -412,7 +407,7 @@ fn mirror_context_report_to_local_atlas_dir(snapshot_root: &Path) -> io::Result<
 
     std::fs::create_dir_all(&local_dir)?;
 
-    // SaaS-safety: each asset is mirrored through `mirror_static_asset`,
+    // Path validation: each asset is mirrored through `mirror_static_asset`,
     // which takes a `&'static str` and only joins it onto trusted roots.
     // Listing assets as separate literal arguments (rather than a `&[&str]`
     // iterated by reference) keeps Semgrep's taint analysis able to see
@@ -472,7 +467,7 @@ fn mirror_static_asset(src_dir: &Path, dst_dir: &Path, name: StaticAssetName) ->
 }
 
 fn pill_aicx_status(opts: &ContextOptions, pack: &ContextPack) -> pill::AicxRenderStatus {
-    // I1-01: the overlay cache carries its own freshness verdict — the
+    // the overlay cache carries its own freshness verdict — the
     // legacy transport statuses below describe the retired budgeted path.
     if pack.memory.overlay.is_some() {
         return pill::AicxRenderStatus::OverlayCache;
@@ -523,9 +518,7 @@ pub fn render_context_pack_markdown(pack: &ContextPack) -> String {
 mod tests {
     use super::*;
 
-    // Re-landed with I1-01: the 27065f7e TTY regression contract. The bare
-    // session-start path must never synchronously render the full HTML
-    // report — that is the tens-of-seconds cliff behind the <2s budget.
+    // Keep the interactive context command responsive by skipping synchronous HTML rendering.
     #[test]
     fn bare_context_never_renders_the_full_html_report_on_the_session_start_path() {
         let opts = ContextOptions::default();

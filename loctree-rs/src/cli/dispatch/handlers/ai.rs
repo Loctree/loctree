@@ -367,9 +367,6 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
         None
     };
 
-    // Detect route-level twins — runtime contract drift surface.
-    // Source hak: 2026-05-18 Screenscribe HAK 6 (two FastAPI handlers
-    // registered `POST /api/stt`, twin detector reported 0 groups).
     let mut route_twins = if !opts.dead_only {
         detect_route_twins(&snapshot.files)
     } else {
@@ -722,7 +719,7 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
 /// Options for `loct twins --subsystems`.
 ///
 /// Lives here until the twins parser carries the flag: `TwinsOptions` and
-/// `parse_twins_command` are Integrator-owned in Wave B. The dispatcher builds
+/// `parse_twins_command` are defined by the command parser. The dispatcher builds
 /// this from `--subsystems` (+ `--include-tests`, `--limit`, `--all`).
 #[derive(Debug, Clone, Default)]
 pub struct SubsystemTwinsCommandOptions {
@@ -733,7 +730,7 @@ pub struct SubsystemTwinsCommandOptions {
 }
 
 /// `loct twins --subsystems`: deterministic split-brain detection over
-/// domain-vocabulary buckets, the zero-model successor to `crowd`, with Band 4
+/// domain-vocabulary buckets, the zero-model successor to `crowd`, with
 /// cross-boundary edges so a caller/handler pair across a language boundary
 /// counts as layers of one pipeline. The per-repo vocabulary comes from
 /// `[semantic_twins]` in `.loctree/config.toml`.
@@ -828,7 +825,7 @@ pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> Disp
     let mut dead_count = 0;
 
     let twins = if !opts.dead_only {
-        // N13 (audit): the sniff surface was the one remaining direct
+        // (audit): the sniff surface was the one remaining direct
         // `detect_exact_twins` caller — every twins-reporting surface goes
         // through the canonical helper over the same files/include_tests
         // input, with the snapshot's semantic facts applied when present.
@@ -1154,7 +1151,7 @@ mod tagmap_tests {
     use crate::tagmap::tagmap_symbol_usage_kind;
 
     #[test]
-    fn g9_context_only_match_is_not_a_primary_hit() {
+    fn context_only_match_is_not_a_primary_hit() {
         // Two usages share one source line whose *context* mentions "pdu"
         // only in a trailing comment; neither usage's *name* has anything to
         // do with "pdu". Before the fix both surfaced as primary
@@ -1185,7 +1182,7 @@ mod tagmap_tests {
     }
 
     #[test]
-    fn g9_name_match_is_a_primary_hit() {
+    fn name_match_is_a_primary_hit() {
         let keyword_lower = "pdu".to_ascii_lowercase();
         let keyword_normalized = tagmap_normalize(&keyword_lower);
         let hit = tagmap_symbol_usage_kind(
@@ -1198,7 +1195,7 @@ mod tagmap_tests {
     }
 
     #[test]
-    fn g9_no_match_returns_none() {
+    fn no_match_returns_none() {
         let keyword_lower = "pdu".to_ascii_lowercase();
         let keyword_normalized = tagmap_normalize(&keyword_lower);
         assert_eq!(

@@ -1,8 +1,8 @@
-//! Integration test for the `loctree/follow` custom LSP request (Plan 15).
+//! Integration test for the `loctree/follow` custom LSP request.
 //!
 //! Covers params parsing, severity classification, scope dispatch
 //! (known / supported / unknown / stub), the response envelope shape,
-//! and the Stage 2 split between [`IMPLEMENTED_SCOPES`] and
+//! and the distinction between [`IMPLEMENTED_SCOPES`] and
 //! [`STUB_SCOPES`].
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
@@ -142,7 +142,7 @@ fn stub_scopes_return_unsupported_envelope() {
 #[test]
 fn implemented_scopes_do_not_emit_unsupported_envelope() {
     // Sanity: nothing in IMPLEMENTED_SCOPES is allowed to leak the
-    // stub envelope. Drives the Stage 2 truth contract: if a scope is
+    // stub envelope. If a scope is
     // advertised as implemented, it must produce a real shape.
     for scope in IMPLEMENTED_SCOPES {
         let stub = FollowResponse::unsupported(scope);

@@ -79,7 +79,7 @@ fn js_query_exports() -> &'static Query {
             &Language::from(tree_sitter_javascript::LANGUAGE),
             JS_EXPORTS_QUERY,
         )
-        .expect("Plan 19 JS exports query is well-formed")
+        .expect("JS exports query is well-formed")
     })
 }
 
@@ -92,7 +92,7 @@ fn js_query_imports() -> &'static Query {
             &Language::from(tree_sitter_javascript::LANGUAGE),
             JS_IMPORTS_QUERY,
         )
-        .expect("Plan 19 JS imports query is well-formed")
+        .expect("JS imports query is well-formed")
     })
 }
 
@@ -105,7 +105,7 @@ fn js_query_calls() -> &'static Query {
             &Language::from(tree_sitter_javascript::LANGUAGE),
             JS_CALLS_QUERY,
         )
-        .expect("Plan 19 JS calls query is well-formed")
+        .expect("JS calls query is well-formed")
     })
 }
 

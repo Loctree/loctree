@@ -311,19 +311,6 @@ fi
 
 ---
 
-## Performance
-
-| Metric | Value |
-|--------|-------|
-| Parse + analyze 1 file | ~0.5ms |
-| Full scan (500 files) | ~1-2s |
-| Memory overhead | Negligible |
-| Binary size impact | +~20KB |
-
-Memory lint runs as part of the standard `loct findings` scan. No additional passes required.
-
----
-
 ## API Reference
 
 ### `lint_memory_file`

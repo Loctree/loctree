@@ -1,1139 +1,792 @@
-# loctree CLI Command Reference
+# Loctree command reference
 
-Complete reference for all loctree commands. For global options and environment variables, see [options.md](./options.md).
+Run `loct scan` in a Git checkout to build a project snapshot. Then choose a
+command below. The examples use the `loct` executable. Replace project paths,
+identifiers and revisions with values from your checkout.
 
-## Philosophy
+## Which command should I use?
 
-**Scan once, query everything.** Run `loct` to create artifacts in the user cache dir, then use subcommands to query them.
+| Question | Start here |
+| --- | --- |
+| What does this project contain? | [repo-view](#repo-view) for a summary, [tree](#tree) for files and line counts |
+| Where does this identifier occur? | [find](#find) for text and symbol search, [body](#body) to read a definition |
+| Who depends on this file? | [slice](#slice) for direct relationships, [impact](#impact) for transitive consumers |
+| How did dependencies change? | [history](#history) to select a revision, [diff](#diff) to compare it |
+| Which findings need review? | [findings](#findings) for results, [follow](#follow) to investigate one category |
+| Is the scan current? | [info](#info) for the active snapshot, [doctor](#doctor) for project and cache checks |
 
----
+## Reading the examples
 
-## Table of Contents
+In syntax lines, uppercase words are values to supply, brackets mark optional
+parts and `...` allows multiple values. Omitted project paths generally use
+the current directory. Each command links to its [options](options.md).
+For the help installed with your build, run `loct --help-full` or
+`loct COMMAND --help`.
 
-- [Quick Start](#quick-start)
-- [Instant Commands (<100ms)](#instant-commands-100ms)
-- [Analysis Commands](#analysis-commands)
-- [Framework-Specific Commands](#framework-specific-commands)
-- [Management Commands](#management-commands)
-- [Core Workflow Commands](#core-workflow-commands)
-- [JQ Query Mode](#jq-query-mode)
-- [Aliases](#aliases)
-- [Artifacts](#artifacts)
+## Index
 
----
+| Area | Topics |
+| --- | --- |
+| Scan and inspect | [auto](#auto) · [scan](#scan) · [watch](#watch) · [repo-view](#repo-view) · [tree](#tree) · [info](#info) · [manifests](#manifests) · [inventory](#inventory) · [atlas](#atlas) · [anchors](#anchors) |
+| Search and read source | [find](#find) · [occurrences](#occurrences) · [query](#query) · [body](#body) · [tagmap](#tagmap) |
+| Dependencies and changes | [slice](#slice) · [focus](#focus) · [impact](#impact) · [hotspots](#hotspots) · [history](#history) · [diff](#diff) · [plan](#plan) |
+| Context and reports | [context](#context) · [agent](#agent) · [prism](#prism) · [insights](#insights) · [report](#report) |
+| Findings and policy | [findings](#findings) · [health](#health) · [audit](#audit) · [follow](#follow) · [dead](#dead) · [cycles](#cycles) · [twins](#twins) · [coverage](#coverage) · [lint](#lint) · [suppress](#suppress) · [suppressions](#suppressions) |
+| Runtime connections | [trace](#trace) · [commands](#commands) · [events](#events) · [pipelines](#pipelines) · [routes](#routes) · [env-truth](#env-truth) · [dist](#dist) · [layoutmap](#layoutmap) |
+| Cache and configuration | [snapshot-path](#snapshot-path) · [snapshot](#snapshot) · [doctor](#doctor) · [cache](#cache) · [prune-old-artifacts](#prune-old-artifacts) · [onboard](#onboard) |
+| Help and data access | [help](#help) · [filters](#filters) |
 
-## Quick Start
+## Scan and inspect
 
-| Command | Description | Speed |
-|---------|-------------|-------|
-| `loct` | Auto-scan and analyze current directory | ~2s |
-| `loct health` | Quick health check (cycles + dead + twins) | <100ms |
-| `loct slice <file>` | Extract file + dependencies for AI context | <100ms |
-| `loct dead` | Find unused exports / dead code | <100ms |
+### auto
 
----
+`loct auto [OPTIONS] [PATHS...]`
 
-## Instant Commands (<100ms)
+Scan a project and analyze its dependencies, exports and potential problems. Running
+`loct` without a command selects this mode.
 
-These commands query pre-built artifacts and return results in milliseconds.
-
-### `focus` - Directory Context
-
-Extract holographic context for a directory (like `slice` but for directories).
-
-```bash
-loct focus <DIRECTORY> [OPTIONS]
+```sh
+loct auto --full-scan
 ```
 
-**Options:**
-- `--consumers`, `-c` - Include files that import from this directory
-- `--depth <N>` - Maximum depth for external dependency traversal
-- `--root <PATH>` - Project root (default: current directory)
+[auto options](options.md#auto)
 
-**Examples:**
-```bash
-loct focus src/features/patients/           # Focus on patients feature
-loct focus src/components/ --consumers      # Include external consumers
-loct focus lib/utils/ --depth 1             # Limit external dep depth
-loct focus src/api/ --json                  # JSON output for AI tools
+### scan
+
+`loct scan [OPTIONS] [PATHS...]`
+
+Build or refresh a snapshot without running the full analysis. Run this first when
+you need a current index for subsequent queries.
+
+```sh
+loct scan
 ```
 
-**Output:**
-- Core files (all files in the directory)
-- Internal edges (imports within the directory)
-- External deps (files outside the directory that are imported)
-- Consumers (files outside that import from the directory)
+[scan options](options.md#scan)
 
----
+### watch
 
-### `hotspots` - Import Frequency Heatmap
+`loct watch [MODE] [OPTIONS] [PATHS...]`
 
-Show import frequency heatmap - which files are core vs peripheral.
+Keep the snapshot current as files change. Choose one mode. The watch lock belongs to
+the canonical project root. Exit 75 means another process holds the lock.
 
-```bash
-loct hotspots [OPTIONS]
+```sh
+loct watch --wait=30
 ```
 
-**Options:**
-- `--min <N>` - Minimum import count to show (default: 1)
-- `--limit <N>` - Maximum files to show (default: 50)
-- `--leaves` - Show only leaf nodes (0 importers)
-- `--coupling` - Include out-degree (files that import many others)
-- `--root <PATH>` - Project root
+[watch options](options.md#watch)
 
-**Examples:**
-```bash
-loct hotspots                    # Show top 50 most-imported files
-loct hotspots --limit 20         # Top 20 only
-loct hotspots --leaves           # Find leaf nodes (entry points / dead)
-loct hotspots --coupling         # Show both in-degree and out-degree
-loct hotspots --min 5            # Only files with 5+ importers
+### repo-view
+
+`loct repo-view [PROJECT]`
+
+Get an overview of the repository, including languages, high-dependency files and
+analysis results. Supply a project directory to inspect a different checkout.
+
+```sh
+loct repo-view .
 ```
 
-**Output Categories:**
-- **CORE** (10+ importers) - Critical infrastructure
-- **SHARED** (3-9 importers) - Shared utilities
-- **PERIPHERAL** (1-2 importers) - Feature-specific
-- **LEAF** (0 importers) - Entry points or potentially dead code
+[repo-view options](options.md#repo-view)
 
----
+### tree
 
-### `commands` - Tauri FE↔BE Handler Bridges
+`loct tree [OPTIONS] [PATHS...]`
 
-Show Tauri command bridges between frontend and backend.
+List physical files and directories with measured line counts. An unreadable or
+binary file can appear without a count. In JSON, a missing count is null and an empty
+text file has zero lines.
 
-```bash
-loct commands [OPTIONS] [PATHS...]
+```sh
+loct tree --files --match 'test|spec'
 ```
 
-**Options:**
-- `--name <PATTERN>` - Filter to commands matching pattern
-- `--missing-only` - Show only missing handlers
-- `--unused-only` - Show only unused handlers
-- `--limit <N>` - Maximum results to show
+[tree options](options.md#tree)
 
-**Examples:**
-```bash
-loct commands                    # Full coverage report
-loct commands --missing-only     # Only missing handlers
-loct commands --json --missing   # JSON for CI
+### info
+
+`loct info [PATH]`
+
+Read snapshot metadata, the detected stack and the analysis summary. Check whether
+Loctree reused the cache, rebuilt from source or made a temporary scan.
+
+```sh
+loct info --json
 ```
 
-**Detects:**
-- Missing handlers: FE calls `invoke('cmd')` but no BE `#[tauri::command]`
-- Unused handlers: BE has `#[tauri::command]` but FE never calls it
-- Matched handlers: Both FE and BE exist (healthy)
+[info options](options.md#info)
 
----
+### manifests
 
-### `events` - Event Flow Analysis
+`loct manifests [PATHS...]`
 
-Show event emit/listen flow and issues.
+Summarize detected project manifests, including Cargo, npm and Python package
+metadata.
 
-```bash
-loct events [OPTIONS] [PATHS...]
+```sh
+loct manifests
 ```
 
-**Options:**
-- `--ghost` - Show ghost events (emitted but not handled)
-- `--orphan` - Show orphan handlers (handlers without emitters)
-- `--races` - Show potential race conditions
-- `--fe-sync` - Show only FE<->FE sync events (window sync pattern)
+[manifests options](options.md#manifests)
 
-**Examples:**
-```bash
-loct events                     # Full event analysis
-loct events --ghost             # Only ghost events
-loct events --races             # Race condition detection
+### inventory
+
+`loct inventory [PROJECT] [OPTIONS]`
+
+Stream one coverage record followed by file records in JSON Lines. The ratio compares
+the snapshot file count with the Git HEAD file count. Exit 3 means the ratio fell
+below 0.95. Exit 2 means the snapshot was unavailable. A missing ratio gives no
+coverage guarantee.
+
+```sh
+loct inventory --receipt-only
 ```
 
----
+[inventory options](options.md#inventory)
 
-### `coverage` - Test Coverage Gaps
+### atlas
 
-Analyze test coverage gaps (structural coverage, not line coverage).
+`loct atlas [PROJECT] [OPTIONS]`
 
-```bash
-loct coverage [OPTIONS] [PATHS...]
+Write a small index of the repository overview, inventory and findings. The index
+points to the underlying data. Read the coverage record before relying on it. Exit 2
+means the snapshot was unavailable and exit 3 means coverage was below 0.95.
+
+```sh
+loct atlas --json
 ```
 
-**Options:**
-- `--handlers-only` - Only show handler gaps (skip events/exports)
-- `--events-only` - Only show event gaps (skip handlers/exports)
-- `--min-severity <LVL>` - Filter by minimum severity: critical, high, medium, low
+[atlas options](options.md#atlas)
 
-**Examples:**
-```bash
-loct coverage                          # Show all coverage gaps
-loct coverage --handlers-only          # Focus on untested handlers
-loct coverage --min-severity high      # Only critical/high issues
+### anchors
+
+`loct anchors --format json [PATH]`
+
+Emit stable file and symbol references that follow the [anchor
+schema](../contracts/loctree.anchors.v1.schema.json).
+
+```sh
+loct anchors --format json
 ```
 
-**Severity Levels:**
-- **CRITICAL:** Handlers without any test (used in production!)
-- **HIGH:** Events emitted but never tested
-- **MEDIUM:** Exports without test imports
-- **LOW:** Tests that import unused code
+[anchors options](options.md#anchors)
 
----
+## Search and read source
 
-### `health` - Quick Health Check
+### find
 
-One-shot summary of all structural issues.
+`loct find [QUERY...] [OPTIONS]` · `loct f`
 
-```bash
-loct health [OPTIONS] [PATHS...]
+Search for exact identifiers by default. Separate terms or a simple `A|B` match
+either identifier. For discovery, separate terms run separate searches, while one
+quoted phrase requires all terms. Check the resolved file scope before interpreting
+an empty result.
+
+```sh
+loct find parse_body_command --where-symbol
 ```
 
-**Options:**
-- `--include-tests` - Include test files in analysis (default: false)
+[find options](options.md#find)
 
-**Examples:**
-```bash
-loct health                    # Quick health summary
-loct health --include-tests    # Include test files
-loct health src/               # Analyze specific directory
-loct health --json             # Machine-readable output
+### occurrences
+
+`loct occurrences IDENT [OPTIONS]`
+
+Find occurrences of an identifier, including local variables without a symbol entry.
+For example, `id` does not match inside `valid`. Results cover the stated set of
+indexed sources.
+
+```sh
+loct occurrences Config --paths-only
 ```
 
-**Output:**
-- Cycles: Circular import count (hard vs structural)
-- Dead: Unused exports (high confidence count)
-- Twins: Duplicate symbol names across files
+[occurrences options](options.md#occurrences)
 
----
+### query
 
-### `slice` - File Context Extraction
+`loct query KIND TARGET [OPTIONS]` · `loct q`
 
-Extract holographic context for a file (file + all its dependencies).
+Ask one graph question. Use `who-imports FILE` for direct dependents,
+`where-symbol SYMBOL` for definitions, `component-of FILE` for module membership or
+`swift-types FILE` for type-position references. `swift-type-refs` also selects the
+Swift query.
 
-```bash
-loct slice <TARGET_PATH> [OPTIONS]
+```sh
+loct query where-symbol Config --limit 10
 ```
 
-**Options:**
-- `--consumers`, `-c` - Include reverse dependencies (files that import this)
-- `--depth <N>` - Maximum dependency depth to traverse
-- `--root <PATH>` - Project root for resolving imports
-- `--rescan` - Force snapshot update (includes new/uncommitted files)
+[query options](options.md#query)
 
-**Examples:**
-```bash
-loct slice src/main.rs              # File + its dependencies
-loct slice src/utils.ts --consumers # Include reverse deps
-loct slice lib/api.ts --depth 2     # Limit to 2 levels
-loct slice src/app.tsx --json       # JSON output for AI tools
-loct slice src/new-file.ts --rescan # Slice a newly created file
+### body
+
+`loct body SYMBOL [OPTIONS]`
+
+Read a definition or a line range. Use `loct body FILE:START-END` with an exact
+indexed path and inclusive, one-based line numbers. For symbol queries, check the
+reported extent when the analyzer can only identify a window around the match.
+
+```sh
+loct body loctree-rs/src/cli/parser/core.rs:5-14
 ```
 
-**Note:** Shows what the file USES, not what USES it. For reverse dependencies, use `--consumers` or `loct query who-imports`.
+[body options](options.md#body)
 
----
+### tagmap
 
-### `impact` - Change Impact Analysis
+`loct tagmap KEYWORD [OPTIONS] [ROOT]`
 
-Analyze impact of modifying or removing a file.
+Find relevant filenames, indexed symbol facts and unused exports together. Put the
+keyword first.
 
-```bash
-loct impact <FILE> [OPTIONS]
+```sh
+loct tagmap auth --limit 10
 ```
 
-**Options:**
-- `--depth <N>` - Limit traversal depth (default: unlimited)
-- `--root <PATH>` - Project root
+[tagmap options](options.md#tagmap)
 
-**Examples:**
-```bash
-loct impact src/utils.ts                # Full impact analysis
-loct impact src/api.ts --depth 2        # Limit to 2 levels deep
-loct impact lib/helpers.ts --json       # JSON output
+## Dependencies and changes
+
+### slice
+
+`loct slice FILE [OPTIONS]` · `loct s`
+
+Inspect one file together with its dependencies and the files that import it. Use a
+project-relative path.
+
+```sh
+loct slice loctree-rs/src/git.rs --depth 1
 ```
 
-**Difference from `query who-imports`:**
-- `who-imports`: Finds direct importers only
-- `impact`: Finds ALL affected files (direct + transitive)
+[slice options](options.md#slice)
 
----
+### focus
 
-### `query` - Graph Queries
+`loct focus DIRECTORY [OPTIONS]`
 
-Query the import graph and symbol index for specific relationships.
+Inspect the files inside a directory, their internal links, external dependencies and
+consumers outside the directory.
 
-```bash
-loct query <KIND> <TARGET>
+```sh
+loct focus loctree-rs/src/cli/ --depth 1
 ```
 
-**Query Kinds:**
+[focus options](options.md#focus)
 
-| Kind | Description | Example |
-|------|-------------|---------|
-| `who-imports <FILE>` | Find all files that import the file | `loct query who-imports src/utils.ts` |
-| `component-of <FILE>` | Show which component/module contains the file | `loct query component-of src/ui/Button.tsx` |
+### impact
 
-*(Note: `query where-symbol` is legacy. Use `loct find --where-symbol <SYMBOL>` instead. `find --where-symbol` leverages the full `symbol_graph` and supports C-family languages like Swift and Objective-C.)*
+`loct impact FILE [OPTIONS]` · `loct i`
 
-**Examples:**
-```bash
-loct query who-imports src/utils.ts       # What imports utils.ts?
-loct find --where-symbol PatientRecord    # Where is it defined? (Modern syntax)
-loct query component-of src/ui/Button.tsx # What owns Button?
+Walk direct and transitive consumers of a file. Check runtime registration, generated
+code and build configuration separately when a file appears to have no dependents.
+
+```sh
+loct impact loctree-rs/src/git.rs --depth 2
 ```
 
----
+[impact options](options.md#impact)
 
-### `follow` - Follow Dispatch Events
+### hotspots
 
-Trace late-binding event dispatch graphs and event lifecycles.
+`loct hotspots [OPTIONS]`
 
-```bash
-loct follow events [OPTIONS]
+Rank files by the number of distinct indexed files that refer to them. Multiple edges
+between the same pair count once. This measures static dependency degree. A runtime
+entry point can have no incoming edges.
+
+```sh
+loct hotspots --min 5 --coupling
 ```
 
-**Examples:**
-```bash
-loct follow events      # Traces event networks across the codebase
-```
-*(Supports `NotificationCenter` posts/observers and `@selector`/`IBAction` bridges for C-family Apple-stack languages.)*
+[hotspots options](options.md#hotspots)
 
----
+### history
 
-## Analysis Commands
+`loct history [FILE] [OPTIONS]`
 
-Commands that perform deeper analysis on the codebase.
+List Git commits without scanning. A file path is relative to the current directory
+and filters the timeline. Suggested structural comparisons cover the whole repository
+and compare each commit with its first parent, including for merges.
 
-### `dead` - Unused Export Detection
-
-Detect unused exports / dead code.
-
-```bash
-loct dead [OPTIONS] [PATHS...]
+```sh
+loct history --limit 5 --json
 ```
 
-**Options:**
-- `--confidence <lvl>` - `normal` or `high` (default: normal)
-- `--top <N>` - Limit results to top N (default: 20)
-- `--full`, `--all` - Show all results (ignore --top limit)
-- `--path <PATTERN>` - Filter by file path pattern (regex)
-- `--with-tests` - Include test files
-- `--with-helpers` - Include helper files
-- `--with-shadows` - Detect shadow exports (same symbol, multiple files)
-- `--with-ambient` - Include ambient declarations (declare global/module/namespace)
-- `--with-dynamic` - Include dynamically generated symbols (exec/eval/compile)
+[history options](options.md#history)
 
-**Examples:**
-```bash
-loct dead                        # Standard dead code analysis
-loct dead --confidence high      # Only high-confidence findings
-loct dead --with-tests           # Include test files
-loct dead --with-shadows         # Detect shadow exports
-loct dead --full                 # Show all results
+### diff
+
+`loct diff --since BASE [--to TARGET] [OPTIONS]`
+
+Compare files, symbols, dependency edges and new problems between revisions. Without
+a target, compare the base with the current working tree, including uncommitted
+changes.
+
+```sh
+loct diff --since HEAD --changed-files
 ```
 
----
+[diff options](options.md#diff)
 
-### `cycles` - Circular Import Detection
+### plan
 
-Detect circular import chains.
+`loct plan [OPTIONS] [PATHS...]` · `loct p`
 
-```bash
-loct cycles [OPTIONS] [PATHS...]
+Preview possible file moves based on path conventions and coupling. This feature is
+experimental. Review every destination for collisions, check manifests and run tests
+before using any generated script.
+
+```sh
+loct plan --json
 ```
 
-**Options:**
-- `--path <PATTERN>` - Filter to files matching pattern
-- `--breaking-only` - Only show cycles that would break compilation
-- `--explain` - Show detailed explanation for each cycle
-- `--legacy-format` - Use legacy output format
+[plan options](options.md#plan)
 
-**Examples:**
-```bash
-loct cycles                # Detect all cycles
-loct cycles src/           # Only analyze src/
-loct cycles --json         # JSON output for CI
-loct cycles --explain      # Detailed explanations
+## Context and reports
+
+### context
+
+`loct context [OPTIONS]`
+
+Prepare repository context for a task. The Markdown summary includes a reading path
+through detailed cards. Use `--full` for the complete pack and `--no-aicx` to omit
+the history overlay.
+
+```sh
+loct context --scope path:src/ --task 'inspect imports' --no-aicx
 ```
 
-**Why Cycles Matter:**
-- Runtime initialization errors
-- Build/bundling failures
-- Flaky test behavior
+[context options](options.md#context)
 
----
+### agent
 
-### `twins` - Duplicate Symbol Detection
+`loct agent [OPTIONS] [PATHS...]`
 
-Find dead parrots (0 imports) and duplicate exports.
+Run automatic analysis and emit a JSON bundle with handlers, duplicates, unused
+exports, cycles and lint findings. Loctree also saves the bundle in the artifact
+directory.
 
-```bash
-loct twins [OPTIONS] [PATH]
+```sh
+loct agent
 ```
 
-**Options:**
-- `--path <DIR>` - Root directory to analyze
-- `--dead-only` - Show only dead parrots (0 imports)
-- `--include-tests` - Include test files (excluded by default)
-- `--include-suppressed` - Show suppressed findings too
-- `--ignore-conventions` - Ignore framework conventions when detecting twins
+[agent options](options.md#agent)
 
-**Examples:**
-```bash
-loct twins                    # Full analysis
-loct twins --dead-only        # Only exports with 0 imports
-loct twins src/               # Analyze specific directory
-loct twins --include-tests    # Include test files
+### prism
+
+`loct prism --task TEXT --task TEXT [OPTIONS]`
+
+Compare which files and symbols different descriptions of the same task retrieve.
+Review examples of agreement and divergence to refine the wording.
+
+```sh
+loct prism --task 'load configuration' --task 'parse settings' --no-aicx
 ```
 
-**Detects:**
-- **Dead Parrots:** Exports with 0 imports anywhere in the codebase
-- **Exact Twins:** Same symbol name exported from multiple files
-- **Barrel Chaos:** Re-export anti-patterns (missing index.ts, deep re-export chains)
+[prism options](options.md#prism)
 
----
+### insights
 
-### `zombie` - Comprehensive Dead Code Analysis
+`loct insights [PATHS...]`
 
-Find all zombie code (dead exports + orphan files + shadows).
+Look for large files, shared names across languages and missing handlers.
 
-```bash
-loct zombie [OPTIONS] [PATHS...]
+```sh
+loct insights
 ```
 
-**Options:**
-- `--include-tests` - Include test files in zombie detection (default: false)
+[insights options](options.md#insights)
 
-**Examples:**
-```bash
-loct zombie                    # Find all zombie code
-loct zombie --include-tests    # Include test files
-loct zombie src/               # Analyze specific directory
+### report
+
+`loct report [OPTIONS] [PATHS...]`
+
+Write an HTML report and analysis artifacts. Use a custom output path to keep
+separate reports. Set `LOCT_OPEN_BROWSER=0` to disable automatic browser opening.
+
+```sh
+loct report --output analysis.html
 ```
 
-**Combines:**
-- **Dead Exports:** Symbols with 0 imports
-- **Orphan Files:** Files with 0 importers (not entry points)
-- **Shadow Exports:** Same symbol exported by multiple files where some have 0 imports
+[report options](options.md#report)
 
----
+## Findings and policy
 
-### `audit` - Full Codebase Audit
+### findings
 
-Comprehensive analysis combining all structural checks.
+`loct findings [OPTIONS] [PATHS...]`
 
-```bash
-loct audit [OPTIONS] [PATHS...]
+Print a short text overview of the findings. Choose summary JSON for counts or full
+JSON for individual records.
+
+```sh
+loct findings --summary
 ```
 
-**Options:**
-- `--include-tests` - Include test files in analysis (default: false)
-- `--todos` - Save an actionable todo checklist instead of the full audit report
-- `--limit <N>` - Intentionally truncate each section to `N` items
-- `--no-open` - Save the report without opening it automatically
+[findings options](options.md#findings)
 
-**Examples:**
-```bash
-loct audit                     # Full audit of current directory
-loct audit --include-tests     # Include test files
-loct audit src/                # Audit specific directory
-loct audit --todos             # Actionable checklist format
-loct audit --limit 25          # Intentionally trim each section
+### health
+
+`loct health [OPTIONS] [PATHS...]` · `loct h`
+
+Summarize cycles, unused exports and duplicate names. Use the individual commands to
+investigate specific results.
+
+```sh
+loct health --json
 ```
 
-**Output:**
-- Markdown audit artifacts are always written to the loct cache for the project.
-- Terminal output prints a short summary and the saved report path.
+[health options](options.md#health)
 
-**Includes:**
-- Cycles (circular imports)
-- Dead exports (unused code)
-- Twins (duplicate symbols)
-- Orphan files (0 importers)
-- Shadow exports (consolidation candidates)
-- Crowds (similar dependency patterns)
+### audit
 
----
+`loct audit [OPTIONS] [PATHS...]`
 
-### `crowd` - Functional Clustering
+Save a Markdown report of cycles, unused exports, duplicate symbols and related
+findings. The text summary includes the saved path. Use JSON for processing in
+scripts.
 
-Detect functional crowds (similar files clustering).
-
-```bash
-loct crowd [PATTERN] [OPTIONS]
+```sh
+loct audit --no-open --limit 25
 ```
 
-**Options:**
-- `--pattern <PATTERN>` - Pattern to detect crowd around
-- `--auto-detect` - Detect all crowds automatically
-- `--min-size <N>` - Minimum crowd size to report (default: 2)
-- `--limit <N>` - Maximum crowds to show in auto-detect mode (default: 10)
-- `--include-tests` - Include test files in crowd detection (default: false)
+[audit options](options.md#audit)
 
-**Examples:**
-```bash
-loct crowd cache              # Find cache-related clusters
-loct crowd session            # Find session-related clusters
-loct crowd --auto-detect      # Auto-detect all crowds
+### follow
+
+`loct follow [SCOPE] [OPTIONS] [PATHS...]`
+
+Investigate one signal or a combination. Scopes are `all` (default), `dead`,
+`cycles`, `twins`, `hotspots`, `trace`, `commands`, `events` and `pipelines`. The
+trace scope follows a Tauri handler.
+
+```sh
+loct follow hotspots --limit 10
 ```
 
----
+[follow options](options.md#follow)
 
-### `tagmap` - Unified Keyword Search
+### dead
 
-Unified search around a keyword - aggregates files, crowds, and dead code.
+`loct dead [OPTIONS] [PATH]` · `loct d` · `loct unused`
 
-```bash
-loct tagmap <KEYWORD> [OPTIONS]
+Review potentially unused exports. A bare path filters the results within the
+project. Set `--root` to scan a different project. Check external callers and dynamic
+registrations before deleting code.
+
+```sh
+loct dead --confidence high --top 10
 ```
 
-**Options:**
-- `--include-tests` - Include test files in analysis
-- `--limit <N>` - Maximum results per section (default: 20)
+[dead options](options.md#dead)
 
-**Examples:**
-```bash
-loct tagmap patient           # Everything about 'patient' feature
-loct tagmap auth              # Auth-related files, crowds, dead code
-loct tagmap message --json    # JSON output for AI processing
-loct tagmap api --limit 10    # Limit results
+### cycles
+
+`loct cycles [OPTIONS] [PATHS...]` · `loct c`
+
+Find circular import chains. Inspect the initialization order and how values are
+accessed before deciding whether a cycle causes a failure.
+
+```sh
+loct cycles --json
 ```
 
-**Aggregates:**
-1. **FILES:** All files with keyword in path or name
-2. **CROWD:** Functional clustering around the keyword
-3. **DEAD:** Dead exports related to the keyword
+[cycles options](options.md#cycles)
 
----
+### twins
 
-### `sniff` - Code Smell Aggregate
+`loct twins [OPTIONS] [PATH]` · `loct t`
 
-Sniff for code smells (twins + dead parrots + crowds).
+Inspect duplicate exports, overlapping routes, exports without importers and
+re-export patterns. Text output defaults to 20 groups. JSON returns the complete set
+unless paginated. Examine totals and omitted counts before drawing conclusions from a
+page.
 
-```bash
-loct sniff [OPTIONS]
+```sh
+loct twins --class structural --limit 10
 ```
 
-**Options:**
-- `--path <DIR>` - Root directory to analyze
-- `--dead-only` - Show only dead parrots
-- `--twins-only` - Show only twins
-- `--crowds-only` - Show only crowds
-- `--include-tests` - Include test files in analysis (default: false)
-- `--min-crowd-size <N>` - Minimum crowd size to report (default: 2)
+[twins options](options.md#twins)
 
-**Examples:**
-```bash
-loct sniff                    # Full code smell analysis
-loct sniff --dead-only        # Only dead parrots
-loct sniff --twins-only       # Only duplicate names
-loct sniff --crowds-only      # Only similar file clusters
+### coverage
+
+`loct coverage [OPTIONS] [PATHS...]`
+
+Check test imports and references against callable exports, handlers and events. This
+is static evidence. Loctree does not run the tests or measure executed lines. Rust
+inline tests can receive heuristic credit.
+
+```sh
+loct coverage --tests --gaps --json
 ```
 
-**Aggregates:**
-- **TWINS:** Same symbol exported from multiple files
-- **DEAD PARROTS:** Exports with 0 imports
-- **CROWDS:** Files clustering around similar functionality
+[coverage options](options.md#coverage)
 
----
+### lint
 
-### `doctor` - Interactive Diagnostics
+`loct lint [OPTIONS] [PATHS...]`
 
-Interactive diagnostics with actionable recommendations.
+Check graph policy, entry points and application bridges. Use a language-specific
+linter separately for syntax and style.
 
-```bash
-loct doctor [OPTIONS] [PATHS...]
+```sh
+loct lint --fail --sarif
 ```
 
-**Options:**
-- `--include-tests` - Include test files in analysis (default: false)
-- `--apply-suppressions` - Auto-add suggested patterns to .loctignore
+[lint options](options.md#lint)
 
-**Examples:**
-```bash
-loct doctor                        # Interactive diagnostics
-loct doctor --apply-suppressions   # Auto-add .loctignore patterns
-loct doctor src/                   # Analyze specific directory
-```
+### suppress
 
-**Categorizes Findings:**
-1. **Auto-fixable:** Issues with clear automated solutions
-2. **Needs Review:** Potential issues requiring human judgment
-3. **Suggested Suppressions:** Patterns to add to .loctignore
+`loct suppress TYPE SYMBOL [OPTIONS]`
 
----
+Record a reviewed exception in `.loctree/suppressions.toml`. Types are `twins`,
+`dead_parrot`, `dead_export` and `circular`. Use `loct suppress --list` to review
+exceptions before changing them.
 
-## Framework-Specific Commands
-
-Commands designed for specific frameworks and tools.
-
-### `trace` - Tauri Handler Tracing
-
-Trace a Tauri/IPC handler end-to-end.
-
-```bash
-loct trace <HANDLER> [ROOTS...]
-```
-
-**Examples:**
-```bash
-loct trace toggle_assistant
-loct trace standard_command apps/desktop
-```
-
-**Investigates:**
-- Backend definition (file, line, exposed name)
-- Frontend `invoke()` calls and plain mentions
-- Registration status in `generate_handler![]`
-- Verdict + suggestion to fix
-
----
-
-### `routes` - Backend Route Listing
-
-List backend/web routes (FastAPI/Flask).
-
-```bash
-loct routes [OPTIONS] [PATHS...]
-```
-
-**Options:**
-- `--framework <NAME>` - Filter by framework label (fastapi, flask)
-- `--path <PATTERN>` - Filter by route path substring
-
-**Examples:**
-```bash
-loct routes                       # List all routes
-loct routes --framework fastapi   # Only FastAPI routes
-loct routes --path /patients      # Filter by path
-```
-
-**Detects:**
-- **FastAPI:** `@app.get/post/put/delete/patch`, `@router.*`, `@api_router.*`
-- **Flask:** `@app.route`, `@blueprint.route`, `.route(...)`
-
----
-
-### `dist` - Bundle Analysis
-
-Verify tree-shaking by comparing your source exports against one or more
-production source maps.
-
-```bash
-loct dist --src <DIR> --source-map <PATH> [--source-map <PATH> ...] [--report <PATH>]
-```
-
-**Options:**
-- `--src <DIR>` - Source directory to scan once (e.g., `src/`)
-- `--source-map <PATH>` - Production source map to compare against; repeat for multi-entry builds
-- `--report <PATH>` - Write the JSON result to a file
-- `--json` - Print the JSON result to stdout
-
-**Examples:**
-```bash
-loct dist --src src/ --source-map dist/main.js.map
-loct dist --src src/ --source-map dist/app.js.map --source-map dist/admin.js.map
-loct dist --src src/ --source-map dist/main.js.map --report .loctree/dist-report.json
-```
-
-**Mental model:**
-- Point `loct dist` at the source directory you own
-- Point it at the production source maps your build emitted
-- `loct` reports exports that never make it into any bundle
-
-If a source map contains symbol names, `loct dist` checks exports at symbol
-level. If not, it falls back to line-level coverage for that map.
-
-**Output:**
-- Default stdout: human summary
-- `--json`: machine-readable stdout
-- `--report`: saved JSON artifact for CI or review
-
----
-
-### `layoutmap` - CSS Layout Analysis
-
-Analyze CSS layout properties (z-index, position, display).
-
-```bash
-loct layoutmap [OPTIONS]
-```
-
-**Options:**
-- `--zindex-only` - Show only z-index values
-- `--sticky-only` - Show only sticky/fixed position elements
-- `--grid-only` - Show only grid/flex layouts
-- `--min-zindex <N>` - Filter z-index values >= N
-- `--exclude <PATTERN>` - Exclude paths matching glob (can be repeated)
-- `--root <PATH>` - Project root
-
-**Examples:**
-```bash
-loct layoutmap                  # Full CSS layout analysis
-loct layoutmap --zindex-only    # Only z-index hierarchy
-loct layoutmap --sticky-only    # Only sticky/fixed elements
-loct layoutmap --min-zindex 100 # High z-index values (likely overlays)
-loct layoutmap --exclude .obsidian --exclude prototype  # Skip dirs
-```
-
-**Extracts:**
-- **Z-INDEX:** All z-index values sorted by value (identifies layering conflicts)
-- **POSITION:** Sticky/fixed positioned elements
-- **DISPLAY:** Grid/flex layouts and their locations
-
----
-
-## Management Commands
-
-Commands for managing loctree analysis and configuration.
-
-### `doctor` - Interactive Diagnostics
-
-See [Analysis Commands](#doctor---interactive-diagnostics) section.
-
----
-
-### `suppress` - False Positive Management
-
-Manage false positive suppressions.
-
-```bash
-loct suppress <TYPE> <SYMBOL> [OPTIONS]
+```sh
 loct suppress --list
-loct suppress --clear
 ```
 
-**Types:**
-- `twins` - Exact twin (same symbol in multiple files)
-- `dead_parrot` - Dead parrot (export with 0 imports)
-- `dead_export` - Dead export (unused export)
-- `circular` - Circular import
+[suppress options](options.md#suppress)
 
-**Options:**
-- `--file <PATH>` - Only suppress in specific file (default: all files)
-- `--reason <TEXT>` - Document why this is a false positive
-- `--list` - Show all current suppressions
-- `--clear` - Remove all suppressions
-- `--remove` - Remove a specific suppression
+### suppressions
 
-**Examples:**
-```bash
-loct suppress twins Message              # Suppress 'Message' twin everywhere
-loct suppress twins Message --file src/types.ts  # Only in specific file
-loct suppress dead_parrot unusedHelper --reason 'Used via dynamic import'
-loct suppress --list                     # View all suppressions
-loct suppress --clear                    # Reset suppressions
+`loct suppressions [OPTIONS] [ROOT]`
+
+Inventory source directives such as Rust attributes, linter exceptions, ignored tests
+and unsafe blocks. This command looks in source files. Use `suppress` to manage
+Loctree's own exceptions.
+
+```sh
+loct suppressions --type allow --type ignore --summary
 ```
 
-**Storage:**
-- Suppressions are stored in `.loctree/suppressions.toml`
-- Commit this file to share suppressions with your team
+[suppressions options](options.md#suppressions)
 
----
+## Runtime connections
 
-### `diff` - Snapshot Comparison
+### trace
 
-Compare snapshots between branches/commits.
+`loct trace HANDLER [ROOTS...]`
 
-```bash
-loct diff --since <SNAPSHOT> [--to <SNAPSHOT>] [OPTIONS]
+Check a Tauri handler's definition, registration and frontend invocations. Supply its
+exposed or internal name.
+
+```sh
+loct trace greet
 ```
 
-**Options:**
-- `--since <SNAPSHOT>` - Base snapshot to compare from (required)
-- `--to <SNAPSHOT>` - Target snapshot (default: current working tree)
-- `--auto-scan-base` - Export the `--since` ref tree and scan it (no git worktree)
-- `--problems-only` - Show only regressions (new dead code, new cycles)
-- `--jsonl` - Output as JSONL (one line per change)
+[trace options](options.md#trace)
 
-**Examples:**
-```bash
-loct diff --since main                    # Compare main to working tree
-loct diff --since HEAD~1                  # Compare to previous commit
-loct diff --since main --auto-scan-base   # Auto-scan main branch
-loct diff --since v1.0.0 --to v2.0.0      # Compare two tags
+### commands
+
+`loct commands [OPTIONS] [PATHS...]`
+
+Match Tauri frontend calls to backend handlers. Inspect missing registrations and
+unused handlers separately. Use JSON to inspect matched pairs too.
+
+```sh
+loct commands --missing-only
 ```
 
-**Shows:**
-- New/removed files and symbols
-- Import graph changes
-- New dead code introduced (regressions)
-- New circular dependencies
+[commands options](options.md#commands)
 
----
+### events
 
-### `memex` - AI Memory Indexing
+`loct events [OPTIONS] [PATHS...]`
 
-Index analysis into AI memory (vector database).
+Inspect event emitters and listeners. JSON can be an array of bridges or an object
+containing additional observations and pagination metadata. For Rust channel
+endpoints, use `loct pipelines --json`.
 
-```bash
-loct memex [OPTIONS]
+```sh
+loct events --limit 10
 ```
 
-**Options:**
-- `--report-path <PATH>` - Path to .loctree directory or analysis.json file
-- `--project-id <ID>` - Unique project identifier (e.g., "github.com/org/repo")
-- `--namespace <NS>` - Namespace for the memory index (default: "loctree")
-- `--db-path <PATH>` - Path to LanceDB storage directory
+[events options](options.md#events)
 
-**Examples:**
-```bash
-loct memex                                    # Index current project
-loct memex --project-id github.com/org/repo   # Set project ID
-loct memex --namespace myproject              # Custom namespace
+### pipelines
+
+`loct pipelines [PATHS...]`
+
+Summarize events, commands and risks in text. JSON reports observed Rust channel
+creation, send and receive sites. Source observations alone cannot establish that the
+endpoints communicate at runtime.
+
+```sh
+loct pipelines --json
 ```
 
----
+[pipelines options](options.md#pipelines)
 
-## Core Workflow Commands
+### routes
 
-Commands for basic analysis and scanning.
+`loct routes [OPTIONS] [PATHS...]`
 
-### `auto` - Full Auto-Scan (Default)
+List literal Python FastAPI and Flask decorators and simple Rust Axum registrations.
+For chained Axum methods only the first method is recognized. Dynamic routing, nested
+mounts and TypeScript frameworks can be absent.
 
-Full auto-scan with stack detection (default command).
-
-```bash
-loct auto [OPTIONS] [PATHS...]
-loct [OPTIONS] [PATHS...]    # 'auto' is the default command
+```sh
+loct routes --framework axum
 ```
 
-**Options:**
-- `--full-scan` - Force full rescan (ignore cache)
-- `--scan-all` - Scan all files including hidden/ignored
-- `--for-agent-feed` - Output optimized format for AI agents (JSONL stream)
-- `--agent-json` - Emit a single agent bundle JSON
+[routes options](options.md#routes)
 
-**Examples:**
-```bash
-loct                         # Auto-scan current directory
-loct auto                    # Explicit auto command
-loct auto --full-scan        # Force full rescan
-loct auto src/ lib/          # Scan specific directories
-loct --for-agent-feed        # AI-optimized output (JSONL stream)
-loct --agent-json            # One-shot agent bundle JSON
+### env-truth
+
+`loct env-truth [OPTIONS] [PATHS...]` · `loct envtruth`
+
+Compare environment variable declarations and source reads to find missing or
+conflicting configuration. Encrypted values are identified by their format markers.
+See [precedence](../env-truth-precedence.md) for override rules.
+
+```sh
+loct env-truth --name DATABASE_URL
 ```
 
-**Performs:**
-- Detects project type and language stack automatically
-- Builds dependency graph and import relationships
-- Analyzes code structure and exports
-- Identifies potential issues (dead code, cycles, etc.)
+[env-truth options](options.md#env-truth)
 
----
+### dist
 
-### `scan` - Build Snapshot
+`loct dist --src DIR --source-map PATH [OPTIONS]`
 
-Build/update snapshot for current HEAD.
+Compare source files with one or more production source maps to see which chunks
+contain them. Where a map lacks symbol or line evidence, the result falls back to
+file-level coverage. This analysis also refreshes report artifacts.
 
-```bash
-loct scan [OPTIONS] [PATHS...]
+```sh
+loct dist --src src/ --source-map dist/
 ```
 
-**Options:**
-- `--full-scan` - Force full rescan, ignore cached data
-- `--scan-all` - Include hidden and ignored files
-- `--watch` - Watch for changes and re-scan automatically
+[dist options](options.md#dist)
 
-**Examples:**
-```bash
-loct scan                    # Scan current directory
-loct scan --full-scan        # Force complete rescan
-loct scan src/ lib/          # Scan specific directories
-loct scan --scan-all         # Include all files (even hidden)
-loct scan --watch            # Watch mode with live refresh
+### layoutmap
+
+`loct layoutmap [OPTIONS]`
+
+Find possible CSS stacking conflicts, fixed or sticky elements, and grid or flex
+layouts across CSS and SCSS sources.
+
+```sh
+loct layoutmap --min-zindex 100
 ```
 
-**Note:** Unlike `auto`, it only builds the snapshot without extra analysis.
+[layoutmap options](options.md#layoutmap)
 
----
+## Cache and configuration
 
-### `tree` - Directory Tree with LOC
+### snapshot-path
 
-Display LOC tree / structural overview.
+`loct snapshot-path [PROJECT] [OPTIONS]`
 
-```bash
-loct tree [OPTIONS] [PATHS...]
+Locate a project's snapshot without loading the graph. Exit 2 means the path resolved
+but no snapshot exists. Use `loct scan` to create one.
+
+```sh
+loct snapshot-path --json
 ```
 
-**Options:**
-- `--depth <N>`, `-L <N>` - Maximum depth (default: unlimited)
-- `--summary [N]` - Show top N largest items (default: 5)
-- `--top [N]` - Only show top N largest items (default: 50)
-- `--loc <N>` - Only show items with LOC >= N
-- `--min-loc <N>` - Alias for --loc
-- `--show-hidden`, `-H` - Include hidden files/directories
-- `--find-artifacts` - Highlight build/generated artifacts
-- `--show-ignored` - Show gitignored files
+[snapshot-path options](options.md#snapshot-path)
 
-**Examples:**
-```bash
-loct tree                       # Full tree
-loct tree --depth 3             # Limit depth
-loct tree --summary 10          # Top 10 largest
-loct tree --loc 100             # LOC threshold
-loct tree src/ --show-hidden    # Include dotfiles
+### snapshot
+
+`loct snapshot export FILE [OPTIONS]`
+
+Save the current snapshot as a portable JSON file without rescanning. To load one,
+run `loct snapshot import FILE`. Import writes the checkout cache and refuses
+incompatible analysis versions.
+
+```sh
+loct snapshot export snapshot.json
 ```
 
----
+[snapshot options](options.md#snapshot)
 
-### `find` - Literal Truth and Explicit Discovery
+### doctor
 
-Plain `loct find QUERY` returns exact identifier-boundary occurrences. Broad
-symbol/parameter/fuzzy discovery is available only through `--discover`.
+`loct doctor [OPTIONS]`
 
-```bash
-loct find [QUERY] [OPTIONS]
+Inspect cached project identities, snapshot scope and scan metadata. Start with a
+read-only check before selecting repair mode.
+
+```sh
+loct doctor --cache --scope --project .
 ```
 
-**Options:**
-- `--literal` - Explicit alias for the default literal mode
-- `--discover` - Opt into broad AST/parameter/fuzzy discovery
-- `--symbol <PATTERN>` - Search for symbols matching regex
-- `--file <PATTERN>` - Search for files matching regex
-- `--similar <SYMBOL>` - Find symbols with similar names (fuzzy)
-- `--dead` - Only show dead/unused symbols
-- `--exported` - Only show exported symbols
-- `--lang <LANG>` - Filter by language (ts, rs, js, py, etc.)
-- `--limit <N>` - Maximum results to show
+[doctor options](options.md#doctor)
 
-**Examples:**
-```bash
-loct find Patient              # Every exact identifier occurrence
-loct find --discover Patient   # Broad symbol/parameter/fuzzy discovery
-loct find --symbol ".*Config$" # Regex: symbols ending with Config
-loct find --file "utils"       # Files containing "utils" in path
-loct find --dead --exported    # Dead exported symbols
+### cache
+
+`loct cache ACTION [OPTIONS]`
+
+Use `list` to inspect cached projects, `stats` for space usage or `clean` to remove
+snapshots. The actions `prune`, `gc` and `clear-stale` also select cleanup. Review
+the selection before confirming removal.
+
+```sh
+loct cache stats
 ```
 
-**Note:** NOT impact analysis - for dependency impact, use `loct impact`. NOT dead code detection - use `loct dead` or `loct twins`.
+[cache options](options.md#cache)
 
----
+### prune-old-artifacts
 
-### `lint` - Structural Linting
+`loct prune-old-artifacts [PATH] [OPTIONS]`
 
-Structural lint and policy checks.
+Preview removal of older branch snapshots under `.loctree/`. Review the preview
+before applying it. Avoid changing the tree during cleanup. A failed operation may
+have removed some files.
 
-```bash
-loct lint [OPTIONS] [PATHS...]
+```sh
+loct prune-old-artifacts --keep 5
 ```
 
-**Options:**
-- `--entrypoints` - Check entrypoint coverage
-- `--sarif` - Output in SARIF format for CI integration
-- `--tauri` - Enable Tauri-specific checks
-- `--fail` - Exit non-zero on issues (CI mode)
+[prune-old-artifacts options](options.md#prune-old-artifacts)
 
-**Examples:**
-```bash
-loct lint                   # Standard linting
-loct lint --fail --sarif    # CI mode with SARIF output
-loct lint --tauri           # Tauri-specific checks
+### onboard
+
+`loct onboard [OPTIONS]`
+
+Configure Loctree and optionally install assistant integrations. Choose project scope
+to keep preferences local to the checkout.
+
+```sh
+loct onboard --scope project
 ```
 
----
+[onboard options](options.md#onboard)
 
-### `report` - Generate HTML Report + Cached Artifacts
+## Help and data access
 
-Generate the full HTML report and refresh cached machine-readable artifacts.
+### help
 
-```bash
-loct report [OPTIONS] [PATHS...]
+`loct help [COMMAND]`
+
+Read help without launching the command. The alternative form is
+`loct COMMAND --help`. Use `loct --version` to identify a build.
+
+```sh
+loct help find
 ```
 
-**Options:**
-- `--output <FILE>` - Output HTML file path
-- `--serve` - Start a local server to view the report
-- `--port <N>` - Server port (default: varies)
-- `--editor <NAME>` - Editor integration (code, cursor, windsurf, jetbrains)
+[help options](options.md#help)
 
-**Examples:**
-```bash
-loct report                              # Refresh report.html + cached artifacts
-loct report --output report.html         # Generate HTML report
-loct report --serve --port 4173          # Serve report locally
-loct report --editor code                # VSCode integration
+### filters
+
+Use `loct 'FILTER' [OPTIONS]` to query JSON data. Put the expression in single quotes
+to protect it from shell expansion. The default input is the snapshot. See [query
+mode](../02_query_mode.md) or run `loct help jq` for more examples.
+
+```sh
+loct '.files | length'
 ```
 
-**Output:**
-- Writes the full HTML report.
-- Refreshes cached artifacts such as `findings.json`, `agent.json`, `analysis.json`, and `report.sarif`.
+[filters options](options.md#filters)
 
----
+## Migrating older commands
 
-### `findings` - Canonical Findings JSON
-
-Emit the canonical findings payload directly to stdout.
-
-```bash
-loct findings [OPTIONS] [PATHS...]
-```
-
-**Options:**
-- `--summary` - Emit only the compact summary payload (health score + counts)
-
-**Examples:**
-```bash
-loct findings                              # Full findings payload
-loct findings --summary                    # Compact summary JSON
-loct findings src/ | jq '.dead_parrots'    # Scope to a directory
-```
-
-**Output:**
-- Full mode prints the same machine-readable payload stored in `findings.json`.
-- `--summary` prints the compact JSON summary used for CI/status checks.
-
----
-
-### `info` - Snapshot Metadata
-
-Show snapshot metadata and project info.
-
-```bash
-loct info [OPTIONS]
-```
-
-**Options:**
-- `--root <PATH>` - Root directory to check
-
-**Examples:**
-```bash
-loct info                   # Show snapshot metadata
-loct info --root src/       # Check specific directory
-```
-
-**Displays:**
-- Snapshot metadata
-- Detected stack
-- Analysis summary
-
----
-
-### `help` - Command Help
-
-Show help for commands.
-
-```bash
-loct help [COMMAND]
-loct --help
-loct --help-full
-loct --help-legacy
-```
-
-**Examples:**
-```bash
-loct help                   # Main help
-loct help slice             # Help for slice command
-loct --help-full            # All 28 commands
-loct --help-legacy          # Legacy flag migration guide
-```
-
----
-
-### `version` - Version Info
-
-Show version information.
-
-```bash
-loct version
-loct --version
-```
-
----
-
-## JQ Query Mode
-
-Query snapshot with jq-style filters. Requires jaq dependencies (enabled by default in CLI build).
-
-```bash
-loct '<FILTER>' [OPTIONS]
-```
-
-**Options:**
-- `-r`, `--raw-output` - Output raw strings, not JSON
-- `-c`, `--compact-output` - Compact JSON output (no pretty-printing)
-- `-e`, `--exit-status` - Set exit code based on output (0 if truthy)
-- `--arg <name> <value>` - Pass string variable to filter
-- `--argjson <name> <json>` - Pass JSON variable to filter
-- `--snapshot <path>` - Use specific snapshot file instead of latest
-
-**Filter Syntax:**
-- `.metadata` - Extract metadata field
-- `.files[]` - Iterate over files array
-- `.files[0]` - Get first file
-- `.[\"key\"]` - Access key with special characters
-
-**Examples:**
-```bash
-loct '.metadata'                         # Extract metadata
-loct '.files | length'                   # Count files
-loct '.files[] | .path'                  # List file paths
-loct '.metadata.total_loc' -r            # Raw number output
-loct '.files[] | select(.lang == "ts")' -c
-loct '.files[] | select(.loc > 500)' -c
-loct '.dead_parrots[]' --artifact findings                   # List dead exports
-loct '.cycles[]' --artifact findings                         # List circular imports
-```
-
----
-
-## Aliases
-
-Quick shortcuts for common commands:
-
-| Alias | Equivalent | Description |
-|-------|------------|-------------|
-| `loct s <file>` | `loct slice <file>` | Extract file context |
-| `loct f <pattern>` | `loct find <pattern>` | Search symbols/files |
-| `loct h` | `loct health` | Health summary |
-
----
-
-## Artifacts
-
-loctree creates these artifacts in the user cache dir by default (override with `LOCT_CACHE_DIR`):
-
-| Artifact | Description | Use Case |
-|----------|-------------|----------|
-| `snapshot.json` | Full dependency graph | jq-queryable, complete project state |
-| `findings.json` | All issues (dead, cycles, twins...) | CI integration, automated checks |
-| `agent.json` | AI-optimized bundle with health_score | AI agent consumption |
-| `manifest.json` | Index for tooling | Tooling integration |
-
-**Query artifacts:**
-```bash
-loct findings                           # View canonical findings payload
-loct '.metadata'                        # Extract metadata
-loct '.files | length'                  # Count files using jq mode
-```
-
----
-
-## Examples
-
-### Quick Analysis
-```bash
-loct                       # Scan repo, create artifacts
-loct health                # Quick health check
-loct hotspots              # Find hub files (47ms!)
-```
-
-### Deep Analysis
-```bash
-loct focus src/features/   # Directory context (67ms!)
-loct coverage              # Test gaps (49ms!)
-loct audit                 # Full audit
-```
-
-### AI Integration
-```bash
-loct slice src/main.rs --json | claude
-loct --for-ai > context.json
-```
-
-### CI Integration
-```bash
-loct lint --fail --sarif > loctree.sarif
-loct health --json | jq '.summary.health_score'
-```
-
----
-
-𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+Use `loct twins --subsystems` for subsystem comparison after the removal of
+`crowd`. For the former `sniff` and `zombie` analyses, start with
+`loct findings`. Pass `--version` as a flag. For a JSON filter,
+use the [quoted expression](#filters) form. See `loct help jq` for details.

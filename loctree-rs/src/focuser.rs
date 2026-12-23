@@ -832,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_06_focus_dot_resolves_repo_root() {
+    fn focus_dot_resolves_repo_root() {
         let snapshot = create_test_snapshot();
         let config = FocusConfig::default();
 

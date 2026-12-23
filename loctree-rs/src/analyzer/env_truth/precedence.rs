@@ -42,9 +42,9 @@ pub fn default_table() -> BTreeMap<EnvSourceKind, u8> {
 
 /// Is this dotenv-family path a TEMPLATE (shape, never a live source)?
 ///
-/// W2-c: templates (`.env.example`, `*.sample`, `*.template`) are excluded
+/// templates (`.env.example`, `*.sample`, `*.template`) are excluded
 /// from the precedence ranking entirely and compared in template-drift mode
-/// instead. Delegates to the shared W1-b artifact fence, widened with the
+/// instead. Delegates to the shared artifact fence, widened with the
 /// bare `example`/`sample`/`template` filename substrings that dotenv names
 /// use without a dot separator (`.env.example` has one, `env.example.local`
 /// might not).

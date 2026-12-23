@@ -1,7 +1,7 @@
-//! Cut 11 — pill renderer (`loct context` brand surface).
+//! pill renderer (`loct context` brand surface).
 //!
 //! Produces a curated markdown briefing that adheres to the schema laid
-//! out in the Cut 11 plan: six sections in fixed order with hard per-section
+//! out in the layout: six sections in fixed order with hard per-section
 //! line caps, ranked content within each section, explicit truncation tail,
 //! TL;DR generated last but rendered first, and authority labels on every
 //! claim.
@@ -42,7 +42,7 @@ pub fn render_pill(input: PillInput<'_>) -> String {
     // ----- Header (1-line repo identity + render timestamp) -------------
     out.push_str(&render_header(&input));
 
-    // ----- TL;DR FIRST (Cut 11 streaming-order rule) --------------------
+    // ----- TL;DR FIRST --------------------
     out.push_str(&tldr_section.body);
 
     // ----- Body sections in fixed order ---------------------------------
@@ -95,7 +95,7 @@ pub enum AicxRenderStatus {
     SkippedTimeout,
     /// AICX was explicitly disabled with `--no-aicx`.
     Disabled,
-    /// I1-01 bare path: memory is served from the C0-01 overlay cache
+    /// bare path: memory is served from the overlay cache
     /// (`pack.memory.overlay`), which carries its own freshness verdict —
     /// the legacy status strings do not apply.
     OverlayCache,
@@ -135,7 +135,7 @@ impl Default for MeasurementStatus {
 }
 
 // Custom default — `derive(Default)` would pick `Measured(0)` (the first
-// variant), which is exactly the misleading-green metric Cut 11 forbids.
+// variant), which is exactly the misleading-green metric this filter prevents.
 #[allow(clippy::derivable_impls)]
 impl Default for DeadExportsStatus {
     fn default() -> Self {
@@ -261,7 +261,7 @@ fn render_tldr(input: &PillInput<'_>, m: &Metrics) -> Section {
             summary.text, intent.agent, intent.date
         ));
     }
-    // M1-01: the intent layer earns one TL;DR line — the thesis count with
+    // the intent layer earns one TL;DR line — the thesis count with
     // the card pointer, or the explicit stale marker. Never silence.
     if let Some(overlay) = &input.pack.memory.overlay {
         match overlay.stale_marker() {
@@ -495,7 +495,7 @@ fn collect_stale(input: &PillInput<'_>) -> Vec<String> {
             input.pack.project.commit.as_deref().unwrap_or("unknown")
         ));
     }
-    // I1-01: the overlay cache carries its own explicit degradation marker
+    // the overlay cache carries its own explicit degradation marker
     // — surface it in the TL;DR staleness slot so the operator sees the
     // intent-layer state without scrolling to the Memory section.
     if let Some(overlay) = &input.pack.memory.overlay
@@ -969,7 +969,7 @@ fn render_memory(input: &PillInput<'_>) -> Section {
     let mut buf = String::new();
     buf.push_str("## Memory\n\n");
 
-    // I1-01: the overlay cache is the bare-path memory surface. It renders
+    // the overlay cache is the bare-path memory surface. It renders
     // typed theses in the spec grammar plus an explicit freshness verdict;
     // the legacy AICX status strings below only apply when no overlay state
     // was composed (--with-aicx patient recall, --no-aicx, scoped runs).
@@ -1046,7 +1046,7 @@ fn render_memory(input: &PillInput<'_>) -> Section {
     enforce_section_cap(buf, Budget::MEMORY_CAP)
 }
 
-/// Render the C0-01 intent layer: freshness verdict first (explicit stale
+/// Render the intent layer: freshness verdict first (explicit stale
 /// marker with the refresh command when degraded), then the typed theses in
 /// the spec grammar `✓[U] 2026-07-13 · <thesis> → <target> (<ref>)`.
 fn render_overlay_memory(buf: &mut String, overlay: &crate::aicx::overlay::OverlayRenderState) {
@@ -1318,7 +1318,7 @@ mod tests {
     fn fixture_pack() -> ContextPack {
         let mut pack = ContextPack::empty(ProjectIdentity {
             canonical_root: Some("/tmp/loctree".to_string()),
-            branch: Some("feat/cut11-context-pill".to_string()),
+            branch: Some("feat/compact-context-view".to_string()),
             commit: Some("abc1234".to_string()),
             snapshot_id: None,
         });
@@ -1336,8 +1336,8 @@ mod tests {
 
     fn fixture_scope() -> AutoScope {
         AutoScope {
-            branch: Some("feat/cut11-context-pill".to_string()),
-            branch_hint: Some("Cut11 Context Pill".to_string()),
+            branch: Some("feat/compact-context-view".to_string()),
+            branch_hint: Some("Compact Context View".to_string()),
             commit_hints: vec![
                 "abc Hello world".to_string(),
                 "def Another".to_string(),
@@ -1361,7 +1361,7 @@ mod tests {
         PillInput {
             pack,
             scope,
-            project_name: "loctree-suite".to_string(),
+            project_name: "loctree".to_string(),
             timestamp_iso: "2026-04-28T16:58:02Z".to_string(),
             snapshot_files: 231,
             snapshot_edges: 421,
@@ -1698,7 +1698,7 @@ mod tests {
                 date: "2026-06-11".to_string(),
                 timestamp: None,
                 session_id: "raw".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 9,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1752,7 +1752,7 @@ mod tests {
                 date: "2026-06-11".to_string(),
                 timestamp: None,
                 session_id: "raw".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 9,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1875,7 +1875,7 @@ mod tests {
                 date: "2026-04-28".to_string(),
                 timestamp: None,
                 session_id: "s1".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 10,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1896,14 +1896,11 @@ mod tests {
         assert!(md.contains("AicxOperator"));
     }
 
-    /// Regression for private contributor feedback hak 2026-05-23 #2: aicx-store absolute
-    /// paths must never leak into rendered context output, including the
-    /// per-entry chunk hint and the Source-chunk-pointers footer.
     #[test]
     fn pill_aicx_memory_does_not_leak_absolute_aicx_store_paths() {
         let mut pack = fixture_pack();
         let leaky_path =
-            "/Users/tester/.aicx/store/Loctree/loctree-suite/2026_0525/conversations/claude/s1.md";
+            "/Users/tester/.aicx/store/Loctree/loctree/2026_0525/conversations/claude/s1.md";
         pack.memory = MemorySlice {
             entries: vec![MemoryEntry {
                 kind: "decision".to_string(),
@@ -1914,7 +1911,7 @@ mod tests {
                 date: "2026-04-28".to_string(),
                 timestamp: None,
                 session_id: "s1".to_string(),
-                project: "loctree-suite".to_string(),
+                project: "loctree".to_string(),
                 relevance: 10,
                 retrieval_score: None,
                 retrieval_label: None,
@@ -1983,7 +1980,7 @@ mod tests {
         let input = input_with(&pack, &scope, AicxRenderStatus::Disabled);
         let md = render_pill(input);
         assert!(md.starts_with("# Loctree Context · "));
-        assert!(md.contains("loctree-suite"));
+        assert!(md.contains("loctree"));
         assert!(md.contains("2026-04-28T16:58:02Z"));
         assert!(md.contains("231 files"));
         assert!(md.contains("421 import edges"));
@@ -2006,7 +2003,7 @@ mod tests {
         let input = PillInput {
             pack: &pack,
             scope: &scope,
-            project_name: "loctree-suite".to_string(),
+            project_name: "loctree".to_string(),
             timestamp_iso: "2026-07-06T09:00:00Z".to_string(),
             snapshot_files: 0,
             snapshot_edges: 0,
@@ -2031,7 +2028,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // M1-01 — intent line in the TL;DR
+    // intent line in the TL;DR
     // -----------------------------------------------------------------------
 
     fn overlay_state(
@@ -2040,7 +2037,7 @@ mod tests {
     ) -> crate::aicx::overlay::OverlayRenderState {
         crate::aicx::overlay::OverlayRenderState {
             schema_version: "loctree.overlay.intent.v1".to_string(),
-            repo_id: "loctree-suite".to_string(),
+            repo_id: "loctree".to_string(),
             store_revision: "sr1:abcabcabcabcabcabc".to_string(),
             overlay_revision: "ov1:defdefdefdefdefdef".to_string(),
             snapshot_commit: "abc1234".to_string(),
@@ -2105,7 +2102,7 @@ mod tests {
     }
 
     #[test]
-    fn w2_04_pill_git_failure_is_unknown_not_clean() {
+    fn pill_git_failure_is_unknown_not_clean() {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::write(tmp.path().join(".git"), "not-a-git-directory\n").expect("broken .git");
         std::fs::write(tmp.path().join("src.rs"), "fn main() {}\n").expect("src");
@@ -2149,7 +2146,7 @@ mod tests {
         let input = input_with(&pack, &scope, AicxRenderStatus::Disabled);
         let md = render_pill(input);
         let preview: String = md.lines().take(12).collect::<Vec<_>>().join("\n");
-        eprintln!("W2-04 pill preview:\n{preview}");
+        eprintln!("pill preview:\n{preview}");
         assert!(
             md.contains("git: unknown"),
             "pill must render git: unknown, got:\n{md}"

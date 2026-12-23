@@ -1,4 +1,4 @@
-// Minimal Swift fixture for symbol_graph Wave B extraction.
+// Minimal Swift fixture for symbol_graph extraction extraction.
 // Exercises: type definition, protocol conformance, intra-module reference
 // (no `import` between same-module files), and a NotificationCenter
 // post/observe pair keyed on a `Notification.Name` constant.
@@ -17,7 +17,7 @@ protocol DocumentPersisting {
 }
 
 /// Primary type defined here (Defines edge; `find --where-symbol DocumentStore`
-/// must resolve to this declaration in Wave B).
+/// must resolve to this declaration in extraction).
 final class DocumentStore: DocumentPersisting {
     private(set) var contents: String = ""
 

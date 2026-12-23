@@ -18,7 +18,7 @@ Smoke-test: `loctree-lsp --version`. Then add the extension itself by one of the
 
 ### Marketplace
 
-The extension is not yet published to the VS Code Marketplace; track [Loctree/loctree-suite #vscode-marketplace](https://github.com/Loctree/loctree-suite/issues) for status. Until it lands, use the source / VSIX paths below — they are the supported install paths today.
+The extension is not yet published to the VS Code Marketplace; track [Loctree/loctree #vscode-marketplace](https://github.com/Loctree/loctree/issues) for status. Until it lands, use the source / VSIX paths below — they are the supported install paths today.
 
 ### From Source (contributors / forks)
 

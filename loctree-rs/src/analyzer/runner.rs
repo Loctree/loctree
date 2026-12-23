@@ -67,9 +67,7 @@ pub fn default_analyzer_exts() -> HashSet<String> {
         // structural maps without pretending import/export analysis exists.
         "kt",
         "kts",
-        // 2026-05-19 vllm-swift D1 + mlx-swift A1 haki: Swift files were
-        // listed as source-code (binary check) but excluded from snapshot
-        // scan — slice/find returned "not in snapshot" for `*.swift` files.
+        // Include Swift sources in the snapshot so slice and find can query them.
         "swift",
         "m",
         "mm",
@@ -86,7 +84,7 @@ pub fn default_analyzer_exts() -> HashSet<String> {
         // Ruby is scan-only today, but extensionless `#!/usr/bin/env ruby`
         // entrypoints should still participate in snapshot file/LOC counts.
         "rb",
-        // W2-02 scorecard correctness: JVM resource bundles (`.properties`),
+        // scorecard correctness: JVM resource bundles (`.properties`),
         // XML manifests/descriptors, and plain-text notes are literal truth rg
         // sees — they must live in the snapshot universe as scan-only
         // resources or `find --literal/--regex` under-reports versus rg.
@@ -94,7 +92,7 @@ pub fn default_analyzer_exts() -> HashSet<String> {
         "xml",
         "svg",
         "txt",
-        // W2-01: vc-frame `.kdl` layouts carry executable argv, and tracked
+        // terminal `.kdl` layouts carry executable argv, and tracked
         // snapshot/hash/template sidecars are literal truth — they must sit
         // in the indexed universe, not only on disk.
         "kdl",
@@ -964,10 +962,7 @@ pub fn run_import_analyzer(root_list: &[PathBuf], parsed: &ParsedArgs) -> io::Re
 mod tests {
     use super::default_analyzer_exts;
 
-    /// Regression for the 2026-05-19 vllm-swift D1 + mlx-swift A1 haki:
-    /// `*.swift` files were treated as source-code by the binary-detection
-    /// list but excluded from the snapshot-scan extension set, so `slice`
-    /// and `find` returned "not in snapshot" for every Swift file.
+    /// Include Swift sources in the snapshot so slice and find can query them.
     #[test]
     fn default_analyzer_exts_includes_c_family() {
         let exts = default_analyzer_exts();
@@ -1005,9 +1000,6 @@ mod tests {
         }
     }
 
-    /// Regression for recurring private contributor feedback entries where `Cargo.toml`,
-    /// workflow YAML, and repo-local markdown plans were missing from the
-    /// snapshot, forcing shell fallback for docs/manifest truth.
     #[test]
     fn default_analyzer_exts_includes_manifest_docs_and_workflows() {
         let exts = default_analyzer_exts();
@@ -1020,7 +1012,7 @@ mod tests {
         }
     }
 
-    /// Regression for the W2-02 scorecard correctness loss: rg saw
+    /// Regression for the scorecard correctness loss: rg saw
     /// `Occurrence[A-Za-z]+` hits in a JetBrains message bundle
     /// (`LoctreeBundle.properties`) and plugin manifest (`loctree-lsp.xml`)
     /// that never entered the snapshot universe, so `find --literal/--regex`
@@ -1037,9 +1029,7 @@ mod tests {
         }
     }
 
-    /// Regression for the 2026-05-31 design-system hook: Rust/Leptos repos
-    /// can carry product-critical styling in CSS-family assets even when Rust
-    /// is the dominant language.
+    /// Keep Rust and Leptos stylesheets in the scan.
     #[test]
     fn default_analyzer_exts_includes_design_assets() {
         let exts = default_analyzer_exts();
@@ -1052,7 +1042,7 @@ mod tests {
         }
     }
 
-    /// W2-01: vc-frame `.kdl` layouts carry executable argv, and tracked
+    /// terminal `.kdl` layouts carry executable argv, and tracked
     /// snapshot/hash/template sidecars are literal truth — they must sit in
     /// the indexed universe, not only on disk.
     #[test]

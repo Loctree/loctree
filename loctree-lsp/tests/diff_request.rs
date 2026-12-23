@@ -1,4 +1,4 @@
-//! Integration tests for Plan 11 — `loctree/diff` request module.
+//! Integration tests for `loctree/diff` request module.
 //!
 //! Drives the pure functions in [`loctree_lsp::diff`]: full-from-
 //! current epoch baseline, file/edge/symbol delta detection, the

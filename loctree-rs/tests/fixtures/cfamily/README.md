@@ -1,13 +1,12 @@
 # C-family symbol_graph fixtures
 
 Minimal Swift + Objective-C fixtures for the `symbol_graph` layer
-(`loctree-rs/src/symbols/`). Wave A ships them as **documented inputs**; the
+(`loctree-rs/src/symbols/`). The
 files are read as text by loctree, never compiled — SourceKit/clang diagnostics
 in an editor are expected and irrelevant.
 
 Each fixture deliberately exercises a slice of the `SymbolEdgeKind` /
-`OccurrenceRole` surface so Wave B (tree-sitter extraction) and Wave C
-(usage/deep edges) have concrete acceptance targets.
+`OccurrenceRole` surface for declaration and usage queries.
 
 ## `swift/` — intra-module symbols + NotificationCenter pair
 
@@ -37,7 +36,7 @@ target-action wiring is the `SelectorMessage` heuristic surface, and the
 
 ## Related (not owned by this fixture set)
 
-`cfamily/Pensieve/` is a separate Swift fixture backing the `import_graph` /
+`cfamily/Notebook/` is a separate Swift fixture backing the `import_graph` /
 `query where-symbol` path in `tests/swift_extraction.rs`. It includes
 package-internal `final class` declarations plus a SwiftUI `Commands` menu with
 `Button("Close") { closeActiveDocument() }`, because older Loctree builds missed

@@ -691,7 +691,7 @@ mod tests {
             "--task".into(),
             "auth core".into(),
             "--aicx-project".into(),
-            "loctree-suite".into(),
+            "loctree".into(),
             "--json".into(),
         ];
         let result = parse_command(&args).unwrap().unwrap();
@@ -699,7 +699,7 @@ mod tests {
         assert!(result.global.json);
         if let Command::Prism(opts) = result.command {
             assert_eq!(opts.tasks, vec!["auth", "auth core"]);
-            assert_eq!(opts.aicx_project_override.as_deref(), Some("loctree-suite"));
+            assert_eq!(opts.aicx_project_override.as_deref(), Some("loctree"));
         } else {
             panic!("Expected Prism command");
         }
@@ -872,9 +872,6 @@ mod tests {
 
     #[test]
     fn test_version_after_subcommand_is_literal_query_not_version() {
-        // Regression for 2026-06-20 private contributor feedback: `loct find --literal --version`
-        // printed loct's OWN version instead of searching for the literal string
-        // "--version". `--version` is global only BEFORE a subcommand.
         let args = vec!["find".into(), "--literal".into(), "--version".into()];
         let result = parse_command(&args).unwrap().unwrap();
         match result.command {
@@ -892,8 +889,6 @@ mod tests {
 
     #[test]
     fn test_double_dash_terminator_carries_flaglike_literal() {
-        // The POSIX `--` workaround documented in private contributor feedback must actually work
-        // end-to-end through the global parser: `loct find --literal -- --version`.
         let args = vec![
             "find".into(),
             "--literal".into(),

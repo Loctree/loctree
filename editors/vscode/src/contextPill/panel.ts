@@ -4,8 +4,7 @@
  * The VS Code shell for the Context Pill: a `WebviewViewProvider` that owns
  * webview SECURITY (strict CSP + per-render nonce + an inbound message
  * allowlist), ambient binding to the active editor, and posting the
- * `ContextPillViewModel` to the rendered surface (Task 6 ships the actual
- * `media/contextPill.{js,css}`).
+ * `ContextPillViewModel` to the webview.
  *
  * This shell does NOT compute analysis: it delegates to `assembleViewModel`
  * over the real `LoctreeGateway` (which structurally satisfies `PillGateway`)
@@ -38,10 +37,10 @@ const ALLOWED_MESSAGE_TYPES = new Set<string>([
     'showFullBody',
     'openProjectFile',
     'scanWorkspace',
-    // Task 5 — scope-switcher symbol resolution.
+    // scope-switcher symbol resolution.
     'rescopeCandidate',
     'showAsLiteral',
-    // Task 6 — literal-scope pill paging.
+    // literal-scope pill paging.
     'loadMoreLiteral',
 ]);
 

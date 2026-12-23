@@ -266,11 +266,7 @@ pub(crate) fn store_cache_base(root: &Path) -> PathBuf {
 /// still honours such a setting for compatibility; the SQLite store does not.
 pub(crate) fn validate_cache_base_for_root(root: &Path) -> io::Result<()> {
     let checkout = cache_key_root(root);
-    // A `..` component in the configured value survives
-    // `canonicalize_existing_ancestor` when its ancestor does not exist yet,
-    // so the lexical `starts_with` below could be sidestepped. Refuse
-    // traversal outright (ported from codex `validate_cache_location`,
-    // `aa85a6db`).
+    // Reject parent components before resolving a potentially missing directory.
     if let Ok(value) = env::var(LOCT_CACHE_DIR_ENV)
         && Path::new(value.trim())
             .components()
@@ -668,11 +664,8 @@ fn acquire_snapshot_cache_read_lock(root: &Path) -> io::Result<Option<SnapshotCa
     }
 }
 
-/// Lock path guarding one shared seed-store generation under `base`
-/// (`blobs/<generation>`). Seed writers and readers hold it shared; GC takes
-/// it exclusive, so a blob bucket is never unlinked underneath an active
-/// seeding pass (X-prof: the Band 3 claude GC removed blob buckets without
-/// any lease; ported in spirit from codex `bucket_lease`, `aa85a6db`).
+/// Seed readers and writers share this lock. Garbage collection takes it
+/// exclusively to avoid removing blobs while a generation is being seeded.
 pub(crate) fn blobs_generation_lock_path_in(base: &Path, generation: &str) -> PathBuf {
     base.join("locks").join(format!("blobs-{generation}.lock"))
 }
@@ -939,7 +932,7 @@ pub(crate) fn git_untracked_source_paths(root: &Path) -> Option<Vec<String>> {
 ///   `loct context` / auto-artifact write is what needs the entry,
 /// - asks `git check-ignore` (honors global excludes and nested ignore
 ///   files) instead of re-implementing gitignore semantics,
-/// - H10: only touches `.gitignore` when it is safe to touch — untracked or
+/// - only touches `.gitignore` when it is safe to touch — untracked or
 ///   absent. A `.gitignore` already tracked/committed in a foreign repo is
 ///   someone else's file under version control; appending to it out from
 ///   under the operator without asking is the wrong default (flipped from
@@ -1004,7 +997,7 @@ fn gitignore_is_tracked(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Explicit opt-in override for H10's polarity flip: forces the gitignore
+/// Explicit opt-in override that forces the gitignore
 /// append even when `.gitignore` is tracked by git. Off by default.
 fn gitignore_force_mutation_enabled() -> bool {
     env::var_os("LOCT_FORCE_GITIGNORE_MUTATION")
@@ -1039,7 +1032,7 @@ fn is_storage_full_error(err: &io::Error) -> bool {
 /// Read a file after re-asserting that its canonical form is a descendant
 /// of `allowed_root`.
 ///
-/// SaaS-safety helper: callers may have already validated `path` somewhere
+/// Path validation helper: callers may have already validated `path` somewhere
 /// upstream, but Semgrep's `tainted-path` analysis only follows local
 /// data-flow. The [`crate::fs_utils::SanitizedPath`] gate inside
 /// `read_within` canonicalizes + re-checks `starts_with(allowed_root)`
@@ -1119,7 +1112,7 @@ fn is_home_directory(path: &Path) -> bool {
 /// Refuse scan roots that are not inside a git checkout (or are `/` / `$HOME`).
 ///
 /// This is the host-safety fence for agent tool-calls that inherit `cwd=/` and
-/// then auto-scan an implicit root (incident class: multi-GB parallel scans of
+/// then auto-scan an implicit root (multi-GB parallel scans of
 /// the whole filesystem). Walks **up** from each root for `.git`; if none is
 /// found, scanning is refused unless `allow_non_git` /
 /// `LOCT_ALLOW_NON_GIT_ROOT` is set. Filesystem root `/` is always refused.
@@ -2169,18 +2162,18 @@ pub struct Snapshot {
     #[serde(default)]
     pub barrels: Vec<BarrelFile>,
     /// Layer 3 semantic facts collected during scan. `None` for snapshots
-    /// produced before semantic integration (Cut 3A) or when no Layer 3
+    /// produced before semantic integration or when no Layer 3
     /// analyzer applies (e.g. repos without shell or make).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_facts: Option<crate::semantic::SemanticFacts>,
     /// Symbol graph — semantic-topology layer beside the file-level
     /// `import_graph` (edges/export_index). `None` for snapshots produced
-    /// before C-family symbol awareness (Wave A) or when no symbol engine ran.
+    /// before C-family symbol awareness or when no symbol engine ran.
     /// Optional + `skip_serializing_if` keeps older snapshots byte-compatible:
     /// every existing consumer of this struct sees the same wire shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_graph: Option<crate::symbols::SymbolGraph>,
-    /// N4 (round-2): which paths the gather walk excluded, with reasons and a
+    /// which paths the gather walk excluded, with reasons and a
     /// capped path sample. `None` for snapshots produced before scan
     /// diagnostics existed. Optional + `skip_serializing_if` keeps the wire
     /// shape byte-compatible, so no schema version bump.
@@ -2965,7 +2958,7 @@ impl Snapshot {
         // tooling depend on. Other ad-hoc outputs (e.g. circular.json) can
         // still be found in the scan_id dir.
         //
-        // SaaS-safety: each pointer is mirrored through
+        // Path validation: each pointer is mirrored through
         // `mirror_pointer_artifact`, which takes a `&'static str` and only
         // joins it onto trusted, pre-validated roots (`canon_scan`,
         // `base_dir`, `latest_dir`). Listing pointers as separate literal
@@ -3109,15 +3102,9 @@ impl Snapshot {
     ///
     /// Nested `subdir/.loctree/legacy@…` plants (foreign env leftovers) are **not**
     /// treated as project roots — walking continues to the monorepo/git root.
-    /// That is the Monika/0.9.3 scope-drift class: `loct context --file sub/…`
+    /// That is a scope regression: `loct context --file sub/…`
     /// must not collapse Project Identity onto a stale sub-`.loctree/`.
     ///
-    /// Git is a hard project boundary. Once we reach a directory that has
-    /// `.git` (directory *or* worktree file) we stop — even if no cache exists
-    /// yet. Walking further would pick up a parent monorepo's snapshot
-    /// (private contributor feedback 2026-08-10/11: linked Codescribe worktrees nested under
-    /// `~/internal-artifacts` were served the parent atlas while the identity header
-    /// still named the worktree).
     pub fn find_loctree_root(start: &Path) -> Option<PathBuf> {
         let mut current = start.canonicalize().ok()?;
         loop {
@@ -3716,9 +3703,9 @@ impl Snapshot {
             });
         }
 
-        // SaaS-safety: `snapshot_path` originated from one of two trusted
+        // Path validation: `snapshot_path` originated from one of two trusted
         // roots — the project's global cache directory or the project's
-        // local `.loctree/` config directory — but in a SaaS context `root`
+        // local `.loctree/` config directory — but in a hosted context `root`
         // itself arrives from `--root`, `LOCT_CACHE_DIR`, or the MCP
         // payload. Re-assert containment against both trusted roots
         // immediately before the read so Semgrep's `tainted-path` analysis
@@ -3799,7 +3786,7 @@ impl Snapshot {
     /// `.loctree/` directory (`SNAPSHOT_DIR`). Returns the file's contents
     /// as UTF-8.
     ///
-    /// SaaS-safety helper for [`Self::load`]: the multi-root variant of
+    /// Path validation helper for [`Self::load`]: the multi-root variant of
     /// [`crate::fs_utils::SanitizedPath`] canonicalizes the snapshot path
     /// and asserts membership under at least one trusted root immediately
     /// before the `fs::read_to_string` sink, so the boundary guard is
@@ -4363,9 +4350,7 @@ impl Snapshot {
 /// single directory strictly inside a git checkout root. Such a request must
 /// be answered by the full-checkout snapshot plus an in-memory filter
 /// ([`Snapshot::scoped_to_subdir`]). Scanning only the subdirectory would
-/// persist its few files over the checkout's one `snapshot.db` (field
-/// incident 2026-12: `lbrx-services` 1,912 -> 31 files after `loct routes
-/// apps/<App>`).
+/// overwrite the full snapshot with a partial file list.
 ///
 /// Not applied for `Exact` roots, ephemeral `--include-ignored` reads, or when
 /// the resolved snapshot root is not itself a git root (project-marker
@@ -5163,7 +5148,7 @@ pub(crate) fn build_snapshot_with_cache(
 
     // Populate the snapshot from scan results.
 
-    // N4 (round-2): drain the gather walk's exclusion diagnostics for each
+    // drain the gather walk's exclusion diagnostics for each
     // scanned root so universe accounting can name excluded paths instead of
     // a bare `outside_snapshot` boundary. Diagnostics are recorded by
     // `fs_utils::gather_files` during `scan_roots` above.
@@ -5280,7 +5265,7 @@ pub(crate) fn build_snapshot_with_cache(
                 eprintln!("[loctree][warn] IndexStore import skipped: {err}");
             }
         }
-        // Wave C-1: resolve cross-file usage candidates (Swift intra-module
+        // Resolve cross-file usage candidates (Swift intra-module
         // names, C-family unique-name matches) into Heuristic edges and the
         // `file_projection.referenced` lists that back `slice`. Runs after
         // every engine merged so deep-mode symbols also serve as targets;
@@ -6883,9 +6868,6 @@ mod tests {
     #[test]
     #[serial]
     fn perception_scan_does_not_mutate_gitignore() {
-        // private contributor feedback 2026-07-26 / 2026-08-02: impact/slice first-touch used to
-        // append `.loctree/` to `.gitignore`. Perception auto-scan must leave
-        // the checkout alone; only explicit scan/auto/watch set the mutation bit.
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
 
         let perception = TempDir::new().expect("temp dir");
@@ -7528,7 +7510,7 @@ mod tests {
     /// `~/.loctree/` holding only logs or config is not a project marker: a
     /// non-git directory under the home must not be re-homed onto `$HOME`'s
     /// cache bucket, or the next command looks in the directory's own bucket
-    /// and reports "No snapshot found" (2026-10-16, scratch dirs under home).
+    /// and reports "No snapshot found".
     #[test]
     #[serial]
     fn find_loctree_root_never_returns_the_home_directory() {
@@ -7649,7 +7631,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_find_loctree_root_skips_legacy_only_nested_loctree() {
-        // Monika/0.9.3 class: subdir/.loctree/legacy@* must not pin identity
+        // subdir/.loctree/legacy@* must not pin identity
         // when walking up from a nested --file path.
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -7677,9 +7659,6 @@ mod tests {
     #[test]
     #[serial]
     fn find_loctree_root_stops_at_linked_worktree_not_parent_cache() {
-        // private contributor feedback 2026-08-10/11: linked worktree nested under a larger
-        // git-controlled infrastructure root must not inherit the parent's
-        // cache when the worktree itself is a distinct git checkout (.git file).
         let (_cache_dir, _cache_env) = test_env::isolated_cache();
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
@@ -7703,12 +7682,17 @@ mod tests {
         run_git(&child_main, &["add", "."]);
         run_git(&child_main, &["commit", "-m", "child"]);
         // Branch required before worktree add on some git versions.
-        run_git(&child_main, &["branch", "cut/t0"]);
+        run_git(&child_main, &["branch", "feature/cache"]);
 
-        let worktree = parent.join("worktrees/child-cut-t0");
+        let worktree = parent.join("worktrees/child-cache");
         fs::create_dir_all(parent.join("worktrees")).unwrap();
         let add = std::process::Command::new("git")
-            .args(["worktree", "add", worktree.to_str().unwrap(), "cut/t0"])
+            .args([
+                "worktree",
+                "add",
+                worktree.to_str().unwrap(),
+                "feature/cache",
+            ])
             .current_dir(&child_main)
             .output()
             .expect("git worktree add");
@@ -7845,7 +7829,7 @@ mod tests {
         let tmp = TempDir::new().expect("create temp dir");
         let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
         snapshot.metadata.git_repo = Some("loctree".to_string());
-        snapshot.metadata.git_owner_repo = Some("Loctree/loctree-suite".to_string());
+        snapshot.metadata.git_owner_repo = Some("Loctree/loctree".to_string());
         snapshot.metadata.git_branch = Some("main".to_string());
         snapshot.metadata.git_commit = Some("abc1234".to_string());
         snapshot.metadata.git_scan_id = Some("main@abc1234".to_string());
@@ -7853,10 +7837,7 @@ mod tests {
         let authority = snapshot.authority_report(tmp.path());
 
         assert_eq!(authority.git.repo.as_deref(), Some("loctree"));
-        assert_eq!(
-            authority.git.owner_repo.as_deref(),
-            Some("Loctree/loctree-suite")
-        );
+        assert_eq!(authority.git.owner_repo.as_deref(), Some("Loctree/loctree"));
         assert_eq!(authority.staleness.dirty_worktree, None);
         assert!(!authority.staleness.stale);
         assert_eq!(authority.fingerprint.value, snapshot.fingerprint());
@@ -8211,7 +8192,7 @@ mod tests {
     }
 
     #[test]
-    fn f2a_pyproject_script_resolves_two_levels_deeper_than_fixed_shapes() {
+    fn pyproject_script_resolves_two_levels_deeper_than_fixed_shapes() {
         // Monorepo/hatch layout: the module lives at
         // `apps/api/pkg/wrappers.py`, two directories deeper than any of the
         // four fixed shapes `collect_declared_entrypoints` used to probe
@@ -8253,7 +8234,7 @@ mod tests {
     }
 
     #[test]
-    fn f2a_pyproject_script_still_prefers_the_four_fixed_shapes_first() {
+    fn pyproject_script_still_prefers_the_four_fixed_shapes_first() {
         // When a fixed shape (`{mod}.py`) already resolves, the walk
         // fallback must not run/override it — same-name deeper duplicates
         // elsewhere in the tree must not win over the canonical layout.
@@ -8290,8 +8271,8 @@ mod tests {
     }
 
     #[test]
-    fn h10_gitignore_append_skipped_when_gitignore_is_tracked() {
-        // H10 polarity flip: a `.gitignore` already tracked/committed in a
+    fn gitignore_append_skipped_when_gitignore_is_tracked() {
+        // polarity flip: a `.gitignore` already tracked/committed in a
         // foreign repo must never be silently mutated by a scan. Only an
         // untracked (or absent) `.gitignore` is safe to touch.
         let tmp = TempDir::new().expect("temp dir");
@@ -8314,7 +8295,7 @@ mod tests {
     }
 
     #[test]
-    fn h10_gitignore_append_still_works_on_untracked_gitignore() {
+    fn gitignore_append_still_works_on_untracked_gitignore() {
         // Regression guard: the existing "safe to touch" path (untracked or
         // absent .gitignore) must keep working after the polarity flip.
         let tmp = TempDir::new().expect("temp dir");
@@ -8330,8 +8311,8 @@ mod tests {
     }
 
     #[test]
-    fn h10_reuse_fence_hash_unchanged_by_loctree_content() {
-        // H10 (part 2, regression lock): `.loctree/` is never part of the
+    fn reuse_fence_hash_unchanged_by_loctree_content() {
+        // (part 2, regression lock): `.loctree/` is never part of the
         // indexed file universe (hidden-dir filter), so `compute_reuse_fence`
         // — which only ever hashes `self.files` — must be totally blind to
         // whatever lives inside `.loctree/` on disk. Writing/mutating
@@ -9033,8 +9014,8 @@ mod cache_tests {
             git_repo: Some("loctree".to_string()),
             git_owner_repo: Some("Loctree/loctree".to_string()),
             git_branch: Some("main".to_string()),
-            git_commit: Some("d6ecd24".to_string()),
-            git_scan_id: Some("main@d6ecd24".to_string()),
+            git_commit: Some("abc1234".to_string()),
+            git_scan_id: Some("main@abc1234".to_string()),
         };
 
         let json = serde_json::to_string_pretty(&meta).expect("serialize");
@@ -9043,7 +9024,7 @@ mod cache_tests {
         assert_eq!(deser.git_repo, Some("loctree".to_string()));
         assert_eq!(deser.git_owner_repo, Some("Loctree/loctree".to_string()));
         assert_eq!(deser.git_branch, Some("main".to_string()));
-        assert_eq!(deser.git_commit, Some("d6ecd24".to_string()));
+        assert_eq!(deser.git_commit, Some("abc1234".to_string()));
     }
 
     #[test]
@@ -9091,7 +9072,7 @@ mod cache_tests {
 }
 
 #[cfg(test)]
-mod band3_store_tests {
+mod store_tests {
     use super::test_env::{EnvVarGuard, isolated_cache};
     use super::*;
     use serial_test::serial;

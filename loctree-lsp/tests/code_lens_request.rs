@@ -1,4 +1,4 @@
-//! Integration tests for the codeLens importer-counts provider (Plan 03).
+//! Integration tests for the codeLens importer-counts provider.
 //!
 //! Title-only tests live as unit tests next to the module. These cover
 //! the end-to-end emission path: build a snapshot, ask
@@ -95,7 +95,7 @@ async fn emits_lens_for_exporter_with_one_importer() {
         .find(|lens| lens.range.start.line == 11)
         .expect("export lens");
 
-    // Plan 03 contract: line is zero-based (export.line was 12 → 11).
+    // The line is zero-based (export.line was 12 → 11).
     assert_eq!(lens.range.end.line, 11);
 
     // File-level blast radius. M stays unresolved until codeLens/resolve.

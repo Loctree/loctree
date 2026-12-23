@@ -16,11 +16,6 @@ pub struct RepositoryMetrics {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncomingImportMetric {
     pub file: String,
-    /// Unique files importing this file via EXPLICIT import edges.
-    /// Heuristic `implicit_symbol` edges carry weight 0 here — they are
-    /// module-scope guesses, not imports, and counting them made Swift hub
-    /// rankings mirror module size instead of blast radius
-    /// (private contributor feedback (not exported) 2026-07-25, blinksh/blink: hubs 77/75/74/74).
     pub importers_direct: usize,
     /// Raw explicit import edge count (a file importing two symbols counts twice).
     pub import_edges: usize,
@@ -192,10 +187,6 @@ mod tests {
         assert_eq!(hubs[0].import_edges, 3);
     }
 
-    /// Regression for private contributor feedback (not exported) 2026-07-25 (blinksh/blink): Swift
-    /// `implicit_symbol` edges must carry weight 0 in fan-in and hub ranking.
-    /// A Swift file with module-sized implicit coupling must NOT outrank a
-    /// file with real explicit importers.
     #[test]
     fn implicit_symbol_edges_carry_zero_weight_in_fan_in_and_hubs() {
         let mut snapshot = fixture_snapshot();

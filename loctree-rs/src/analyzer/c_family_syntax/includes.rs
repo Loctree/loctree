@@ -35,7 +35,7 @@ pub(crate) fn is_bridging_header_path(path: &str) -> bool {
 }
 
 /// Extract include/import directives as [`ImportEntry`]s without resolving
-/// them. Production goes through [`parse_includes_resolved`] (G7); this
+/// them. Production goes through [`parse_includes_resolved`]; this
 /// stays as the path-less baseline the resolution tests contrast against.
 #[cfg(test)]
 pub(super) fn parse_includes(content: &str) -> Vec<ImportEntry> {
@@ -104,7 +104,7 @@ fn parse_includes_inner(content: &str, including_relative: Option<&str>) -> Vec<
 ///
 /// Returns `None` when the spec climbs ABOVE the repo root (`..` on an empty
 /// stack): a target outside the scanned universe is not a `Local` fact
-/// (audit N10) — the old code silently dropped the excess `..` and produced
+/// the old code silently dropped the excess `..` and produced
 /// a wrong in-repo path.
 fn join_relative(dir: &str, spec: &str) -> Option<String> {
     let mut parts: Vec<&str> = if dir.is_empty() {
@@ -126,7 +126,7 @@ fn join_relative(dir: &str, spec: &str) -> Option<String> {
 
 /// Synthesize file-level `Includes` / `ImportsModule` edges from the import
 /// surface. Both endpoints are file/module pseudo-symbols (`kind = "file"` /
-/// `"module"`); Wave C-1 resolves them against real targets.
+/// `"module"`); the resolver links them against real targets.
 pub(super) fn include_edges(
     relative: &str,
     imports: &[ImportEntry],
@@ -145,7 +145,7 @@ pub(super) fn include_edges(
             } else {
                 (SymbolEdgeKind::Includes, "file")
             };
-            // G7: when the import surface resolved this quote-include to a
+            // when the import surface resolved this quote-include to a
             // sibling path, the symbol-edge target must agree with
             // `ImportEntry.resolved_path` rather than the raw header text —
             // otherwise the two layers name the same include differently.
@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_quote_include_resolves_relative_to_including_file() {
+    fn quote_include_resolves_relative_to_including_file() {
         // main.c sits next to util.h (same directory, "src/").
         let src = "#include \"util.h\"\n#include <stdio.h>\n";
         let imports = parse_includes_resolved(src, "src/main.c");
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_quote_include_climbs_parent_dir_with_dotdot() {
+    fn quote_include_climbs_parent_dir_with_dotdot() {
         let src = "#include \"../shared/util.h\"\n";
         let imports = parse_includes_resolved(src, "src/nested/main.c");
         let entry = &imports[0];
@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_parse_includes_unresolving_shape_is_unchanged() {
+    fn parse_includes_unresolving_shape_is_unchanged() {
         // The production call site (c_family_syntax/mod.rs) still calls the
         // 1-arg `parse_includes`, with no including-file path in scope.
         // It must keep behaving exactly as before this fix.
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_include_edge_target_agrees_with_resolved_path() {
+    fn include_edge_target_agrees_with_resolved_path() {
         let imports = parse_includes_resolved("#include \"util.h\"\n", "src/a.m");
         let edges = include_edges("src/a.m", &imports, LanguageId::ObjC);
         // SymbolId::from_parts encodes as "file::kind::name::hash"; the
@@ -259,11 +259,11 @@ mod tests {
             edges[0].to
         );
     }
-    /// N10 (audit): `..` climbing above the repo root is not a resolvable
+    /// (audit): `..` climbing above the repo root is not a resolvable
     /// local include — the old code dropped the excess `..` and fabricated
     /// an in-repo path.
     #[test]
-    fn n10_root_escape_include_stays_unknown() {
+    fn root_escape_include_stays_unknown() {
         let imports = parse_includes_resolved("#include \"../../outside.h\"\n", "src/a.c");
         let entry = imports
             .iter()

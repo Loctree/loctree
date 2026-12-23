@@ -40,7 +40,7 @@ Render the tree as ASCII with LOC suffix on each file. Truncate large directorie
 Example shape:
 
 ```text
-loctree-suite/
+loctree/
 ├── loctree-rs/             (45 files, 12_400 LOC)
 │   ├── src/
 │   │   ├── lib.rs           (89 LOC)

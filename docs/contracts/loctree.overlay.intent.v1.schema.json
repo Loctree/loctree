@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://contracts.loctree.dev/loctree.overlay.intent.v1.schema.json",
   "title": "loctree.overlay.intent.v1",
-  "description": "Frozen contract for the AICX intent overlay consumed by loctree (substrate-makieta v4, C0-01). Carries THREE identities per Doctrine 6: evidence_event_id (stable source event, parser derivation v1), intent_id (persistent cluster identity, minted once by A1, persisted in the aicx side-index, NEVER recomputed from content) and content_hash (revision of the current distillate + relations; changes on merge/append). Relations target intent_id and must carry evidence (evidence_ref + confidence + observed_at). store_revision is produced EXCLUSIVELY by the C6 canonical store and describes the source corpus; overlay_revision is produced by A1 and changes with store_revision, snapshot/anchor catalog, or attribution/dedup/model/threshold versions. An attribution-only change MUST NOT mutate store_revision. Low-confidence attribution candidates live in unresolved_attributions (payload-only, Doctrine 7) and never reach the force-fed card.",
+  "description": "Intent records linked to repository, path or symbol targets.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema": {
-      "description": "Optional self-describing schema tag for dispatch by consumers (I1-01, M1-01).",
+      "description": "Optional self-describing schema tag for dispatch by consumers.",
       "const": "loctree.overlay.intent.v1"
     },
     "repo_id": {
@@ -32,19 +32,19 @@
       "pattern": "^[0-9a-f]{7,40}$"
     },
     "anchor_catalog_revision": {
-      "description": "Revision of the loctree.anchors.v1 catalog (emitted by L0-01) used for attribution.",
+      "description": "Revision of the loctree.anchors.v1 catalog used for attribution.",
       "$ref": "#/$defs/anchorCatalogRevision"
     },
     "store_revision": {
-      "description": "C6 canonical-store revision: sr1:<sha256-hex>. Hash over scoped corpus membership + canonical source content + extraction schema + parser producer version. Attribution versions can never alter it.",
+      "description": "Canonical store revision: sr1:<sha256-hex>. Hash over scoped corpus membership + canonical source content + extraction schema + parser producer version. Attribution versions can never alter it.",
       "$ref": "#/$defs/storeRevision"
     },
     "overlay_revision": {
-      "description": "A1 overlay revision: ov1:<sha256-hex>. Hash over repo_id + store_revision + snapshot_commit + anchor_catalog_revision + overlay schema + attribution/dedup versions + model + threshold.",
+      "description": "Overlay revision: ov1:<sha256-hex>. Hash over repo_id + store_revision + snapshot_commit + anchor_catalog_revision + overlay schema + attribution/dedup versions + model + threshold.",
       "$ref": "#/$defs/overlayRevision"
     },
     "producer_version": {
-      "description": "Version of the overlay producer (A1) that emitted this document.",
+      "description": "Version of the overlay producer that emitted this document.",
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.+-]+)?$"
     },
@@ -92,13 +92,13 @@
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
     },
     "confidence": {
-      "description": "Attribution/relation confidence in [0, 1]. The delivery threshold (A1-01 gate) is configuration, not schema; abstention below threshold goes to unresolved_attributions.",
+      "description": "Attribution/relation confidence in [0, 1]. The resolver sends matches below its configured threshold to unresolved_attributions.",
       "type": "number",
       "minimum": 0,
       "maximum": 1
     },
     "anchorId": {
-      "description": "Stable anchor identity from the loctree.anchors.v1 catalog (emitted by L0-01).",
+      "description": "Stable anchor identity from the loctree.anchors.v1 catalog.",
       "type": "string",
       "pattern": "^anc1:[0-9a-f]{16,64}$"
     },
@@ -190,7 +190,7 @@
       }
     },
     "attribution": {
-      "description": "Typed join between a decision and a code anchor. EVIDENCE file:line proves a mention; the RELATION is carried here and its precision is gated (A1-01 golden set).",
+      "description": "Typed join between a decision and a code anchor. A file and line identify a mention. This field records how the decision relates to the anchor.",
       "type": "object",
       "additionalProperties": false,
       "required": ["target_anchor", "relation", "match_kind", "confidence", "evidence_ref"],
@@ -200,7 +200,7 @@
           "enum": ["implements", "constrains", "rejects", "explains", "contradicts"]
         },
         "match_kind": {
-          "description": "How the match was established (open vocabulary owned by the A1-01 resolver, e.g. qualified_symbol, path_prefix, lexical, semantic, operator).",
+          "description": "How the match was established (open vocabulary, e.g. qualified_symbol, path_prefix, lexical, semantic, operator).",
           "type": "string",
           "pattern": "^[a-z][a-z0-9_]{0,63}$"
         },

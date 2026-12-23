@@ -1,4 +1,4 @@
-//! Integration test for the `loctree/find` custom LSP request (Plan 07).
+//! Integration test for the `loctree/find` custom LSP request.
 //!
 //! Covers params parsing, mode/lang/exported_only/dead_only/limit
 //! post-processing, and the response shape contract.
@@ -619,7 +619,7 @@ fn semantic_matches_sorted_by_score_desc() {
 }
 
 // ---------------------------------------------------------------------------
-// Literal mode (W2-A): the LSP surface of the W1 literal truth layer.
+// Literal mode: the LSP surface of the literal truth layer.
 // ---------------------------------------------------------------------------
 
 const LITERAL_SOURCE: &str = "pub fn process() {\n    let mut utterance_id = 0;\n    utterance_id += 1;\n    let _evt = Event { utterance_id };\n    let _ = utterance_id;\n}\n";

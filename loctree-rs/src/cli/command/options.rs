@@ -227,7 +227,7 @@ pub struct FindOptions {
     pub similar: Option<String>,
 
     /// Literal truth mode: scan raw source bytes for exact identifier-boundary
-    /// occurrences (the W1-A occurrences substrate) instead of AST/fuzzy search.
+    /// occurrences (the occurrences substrate) instead of AST/fuzzy search.
     /// Primary results are literal only; any fuzzy suggestions stay in a
     /// separate, explicitly-labeled section and are never promoted as matches.
     pub literal: bool,
@@ -235,7 +235,7 @@ pub struct FindOptions {
     /// True only for an explicit `--literal` / `--mode literal` spelling.
     /// A plain positional query sets `literal` alone; the default human
     /// output then adds the entity-first rollup, while the explicit literal
-    /// spelling keeps the flat per-hit contract (audit N05).
+    /// spelling keeps the flat per-hit contract.
     pub literal_explicit: bool,
 
     /// Regex truth mode: scan raw file TEXT (not just identifier tokens) for a
@@ -815,9 +815,6 @@ pub struct TwinsOptions {
 /// finding-suppression file `.loctree/suppressions.toml`). The name collision
 /// is intentional for ergonomics but the surfaces are unrelated.
 ///
-/// LITERAL-ONLY (free-tier scope). Semantic enrichment (suspicious/stale
-/// classification) is paid-tier Wave 7+ — see
-/// `analyzer::suppression_inventory` module docs for the tier boundary.
 #[derive(Debug, Clone, Default)]
 pub struct SuppressionsOptions {
     /// Root directory to scan (defaults to current directory).
@@ -1089,7 +1086,7 @@ pub struct DoctorOptions {
     /// Inspect cache identity and latest scan metadata
     pub cache: bool,
 
-    /// Validate cache/snapshot scope (filled in by Cut 2 T1)
+    /// Validate cache/snapshot scope
     pub scope: bool,
 
     /// List cached projects (default if no other mode is selected)
@@ -1098,7 +1095,7 @@ pub struct DoctorOptions {
     /// Emit a JSON doctor report
     pub json: bool,
 
-    /// Fix cache/scope problems (filled in by Cut 2 T2)
+    /// Fix cache/scope problems
     pub fix: bool,
 
     /// Skip interactive confirmation for fix mode
@@ -1171,7 +1168,7 @@ pub struct HelpOptions {
 /// Cache subcommand action.
 #[derive(Debug, Clone)]
 pub enum CacheAction {
-    /// List cached buckets. Project-local by default (audit class H): the
+    /// List cached buckets. Project-local by default: the
     /// global inventory walks and stat-samples every bucket, so it requires
     /// the explicit `--all` opt-in.
     List {
@@ -1190,9 +1187,6 @@ pub enum CacheAction {
         project: Option<PathBuf>,
         /// Only clean entries older than this duration (e.g., "7d", "30d")
         older_than: Option<String>,
-        /// Cap total cache size; evict oldest buckets until the remainder
-        /// fits the budget (e.g., "1GB", "500MB", or plain bytes).
-        /// Source hak: 2026-05-23 div0 system-cleanup (16.6 GB cache).
         max_size: Option<String>,
         /// Skip confirmation prompt
         force: bool,
@@ -1205,10 +1199,10 @@ pub struct CacheOptions {
     pub action: CacheAction,
 }
 
-/// Options for the `env-truth` command (Cut 8 / Lane 4).
+/// Options for the `env-truth` command.
 ///
 /// Surfaces every env-var declaration site with precedence and freshness
-/// metadata, cross-references reads from Cut 3B `semantic_facts`, and
+/// metadata, cross-references reads from `semantic_facts`, and
 /// emits drift warnings (stale-overrides-fresh, multi-source-mismatch,
 /// orphan-code-reference, sealed-suspected-stale).
 #[derive(Debug, Clone, Default)]

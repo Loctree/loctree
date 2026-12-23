@@ -1,8 +1,8 @@
-//! Integration tests for Plan 14 — `loctree/semantic` request module.
+//! Integration tests for `loctree/semantic` request module.
 //!
 //! Drives the pure handlers in [`loctree_lsp::semantic`]: file-scope
 //! delegation to `compose_runtime_slice`, kinds filter, the staged
-//! `symbol_scope_unimplemented` response, and Plan 12 cursor pagination
+//! `symbol_scope_unimplemented` response, and cursor pagination
 //! for the project-scope path.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders

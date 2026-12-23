@@ -1,10 +1,10 @@
 //! Local reference/call occurrences for symbols defined in the same file.
 //!
-//! Wave-B scope is intentionally file-local: identifiers matching a symbol
+//! Analysis scope is intentionally file-local: identifiers matching a symbol
 //! defined in this file become `Reference`/`Call` occurrences (confidence
 //! `Heuristic`). Identifiers matching nothing local are emitted as
 //! **unresolved candidates** (sentinel `unresolved::<name>` descriptor,
-//! deduplicated per `(name, role)`) so the Wave C-1 snapshot-build resolver
+//! deduplicated per `(name, role)`) so the snapshot-build resolver
 //! can bind them cross-file; candidates that stay unresolved are dropped
 //! from the merged graph there.
 

@@ -1,38 +1,5 @@
 # loctree — structural perception for AI agents
 
-> **Canonical in-suite agent plugin.** Do not use the deprecated stub at
-> `loctree-suite/plugin/` (redirect only). Sibling remote
-> `github.com/Loctree/loctree-plugin` is marketplace packaging history —
-> suite truth is this directory.
-
-> **No edit without orientation. No delete without impact. No create without search.**
-
-`loctree` is a Claude Code plugin that wraps the [loctree](https://github.com/Loctree/loctree) toolchain (`loct` CLI, `loctree-mcp` MCP server, `loctree-lsp` LSP daemon) and turns it into the agent's default perception layer. The model is rust-analyzer for AI agents: live tree-sitter intelligence for JS/TS/TSX, snapshot-based polyglot intelligence for everything else (Rust, Python, Shell, Make, Astro, Svelte, Vue, Zig, …).
-
-## Why this exists
-
-Vibe-coded codebases overgrew. Agents grep, agents create files that already exist, agents delete files with 30 transitive consumers. Each round of guesswork costs context, costs trust, costs time. `loctree` fixes the ground truth: every edit is preceded by `slice`; every delete is preceded by `impact`; every create is preceded by `find`. Hooks make it automatic. Slash commands make it ergonomic. Agents make it autonomous.
-
-## Components
-
-| Layer | What | When fires |
-|---|---|---|
-| **MCP** | `loctree-mcp` (canonical 12 tools, polyglot snapshot) + `loctree-lsp` (live tree-sitter, JS/TS/TSX) | continuous |
-| **Skills (slash commands)** | `/loctree`, `/loctree:context`, `:slice`, `:impact`, `:find`, `:focus`, `:follow`, `:repo-view`, `:tree` | user-invoked |
-| **Agents** | `structural-reviewer`, `pre-edit-context`, `refactor-impact-scout` | task-dispatched |
-| **Hooks** | SessionStart context card · PostToolUse Grep/rg augment · PostToolUse Edit warning · PostToolUse Read context · PreToolUse Bash smart-suggest | event-driven, automatic |
-| **Codex parity** | `codex/AGENTS.md` + agent mirrors + hook stubs | cross-tool consumption |
-
-## Doctrine
-
-The plugin enforces the perception triad from the [Vetcoders Charter](https://github.com/vetcoders/vibecrafted):
-
-1. **Perception over memory.** Read the snapshot, not the training data. Files have changed since the LLM saw them.
-2. **Intentions retrieval over RAG.** Find the *why* of past decisions before re-deciding them.
-3. **Ground truth over intuition.** Run the gates; don't claim "tests pass" without `cargo test`.
-
-`/loctree` is the orchestrator. Read its skill before any major operation.
-
 ## Requirements
 
 - `loct` CLI v0.13.0+ on `PATH`
@@ -59,12 +26,12 @@ curl -fsSL https://loct.io/install.sh | bash
 npm install -g @loctree/loctree
 
 # Or via Homebrew for the core CLI; MCP/LSP formulae follow the thin-repo release tracks
-brew install loctree/cli/loct
+brew install loctree/tap/loct
 ```
 
 > **Bundle note (0.13.0):** full target bundles ship six binaries; the `x86_64-unknown-linux-musl-core` bundle carries static Loctree binaries and marks AICX as an optional runtime dependency.
 
-Contributors building from source (cargo / `make install` from the parent `loctree-suite` workspace) — see [docs/dev/01_installation.md](https://github.com/Loctree/loctree-suite/blob/main/docs/dev/01_installation.md).
+Contributors building from source (cargo / `make install` from the parent `loctree` workspace) — see [docs/installation.md](https://github.com/Loctree/loctree/blob/main/docs/installation.md).
 
 ## Installation
 
@@ -73,13 +40,13 @@ Contributors building from source (cargo / `make install` from the parent `loctr
 From inside an interactive Claude Code session:
 
 ```text
-/plugin install /path/to/loctree-suite/loctree-plugin
+/plugin install /path/to/loctree/loctree-plugin
 ```
 
 Or symlink directly into the user-level plugin dir:
 
 ```bash
-ln -s /path/to/loctree-suite/loctree-plugin ~/.claude/plugins/loctree
+ln -s /path/to/loctree/loctree-plugin ~/.claude/plugins/loctree
 ```
 
 (Exact install path depends on your Claude Code version — see your host's plugin docs.)
@@ -89,8 +56,8 @@ ln -s /path/to/loctree-suite/loctree-plugin ~/.claude/plugins/loctree
 The plugin emits a `codex/` directory with agent definitions and skill mirrors that codex consumes natively. Point your codex config at `loctree-plugin/codex/`:
 
 ```bash
-ln -s /path/to/loctree-suite/loctree-plugin/codex/AGENTS.md ~/.codex/loctree-AGENTS.md
-ln -s /path/to/loctree-suite/loctree-plugin/codex/skills    ~/.codex/loctree-skills
+ln -s /path/to/loctree/loctree-plugin/codex/AGENTS.md ~/.codex/loctree-AGENTS.md
+ln -s /path/to/loctree/loctree-plugin/codex/skills    ~/.codex/loctree-skills
 ```
 
 ## First run

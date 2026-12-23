@@ -82,8 +82,7 @@ pub struct SymbolContextParams {
     /// `loct occurrences --whole-token`.
     #[serde(default)]
     pub whole_token: bool,
-    /// Workspace project root override. Reserved for Plan 13
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
 }

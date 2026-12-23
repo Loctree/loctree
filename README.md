@@ -1,60 +1,82 @@
-# Loctree Engine 0.17.3
+# Loctree
 
-This repository is the public home of the Loctree engine — the full bundle in one workspace: the `loctree` CLI crate, the `loctree-ast` crate, the `loctree-mcp` server, the `loctree-lsp` server and the `report-leptos` renderer in `reports/`. All five crates use local path dependencies, so this source snapshot builds standalone without waiting for crates.io publication. Issues and pull requests are welcome here.
+Loctree maps imports, definitions and references in a codebase. Developers
+and coding assistants can use it to find the callers of a function, see what
+depends on a file and decide which tests to run before a change.
+
+## Which files import this module?
+
+Try this in a checkout of Loctree with `loct` on your PATH. The sample
+TypeScript project has a greeting module and a separate date utility.
+
+```sh
+cd loctree-rs/tests/fixtures/simple_ts
+loct scan
+loct impact src/utils/greeting.ts
+```
+
+The first lines of the impact report in Loctree 0.17.3 show the importer.
+
+```text
+Impact analysis for: src/utils/greeting.ts
+
+Direct consumers (1 files):
+  src/index.ts (import)
+```
+
+Open [the entry point](loctree-rs/tests/fixtures/simple_ts/src/index.ts)
+to see how it calls `greet`. Run `loct slice src/index.ts` in the same
+directory to see both utilities that the entry point imports.
 
 ## Install
 
-```bash
-npm install -g @loctree/loctree
+Choose one package manager. Both options install the CLI, MCP server and
+language server.
+
+**Homebrew**
+
+```sh
 brew install loctree/tap/loct
 ```
 
-If you still use the deprecated Homebrew tap, migrate with
-`brew untap loctree/tools && brew install loctree/tap/loct`.
+**npm**
 
-The canonical npm package exposes `loct`, `loctree`, `loctree-mcp` and
-`loctree-lsp`. The maintained names `@loctree/loctree` (canonical),
-`@loctree/loct` and `loctree` are alternative owners of these same four
-commands. Pick one. Installing another name over an existing wrapper can fail
-with `EEXIST`; npm checks bin ownership before a package's `preinstall` hook runs.
-
-If your existing global wrapper is the short name `loctree`, remove that exact
-package first:
-
-```bash
-npm uninstall -g loctree
-```
-
-If the existing wrapper is `@loctree/loct`, use `npm uninstall -g @loctree/loct`
-instead. Then install the canonical name:
-
-```bash
+```sh
 npm install -g @loctree/loctree
 ```
 
-If `@loctree/loctree` is already installed, reinstall that same name directly.
-Keep `-g` explicit. Do not use `--force` or remove unrelated prefix files,
-Cargo binaries or Homebrew links to resolve a wrapper collision. Contributor
-builds can use [`install-local.sh`](distribution/npm/install-local.sh) with
-`--native-bin-dir <built-bin-directory>` and, when switching from a verified
-previous wrapper, `--legacy-names '<previous-wrapper-name>'`.
+<details>
+<summary>Switching from another npm package or seeing EEXIST?</summary>
 
-The install command selects the published npm package. This source candidate
-does not publish or replace an existing registry version.
+The packages `loctree`, `@loctree/loct` and `@loctree/loctree` install the
+same commands. npm checks who owns those commands before a package's `preinstall` hook runs.
+Use `npm ls -g --depth=0` to identify your installed package. If you have
+`loctree`, run `npm uninstall -g loctree`. If you have `@loctree/loct`, run
+`npm uninstall -g @loctree/loct`. Then run `npm install -g @loctree/loctree`.
+Avoid overwriting executables installed by another package manager.
 
-## Build
+</details>
 
-```bash
-cargo check --workspace
-cargo build --release -p loctree -p loctree-mcp -p loctree-lsp
+To explore your own project, run `loct --version`, change to the project
+root and run `loct scan` followed by `loct repo-view`.
+
+## Documentation
+
+- [Installation and upgrades](docs/installation.md) and [your first scan](docs/getting-started.md)
+- [Command reference](docs/cli/commands.md) and [CLI options](docs/cli/options.md)
+- [Coding assistants over MCP](docs/integrations/mcp-server.md) and [editors over LSP](docs/integrations/lsp-server.md)
+- [Changelog](CHANGELOG.md) and [security policy](SECURITY.md)
+
+## Build from source
+
+The CLI, syntax parser, servers and `report-leptos` renderer share a Rust
+workspace. Cargo resolves these components through local path dependencies.
+Run these commands from the repository root.
+
+```sh
+cargo build --locked --release --workspace
+cargo test --locked --workspace
 ```
 
-## License
-
-BUSL-1.1. See `LICENSE` and `NOTICE.md`.
-
-## Snapshot Notes
-
-- Target repo: `Loctree/loctree`
-- Dependency mode: `local workspace snapshot`
-- The engine repo carries the full source workspace - loctree, loctree-ast, loctree-mcp, loctree-lsp and the report-leptos renderer - as path dependencies. It builds standalone, with no wait on crates.io publication.
+See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute. Loctree is licensed
+under [BUSL-1.1](LICENSE). See [NOTICE.md](NOTICE.md) for attribution.

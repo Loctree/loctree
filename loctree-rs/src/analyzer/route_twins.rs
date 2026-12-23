@@ -7,11 +7,6 @@
 //! and one is patched while the other isn't, agents only fix half the surface
 //! and bug remains live behind whichever registration loses the race.
 //!
-//! Source hak: 2026-05-18 Screenscribe HAK 6 — `loct twins` reported `0 twin
-//! groups` while two FastAPI handlers registered the same `POST /api/stt` in
-//! `analyze_server.py:2099` and `review_server.py:276`. Filter the noise out
-//! of the twin signal so route collisions are visible at the `loct twins`
-//! / `loct findings` surface, not buried in a separate `loct routes` flag.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
@@ -226,15 +221,11 @@ mod tests {
         }
     }
 
-    /// Source hak: 2026-05-18 Screenscribe HAK 6 — two FastAPI handlers
-    /// registered the same `POST /api/stt`; existing twin detector reported
-    /// `0 twin groups`. Group must surface with severity Medium (distinct
-    /// files) and both registration locations.
     #[test]
     fn detect_route_twins_groups_duplicate_paths() {
         let files = vec![
             file_with_routes(
-                "screenscribe/analyze_server.py",
+                "recorder/analyze_server.py",
                 vec![route(
                     "fastapi",
                     "POST",
@@ -244,7 +235,7 @@ mod tests {
                 )],
             ),
             file_with_routes(
-                "screenscribe/review_server.py",
+                "recorder/review_server.py",
                 vec![route(
                     "fastapi",
                     "POST",
@@ -266,8 +257,8 @@ mod tests {
         assert_eq!(twin.severity, RouteTwinSeverity::Medium);
 
         let files_in_twin: Vec<_> = twin.locations.iter().map(|l| l.file.as_str()).collect();
-        assert!(files_in_twin.contains(&"screenscribe/analyze_server.py"));
-        assert!(files_in_twin.contains(&"screenscribe/review_server.py"));
+        assert!(files_in_twin.contains(&"recorder/analyze_server.py"));
+        assert!(files_in_twin.contains(&"recorder/review_server.py"));
     }
 
     /// Unique registrations must NOT trigger a twin group — that would
@@ -276,7 +267,7 @@ mod tests {
     fn detect_route_twins_skips_unique_paths() {
         let files = vec![
             file_with_routes(
-                "screenscribe/analyze_server.py",
+                "recorder/analyze_server.py",
                 vec![
                     route(
                         "fastapi",
@@ -289,7 +280,7 @@ mod tests {
                 ],
             ),
             file_with_routes(
-                "screenscribe/cli.py",
+                "recorder/cli.py",
                 vec![route(
                     "fastapi",
                     "POST",
@@ -309,7 +300,7 @@ mod tests {
     #[test]
     fn detect_route_twins_high_severity_same_file() {
         let files = vec![file_with_routes(
-            "screenscribe/analyze_server.py",
+            "recorder/analyze_server.py",
             vec![
                 route(
                     "fastapi",

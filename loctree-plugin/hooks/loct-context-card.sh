@@ -3,13 +3,12 @@
 #
 # Emits a `loct context` Agent Context Pack as additionalContext at session
 # startup / clear / compact, so every fresh thread starts with structural
-# perception (vc-init Sense 2) without manual invocation.
+# perception without manual invocation.
 #
 # Behavior:
 #   - Skipped silently when:
 #     * `loct` binary is not on PATH
-#     * cwd is not inside a git repo (avoids workspace-parent footgun;
-#       MCP-parity gap M01 will eventually catch this server-side too)
+#     * cwd is not inside a git repo
 #     * cwd has no `.loctree/` cached snapshot AND no `--fresh` indicator
 #       (we use `--no-scan` so loct refuses to auto-scan; fail = exit 0)
 #   - Cached per-cwd at `/tmp/claude-loct-card-<sha256(cwd)>` with 30 min TTL

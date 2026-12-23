@@ -484,9 +484,7 @@ impl Command {
                 "Experimental path-heuristic refactoring preview (not proof of safety)"
             }
             Command::Cache(_) => "Manage snapshot cache (list, clean)",
-            Command::EnvTruth(_) => {
-                "Audit env declaration sources for resolution-order drift (Cut 8 / Lane 4)"
-            }
+            Command::EnvTruth(_) => "Audit env declaration sources for resolution-order drift",
             Command::PruneOldArtifacts(_) => {
                 "Prune old per-branch snapshot artifacts from local `.loctree/` dirs"
             }
@@ -530,7 +528,9 @@ impl Command {
             "              loct find --discover X --with-aicx --aicx-project owner/repo\n",
         );
         help.push_str("  Compare:    loct prism --task \"auth\" --task \"auth api\"\n");
-        help.push_str("  Decide:     use prism/follow/findings output to choose the next cut\n\n");
+        help.push_str(
+            "  Decide:     use prism/follow/findings output to choose the next change\n\n",
+        );
 
         help.push_str("CAPABILITIES:\n");
         help.push_str("  JS/TS AST:   ast_js powered by oxc parser\n");
@@ -912,7 +912,6 @@ mod tests {
         assert!(find.contains("--paths-only"));
         assert!(find.contains("-c, --count-only"));
         assert!(find.contains("--offset"));
-        // Advertised flags must stay parseable (private contributor feedback help↔parser drift).
         for flag in ["--root", "--compact", "--project", "--path"] {
             assert!(find.contains(flag), "find help missing {flag}");
         }
@@ -959,7 +958,7 @@ mod tests {
         }
 
         let context = Command::format_command_help("context").unwrap();
-        assert!(!context.contains("filled by later cut"));
+        assert!(!context.contains("filled by later change"));
         assert!(context.contains("--aicx-project"));
 
         let tree = Command::format_command_help("tree").unwrap();
@@ -987,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_01_banner_uses_package_version() {
+    fn banner_uses_package_version() {
         let version = env!("CARGO_PKG_VERSION");
         let help = Command::format_help();
         assert!(

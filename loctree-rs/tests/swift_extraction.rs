@@ -42,13 +42,13 @@ fn swift_graph_correctness() {
     let cache = tempdir().unwrap();
     let root_dir = tempdir().unwrap();
     copy_dir_all(
-        &PathBuf::from("tests/fixtures/cfamily/Pensieve"),
+        &PathBuf::from("tests/fixtures/cfamily/Notebook"),
         root_dir.path(),
     )
     .unwrap();
     let root = root_dir.path();
 
-    // LCT-003 acceptance: query where-symbol WorkspaceCacheStore
+    // acceptance: query where-symbol WorkspaceCacheStore
     let mut cmd = Command::cargo_bin("loct").unwrap();
     cmd.current_dir(root)
         .env("LOCT_CACHE_DIR", cache.path())
@@ -126,7 +126,7 @@ fn swift_graph_correctness() {
         .env("LOCT_CACHE_DIR", cache.path())
         .env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1")
         .arg("--impact")
-        .arg("Sources/Pensieve/Workspace/IndexDatabase.swift")
+        .arg("Sources/Notebook/Workspace/IndexDatabase.swift")
         .assert()
         .success();
 
@@ -141,7 +141,7 @@ fn swift_graph_correctness() {
         .stdout(predicate::str::contains("1"));
 }
 
-/// Wave C-1 acceptance: a same-module Swift consumer shows up as a *symbol*
+/// Regression: a same-module Swift consumer shows up as a *symbol*
 /// consumer of the file it uses, even though no `import` connects the two
 /// files (the import graph is structurally silent intra-module).
 #[test]
@@ -171,12 +171,6 @@ fn swift_slice_reports_symbol_consumers_without_imports() {
         .stdout(predicate::str::contains("DocumentStore"));
 }
 
-/// Regression: private contributor feedback (not exported) 2026-07-25 (blinksh/blink). A nested
-/// `enum Error` flattened into file exports used to give the defining file a
-/// module-sized implicit fan-in: every Swift file using the STDLIB `Error`
-/// became an "importer", and hub ranking mirrored module size. Implicit
-/// edges are now created only for unambiguous, non-stdlib-shadowed type
-/// names, and `who-imports` verifies real symbol usage.
 #[test]
 fn swift_implicit_edges_ignore_stdlib_shadowed_and_ambiguous_names() {
     let cache = tempdir().unwrap();

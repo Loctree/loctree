@@ -2,7 +2,7 @@
 
 This directory is the canonical npm distribution surface for Loctree. The source
 of truth for the code lives in
-[Loctree/loctree-suite](https://github.com/Loctree/loctree-suite); this folder
+[Loctree/loctree](https://github.com/Loctree/loctree); this folder
 contains the thin JS wrapper and platform package manifests that ship to the
 `@loctree` npm scope.
 
@@ -65,7 +65,6 @@ loct --version
 ```
 distribution/npm/
 ├── README.md            (this file)
-├── PUBLISHING.md        (local bootstrap + exact-tag OIDC contract for 7 identities)
 ├── QUICKSTART.md        (end-user install recipe)
 ├── LICENSE              (BUSL-1.1)
 ├── sync-version.mjs     (bump the 5 package.json files in lockstep)
@@ -88,7 +87,6 @@ node distribution/npm/sync-version.mjs 0.13.0
 node distribution/npm/sync-version.mjs --check 0.13.0
 ```
 
-See [PUBLISHING.md](./PUBLISHING.md) for the full publish flow.
 
 ## License
 
@@ -96,6 +94,6 @@ All packages ship under [BUSL-1.1](./LICENSE).
 
 ## Links
 
-- Source: https://github.com/Loctree/loctree-suite
+- Source: https://github.com/Loctree/loctree
 - Website: https://loct.io
-- Issues: https://github.com/Loctree/loctree-suite/issues
+- Issues: https://github.com/Loctree/loctree/issues

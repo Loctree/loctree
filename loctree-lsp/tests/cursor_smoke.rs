@@ -1,4 +1,4 @@
-//! Integration test for the cursor-pagination wire shape (Plan 12).
+//! Integration test for the cursor-pagination wire shape.
 //!
 //! Walks a synthetic result set through first / middle / final
 //! chunks, then verifies the snapshot-drift error path (cursor was
@@ -9,8 +9,8 @@
 use loctree_lsp::{CursorState, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, paginate, single_page};
 
 const KIND: &str = "loctree/find";
-const SNAPSHOT_A: &str = "release_1.5.0@7a64f2cb";
-const SNAPSHOT_B: &str = "release_1.5.0@9a7ae9d3";
+const SNAPSHOT_A: &str = "release_1.5.0@abc12345";
+const SNAPSHOT_B: &str = "release_1.5.0@def67890";
 
 fn ids(n: usize) -> Vec<u32> {
     (0..n as u32).collect()

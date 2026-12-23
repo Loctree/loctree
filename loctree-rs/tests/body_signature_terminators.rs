@@ -1,36 +1,5 @@
-//! `loct body` contract: where a bodiless item ends, and which `{` inside a
-//! TypeScript generic list is a type object.
-//!
-//! Contract (coordinator's brief for the follow-up to the where-comma fix):
-//!
-//! A. `;` ends an item without a body, in every language outside the Python
-//!    family. If the signature scan meets `;` at depth 0 before it finds the
-//!    body `{`, the item ends there: `loct body` returns start..that line with
-//!    `extent: "line"` and `truncated: false`. Depth 0 means outside `(…)`,
-//!    `[…]` and a type-object `{…}`, outside strings and `//` comments.
-//!    `<…>` does NOT protect `;` (Rust generics carry no `;` at their own
-//!    depth, and in TS `n < 10;` is a comparison).
-//! B. TS (`ts`/`tsx`/`mts`/`cts`) tracks `<…>`; JS stays as it is. In TS a `<`
-//!    opens a generic only when the character right before it (no space) is a
-//!    letter, digit, `_` or `$` (`pickFirst<`, `Promise<`); a spaced `n < 10`
-//!    is a comparison and opens nothing. Rust tracks every `<`. A `{` inside an
-//!    open `<…>` at paren depth 0 is a type object, not the body. A `>`
-//!    preceded by `-` or `=` (`->`, `=>`) does not close `<`. The punctuation
-//!    rule still applies (OR).
-//!
-//! Guards must hold before and after the repair. The JS and TS-ASI guards pin
-//! values measured on 35895401 (unchanged by the repair), so that B cannot
-//! leak into JS or into spaced TS comparisons. The spaced generic arrow
-//! (`= <T extends { … }>`) used to be a `known_gap_` pin of the wrong 1–1
-//! brace. That gap is closed: the pin is now the 1–3 brace the old comment
-//! named.
-//!
-//! Every test pins `start_line`, `end_line`, `extent`, `truncated`,
-//! `total_lines`, the last source line and the absence of the next item, via
-//! `loct body <symbol> --json` on a tempdir fixture. Written from the
-//! contract by a separate falsifier agent, not by the author of the repair.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Verify body boundaries for declarations without bodies and for comparison
+//! expressions that resemble generic type parameters.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::Value;
@@ -647,7 +616,7 @@ fn guard_rust_single_line_const_stays_one_line() {
 }
 
 /// JS keeps its current behavior: `<` is a comparison and is not tracked.
-/// Pinned value measured on 35895401: the first `{` after `?` opens the
+/// the first `{` after `?` opens the
 /// "body", which closes on line 2 (1–2, `brace`).
 const JS_COMPARISON_BEFORE_BRACE: &str = r#"export const check = n =>
   n < 10 ? { ok: true } : { ok: false }
@@ -673,7 +642,7 @@ fn guard_js_comparison_before_brace_keeps_current_result() {
 }
 
 /// The leak detector for B: `n<10` hugs an identifier, which would open `<`
-/// under TS rules. JS must not track it. Pinned value (35895401 and the
+/// under TS rules. JS must not track it. Expected value (for the
 /// repair): 1–2, `brace`. If `<` tracking reached JS, both `{` would read as
 /// type objects inside an unclosed `<` and the result would fall to a window.
 const JS_UNSPACED_COMPARISON_BEFORE_BRACE: &str = r#"export const near = n =>
@@ -700,7 +669,7 @@ fn guard_js_unspaced_comparison_before_brace_keeps_current_result() {
 }
 
 /// TS in ASI style (no `;`): a spaced `n < 10` is a comparison and opens
-/// nothing (B), so the result stays what it is on 35895401: 1–2, `brace`.
+/// nothing (B), so the result stays 1–2, `brace`.
 /// Without the adjacency rule, `<` would stay open, both `{` would read as
 /// type objects and the result would fall to a window.
 const TS_ASI_COMPARISON_BEFORE_BRACE: &str = r#"export const check = n =>

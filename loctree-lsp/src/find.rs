@@ -4,7 +4,7 @@
 //! params, similarity, dead status, cross-matches) — same shape as the
 //! `loct find` CLI, mapped to JSON for daemon-mode agent consumption.
 //!
-//! Plan 07 of the LSP roadmap.
+//!
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
@@ -53,12 +53,10 @@ pub struct FindParams {
     ///   only `cross_matches` (files where 2+ terms meet); the other
     ///   match buckets are emptied so callers don't reason on partial OR
     ///   hits.
-    /// - `literal`: the W1 exact-identifier truth layer. Scans raw source
-    ///   bytes for identifier-boundary occurrences and returns them in
-    ///   `literal_matches`; the AST/fuzzy buckets are emptied. At parity
-    ///   with `loct occurrences` / `loct find --literal` — same multi-
-    ///   literal engine (`NameA|NameB` → `match_mode: multi_literal`).
-    ///   "Not found" means not found.
+    /// - `literal` scans source bytes for whole identifiers and returns
+    ///   the matches in `literal_matches`. The AST and fuzzy result lists
+    ///   are empty. As with `loct find --literal`, separate multiple names
+    ///   with `|` to select `match_mode: multi_literal`.
     #[serde(default = "default_mode")]
     pub mode: String,
     /// Optional language tag filter (`rust`, `typescript`, `python`, ...).
@@ -79,11 +77,10 @@ pub struct FindParams {
     /// Cap each match list to this many entries (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Workspace project root override. Reserved for Plan 13
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Opaque Plan 12 cursor returned by any paginated match bucket.
+    /// Opaque cursor returned by any paginated match bucket.
     #[serde(default)]
     pub cursor: Option<String>,
     /// Requested page size for paginated match buckets.
@@ -105,15 +102,14 @@ pub struct FindParams {
     /// Literal mode only: zero-based occurrence offset for paged output.
     #[serde(default)]
     pub offset: usize,
-    /// **Plan 18 v1 contract.** Stable identifier for the symbol the
+    /// Stable identifier for the symbol the
     /// caller wants to anchor on (`<file_path>::<symbol_name>`). When
     /// present, the response echoes it back so agents can correlate
     /// chunked or paginated calls without re-deriving the id.
     ///
     /// v1 ids only survive renames within a file when the symbol name
     /// is unchanged — see [`SymbolIdV1`] doc comment for the v2
-    /// contract roadmap (deferred until the tree-sitter substrate
-    /// from Plan 16 lands).
+    /// contract.
     #[serde(default)]
     pub symbol_id: Option<SymbolIdV1>,
 }
@@ -145,11 +141,10 @@ pub struct FindResponse {
     pub symbol_id: Option<SymbolIdV1>,
     /// Wire version of the symbol-id contract in this response. Always
     /// emitted so clients can probe before relying on body-sensitive
-    /// behavior (current value: `"v1-string"` — body hash deferred to
-    /// Plan 18 v2).
+    /// behavior (current value: `"v1-string"`).
     pub symbol_id_version: &'static str,
     /// **Literal mode only.** Exact identifier-boundary occurrences from the
-    /// W1 truth layer, byte-for-byte identical to `loct occurrences` /
+    /// truth layer, byte-for-byte identical to `loct occurrences` /
     /// `loct find --literal`. Absent (omitted from JSON) for every other mode,
     /// so existing clients are unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -444,7 +439,7 @@ fn paginate_response(
 /// Scan the snapshot's files for literal identifier-boundary occurrences of
 /// `ident`, reading raw bytes from disk relative to `base`.
 ///
-/// This is the LSP surface of the W1 literal truth layer. It reuses the shared
+/// This is the LSP surface of the literal truth layer. It reuses the shared
 /// [`loctree::analyzer::occurrences::scan_files_for_literal_query`] path — the
 /// same multi-literal-aware engine `loct occurrences` / `loct find --literal`
 /// and the MCP `find(mode=literal)` use — so every surface reports the

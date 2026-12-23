@@ -51,7 +51,7 @@ pub fn handle_cache_command(opts: &CacheOptions) -> DispatchResult {
     }
 }
 
-/// `loct cache list` is project-local by default (audit class H, LCT-E01):
+/// `loct cache list` is project-local by default:
 /// the global inventory walks every bucket and reads every snapshot's
 /// metadata, which is exactly the enumeration that blew past resource
 /// ceilings. The global walk stays available behind explicit `--all`.
@@ -2418,7 +2418,7 @@ fn sweep_sqlite_stores(base: &Path, include_live: bool, held_ids: &HashSet<Strin
         } else if dir.kind == "blobs" {
             // Seed writers/readers hold this lease shared; removing a blob
             // bucket without it could unlink the store under an active
-            // seeding pass (X-prof on the Band 3 claude GC).
+            // seeding pass.
             match crate::snapshot::try_acquire_blobs_gc_lock_in(base, &dir.id) {
                 Ok(lock) => Some(lock),
                 Err(SnapshotCacheLockError::Contended) => {
@@ -2771,10 +2771,6 @@ mod tests {
         assert_eq!(parse_duration_days(&u64::MAX.to_string()), None);
     }
 
-    /// Source hak: 2026-05-23 div0 system-cleanup. Parser must accept the
-    /// common operator vocabulary (GB/MB/KB plus shorter G/M/K aliases) and
-    /// hard-fail on garbage so the handler does not silently nuke the
-    /// whole cache.
     #[test]
     fn parse_size_budget_supports_human_units() {
         assert_eq!(parse_size_budget("1GB"), Some(1_000_000_000));
@@ -3540,7 +3536,7 @@ mod tests {
     /// even if a caller bypasses the parser.
     #[test]
     #[serial_test::serial]
-    fn w4_04_cache_clean_empty_path_handler_refuses_without_deleting() {
+    fn cache_clean_empty_path_handler_refuses_without_deleting() {
         let (_cache_dir, _guard) = crate::snapshot::test_env::isolated_cache();
         let known_project = TempDir::new().expect("known project");
         let known_bucket = project_cache_dir(known_project.path());
@@ -3559,7 +3555,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn w4_04_cache_clean_unknown_project_refused_with_known_buckets() {
+    fn cache_clean_unknown_project_refused_with_known_buckets() {
         let (_cache_dir, _guard) = crate::snapshot::test_env::isolated_cache();
         let known_project = TempDir::new().expect("known project");
         let known_bucket = project_cache_dir(known_project.path());
@@ -3608,7 +3604,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn w4_04_cache_clean_project_without_force_is_preview_only() {
+    fn cache_clean_project_without_force_is_preview_only() {
         let (_cache_dir, _guard) = crate::snapshot::test_env::isolated_cache();
         let project = TempDir::new().expect("project");
         let bucket = project_cache_dir(project.path());

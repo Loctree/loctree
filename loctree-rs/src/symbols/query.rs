@@ -1,8 +1,8 @@
 //! Read-only query helpers over [`SymbolGraph`].
 //!
-//! Wave A shipped simple, correct, linear-scan implementations — enough to
-//! back `find --where-symbol`, `slice`, and `impact` once Wave B populated
-//! the graph. Wave C-1 makes `blast_radius` a transitive closure over a
+//! The first implementation used linear scans — enough to
+//! back `find --where-symbol`, `slice`, and `impact` once extraction populated
+//! the graph. The resolver makes `blast_radius` a transitive closure over a
 //! reverse-edge adjacency map and adds the file-level consumer projection
 //! that `slice` composes beside import consumers.
 
@@ -161,7 +161,7 @@ impl SymbolGraph {
     }
 
     /// Files that *use* symbols defined in `file`, with the names they touch.
-    /// Backed by post-resolution occurrences (Wave C-1), so a Swift file gets
+    /// Backed by post-resolution occurrences, so a Swift file gets
     /// symbol consumers even when its import consumers are zero. Sorted by
     /// consumer path; names sorted and deduplicated per consumer.
     pub fn file_symbol_consumers(&self, file: &Path) -> Vec<(String, Vec<String>)> {

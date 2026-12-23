@@ -243,7 +243,7 @@ pub fn compute_command_gaps_with_confidence(
     let be_norm_set: HashSet<String> = be_norms.values().cloned().collect();
     let fe_norm_set: HashSet<String> = fe_norms.values().cloned().collect();
 
-    // N06 (audit): a frontend call site whose only evidence is a
+    // (audit): a frontend call site whose only evidence is a
     // wrapper-shaped NAME in a file with no Tauri import is a smell, not a
     // proven runtime break. Collect the import-confirmed call names so the
     // gap below can carry that distinction.
@@ -858,7 +858,7 @@ mod tests {
     }
     #[test]
     fn unconfirmed_wrapper_gap_is_a_smell_not_a_confirmed_missing_handler() {
-        // Audit N06: a gap whose only frontend evidence is an unconfirmed
+        // a gap whose only frontend evidence is an unconfirmed
         // wrapper call carries Confidence::Smell; an import-confirmed call
         // keeps `None` (the CRITICAL-worthy shape).
         let mut fe: CommandUsage = HashMap::new();

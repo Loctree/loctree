@@ -1,7 +1,7 @@
-//! Wave C-1 — heuristic cross-file usage resolution over a merged
+//! Heuristic cross-file usage resolution over a merged
 //! [`SymbolGraph`].
 //!
-//! The Wave-B tree-sitter pass is file-local: an identifier only becomes an
+//! The tree-sitter pass is file-local: an identifier only becomes an
 //! occurrence when its name is defined in the *same* file. Cross-file truth —
 //! the Swift intra-module case where files see each other **without**
 //! `import`, so the import graph is structurally silent — is resolved here,
@@ -91,7 +91,7 @@ fn resolvable_target(kind: &SymbolKind) -> bool {
 /// Resolve cross-file usage candidates and synthesize heuristic edges.
 ///
 /// `file_imports` maps a repo-relative path to the module names it imports
-/// (`import Pensieve`, `@testable import Pensieve`) so Swift candidates can
+/// (`import Notebook`, `@testable import Notebook`) so Swift candidates can
 /// also bind across an explicit module import, not only intra-module.
 pub fn resolve_cross_file(graph: &mut SymbolGraph, file_imports: &HashMap<String, Vec<String>>) {
     let replay_candidates = super::replay::candidates(graph);
@@ -238,7 +238,7 @@ pub fn resolve_cross_file(graph: &mut SymbolGraph, file_imports: &HashMap<String
         let Some(target_idx) = scopes.iter().find_map(|s| lookup(s, name)) else {
             continue;
         };
-        // Same-file names were already bound by the Wave-B pass; a candidate
+        // Same-file names were already bound by the pass; a candidate
         // resolving back into its own file adds nothing.
         if file_keys[target_idx] == occ_file {
             continue;
@@ -438,7 +438,7 @@ fn enclosing_symbol(
 
 /// Parse supertype names out of a declaration signature (first source line of
 /// the declaration). Swift `class Foo<T: Equatable>: Bar, Baz where ...`,
-/// ObjC `@interface Foo : Bar <P1, P2>`, C++ `class D : public B`.
+/// ObjC `@interface Foo: Bar <P1, P2>`, C++ `class D : public B`.
 fn supertypes_from_signature(signature: &str, language: LanguageId) -> Vec<String> {
     let sig = strip_generic_params(signature);
     let head = sig.split(['{', ';']).next().unwrap_or("");

@@ -356,7 +356,7 @@ fn handle_occurrences_regex(
 
 /// Handle `loct find --literal <query>` — literal truth mode of `find`.
 ///
-/// Built directly on the W1-A occurrences substrate so its primary results are
+/// Built directly on the occurrences substrate so its primary results are
 /// byte-for-byte identical to `loct occurrences`. Fuzzy name-similarity
 /// suggestions are computed separately and returned in their own labeled
 /// section; they are NEVER promoted into the literal matches. This is what lets
@@ -638,13 +638,6 @@ fn scan_multi_literal(
 
 /// Handle `loct find --regex <pattern>` — regex over raw file TEXT.
 ///
-/// This is the mode `--literal` could never be: `--literal` is exact-string and,
-/// on a query carrying regex metacharacters, can only report "matched as exact
-/// string" (private contributor feedback (not exported) 2026-06-21 — the dangerous false-clean). `--regex`
-/// actually compiles and evaluates the pattern, so a clean result is genuinely
-/// trustworthy. It keeps loct's artifact-fence coverage accounting and per-hit
-/// context labels (comment / string_literal / code) that the grep/sed fallback
-/// cannot give — exactly where verification trust matters most.
 pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> DispatchResult {
     let mut pattern = literal_find_ident(opts);
     if let Some(preset) = opts.preset {
@@ -1082,7 +1075,7 @@ fn occurrence_detail_suffix(occ: &LiteralOccurrence, include_ignored: bool) -> S
         suffix.push_str(&format!("  in {}", enclosing.symbol_id));
     }
     if let Some(facts) = &occ.enclosing_facts {
-        // A5: `fan_in` is the FILE's importer count, not the symbol's usage
+        // `fan_in` is the FILE's importer count, not the symbol's usage
         // count — a 4-importer file can still export a symbol nobody calls.
         // Label both explicitly so neither reads as the other.
         suffix.push_str(&format!(
@@ -1213,13 +1206,6 @@ fn named_zero_hit_exclusion(results: &OccurrenceResults, ctx: ZeroHitCtx<'_>) ->
         .map(|count| format!("excluded {count} test occurrences"))
 }
 
-/// Detect regex metacharacters that strongly imply the caller meant a *pattern*
-/// rather than a literal string. A lone `.` is deliberately EXCLUDED: it is
-/// ambiguous (IP addresses like `100.64.0.1`, filenames like `package.json`) and
-/// flagging it would flood every legitimate literal query with false warnings.
-/// The 2026-06-21 private contributor feedback report draws exactly this line — the clean
-/// `100.64.0.1` (dots only) versus the dangerous `100\.[0-9]+\.[0-9]+`
-/// (backslash, character class, quantifier).
 fn query_has_regex_metachars(query: &str) -> bool {
     query.chars().any(|c| {
         matches!(
@@ -1297,7 +1283,7 @@ struct UntrackedOverlay {
     included: bool,
     scanned: usize,
     known: bool,
-    /// N4 (round-2): first [`UNTRACKED_SAMPLE_CAP`] untracked paths - the
+    /// first [`UNTRACKED_SAMPLE_CAP`] untracked paths - the
     /// list was already enumerated for the count, so naming it is free.
     sample: Vec<String>,
     /// Tracked non-AST config/infra paths loaded into this literal scan.
@@ -1456,7 +1442,7 @@ fn read_literal_contents(
         })
         .collect();
     let count = extra.len();
-    // N4 (round-2): keep a capped sample of the untracked paths instead of
+    // keep a capped sample of the untracked paths instead of
     // throwing the enumerated list away - universe accounting names them.
     let sample: Vec<String> = extra.iter().take(UNTRACKED_SAMPLE_CAP).cloned().collect();
     let mut scanned = 0;
@@ -1651,7 +1637,7 @@ fn print_grouped_summary(occurrences: &[LiteralOccurrence]) -> bool {
     let groups = group_by_entity(occurrences);
     // The rollup is where definitions and callers get told apart and where
     // test/docs noise collapses — a single resolved identity earns it just as
-    // much as several (audit N05). Only a set that resolved nothing stays
+    // much as several. Only a set that resolved nothing stays
     // flat: grouping unresolved hits under one fabricated header adds nothing.
     if !groups.iter().any(|group| group.symbol_id.is_some()) {
         return false;
@@ -1846,7 +1832,7 @@ fn print_literal_find_human(
         if literal.slim {
             println!("  (occurrence list suppressed — count_only/slim)");
         } else if entity_grouped && print_grouped_summary(&literal.occurrences) {
-            // Default `find` is entity-first (recipe C / audit N05); the
+            // Default `find` is entity-first; the
             // explicit `--literal` spelling keeps the flat per-hit contract.
             print_rows_with_scope_collapse(&literal.occurrences, true);
         } else {
@@ -2106,9 +2092,6 @@ mod tests {
 
     #[test]
     fn regex_metachars_flag_pattern_queries_but_not_plain_literals() {
-        // Regression for the 2026-06-21 private contributor feedback report: `--literal` must not
-        // claim a "trustworthy absence" for a query it could only exact-match.
-        // Pattern-shaped queries (the dangerous false-clean case) must flag true.
         for pattern in [
             r"100\.[0-9]+\.[0-9]+",
             r"/Users/[^/]+/",
@@ -2144,29 +2127,29 @@ mod tests {
     }
 
     #[test]
-    fn w1_01_zero_hit_names_loctignore_exclusion() {
+    fn zero_hit_names_loctignore_exclusion() {
         // G-LITERAL-SCOPE-BLIND / G-DOCS-IGNORE: a zero-hit on a path that
         // exists but is parked by .loctignore must name that path, not hide
         // behind generic outside_snapshot / "absence is trustworthy".
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
-        std::fs::create_dir_all(root.join("ignored_w1_01")).expect("mkdir ignored");
+        std::fs::create_dir_all(root.join("ignored_scoped")).expect("mkdir ignored");
         std::fs::write(
-            root.join("ignored_w1_01/secret.rs"),
-            "TOKEN_W1_01_IGNORED\n",
+            root.join("ignored_scoped/secret.rs"),
+            "TOKEN_SCOPED_IGNORED\n",
         )
         .expect("write ignored");
         std::fs::create_dir_all(root.join("src")).expect("mkdir src");
         std::fs::write(root.join("src/lib.rs"), "fn main() {}\n").expect("write src");
-        std::fs::write(root.join(".loctignore"), "ignored_w1_01/\n").expect("loctignore");
+        std::fs::write(root.join(".loctignore"), "ignored_scoped/\n").expect("loctignore");
 
-        let ignored_scope = FileScopeResolution::resolve("ignored_w1_01", ["src/lib.rs"]);
+        let ignored_scope = FileScopeResolution::resolve("ignored_scoped", ["src/lib.rs"]);
         assert!(!ignored_scope.resolved);
         assert_eq!(ignored_scope.status, "unresolved");
 
         let mut results = scan_files_with_scope(
             [("src/lib.rs", "fn main() {}\n")],
-            "TOKEN_W1_01_IGNORED",
+            "TOKEN_SCOPED_IGNORED",
             ScanOptions::default(),
             ignored_scope.scan_scope(),
         );
@@ -2197,7 +2180,7 @@ mod tests {
             "must name .loctignore exclusion, got: {text}"
         );
         assert!(
-            text.contains("`ignored_w1_01`"),
+            text.contains("`ignored_scoped`"),
             "must name the excluded path, got: {text}"
         );
         assert!(
@@ -2251,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn w3_01_pipe_query_reports_interpretation() {
+    fn pipe_query_reports_interpretation() {
         let mut results = scan_files_with_scope(
             [("src/lib.rs", "fn present() {}\n")],
             "absent_term",
@@ -2291,18 +2274,18 @@ mod tests {
         run(&["commit", "-m", "seed"]);
     }
 
-    /// W2-01: tracked `.kdl` layouts must land in the snapshot so literal
+    /// tracked `.kdl` layouts must land in the snapshot so literal
     /// find and slice can see executable argv they carry.
     #[test]
     #[serial_test::serial]
-    fn w2_01_kdl_files_indexed() {
+    fn kdl_files_indexed() {
         let (_cache_dir, _cache_env) = crate::snapshot::test_env::isolated_cache();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         git_init_with_file(
             root,
             "layout.kdl",
-            "layout W2_01_KDL_LAYOUT_ARGV {\n    argv \"cargo test\"\n}\n",
+            "layout FIXTURE_KDL_LAYOUT_ARGV {\n    argv \"cargo test\"\n}\n",
         );
 
         let snapshot = super::load_or_create_query_snapshot_for_roots(
@@ -2335,7 +2318,7 @@ mod tests {
             .collect();
         let mut hits = crate::analyzer::occurrences::scan_files_with(
             borrowed,
-            "W2_01_KDL_LAYOUT_ARGV",
+            "FIXTURE_KDL_LAYOUT_ARGV",
             crate::analyzer::occurrences::ScanOptions::default(),
         );
         hits.declare_snapshot_universe(
@@ -2375,12 +2358,12 @@ mod tests {
         );
     }
 
-    /// W2-01: a fresh untracked source file is invisible to literal find
+    /// a fresh untracked source file is invisible to literal find
     /// until `--include-untracked`; coverage must keep indexed vs untracked
     /// distinct, and the zero-hit path must name the flag.
     #[test]
     #[serial_test::serial]
-    fn w2_01_include_untracked_finds_new_file() {
+    fn include_untracked_finds_new_file() {
         let (_cache_dir, _cache_env) = crate::snapshot::test_env::isolated_cache();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -2400,7 +2383,7 @@ mod tests {
 
         std::fs::write(
             root.join("src/fresh.rs"),
-            "pub fn W2_01_UNTRACKED_TOKEN() {}\n",
+            "pub fn FIXTURE_UNTRACKED_TOKEN() {}\n",
         )
         .unwrap();
 
@@ -2418,7 +2401,7 @@ mod tests {
             .collect();
         let mut hidden = crate::analyzer::occurrences::scan_files_with(
             borrowed,
-            "W2_01_UNTRACKED_TOKEN",
+            "FIXTURE_UNTRACKED_TOKEN",
             crate::analyzer::occurrences::ScanOptions::default(),
         );
         hidden.declare_snapshot_universe(
@@ -2463,7 +2446,7 @@ mod tests {
             .collect();
         let mut shown = crate::analyzer::occurrences::scan_files_with(
             included_borrowed,
-            "W2_01_UNTRACKED_TOKEN",
+            "FIXTURE_UNTRACKED_TOKEN",
             crate::analyzer::occurrences::ScanOptions::default(),
         );
         shown.declare_snapshot_universe(

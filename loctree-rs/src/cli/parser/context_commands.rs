@@ -177,7 +177,7 @@ pub(super) fn parse_context_command(args: &[String]) -> Result<Command, String> 
                 i += 1;
             }
             "--aicx-project" | "--aicx-bucket" => {
-                // Plan L04 / Finding #16 — operator override for the AICX
+                // operator override for the AICX
                 // project bucket. Distinct from `--project` (path);
                 // `--aicx-project` takes the bucket NAME aicx itself uses.
                 let value = args
@@ -191,7 +191,7 @@ pub(super) fn parse_context_command(args: &[String]) -> Result<Command, String> 
                 i += 1;
             }
             "--full" => {
-                // Cut 11: opt in to the full ContextPack. JSON is the default
+                // opt in to the full ContextPack. JSON is the default
                 // machine format; `--full --markdown` renders the same pack
                 // for humans. Pill markdown remains the zero-flag default.
                 opts.full = true;
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn test_parse_context_command_accepts_format_flag_for_cli_mcp_parity() {
-        // W5.5 regression: --format (markdown|json) must work for CLI/MCP flag parity
+        // regression: --format (markdown|json) must work for CLI/MCP flag parity
         // (previously "Unknown option --format" while MCP context supported format).
         let args = vec![
             "--format".into(),
@@ -807,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn w2_02_parse_scope_mode_any() {
+    fn parse_scope_mode_any() {
         let args = vec![
             "--scope".into(),
             "path:a".into(),
@@ -870,18 +870,18 @@ mod tests {
 
     #[test]
     fn test_parse_context_aicx_project_override() {
-        // Plan L04 / Finding #16 — operator-supplied AICX bucket override.
+        // operator-supplied AICX bucket override.
         let args = vec![
             "--with-aicx".into(),
             "--aicx-project".into(),
-            "loctree-suite".into(),
+            "loctree".into(),
         ];
         let result = parse_context_command(&args).unwrap();
         if let Command::Context(opts) = result {
             assert!(opts.with_aicx);
             assert_eq!(
                 opts.aicx_project_override.as_deref(),
-                Some("loctree-suite"),
+                Some("loctree"),
                 "operator override flag must populate aicx_project_override"
             );
             // --project (path) is independent and still None.
@@ -975,7 +975,7 @@ mod tests {
 
     #[test]
     fn test_parse_focus_command_accepts_format_for_cli_mcp_parity() {
-        // W5.5 regression fixture: --format must not be "Unknown option" (drift vs MCP)
+        // regression fixture: --format must not be "Unknown option" (drift vs MCP)
         let args = vec!["src/ui".into(), "--format".into(), "markdown".into()];
         let result = parse_focus_command(&args).unwrap();
         if let Command::Focus(opts) = result {
@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_01_slice_accepts_project_as_root_alias() {
+    fn slice_accepts_project_as_root_alias() {
         let result = parse_slice_command(&[
             "src/main.rs".into(),
             "--project".into(),
@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_01_slice_refuses_markdown_with_did_you_mean() {
+    fn slice_refuses_markdown_with_did_you_mean() {
         let err = parse_slice_command(&["src/main.rs".into(), "--markdown".into()]).unwrap_err();
         assert!(
             err.contains("did you mean"),

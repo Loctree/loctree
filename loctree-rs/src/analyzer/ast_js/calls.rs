@@ -38,7 +38,7 @@ pub(super) fn parse_plugin_command(cmd_name: &str) -> (String, Option<String>) {
     (cmd_name.to_string(), None)
 }
 
-/// H2: does `name` look like a valid Rust function identifier (the shape a
+/// does `name` look like a valid Rust function identifier (the shape a
 /// real Tauri `#[tauri::command]` handler name must have)? Real command
 /// names are snake_case Rust identifiers - they can never contain a hyphen,
 /// space, or other punctuation. UI action/event labels commonly do (e.g.
@@ -96,7 +96,7 @@ impl<'a> JsVisitor<'a> {
     pub(super) fn handle_call_expression(&mut self, call: &CallExpression<'a>) {
         // Keep the receiver of a member call: `server.listen(..)` and
         // `appWindow.listen(..)` spell the same method name but are not the
-        // same fact (audit N06).
+        // same fact.
         let (callee_name, receiver) = match &call.callee {
             Expression::Identifier(ident) => (Some(ident.name.to_string()), None),
             Expression::StaticMemberExpression(member) => {
@@ -200,7 +200,7 @@ impl<'a> JsVisitor<'a> {
                 // e.g., "plugin:window|set_icon" -> plugin_name="window", actual_cmd="set_icon"
                 let (actual_cmd, plugin_name) = parse_plugin_command(&cmd_name);
 
-                // H2: the bare `*Command` name heuristic (e.g.
+                // the bare `*Command` name heuristic (e.g.
                 // `broadcastWindowCommand`) is not enough signal on its own -
                 // UI action/broadcast helpers commonly carry "Command" in
                 // their name without being anywhere near a Tauri invoke call.
@@ -358,7 +358,7 @@ impl<'a> JsVisitor<'a> {
                     if let Some(val) = self.analysis.event_consts.get(&id_name) {
                         (val.clone(), Some(id_name), "const", false)
                     } else {
-                        // H1: a bare identifier that doesn't resolve to a
+                        // a bare identifier that doesn't resolve to a
                         // known string-literal constant is not a safe event
                         // name to register. Without this guard, generic
                         // `.listen()`/`.emit()` name-matching (e.g.
@@ -590,7 +590,7 @@ mod tests {
         assert!(matches!(lazy_import.kind, ImportKind::Dynamic));
     }
 
-    /// H1 RED: `server.listen(PORT)` where PORT is a bare, unresolved
+    /// `server.listen(PORT)` where PORT is a bare, unresolved
     /// identifier (not a string-literal-valued const) must not fabricate an
     /// event listener named "PORT".
     #[test]
@@ -621,7 +621,7 @@ mod tests {
         );
     }
 
-    /// H1 RED: `emitter.emit(someVar)` where someVar is a bare, unresolved
+    /// `emitter.emit(someVar)` where someVar is a bare, unresolved
     /// identifier must not fabricate an event named after the variable.
     #[test]
     fn test_bare_identifier_emit_arg_not_registered_as_event() {
@@ -652,7 +652,7 @@ mod tests {
         );
     }
 
-    /// H2 RED: a bare `*Command`-named function whose argument is a
+    /// a bare `*Command`-named function whose argument is a
     /// hyphenated, event-style label (not a valid Rust command identifier)
     /// must not be treated as a Tauri invoke command bridge.
     #[test]
@@ -686,7 +686,7 @@ mod tests {
     /// (snake_case) command names must keep being detected - this mirrors
     /// `customCommandWrapper("another_cmd", options)` in
     /// `analyzer/js.rs::detects_commands_reexports_and_exports`, which must
-    /// keep passing after the H2 fix.
+    /// keep passing after the fix.
     #[test]
     fn test_command_wrapper_with_identifier_name_still_detected() {
         let content = r#"
@@ -770,7 +770,7 @@ export const myValue = 42;
     }
     #[test]
     fn server_listen_without_tauri_import_is_not_an_event() {
-        // Audit N06: the method NAME `listen` on a foreign receiver is not a
+        // the method NAME `listen` on a foreign receiver is not a
         // Tauri event; only spelling matched before.
         let content = r#"
             const server = createServer();
@@ -820,7 +820,7 @@ export const myValue = 42;
 
     #[test]
     fn command_wrapper_without_tauri_import_is_unconfirmed() {
-        // Audit N06: still detected (the wrapper heuristic has value), but
+        // still detected (the wrapper heuristic has value), but
         // explicitly carried as unconfirmed evidence so downstream gap
         // analysis never claims CRITICAL from spelling alone.
         let content = r#"
@@ -846,7 +846,7 @@ export const myValue = 42;
         );
     }
     #[test]
-    fn d30_unknown_expressions_are_not_exact_event_names() {
+    fn unknown_expressions_are_not_exact_event_names() {
         let content = r#"
             emit(resolveName(), {});
             emit(events.current, {});

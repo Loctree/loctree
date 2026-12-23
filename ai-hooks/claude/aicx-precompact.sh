@@ -1,17 +1,6 @@
 #!/usr/bin/env bash
-# ============================================================================
-# aicx-precompact.sh — extract current session before compaction
-# ============================================================================
-# TRIGGER: PreCompact hook (manual or auto)
-# PURPOSE: Persist the current conversation before compaction. Claude keeps its
-#          original session-mode path. Codex uses the hook-provided transcript
-#          path directly, avoiding a global scan of every Codex session.
-#
-# REQUIRES: aicx CLI in PATH (~/.cargo/bin/)
-# BUDGET: Codex direct-file extraction is normally <1s; Claude session mode is
-#         typically 1-5s. No network.
-# OUTPUT: no additionalContext — silent extract; recall belongs to PostCompact.
-# ============================================================================
+# Save the conversation before compaction for use by aicx-postcompact.sh.
+# Requires jq and the aicx CLI. Extraction failures do not block compaction.
 
 set -uo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -31,8 +20,7 @@ extract="$extract_dir/${session_id}_conversation.md"
 tmp_extract="$extract.tmp.$$"
 mkdir -p "$extract_dir" "$HOME/.aicx/state"
 
-# Codex passes the exact session transcript. File mode turns the previous
-# 80-second global source scan into a deterministic single-JSONL extraction.
+# Use the supplied transcript path to avoid searching the session store.
 # Fall back to the session-id filename when older harnesses omit transcript_path.
 if [ "$agent" = "codex" ]; then
   if [ -z "$transcript_path" ] || [ ! -f "$transcript_path" ]; then

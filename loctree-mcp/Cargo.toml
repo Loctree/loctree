@@ -46,7 +46,7 @@ schemars = "1.1"
 anyhow = "1.0"
 thiserror = { workspace = true }
 
-# Crypto + auth primitives (src/auth/* ported from rust-memex; SaaS 0.20.x)
+# Crypto + auth primitives (src/auth/* HTTP and token support)
 sha2 = { workspace = true }
 argon2 = { workspace = true }
 password-hash = { workspace = true }

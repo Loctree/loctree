@@ -78,7 +78,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
   guards, `Paginated<T>`/`HealthResponse` decoding, findings parsing, and
   suppression writing.
 - CI workflow building, testing, and verifying the plugin without
-  Marketplace secrets. Signing/publishing remain operator stop-points.
+  Marketplace secrets.
 
 ### Fixed
 - Tool-window query results preserve full JSON payloads and `contextPack` card

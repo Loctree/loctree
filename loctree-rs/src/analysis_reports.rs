@@ -608,7 +608,7 @@ fn to_orphan_files(files: Vec<(String, usize)>) -> Vec<OrphanFile> {
 
 /// Path looks like a test file by role. Graph root, not an orphan to review.
 ///
-/// Swift/SPM uses capitalised `Tests/`, `*Tests/` (e.g. `PensieveTests/`),
+/// Swift/SPM uses capitalised `Tests/`, `*Tests/` (e.g. `NotebookTests/`),
 /// `*Tests.swift` and `*Spec.swift`. Directory matching is case-insensitive
 /// on whole segments; filename matching is suffix-bound so
 /// `Sources/App/Contest.swift` is not a test.
@@ -771,7 +771,7 @@ mod tests {
         assert!(json["orphan_files"]["total"].as_u64().is_some());
     }
 
-    /// Artifact fence (w1-b): lockfiles, generated bundles and docs are not
+    /// Artifact fence: lockfiles, generated bundles and docs are not
     /// "orphans to review" — they are extracted to artifact_orphans.
     #[test]
     fn audit_orphans_extract_generated_and_docs() {
@@ -847,8 +847,8 @@ mod tests {
             "Tests/ is the SPM test root"
         );
         assert!(
-            is_test_file_path("PensieveTests/IndexTests.swift"),
-            "PensieveTests/ is a Swift test target directory"
+            is_test_file_path("NotebookTests/IndexTests.swift"),
+            "NotebookTests/ is a Swift test target directory"
         );
         assert!(
             is_test_file_path("Sources/App/RoleRootsHelperTests.swift"),
@@ -881,7 +881,7 @@ mod tests {
     #[test]
     fn role_root_buckets_appear_in_audit_json() {
         let mut snapshot = sample_snapshot();
-        let mut xctest = FileAnalysis::new("PensieveTests/IndexTests.swift".to_string());
+        let mut xctest = FileAnalysis::new("NotebookTests/IndexTests.swift".to_string());
         xctest.loc = 20;
         xctest.language = "swift".to_string();
         let mut spec = FileAnalysis::new("Tests/AppSpec.swift".to_string());
@@ -921,7 +921,7 @@ mod tests {
             .iter()
             .map(|o| o.path.as_str())
             .collect();
-        assert!(test_paths.contains(&"PensieveTests/IndexTests.swift"));
+        assert!(test_paths.contains(&"NotebookTests/IndexTests.swift"));
         assert!(test_paths.contains(&"Tests/AppSpec.swift"));
         assert_eq!(
             findings.script_orphans[0].path,

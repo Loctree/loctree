@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "Aicx Compact Recall",
     "shortDescription": "AICX extract before compact and recall after compact.",
-    "longDescription": "Runs the operator-owned AICX precompact and postcompact hooks without injecting session-start bootstrap context.",
+    "longDescription": "Saves the current transcript before compaction and restores recent context when the compacted session resumes.",
     "developerName": "VetCoders",
     "category": "Productivity",
     "capabilities": [

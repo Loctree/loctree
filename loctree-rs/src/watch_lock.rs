@@ -1,7 +1,7 @@
 //! Single-instance lock for long-lived watch loops.
 //!
 //! `loct scan --watch` and `loct watch` previously had no mutual exclusion.
-//! In repos with multiple agent shells (Vibecrafted Living Tree), this trivially
+//! In repos with multiple agent shells (example Living Tree), this trivially
 //! produced 5+ concurrent watchers against the same `.loctree/` snapshot, each
 //! hammering the same DB and pushing duplicate events into downstream MCP
 //! consumers. The result was MCP timeouts and an opaque doctrine-drift: agents

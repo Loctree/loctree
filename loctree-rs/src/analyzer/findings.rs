@@ -205,7 +205,7 @@ pub struct DuplicateGroup {
     /// Human-readable reason
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Shape-evidence class (additive, W2-b): "EXACT", "SHAPE_SIMILAR",
+    /// Shape-evidence class (additive): "EXACT", "SHAPE_SIMILAR",
     /// "NAME_COLLISION", "IDIOM". `None` when the twin classifier produced
     /// no group for this symbol (no shape evidence available).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,11 +245,6 @@ pub struct QuickWin {
     pub file: String,
     /// The declaration this win is about, when the win is symbol-scoped.
     ///
-    /// Without it a `delete_candidate` for one dead constant renders as
-    /// `delete_candidate: <path>` and reads as a verdict on the whole file —
-    /// a reader who then checks whether the *file* is used finds it very much
-    /// alive and dismisses a true finding. Carrying the symbol keeps the
-    /// proposal at the size it was actually made at. (private contributor feedback 2026-08-12)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     /// 1-based line of `symbol`, when known.
@@ -356,7 +351,7 @@ impl Findings {
         // (and as the shape-evidence source for duplicate classification —
         // computed BEFORE quick wins so "consolidate" is gated on class EXACT).
         //
-        // F6: this used to run `detect_exact_twins` over `analyses_vec`
+        // this used to run `detect_exact_twins` over `analyses_vec`
         // (derived from `scan_results.global_analyses`), while
         // `health_inputs::structural_defects` — the canonical score — reads
         // `snapshot.files` directly. Two different input slices for the same
@@ -389,7 +384,7 @@ impl Findings {
             }
         }
 
-        // W1-03: the sensor still lists every namesake group; the count that
+        // the sensor still lists every namesake group; the count that
         // feeds `duplicate_groups` / score must read that classification.
         let skip_score: HashSet<&str> = exact_twins
             .iter()
@@ -809,10 +804,7 @@ fn calculate_summary(input: &SummaryInput) -> FindingsSummary {
         }
     }
 
-    // One health vector, one number: the metrics are built by
-    // `health_inputs::structural_defects`, never inline here. Inlining is what
-    // let every later defect gate land on this surface only, while `--for-ai`
-    // kept scoring the ungated sensor rows (85 vs 72 on df35a677).
+    // Score classified defects rather than raw detector output.
     let duplicate_symbols: Vec<String> = input
         .duplicates
         .iter()
@@ -1176,7 +1168,7 @@ mod tests {
             // classifier real (matching) shape evidence — the classifier
             // requires this to call a group EXACT/Duplicate rather than
             // NAME_COLLISION/Namesake (which would omit it from
-            // `duplicate_groups` regardless of the F6 fix under test).
+            // `duplicate_groups` regardless of the fix under test).
             signature_uses: vec![crate::types::SignatureUse {
                 function: symbol.to_string(),
                 usage: crate::types::SignatureUseKind::Return,
@@ -1187,7 +1179,7 @@ mod tests {
         }
     }
 
-    /// F6 — `findings.rs` used to run `detect_exact_twins` over
+    /// `findings.rs` used to run `detect_exact_twins` over
     /// `scan_results.global_analyses`, while `health_inputs::structural_defects`
     /// (the canonical score) reads `snapshot.files` directly — two different
     /// input slices for the same sensor. Reproduce the drift: `global_analyses`
@@ -1460,7 +1452,7 @@ mod tests {
         assert!(suggest_cycle_break(&nodes, &[]).is_none());
     }
 
-    /// F5 — cutting a type-only edge is rarely the actionable fix (the type
+    /// cutting a type-only edge is rarely the actionable fix (the type
     /// relationship usually has to stay); the suggestion should skip past it
     /// to a real value-level edge when the edge data distinguishes them.
     #[test]

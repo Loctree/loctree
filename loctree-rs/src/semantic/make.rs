@@ -179,7 +179,7 @@ impl MakeSemantics {
     }
 }
 
-/// H8: resolve a recipe's shell-called symbol against the repo tree so
+/// resolve a recipe's shell-called symbol against the repo tree so
 /// `handler_file` stops being hardcoded `None`. `called_symbol` is already
 /// basename-only by the time it reaches here (`first_command_symbol` strips
 /// any directory prefix via `rsplit('/')`), so resolution works by matching
@@ -681,7 +681,7 @@ build:
         assert!(symbols.contains("info"));
     }
 
-    /// H8 RED: a recipe calling `tools/gen.py` (present elsewhere in the
+    /// a recipe calling `tools/gen.py` (present elsewhere in the
     /// scanned corpus) must resolve `handler_file` instead of the old
     /// hardcoded `None` — `tools/gen.py` exists in the fixture as a plain
     /// `FileAnalysis`, uniquely matching the basename-only `called_symbol`
@@ -931,7 +931,7 @@ generate::
     }
 
     // ------------------------------------------------------------------
-    // L4-B: shell syntax filter for recipe dispatch edges
+    // shell syntax filter for recipe dispatch edges
     // ------------------------------------------------------------------
 
     fn handler_symbols(content: &str) -> Vec<String> {
@@ -989,10 +989,6 @@ ship:
         // `case` arms leave `pattern)` shaped tokens (e.g. `true)`, `*.txt)`)
         // after the split. Those are not commands and must never leak.
         //
-        // L4 scope: we filter the pattern tails out. Recovering the per-arm
-        // body command (`echo` etc.) from inside the same segment is a more
-        // invasive parse and is deferred — the priority for codex's HAK was
-        // killing the false positives, not adding new positives.
         let content = "\
 classify:
 \tcase $$x in true) echo yes ;; false) echo no ;; esac

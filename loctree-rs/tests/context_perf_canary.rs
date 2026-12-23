@@ -1,5 +1,4 @@
 //! Perf canaries for the sub-2s `loct context` session-start contract
-//! (W1-06).
 //!
 //! The 12-15 s warm `loct context` regression was a fork-storm: the tree
 //! walk consulted gitignore state by spawning `git check-ignore -q` once

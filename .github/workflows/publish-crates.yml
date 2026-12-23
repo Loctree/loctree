@@ -4,7 +4,7 @@ name: Publish crates.io from signed release
 # crates.io Trusted Publishing (OIDC) — no long-lived registry token is
 # stored in this repository's secrets.
 #
-# ONE-TIME SETUP (owner: Maciej) — required before the first run, for EACH
+# ONE-TIME SETUP — required before the first run, for EACH
 # of the four crates (report-leptos, loctree-ast, loctree, loctree-mcp):
 #   crates.io → crate → Settings → Trusted Publishing → Add GitHub config:
 #     Repository owner:  Loctree

@@ -127,7 +127,7 @@ impl CommandDetectionConfig {
         }
     }
 
-    /// Attach configured event wrapper function names (W3-b).
+    /// Attach configured event wrapper function names.
     pub fn with_event_wrappers(mut self, event_wrappers: &[String]) -> Self {
         self.event_wrappers.extend(event_wrappers.iter().cloned());
         self

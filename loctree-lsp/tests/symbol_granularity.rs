@@ -1,11 +1,11 @@
-//! Integration tests for Plan 18 v2 — `loctree/symbolChanged`
+//! Integration tests for `loctree/symbolChanged`
 //! notification on live edits.
 //!
 //! These drive [`LiveAstStore::apply_change`] +
 //! [`extract_live_symbols`] + [`diff_symbol_sets`] directly so we
 //! exercise the same in-process surface the LSP backend's `did_change`
 //! path calls. The tower-lsp integration test harness can't easily
-//! round-trip notifications, so we stick to the same pattern Plan 17's
+//! round-trip notifications, so we stick to the same pattern
 //! `tests/live_ast.rs` uses.
 //!
 //! Coverage:
@@ -234,7 +234,7 @@ fn delete_function_emits_removed_change() {
 /// (4) Function moved — insert a blank line above `farewell` AND
 /// rewrite its body so both its start byte and its body hash change.
 ///
-/// Plan 18 v2 heuristic: a pure offset shift with identical body
+/// heuristic: a pure offset shift with identical body
 /// bytes is *suppressed* (so renames don't fire `moved` cascades on
 /// every sibling below them). A real `moved` requires the body to
 /// also have changed. This test covers the moved-with-edit path,
@@ -354,7 +354,7 @@ fn pure_sibling_shift_emits_no_change() {
     );
 }
 
-/// (5) Capability JSON flip — Plan 18 v2 contract: `available: true`
+/// (5) Capability JSON flip — contract: `available: true`
 /// plus the four diff kinds.
 #[test]
 fn capability_advertises_all_four_kinds() {

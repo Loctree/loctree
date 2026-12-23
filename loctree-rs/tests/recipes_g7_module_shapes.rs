@@ -1,4 +1,4 @@
-//! G7 module-shape fixtures. Each test asserts the exact edge targets of one
+//! module-shape fixtures. Each test asserts the exact edge targets of one
 //! file in a temporary crate. Helpers are copied from `recipes_e5.rs` because
 //! they are private to that integration-test crate.
 //!
@@ -79,8 +79,8 @@ fn assert_exact_edge_targets(edges: &[Value], from: &str, expected: &[&str]) {
 /// `super::Item` inside `#[cfg(test)] mod tests` names `Item` in this file.
 /// `parent/child.rs` has no edge to `parent.rs`.
 #[test]
-fn g7_inline_super_item_stays_in_file() {
-    let cargo = cargo_lib("g7_inline_super_item");
+fn inline_super_item_stays_in_file() {
+    let cargo = cargo_lib("inline_super_item");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod parent;\n"),
@@ -96,8 +96,8 @@ fn g7_inline_super_item_stays_in_file() {
 
 /// One inline module consumes one `super`. The second `super` is the file's parent.
 #[test]
-fn g7_inline_super_super_reaches_file_parent() {
-    let cargo = cargo_lib("g7_inline_super_super");
+fn inline_super_super_reaches_file_parent() {
+    let cargo = cargo_lib("inline_super_super");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod a;\n"),
@@ -114,8 +114,8 @@ fn g7_inline_super_super_reaches_file_parent() {
 /// A doc comment before `#[cfg(test)]` still belongs to that test module.
 /// `use super::*` inside it does not edge the parent.
 #[test]
-fn g7_doc_comment_before_cfg_test_adds_no_parent_edge() {
-    let cargo = cargo_lib("g7_doc_cfg_test");
+fn doc_comment_before_cfg_test_adds_no_parent_edge() {
+    let cargo = cargo_lib("doc_cfg_test");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod parent;\n"),
@@ -132,8 +132,8 @@ fn g7_doc_comment_before_cfg_test_adds_no_parent_edge() {
 /// `use super::*` in a crate-root child's test module stays in that file.
 /// The file-level `use crate::cursor::State` is the only edge.
 #[test]
-fn g7_crate_root_child_test_glob_adds_no_crate_root_edge() {
-    let cargo = cargo_lib("g7_crate_root_child");
+fn crate_root_child_test_glob_adds_no_crate_root_edge() {
+    let cargo = cargo_lib("crate_root_child");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod diff;\npub mod cursor;\n"),
@@ -150,8 +150,8 @@ fn g7_crate_root_child_test_glob_adds_no_crate_root_edge() {
 /// A file-level `use crate::cursor::{State, Error}` names `cursor.rs`.
 /// The brace form does not add an edge to the crate root.
 #[test]
-fn g7_brace_crate_use_adds_no_crate_root_edge() {
-    let cargo = cargo_lib("g7_brace_crate_use");
+fn brace_crate_use_adds_no_crate_root_edge() {
+    let cargo = cargo_lib("brace_crate_use");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod diff;\npub mod cursor;\n"),
@@ -168,8 +168,8 @@ fn g7_brace_crate_use_adds_no_crate_root_edge() {
 /// A `#[cfg(test)]` external module keeps its own `#[path]`, and the next
 /// declaration keeps the path written on it.
 #[test]
-fn g7_cfg_test_path_module_keeps_its_mod_edge() {
-    let cargo = cargo_lib("g7_cfg_test_path");
+fn cfg_test_path_module_keeps_its_mod_edge() {
+    let cargo = cargo_lib("cfg_test_path");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod ledger;\n"),
@@ -191,8 +191,8 @@ fn g7_cfg_test_path_module_keeps_its_mod_edge() {
 /// The consumer of the declaration after a `#[cfg(test)]` path module reaches
 /// that declaration's file, not the test module's path.
 #[test]
-fn g7_cfg_test_path_does_not_lend_to_next_declaration() {
-    let cargo = cargo_lib("g7_cfg_test_path_consumer");
+fn cfg_test_path_does_not_lend_to_next_declaration() {
+    let cargo = cargo_lib("cfg_test_path_consumer");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod ledger;\npub mod caller;\n"),
@@ -213,8 +213,8 @@ fn g7_cfg_test_path_does_not_lend_to_next_declaration() {
 
 /// A `#[cfg(test)]` module declared from the crate root keeps its `mod` edge.
 #[test]
-fn g7_cfg_test_crate_root_module_keeps_mod_edge() {
-    let cargo = cargo_lib("g7_cfg_test_root");
+fn cfg_test_crate_root_module_keeps_mod_edge() {
+    let cargo = cargo_lib("cfg_test_root");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         (
@@ -230,8 +230,8 @@ fn g7_cfg_test_crate_root_module_keeps_mod_edge() {
 /// An attribute before `#[path]` does not hide the path. The consumer reaches
 /// the file the path names.
 #[test]
-fn g7_attribute_before_path_reaches_declared_file() {
-    let cargo = cargo_lib("g7_attr_before_path");
+fn attribute_before_path_reaches_declared_file() {
+    let cargo = cargo_lib("attr_before_path");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod state;\npub mod caller;\n"),
@@ -254,8 +254,8 @@ fn g7_attribute_before_path_reaches_declared_file() {
 /// declared in this file; the inline module reaches it through that glob, so
 /// the parent's `#[path]` target is an edge too.
 #[test]
-fn g7_inline_super_through_file_glob_reaches_parent_module() {
-    let cargo = cargo_lib("g7_inline_super_glob");
+fn inline_super_through_file_glob_reaches_parent_module() {
+    let cargo = cargo_lib("inline_super_glob");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod ledger;\n"),
@@ -276,8 +276,8 @@ fn g7_inline_super_through_file_glob_reaches_parent_module() {
 /// A call inside `#[cfg(test)] mod` is not a call edge.
 /// `provider.rs` names `test_env` only at that call, and has no edge to it.
 #[test]
-fn g7_calls_from_cfg_test_module_give_no_call_edge() {
-    let cargo = cargo_lib("g7_cfg_test_call");
+fn calls_from_cfg_test_module_give_no_call_edge() {
+    let cargo = cargo_lib("cfg_test_call");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         (
@@ -297,8 +297,8 @@ fn g7_calls_from_cfg_test_module_give_no_call_edge() {
 /// `/// Tests.` between `#[cfg(test)]` and `mod` still belongs to that module.
 /// The call inside it does not edge `test_env.rs`.
 #[test]
-fn g7_doc_comment_before_cfg_test_does_not_leak_calls() {
-    let cargo = cargo_lib("g7_doc_cfg_test_call");
+fn doc_comment_before_cfg_test_does_not_leak_calls() {
+    let cargo = cargo_lib("doc_cfg_test_call");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         (

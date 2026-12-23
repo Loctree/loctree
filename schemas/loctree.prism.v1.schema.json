@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://github.com/Loctree/loctree-suite/blob/main/schemas/loctree.prism.v1.schema.json",
+  "$id": "https://github.com/Loctree/loctree/blob/main/schemas/loctree.prism.v1.schema.json",
   "title": "loctree.prism.v1",
-  "description": "Canonical wire shape emitted by `loct prism --json` and the `loctree-mcp` `prism` tool. Consumed by `vc-polarize` runner (vibecrafted/skills/vc-agents/shell/vetcoders.sh) and `vc-operator` (src/polarize.rs) for band-action gating (0..4 abort / 5..8 memo / 9..12 pass / 13..15 doctrine). Schema bumps require a new version string and a refreshed golden fixture under `loctree-rs/tests/fixtures/`.",
+  "description": "Comparison of task descriptions returned by the CLI and MCP server.",
   "type": "object",
   "required": [
     "schema_version",

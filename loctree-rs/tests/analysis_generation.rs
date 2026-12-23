@@ -3,7 +3,7 @@
 //! These fixtures model LEGACY JSON producers (0.15 caches rewritten in
 //! place), so every run opts into the deprecated JSON publication via
 //! `LOCT_SNAPSHOT_JSON=1`. DB-first generation fencing is covered by the
-//! library `band3_store_tests` and the e2e incompatible-cache regression.
+//! library `store_tests` and the e2e incompatible-cache regression.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use git2::{Repository, Signature};
@@ -231,7 +231,7 @@ fn compatible_schema_patch_and_producer_changes_do_not_invalidate_analysis() {
         s["metadata"]["schema_version"] = "0.11.999".into();
         s["metadata"]["producer_version"] = "a-different-cli-or-mcp-build".into();
     });
-    // The project lock records its holder's pid (Band 3 Cut 3.1), and a
+    // The project lock records its holder's pid, and a
     // compatible warm read serializes on that lock before trusting the
     // snapshot. The pid is coordination metadata, not analysis cache
     // content, so it stays out of the "nothing was invalidated" comparison.
@@ -466,7 +466,7 @@ fn channel_method_generation_refuses_and_rebuilds_precompatibility_facts() {
             snapshot["metadata"]["analysis_generation"] = old_generation.into();
             for file in snapshot["files"].as_array_mut().expect("files") {
                 if old_generation == "loctree-structural-v4" {
-                    // Faithful D29-v4 channel shape: its FileAnalysis had no channel_ops.
+                    // Faithful channel shape: its FileAnalysis had no channel_ops.
                     file.as_object_mut().expect("file").remove("channel_ops");
                 }
                 if let Some(ops) = file.get_mut("channel_ops").and_then(Value::as_array_mut) {

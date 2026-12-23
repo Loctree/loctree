@@ -1,10 +1,6 @@
-//! Integration test for the background watcher (Plan 10).
+//! Integration test for the background watcher.
 //!
-//! A true LSP-stdio smoke test (spawn the binary, drive JSON-RPC,
-//! assert `loctree/scanProgress` arrives) is captured as a follow-up
-//! in the plan report — it requires a test harness around the LSP
-//! wire that doesn't yet exist in this crate. The tests below cover
-//! the watcher-side logic that survives independent of a Client:
+//! These tests cover the watcher without an LSP client.
 //!
 //! - JSON shape of `loctree/scanProgress` payloads
 //! - `WatcherConfig` parsing of realistic `initializationOptions`

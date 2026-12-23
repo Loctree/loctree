@@ -233,7 +233,7 @@ fn paths_match(edge_to: &str, target: &str) -> bool {
 /// vendored copy at `lua-api-crates/mux/src/pane.rs` legitimately ends with
 /// `/mux/src/pane.rs`, but that suffix hit is a name collision with someone
 /// else's ancestors, not a relative/absolute spelling of the genuine
-/// `mux/src/pane.rs` (G10.1, private contributor feedback (not exported)). Once `target` resolves to one
+/// `mux/src/pane.rs` (regression tests). Once `target` resolves to one
 /// concrete file in the snapshot, only an exact match to THAT file counts;
 /// the folder-to-index heuristic stays available regardless, since it names
 /// a resolution formality (folder import -> its index file), never a
@@ -520,14 +520,6 @@ enum SymbolImportEvidence {
 
 /// Verify a regular import edge against a symbol-scoped `who-imports` query.
 ///
-/// A regular (non-reexport, non-implicit) edge only proves "importer
-/// resolves to this file" — reaching the file that defines the queried
-/// symbol otherwise credited EVERY importer of that file as a consumer of
-/// THAT symbol, even when its actual `use` statement named an unrelated
-/// sibling export from the same module (atuin: `who-imports
-/// effective_data_dir` returned 92 files while 2 actually used it —
-/// private contributor feedback (not exported) G2). Mirrors `implicit_reference_match`'s symbol-precise
-/// discipline, checked against `ImportEntry.symbols` instead of usage sites.
 fn symbol_import_evidence(
     snapshot: &Snapshot,
     edge: &crate::snapshot::GraphEdge,
@@ -662,28 +654,12 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
                         to_check.push(edge.from.clone());
                     }
                 } else if edge.is_implicit_symbol() {
-                    // Implicit module-scope edge (Swift-style): a heuristic
-                    // guess, not an import. Only report it when the alleged
-                    // importer actually references the symbol, and point at
-                    // the real reference line. Blind reporting turned every
-                    // file in a Swift module into an "importer"
-                    // (private contributor feedback (not exported) 2026-07-25, blinksh/blink).
                     if let Some(m) =
                         implicit_reference_match(snapshot, &edge.from, &current, symbol_name)
                     {
                         results.push(m);
                     }
                 } else {
-                    // Regular import - this proves "importer resolves to
-                    // this file". A symbol-scoped query additionally
-                    // requires the import to actually name the symbol
-                    // (private contributor feedback (not exported) G2): reaching the file that defines
-                    // it is not proof every one of its importers consumes
-                    // THIS symbol rather than a sibling export. Glob imports,
-                    // and importers we have no mirrored ImportEntry data for,
-                    // stay counted (can't prove absence either way);
-                    // file-mode queries (symbol_name == None) are unaffected
-                    // — they ask about the FILE, not a symbol inside it.
                     match symbol_name {
                         Some(sym) => {
                             match symbol_import_evidence(snapshot, edge, &current, sym) {
@@ -853,7 +829,7 @@ fn query_where_symbol_exact(
         }
     }
 
-    // Symbol-graph definitions (C-family tree-sitter extraction, Wave B).
+    // Symbol-graph definitions (C-family tree-sitter extraction).
     // Sites already matched via exports/local_symbols are skipped so the two
     // surfaces do not produce duplicate rows for the same definition.
     if qualified_type.is_none()
@@ -870,7 +846,7 @@ fn query_where_symbol_exact(
             // node whose span contains an already-matched line in the same
             // file is the same physical declaration seen from a second
             // surface, not a second definition — emitting it would duplicate
-            // the body downstream (LCT-F01).
+            // the body downstream.
             let same_declaration = results.iter().any(|m| {
                 m.file == file
                     && (m.line == line
@@ -1130,7 +1106,7 @@ fn context_rank(context: &Option<String>) -> u8 {
 /// false-positive triage. It only inspects spans that look like Swift type
 /// positions: annotation clauses after `:`, inheritance/conformance lists,
 /// generic argument lists, `->` return types, and `as`/`is` casts. It is not a
-/// parser and can miss multiline or syntactically exotic types; later cuts can
+/// parser and can miss multiline or syntactically exotic types; later changes can
 /// replace the extractor while keeping this result shape.
 pub fn classify_swift_type_references(
     snapshot: &Snapshot,
@@ -1611,11 +1587,6 @@ mod tests {
         );
     }
 
-    /// Swift multi-file module regression (private contributor feedback (not exported) 2026-07-25,
-    /// blinksh/blink): `who-imports` must verify `implicit_symbol` edges
-    /// against real symbol usages instead of reporting module membership.
-    /// The snapshot deliberately carries the noisy pre-guard edges (as stale
-    /// snapshots in the field still do).
     fn swift_module_snapshot() -> Snapshot {
         use crate::snapshot::{GraphEdge, IMPLICIT_SYMBOL_EDGE_LABEL};
         use crate::types::{ExportSymbol, SymbolUsage};
@@ -1709,11 +1680,6 @@ mod tests {
         assert_eq!(consumer.line, Some(21));
     }
 
-    /// G2 (private contributor feedback (not exported), atuin): a symbol-scoped `who-imports` must not
-    /// credit every importer of the DEFINING FILE as a consumer of the
-    /// queried symbol. Module `m` exports both `a` and `b`; file `x` only
-    /// `use`s `a`, file `y` only `use`s `b`. `who-imports a` must return `x`
-    /// alone, not `y`.
     #[test]
     fn who_imports_symbol_excludes_importers_of_sibling_symbols() {
         let mut snapshot = Snapshot::new(vec!["src".to_string()]);
@@ -1778,7 +1744,7 @@ mod tests {
         );
     }
 
-    /// G2 companion: glob/star imports (`use m::*;`) cannot prove absence of
+    /// companion: glob/star imports (`use m::*;`) cannot prove absence of
     /// the symbol, so they must stay counted even though no `ImportEntry`
     /// names the symbol directly.
     #[test]
@@ -1821,7 +1787,7 @@ mod tests {
         );
     }
 
-    /// G2 companion: `lazy_import`-labelled edges must remain distinguishable
+    /// `lazy_import`-labelled edges must remain distinguishable
     /// in `who-imports` output after the symbol-precision filter — the edge
     /// label stays embedded in `context` for both file- and symbol-mode
     /// queries.
@@ -1850,12 +1816,6 @@ mod tests {
         );
     }
 
-    /// G10.1 (private contributor feedback (not exported)): a vendored copy at
-    /// `lua-api-crates/mux/src/pane.rs` must not collide with a genuine
-    /// `mux/src/pane.rs` that also exists in the snapshot. `paths_match`'s
-    /// suffix heuristic alone cannot tell the two apart; `who-imports` must
-    /// require an exact match once the query resolves to a real, distinct
-    /// file.
     #[test]
     fn who_imports_does_not_collide_vendored_path_with_genuine_file() {
         let mut snapshot = Snapshot::new(vec!["src".to_string()]);
@@ -1885,7 +1845,7 @@ mod tests {
         );
     }
 
-    /// G10.1 companion: the legitimate case must still work — a bare/partial
+    /// companion: the legitimate case must still work — a bare/partial
     /// query name with exactly one real owner still suffix-matches.
     #[test]
     fn who_imports_still_suffix_matches_when_target_has_one_real_owner() {
@@ -2118,10 +2078,10 @@ mod tests {
 
     #[test]
     fn test_swift_type_reference_classification_resolves_unresolved_and_external() {
-        let mut snapshot = Snapshot::new(vec!["Pensieve".to_string()]);
+        let mut snapshot = Snapshot::new(vec!["Notebook".to_string()]);
 
         let mut app_state =
-            FileAnalysis::new("Pensieve/Sources/Pensieve/App/AppState.swift".into());
+            FileAnalysis::new("Notebook/Sources/Notebook/App/AppState.swift".into());
         app_state.exports.push(crate::types::ExportSymbol {
             name: "AppState".to_string(),
             kind: "class".to_string(),
@@ -2146,7 +2106,7 @@ mod tests {
 
         let result = classify_swift_type_references(
             &snapshot,
-            "Pensieve/Sources/Pensieve/App/AppController.swift",
+            "Notebook/Sources/Notebook/App/AppController.swift",
             source,
         );
 
@@ -2161,7 +2121,7 @@ mod tests {
         ));
         assert_eq!(
             app_state.definition.as_ref().map(|m| m.file.as_str()),
-            Some("Pensieve/Sources/Pensieve/App/AppState.swift")
+            Some("Notebook/Sources/Notebook/App/AppState.swift")
         );
         assert_eq!(app_state.definition.as_ref().and_then(|m| m.line), Some(58));
 

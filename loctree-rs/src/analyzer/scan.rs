@@ -37,7 +37,7 @@ use crate::analyzer::ast_js::CommandDetectionConfig;
 /// Known binary file extensions that should be skipped
 // `svg` is deliberately NOT here: it is text/XML that rg matches literally, so
 // treating it as binary made `find --literal/--regex` under-report versus rg
-// (W2-02 adversarial probe). It rides the scan-only resource path instead.
+// (adversarial probe). It rides the scan-only resource path instead.
 pub(crate) const BINARY_EXTENSIONS: &[&str] = &[
     "dat", "bz2", "gz", "zip", "tar", "tgz", "pack", "png", "jpg", "jpeg", "gif", "bmp", "ico",
     "webp", "woff", "woff2", "ttf", "eot", "otf", "exe", "dll", "so", "dylib", "node", "wasm",
@@ -247,11 +247,11 @@ pub(crate) struct AnalyzeContext<'a> {
     pub command_cfg: &'a CommandDetectionConfig,
 }
 
-/// Plan 19 Stage 1 parser knob. Read from `LOCTREE_PARSER` env override or the
+/// parser knob. Read from `LOCTREE_PARSER` env override or the
 /// `analyzer.parser` field in `.loctree/config.toml` via
 /// [`crate::config::LoctreeConfig::parser_strategy`]. We keep this resolution
 /// inside `scan` (rather than threading the value through `AnalyzeContext`) so
-/// every existing call site stays compatible while Stage 1 is opt-in.
+/// every existing call site stays compatible when the alternative parser is disabled.
 fn ts_parser_strategy_active() -> bool {
     if let Ok(env) = env::var("LOCTREE_PARSER") {
         return matches!(
@@ -281,16 +281,11 @@ fn is_scan_only_resource_extension(ext: &str) -> bool {
     )
 }
 
-/// Plan 19 Stage 1 — tree-sitter dispatch for JS/TS cold-scan files.
+/// tree-sitter dispatch for JS/TS cold-scan files.
 ///
 /// Produces a `FileAnalysis` populated from `loctree-ast` extractors:
 /// `imports`, `exports`, and `symbol_usages` (call sites). Tauri command
-/// metadata, dynamic imports, and reexports remain Stage 2 follow-ups; the
-/// returned analysis carries empty values for those fields, which is
-/// faithful to the parser strategy promise (opt-in, parity not yet 100%).
-///
-/// The parity contract is documented in
-/// `internal-artifacts/reports/lsp/19-cross-lang-stage-1.md`.
+/// metadata, dynamic imports and reexports remain empty.
 pub fn ts_dispatch_js(content: &str, path: &Path, relative: String) -> FileAnalysis {
     use crate::types::{
         ExportSymbol as LExport, ImportEntry as LImport, ImportKind, ImportResolutionKind,
@@ -413,7 +408,7 @@ pub fn ts_dispatch_js(content: &str, path: &Path, relative: String) -> FileAnaly
 /// Read a file as UTF-8 after re-asserting that its canonical form is a
 /// descendant of `allowed_root`.
 ///
-/// SaaS-safety helper for [`analyze_file`]: callers have typically already
+/// Path validation helper for [`analyze_file`]: callers have typically already
 /// validated `path` against `allowed_root` upstream, but Semgrep's
 /// `tainted-path` analysis only follows local data-flow. The
 /// [`crate::fs_utils::SanitizedPath`] gate inside
@@ -465,7 +460,7 @@ pub(crate) fn analyze_file(path: &Path, ctx: &AnalyzeContext) -> io::Result<File
         ));
     }
 
-    // SaaS-safety: `ctx.root_canon` arrives from `--root`, `LOCT_CACHE_DIR`,
+    // Path validation: `ctx.root_canon` arrives from `--root`, `LOCT_CACHE_DIR`,
     // or the MCP payload, so even though `canonical` was checked against it
     // 20-odd lines above, that guard is invisible to Semgrep's local
     // `tainted-path` data-flow analysis. `read_file_within_root` re-runs
@@ -698,7 +693,7 @@ pub(crate) fn analyze_source(
         // Shell/make/zig: try filesystem-relative resolution regardless of
         // leading dot. These never recurse into node_modules or stdlib trees.
         if is_makefile || ext == "mk" || ext == "make" {
-            // Recipe script refs (H8) stay unresolved here: root_scan
+            // Recipe script refs stay unresolved here: root_scan
             // verifies them against the scanned universe and keeps the path
             // repo-relative. Resolving them via the filesystem would hand
             // the edge builder a canonical ABSOLUTE target — a phantom node

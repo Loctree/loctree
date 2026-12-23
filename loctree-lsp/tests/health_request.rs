@@ -1,4 +1,4 @@
-//! Integration test for the `loctree/health` custom LSP request (Plan 09).
+//! Integration test for the `loctree/health` custom LSP request.
 //!
 //! Covers params parsing, status thresholds, hotspot detection, and the
 //! response shape contract.

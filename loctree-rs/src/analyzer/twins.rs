@@ -494,7 +494,7 @@ pub enum TwinClassification {
     PlatformVariant,
 }
 
-/// Shape-evidence class for a twin group (W2-b: classification instead of
+/// Shape-evidence class for a twin group (classification instead of
 /// name-collision sold as duplication).
 ///
 /// - `Exact` — every location carries a signature fingerprint and the
@@ -638,7 +638,7 @@ fn is_idiom_method_name(name: &str) -> bool {
 ///
 /// `impl_qualifiers` carries the implemented type/receiver per location
 /// (from `FileAnalysis::impl_methods[].qualifier`) when known, `None` when
-/// not. Two or more locations with DIFFERENT known qualifiers (F3: a
+/// not. Two or more locations with DIFFERENT known qualifiers (a
 /// delegation chain like `Screen::resize_pane_with_id` calling
 /// `Tab::resize_pane_with_id`) is proof the match is a same-name/same-shape
 /// coincidence, never a literal duplicate — this refuses EXACT even when
@@ -704,21 +704,21 @@ pub struct ExactTwin {
     pub signature_similarity: Option<f32>,
     /// Classification of the twin
     pub classification: TwinClassification,
-    /// Shape-evidence class (additive JSON field, W2-b):
+    /// Shape-evidence class (additive JSON field):
     /// EXACT / SHAPE_SIMILAR / NAME_COLLISION / IDIOM.
     pub class: TwinClass,
-    /// W1-03 / W2-01 contract: every location carries the same signature
+    /// Contract: every location carries the same signature
     /// fingerprint. Missing fingerprints or a mismatch is shapeless.
     /// Body hashes are not on this snapshot path — signature only.
     #[serde(default)]
     pub shape_match: bool,
-    /// W1-03 / W2-01 contract: the project manifest declares exactly one
+    /// Contract: the project manifest declares exactly one
     /// non-test module/target (Package.swift with one `.target` /
     /// `.executableTarget`). `false` means not established, including unknown
     /// source ownership; never inferred from language identity.
     #[serde(default)]
     pub single_module_target: bool,
-    /// W1-03 / W2-01 contract: shapeless collision inside a single-module
+    /// Contract: shapeless collision inside a single-module
     /// target must not feed health/score. The sensor still lists the group.
     /// Also true for shape-backed candidates whose owned source evidence is
     /// unavailable. Those remain visible, but require verification before action.
@@ -1106,7 +1106,7 @@ pub fn count_swiftpm_product_targets(src: &str) -> usize {
     .sum()
 }
 
-/// W1-03 gate for `duplicate_groups`: a namesake (or shapeless single-module
+/// gate for `duplicate_groups`: a namesake (or shapeless single-module
 /// collision) stays on the sensor and must not increment the findings count.
 /// Reads the existing `classification: namesake` plus `exclude_from_score`.
 pub fn omit_from_duplicate_groups(twin: &ExactTwin) -> bool {
@@ -1765,7 +1765,7 @@ pub fn detect_exact_twins_with_frameworks(
 
 /// Platform predicate of a `#[cfg(...)]` attribute, kept structural so that
 /// pairwise disjointness can be proven for `all`/`any`/`not` combinations
-/// (Band 2 Cut 2.3, ported from claude `f17d083d`). Negation keeps the exact
+/// Negation keeps the exact
 /// `target_os` value it negates: `not(target_os = "tvos")` stays compatible
 /// with `target_os = "watchos"`. Non-platform atoms (`feature = "…"`, `test`,
 /// …) become `Unknown`; they can never prove disjointness and negating one
@@ -1835,7 +1835,7 @@ impl PlatformCfg {
 }
 
 /// Tiny recursive-descent parser for the inside of `#[cfg(...)]`
-/// (ported from claude `f17d083d`, emitting [`PlatformCfg`]).
+/// emitting [`PlatformCfg`]).
 struct CfgParser<'a> {
     src: &'a [u8],
     pos: usize,
@@ -2226,7 +2226,7 @@ pub fn detect_exact_twins_with_sources(
                     || l.file_path.contains("ipc_client")
             });
 
-        // F3: per-location receiver/impl-type, when `impl_methods` recorded
+        // per-location receiver/impl-type, when `impl_methods` recorded
         // one for that (file, name). Used only to REFUSE a false EXACT
         // (never to force one) when the fingerprint folds two different
         // receivers' shapes onto the same string.
@@ -2962,7 +2962,7 @@ mod tests {
         );
     }
 
-    /// F3 RED: two methods, same name, same folded param/return-type
+    /// two methods, same name, same folded param/return-type
     /// fingerprint, but on DIFFERENT receiver structs (a delegation chain
     /// like `Screen::resize_pane_with_id` calling
     /// `Tab::resize_pane_with_id`). The fingerprint alone cannot see this —
@@ -3015,18 +3015,12 @@ mod tests {
         );
     }
 
-    /// F3: Swift/Zig files must be recognized by `detect_language`, not fall
+    /// Swift/Zig files must be recognized by `detect_language`, not fall
     /// back to `Other` — real language identity for `same_language`/
     /// `cross_language` bucketing and for the JSON report's per-location
     /// `language` field (both derived from this function).
     ///
-    /// Note (known limit, documented rather than faked): `TwinLocation` has
-    /// no `language` field of its own — `audit_report.rs` and `for_ai.rs`
-    /// construct it directly (outside this module's edit scope for this
-    /// fix), so threading `FileAnalysis::language` onto the struct would
-    /// require touching those call sites too. This test locks in the
-    /// narrower, still-real fix: the extension table itself stops
-    /// collapsing Swift/Zig into "other".
+    /// TwinLocation has no language field. Recognize Swift and Zig by extension.
     #[test]
     fn detect_language_recognizes_swift_and_zig() {
         assert_eq!(detect_language("Sources/App/Widget.swift"), Language::Swift);
@@ -3534,7 +3528,7 @@ mod source_evidence_tests {
         assert!(twins[0].exclude_from_score);
     }
 
-    // Band 2 Cut 2.3 atoms ported from claude f17d083d: complex cfg
+    // atoms complex cfg
     // predicates (all/any/not) and #[path]-routed platform variants.
 
     #[test]

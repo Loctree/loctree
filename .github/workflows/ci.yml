@@ -20,11 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # SECURITY HOLD (2026-07-30, resolved 2026-08-13): ops-linux was not
-          # trusted pending a verified host rebuild. Both lanes now run on
-          # ephemeral GitHub-hosted runners, so no self-hosted host is trusted
-          # with repository code at all. `tests/preflight_contract.sh` fences
-          # this: it refuses any `self-hosted` label reappearing here.
           - name: linux-hosted
             runner: ubuntu-latest
           - name: macos-hosted

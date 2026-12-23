@@ -1,7 +1,6 @@
 .git
 .github
 .loctree
-.vibecrafted
 target
 **/target
 **/node_modules

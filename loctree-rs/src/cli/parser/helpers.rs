@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn w4_01_help_matches_parser_vocabulary() {
+    fn help_matches_parser_vocabulary() {
         use crate::cli::command::Command;
 
         for dead in ["sniff", "zombie"] {

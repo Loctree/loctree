@@ -1,4 +1,4 @@
-//! Cut 11 — auto-scope discovery for `loct context` (zero-flag UX).
+//! auto-scope discovery for `loct context` (zero-flag UX).
 //!
 //! When the operator types `loct context` with no `--file` / `--task` /
 //! `--changed`, we still need to surface the most relevant slice. The
@@ -7,7 +7,7 @@
 //!
 //! Priority order:
 //! 1. Dirty worktree → use changed-file scope (treat as `--changed`).
-//! 2. Branch name carrying intent (e.g. `feat/cut11-context-pill`) → keep
+//! 2. Branch name carrying intent (e.g. `feat/compact-context-view`) → keep
 //!    as a hint (recorded in `AutoScope::branch_hint`).
 //! 3. Recent commits (last 5) → recorded in `AutoScope::commit_hints`.
 //! 4. Fall back to top-N hubs by importer count (the highest-leverage
@@ -204,7 +204,7 @@ fn recent_commit_subjects(root: &Path, count: usize) -> Vec<String> {
 }
 
 /// Branch hints encode the operator's current intent. Convert
-/// `feat/cut11-context-pill` → `Cut 11 context pill` for human consumption.
+/// `feat/compact-context-view` → `Compact Context View` for human consumption.
 fn parse_branch_hint(branch: &str) -> Option<String> {
     let payload = branch
         .split_once('/')
@@ -235,16 +235,6 @@ fn capitalize_word(word: &str) -> String {
 }
 
 fn top_hubs_by_importer(snapshot: &Snapshot, limit: usize) -> Vec<HubEntry> {
-    // private contributor feedback hak 2026-05-23 #1: test fixtures must not be
-    // promoted to repo-root hub status. A fixture file with internal
-    // edges (`tests/fixtures/tauri_app/src/App.tsx` ↔
-    // `tests/fixtures/tauri_app/src/components/...`) was being
-    // surfaced as `Path: App.tsx` + Authority: RepoVerified + Role:
-    // Target, which is structurally false: the file lives under
-    // `tests/fixtures/`, not at the canonical repo root, and its
-    // authority is *FixtureSource*, not *RepoVerified*. We drop fixture
-    // targets from auto-scope while keeping the importer metric itself
-    // canonical in `crate::metrics`.
     top_hubs_by_importers_direct_filtered(snapshot, limit, |metric| !is_fixture_path(&metric.file))
         .into_iter()
         .map(|metric| HubEntry {
@@ -337,8 +327,8 @@ mod tests {
     #[test]
     fn parse_branch_hint_handles_feat_prefix() {
         assert_eq!(
-            parse_branch_hint("feat/cut11-context-pill").as_deref(),
-            Some("Cut11 Context Pill")
+            parse_branch_hint("feat/compact-context-view").as_deref(),
+            Some("Compact Context View")
         );
     }
 
@@ -353,10 +343,6 @@ mod tests {
         assert!(parse_branch_hint("feat/").is_none());
     }
 
-    /// private contributor feedback hak 2026-05-23 #1 regression: fixture files (under
-    /// `tests/fixtures/`, `__snapshots__/`, etc.) must NOT enter the hub
-    /// ranking that drives `loct context` scope selection. A pure-fixture
-    /// edge graph must produce an empty top-hubs list.
     #[test]
     fn fixture_paths_are_excluded_from_top_hubs() {
         let mut snapshot = Snapshot::new(vec![".".to_string()]);

@@ -121,9 +121,6 @@ pub enum Command {
     /// Manage false positive suppressions (loctree's own finding-suppression file).
     Suppress(SuppressOptions),
 
-    /// Source-side silencer inventory (`#[allow(...)]`, `@ts-ignore`,
-    /// `# noqa`, `// nosemgrep`, `unsafe { ... }`, etc.). Literal regex
-    /// detection — semantic enrichment is paid-tier Wave 7+.
     Suppressions(SuppressionsOptions),
 
     /// Analyze bundle distribution using source maps.
@@ -172,7 +169,7 @@ pub enum Command {
     Cache(CacheOptions),
 
     /// Audit env-variable declaration sources for resolution-order drift
-    /// (Cut 8 / Lane 4). Surfaces dotenv, dockerfile, docker-compose, k8s,
+    ///. Surfaces dotenv, dockerfile, docker-compose, k8s,
     /// helm, GitHub Actions, npm, and sops-marker declarations and
     /// cross-references the read side from `semantic_facts.env_contracts`.
     EnvTruth(EnvTruthOptions),

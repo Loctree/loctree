@@ -1,4 +1,4 @@
-//! W3 parity guard: every `loctree.*` command the LSP emits must be contributed
+//! parity guard: every `loctree.*` command the LSP emits must be contributed
 //! by both editors/vscode (package.json) and editors/jetbrains (loctree-lsp.xml
 //! and/or LoctreeLspCommandRouter).
 //!

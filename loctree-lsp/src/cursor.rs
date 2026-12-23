@@ -1,4 +1,4 @@
-//! Opaque cursor tokens for paginated LSP responses (Plan 12).
+//! Opaque cursor tokens for paginated LSP responses.
 //!
 //! A cursor encodes `(snapshot_id, offset, kind)` so the server can
 //! reject a follow-up request if the underlying snapshot has changed
@@ -130,7 +130,7 @@ mod tests {
 
     fn make_state() -> CursorState {
         CursorState {
-            snapshot_id: "release_1.5.0@7a64f2cb".into(),
+            snapshot_id: "release_1.5.0@abc12345".into(),
             offset: 50,
             kind: "loctree/find".into(),
         }
@@ -169,7 +169,7 @@ mod tests {
     fn kind_mismatch_is_detected() {
         let token = make_state().encode().unwrap();
         let err =
-            CursorState::decode(&token, "release_1.5.0@7a64f2cb", "loctree/slice").unwrap_err();
+            CursorState::decode(&token, "release_1.5.0@abc12345", "loctree/slice").unwrap_err();
         assert_eq!(err.code(), "cursor_kind_mismatch");
         assert!(
             !err.retry(),

@@ -1,14 +1,14 @@
 {
   "name": "loctree-first",
   "version": "0.3.0",
-  "description": "Advisory Loctree-first context: never blocks, never mutates - attaches loct recipes to broad repo searches.",
+  "description": "Suggest Loctree commands for repository-wide searches.",
   "author": {
     "name": "VetCoders"
   },
   "interface": {
     "displayName": "Loctree First",
     "shortDescription": "Route structural repo questions through Loctree.",
-    "longDescription": "Advisory by default: every command runs untouched. A broad repo-root grep or rg that may be standing in for structural mapping gets a short Loctree recipe attached as context; file listing, known-path lookup, local detail searches, pipe filters, and explicit broad-text fallbacks draw no note. LOCTREE_FIRST_GUARD=strict opts a machine into zero-fallback enforcement.",
+    "longDescription": "By default, the hook suggests Loctree queries for broad grep or rg searches. Set LOCTREE_FIRST_GUARD=strict to block recognized in-repository content searches.",
     "developerName": "VetCoders",
     "category": "Productivity",
     "capabilities": [

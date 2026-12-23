@@ -484,9 +484,9 @@ mod tests {
         assert!(!json.contains("\"reason\""));
     }
 
-    /// Delivery-verifier for W1-04: empty input is unknown/null, never 100.
+    /// Delivery-verifier for empty input is unknown/null, never 100.
     #[test]
-    fn w1_04_health_zero_files_is_not_100() {
+    fn health_zero_files_is_not_100() {
         let score = calculate_health_score(&HealthMetrics::default());
         assert!(
             score.health.is_none(),

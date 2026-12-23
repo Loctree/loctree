@@ -11,9 +11,6 @@
 //! Loctree slice composers that operate inside a single `loct context`
 //! invocation, so multiple consumers do not re-shell-out for the same window.
 //!
-//! See `LOCTREE_NEXT.md` Lane 3 ("Memory slice — AICX overlay") for the
-//! product context: AICX is the third leg of the agent-pack, alongside the
-//! structural and runtime/risk overlays.
 //!
 //! # Runtime discovery
 //!
@@ -62,11 +59,11 @@ pub use shell::{
     timeout_from_overrides,
 };
 
-/// Hard wall-clock budget (Decision D5-A) for inspecting the AICX overlay
+/// Hard wall-clock budget for inspecting the AICX overlay
 /// header & mtime/TTL before deciding whether to parse or skip.
 pub const DEFAULT_OVERLAY_FRESHNESS_BUDGET_MS: u64 = 150;
 
-/// Return the default Decision D5-A freshness-gate budget (`150 ms`).
+/// Return the default Decision freshness-gate budget (`150 ms`).
 pub fn default_overlay_freshness_budget() -> Duration {
     Duration::from_millis(DEFAULT_OVERLAY_FRESHNESS_BUDGET_MS)
 }
@@ -313,7 +310,7 @@ pub fn is_aicx_available() -> bool {
     shell::is_aicx_available()
 }
 
-/// Transport probe for card renderers (M1-01 intent card): `false` when the
+/// Transport probe for card renderers (intent card): `false` when the
 /// producer binary is unreachable, so a card can flag that its cached layer
 /// cannot converge. In test builds without explicit opt-in this reports
 /// reachable — cold-store staleness is the deterministic test path; transport
@@ -342,7 +339,7 @@ pub struct AicxIntent {
     pub timestamp: Option<String>,
     /// Session id segment (truncated form used by AICX).
     pub session_id: String,
-    /// AICX project bucket (e.g. `loctree-suite`).
+    /// AICX project bucket (e.g. `loctree`).
     pub project: String,
     /// Absolute path to the source markdown chunk inside `~/.aicx/store/...`.
     pub source_chunk_path: String,
@@ -375,7 +372,7 @@ pub struct SteerFilters {
 /// One row from `aicx steer` (3-line text block parsed into a struct).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AicxSteerResult {
-    /// Repo bucket, e.g. `Loctree/loctree-suite`.
+    /// Repo bucket, e.g. `Loctree/loctree`.
     pub project: String,
     pub agent: String,
     pub date: String,
@@ -411,7 +408,7 @@ pub struct AicxSearchResult {
     /// the parsers in [`shell::parse_search`] copy it onto every row so
     /// downstream callers can interrogate per-result without re-modelling
     /// the envelope shape. `None` when the wire payload predates oracle
-    /// envelopes (closes audit finding A8).
+    /// envelopes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_status: Option<OracleStatus>,
 }
@@ -645,7 +642,6 @@ impl AicxSearchOutcome {
 /// failing the whole parse.
 ///
 /// See `aicx/src/oracle.rs` for the canonical definition. Closes audit
-/// finding A8.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleStatus {
     /// e.g. `layer_1_canonical_corpus`. Free-form layer label.
@@ -910,7 +906,7 @@ impl SemanticReadiness {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProjectScope {
     /// Bind retrieval to a single AICX project bucket (e.g.
-    /// `loctree-suite`). The wrapper passes the bucket name to every
+    /// `loctree`). The wrapper passes the bucket name to every
     /// surface unchanged.
     Single(String),
     /// Bind retrieval to an explicit list of AICX project buckets. For
@@ -1015,7 +1011,7 @@ type SteerCacheKey = (String, SteerFilters);
 /// invocation and pass the same reference to every slice composer that
 /// needs memory data.
 ///
-/// # Resilience contract (Plan L03 / Findings #6 #7 #8)
+/// # Resilience contract
 ///
 /// - **Mode contract**: `LOCT_AICX_MODE=mcp` is honored as **hard MCP**.
 ///   On timeout (or any MCP transport error) the client logs the
@@ -1068,13 +1064,8 @@ pub struct AicxClient {
     search_cache: Mutex<HashMap<SearchCacheKey, Vec<AicxSearchResult>>>,
 }
 
-/// Per-operation failure tracker for the MCP transport.
-///
-/// Replaces the legacy global `mcp_failed: Mutex<bool>` flag (Plan L03 /
-/// Finding #7). One timeout no longer trips the breaker — the budget
-/// counts consecutive failures within a rolling time window, trips only
-/// after the threshold is exceeded, and auto-resets when the window
-/// passes.
+/// Track consecutive transport failures per operation within a rolling time window.
+/// Reset the budget when the window expires.
 #[derive(Debug)]
 struct FailureBudget {
     state: Mutex<FailureBudgetState>,
@@ -1408,7 +1399,7 @@ impl AicxClient {
                     let stdout = match self.cli_fallback(&args) {
                         Some(s) => s,
                         None => {
-                            // Plan L03 / Finding #8 — do NOT cache failures.
+                            // do NOT cache failures.
                             // A transient AICX failure returning None must not
                             // poison the cache with `Vec::new()` for the
                             // lifetime of the client. Next call retries.
@@ -1497,7 +1488,7 @@ impl AicxClient {
         }
         match shell::run_aicx(&args) {
             Some(stdout) => shell::parse_steer(&stdout),
-            // Plan L03 / Finding #8 — do NOT cache failures. Caller side
+            // do NOT cache failures. Caller side
             // (`steer`) handles the empty-on-fail contract.
             None => Vec::new(),
         }
@@ -1548,7 +1539,7 @@ impl AicxClient {
                 let stdout = match self.cli_fallback(&args) {
                     Some(s) => s,
                     None => {
-                        // Plan L03 / Finding #8 — do NOT cache failures.
+                        // do NOT cache failures.
                         return Vec::new();
                     }
                 };
@@ -1825,7 +1816,7 @@ impl AicxClient {
                     ));
                     None
                 } else {
-                    // Plan L03 / Finding #6 — hard MCP mode does NOT
+                    // hard MCP mode does NOT
                     // silently fall back to CLI on timeout. Operator who
                     // explicitly chose `LOCT_AICX_MODE=mcp` must see the
                     // failure surface, not get a CLI substitute disguised
@@ -2099,7 +2090,7 @@ mod tests {
             crate::test_env::set_var(AICX_BINARY_ENV, &cli_script);
         }
 
-        let client = AicxClient::new("Loctree/loctree-suite");
+        let client = AicxClient::new("Loctree/loctree");
         let rows = client.intents(168, 100);
 
         {
@@ -2151,13 +2142,13 @@ case "$1" in
     printf '{text}'
     ;;
   steer)
-    printf 'Loctree/loctree-suite | codex | 2026-04-28 | reports
+    printf 'Loctree/loctree | codex | 2026-04-28 | reports
   run_id: -  prompt_id: -  model: -
   /tmp/cli.md
 '
     ;;
   search)
-    printf '{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree-suite","agent":"codex","date":"2026-04-28","matches":["cli"],"path":"/tmp/cli.md"}}]}}'
+    printf '{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree","agent":"codex","date":"2026-04-28","matches":["cli"],"path":"/tmp/cli.md"}}]}}'
     ;;
   *)
     exit 0
@@ -2192,10 +2183,10 @@ while IFS= read -r line; do
           out="$INTENTS_TEXT"
           ;;
         *aicx_search*)
-          out='{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree-suite","agent":"codex","date":"2026-04-28","matches":["mcp"],"path":"/tmp/mcp.md"}}]}}'
+          out='{{"results":1,"items":[{{"score":88,"label":"HIGH","project":"Loctree/loctree","agent":"codex","date":"2026-04-28","matches":["mcp"],"path":"/tmp/mcp.md"}}]}}'
           ;;
         *aicx_steer*)
-          out='{{"results":1,"items":[{{"project":"Loctree/loctree-suite","agent":"codex","date":"2026-04-28","kind":"reports","path":"/tmp/mcp.md"}}]}}'
+          out='{{"results":1,"items":[{{"project":"Loctree/loctree","agent":"codex","date":"2026-04-28","kind":"reports","path":"/tmp/mcp.md"}}]}}'
           ;;
         *)
           out='[]'
@@ -2223,7 +2214,7 @@ done
             crate::test_env::set_var(AICX_BINARY_ENV, "/this/path/does/not/exist/aicx-12345");
         }
 
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let intents = client.intents(720, 100);
         let steer = client.steer(SteerFilters::default());
         let search = client.search("foo", 168, 20);
@@ -2245,7 +2236,7 @@ done
 
     #[cfg(unix)]
     const DELAYED_READY_SCRIPT: &str = r#"#!/bin/sh
-(sleep 0.35; printf '%s' '{"oracle_status":{"backend":"content_semantic","loctree_scope_safe":true},"results":1,"items":[{"kind":"decision","summary":"semantic ready","project":"loctree-suite","agent":"codex","date":"2026-10-14","timestamp":"2026-10-14T00:00:00Z","session_id":"fixture","source_chunk":"/tmp/fixture.md"}]}') &
+(sleep 0.35; printf '%s' '{"oracle_status":{"backend":"content_semantic","loctree_scope_safe":true},"results":1,"items":[{"kind":"decision","summary":"semantic ready","project":"loctree","agent":"codex","date":"2026-10-14","timestamp":"2026-10-14T00:00:00Z","session_id":"fixture","source_chunk":"/tmp/fixture.md"}]}') &
 exit 0
 "#;
 
@@ -2260,7 +2251,7 @@ exit 0
         enable_aicx_for_test();
         crate::test_env::set_var(AICX_MODE_ENV, "cli");
         crate::test_env::set_var(AICX_BINARY_ENV, &script);
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let rows = client.intents(168, 10);
         clear_aicx_env();
         assert_eq!(
@@ -2285,7 +2276,7 @@ exit 0
         enable_aicx_for_test();
         crate::test_env::set_var(AICX_MODE_ENV, "cli");
         crate::test_env::set_var(AICX_BINARY_ENV, &script);
-        let client = AicxClient::new_budgeted("loctree-suite", Some(Duration::from_millis(50)));
+        let client = AicxClient::new_budgeted("loctree", Some(Duration::from_millis(50)));
         let rows = client.intents(168, 10);
         clear_aicx_env();
         assert!(rows.is_empty());
@@ -2312,7 +2303,7 @@ exit 0
             crate::test_env::set_var(AICX_MODE_ENV, "cli");
             crate::test_env::set_var(AICX_BINARY_ENV, &script);
         }
-        let client = AicxClient::new("loctree-suite");
+        let client = AicxClient::new("loctree");
         let intents = client.intents(720, 100);
         let search = client.search("foo", 168, 20);
         {
@@ -2389,7 +2380,7 @@ exit 0
             date: "2026-04-28".to_string(),
             timestamp: Some("2026-04-28T00:00:00Z".to_string()),
             session_id: "s1".to_string(),
-            project: "loctree-suite".to_string(),
+            project: "loctree".to_string(),
             source_chunk_path: "/tmp/a.md".to_string(),
             frame_kind: None,
             oracle_status: None,
@@ -2667,9 +2658,9 @@ exit 0
 
     #[test]
     fn aicx_client_with_projects_keeps_back_compat_single() {
-        let client = AicxClient::with_projects(["loctree-suite".to_string()]);
-        assert!(matches!(client.scope(), ProjectScope::Single(s) if s == "loctree-suite"));
-        assert_eq!(client.project(), "loctree-suite");
+        let client = AicxClient::with_projects(["loctree".to_string()]);
+        assert!(matches!(client.scope(), ProjectScope::Single(s) if s == "loctree"));
+        assert_eq!(client.project(), "loctree");
     }
 
     #[test]
@@ -2762,7 +2753,7 @@ exit 0
     }
 
     // -----------------------------------------------------------------
-    // Plan L03 / Findings #6 #7 #8 — FailureBudget unit + cache hygiene
+    //  — FailureBudget unit + cache hygiene
     // + hard MCP mode contract. Unit-level coverage; AicxClient-level
     // contract validated through the existing mcp/cli mock harnesses.
     // -----------------------------------------------------------------
@@ -2819,7 +2810,7 @@ exit 0
     #[test]
     #[serial_test::serial(aicx_env)]
     fn cache_does_not_serve_failures_as_empty_success() {
-        // Plan L03 / Finding #8 — when `aicx` cannot run on call N,
+        // when `aicx` cannot run on call N,
         // call N+1 must retry and pick up a successful response. The
         // toxic-empty-cache bug would have memoised `Vec::new()` on
         // call N and then served it on call N+1.

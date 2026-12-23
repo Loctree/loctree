@@ -2,7 +2,7 @@
 //! silent `null`, and must be able to reach the findings artifacts where
 //! `.summary`, `.dead_parrots` and `.cycles` actually live.
 //!
-//! Live dead-end (2026-08-19): `loct '.summary | {...}'` answered nulls without
+//! `loct '.summary | {...}'` answered nulls without
 //! a word and `loct '.cycles[:2]'` answered "cannot use null as rangeable" —
 //! both are the front door refusing to say that the key simply is not in
 //! snapshot.json. The data existed the whole time, one file over.

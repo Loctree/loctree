@@ -1,15 +1,12 @@
 //! TypeScript / TSX `LangExtractor` implementation.
 //!
-//! Stage 1 covers:
+//! Supported constructs:
 //! - exports: `export function`, `export class`, `export const|let|var`,
 //!   `export default <expr>`, `export type|interface`, `export { ... }`,
 //!   `export * from`.
 //! - imports: `import_statement` with default / namespace / named bindings.
 //! - calls: every `call_expression`; `name` is the trailing identifier of a
 //!   member expression, otherwise the full callee text.
-//!
-//! Parity gaps versus OXC are documented in
-//! `internal-artifacts/reports/lsp/19-cross-lang-stage-1.md` (Stage 2 follow-ups).
 
 use std::sync::OnceLock;
 
@@ -236,7 +233,7 @@ fn tsx_query_calls() -> &'static Query {
 /// Binds a query body to a grammar, panicking on a malformed query: the bodies
 /// are crate constants, so a failure here is a build bug rather than bad input.
 fn compile(lang: Language, body: &str) -> Query {
-    Query::new(&lang, body).expect("Plan 19 extractor query is well-formed")
+    Query::new(&lang, body).expect("Extractor query is well-formed")
 }
 
 // ---------------------------------------------------------------------------

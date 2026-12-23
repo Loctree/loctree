@@ -5,28 +5,8 @@
 //! `# mypy:`, and `# shellcheck disable` directive in the repo as a structured
 //! record (kind / file / line / snippet / rule_id).
 //!
-//! # Tier boundary (LITERAL-ONLY, free-tier scope)
-//!
-//! This module ships in the **free tier** of Loctree. It performs **regex /
-//! literal string matching only**. There is NO embedding-based similarity,
-//! NO LLM classification, NO "this suppression looks suspicious because
-//! semantically similar ones in other files were fixed" scoring. Every match
-//! is reported verbatim with the exact line snippet that triggered it.
-//!
-//! Semantic enrichment (suspicious / stale / similar-to-fixed) lives in the
-//! **paid tier** (Wave 7+, post-aicx-library integration). Any future change
-//! to this module that crosses that boundary MUST be gated behind a clean
-//! `feature = "semantic"` flag (or runtime tier check) and MUST NOT degrade
-//! the free-tier path.
-//!
-//! Why this matters: the silencer surface is one of the highest-leverage
-//! "forgotten gems" detectors in any repo (parked `#[allow(dead_code)]`
-//! frequently flags real work the team forgot about). Keeping it free-tier
-//! means every operator can run `loct suppressions --summary` on day one
-//! without paying for semantic infrastructure. Semantic add-ons later are
-//! pure delta value, never the gate.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Matches are lexical. The inventory includes the source snippet so callers
+//! can review a directive in context without inferring the author's intent.
 
 use regex::Regex;
 use serde::Serialize;
@@ -46,11 +26,6 @@ use crate::types::Options;
 
 /// Kind of silencer detected at a source-side call site.
 ///
-/// These are the source-side annotations engineers leave in code to mute
-/// linters/checkers — NOT to be confused with `crate::suppressions::SuppressionType`
-/// which models loctree's own finding-suppression file (`.loctree/suppressions.toml`).
-/// Different concepts, similar word — the name collision is documented in
-/// `private contributor feedback (not exported)` (2026-05-17 entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SilencerKind {
@@ -546,7 +521,7 @@ enum RustCarry {
 /// scanners from matching `#[allow(...)]` / `unsafe { }` / `#[ignore]` tokens
 /// that live inside multi-line help-text string constants or block comments
 /// (the most common false positive when a tool documents the very directives it
-/// detects). It is still literal/lexical (free-tier); no semantic enrichment.
+/// detects). It is still literal/lexical; no semantic enrichment.
 fn rust_scan_line(line: &str, start: RustCarry, until: usize) -> (RustCarry, bool) {
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -1266,13 +1241,6 @@ fn scan_nosemgrep_line(
     if !want(filter, SilencerKind::Nosemgrep) {
         return;
     }
-    // Skip Rust/JS doc-comment context (`///`, `//!`) and lines where the
-    // token sits inside a string literal — these are *documentation about*
-    // silencers, not active silencers. Heuristic: if the `nosemgrep` token
-    // is preceded by a `"` on the same line, it's almost certainly inside a
-    // string literal (test fixture / help text). This is intentionally
-    // conservative; semantic detection of "is this token active?" lives in
-    // paid-tier scope (Wave 7+).
     let trimmed = line.trim_start();
     if trimmed.starts_with("///") || trimmed.starts_with("//!") {
         return;
@@ -2185,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_05_suppressions_respect_gitignore() {
+    fn suppressions_respect_gitignore() {
         let tmp = TempDir::new().unwrap();
         init_git_fixture(tmp.path());
         write(tmp.path(), ".gitignore", "tmp/\n");
@@ -2239,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_05_suppressions_respect_loctignore() {
+    fn suppressions_respect_loctignore() {
         let tmp = TempDir::new().unwrap();
         init_git_fixture(tmp.path());
         write(tmp.path(), ".loctignore", "parked/\n");

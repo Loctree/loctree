@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Advisory Loctree-first guard** (`hooks/loctree-first-guard.py`, PreToolUse Bash, runs before `loct-smart-suggest.sh`) — never blocks a command and never mutates its result. A standalone repo-wide grep/rg (the one shape that usually stands in for a structural question) runs unchanged and gets a short loct recipe attached as `additionalContext` (symbols via `loct find`, raw text via `loct find --regex` with coverage accounting, `loct slice`/`impact`/`focus` for structure) plus the `private contributor feedback (not exported)` feedback loop. File targets, subdirectory targets, file listing (`rg --files`), pipe filters, out-of-repo searches, and deliberate `command grep`/`command rg` draw no note. The command splitter is quote- and heredoc-aware, so commit messages and heredoc bodies never trigger it. The distributed default is advisory — a shipped hook smuggles knowledge, it does not enforce. Strict mode (`LOCTREE_FIRST_GUARD=strict`, the zero-fallback posture: denies in-repo grep/rg including `command grep`, with the recipe map + `private contributor feedback (not exported)` contract) stays available for machines that build the product. Kill-switch: `LOCTREE_FIRST_GUARD=0`; parsing uncertainty stays silent.
+- Added an advisory hook that suggests structural queries before broad text searches.
 
 ### Fixed
 
@@ -17,7 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.0] — 2026-05-08
 
-First ship. Plugin packages the canonical 27→8 polarized loctree MCP surface plus the operator's curated perception layer (5 hook scripts originally maintained in `~/.claude/hooks/`) into a redistributable Claude Code plugin with first-class Codex parity.
+The initial plugin provides MCP tools, language server integration and hooks for structural queries.
 
 ### Added
 
@@ -43,9 +43,3 @@ Three axioms enforced end-to-end:
 - `loctree-lsp` has no socket transport; each Claude Code session spawns its own daemon. Cold-start synchronously loads snapshot — first custom request after `initialize` may return `-32001` until ready.
 - `extensionToLanguage` is parsed by codex hosts and ignored by Claude Code today. The field is forward-compat for Claude Code adopting LSP-via-MCP wiring.
 - Windows host support is partial — bash-only hooks; `run-hook.cmd` polyglot wrapper exists but is not yet wired through `hooks.json`. WSL or Git Bash recommended for v0.1.0.
-
-### Authorship
-
-Plugin authored by `claude` (Opus 4.7) at the operator's direction. Underlying perception layer (5 hooks) authored by `claude` over multiple prior sessions and curated by the operator at `~/.claude/hooks/`. Canonical 27→8 MCP polarization authored by `claude/vc-agents`. LSP CLI flags (`--version`/`--help`/`--capabilities`) authored by `codex` in run `polr-183603-83092`.
-
-`Authored-By: claude <agents@vetcoders.io>` for first commit on this surface.

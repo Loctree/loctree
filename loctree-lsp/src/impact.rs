@@ -1,8 +1,7 @@
 //! Custom LSP request: `loctree/impact`
 //!
 //! Returns blast-radius analysis (direct + optional transitive consumers)
-//! for a target file using `loctree::impact::analyze_impact`. Plan 06 of
-//! the LSP roadmap. Pre-refactor / pre-delete safety check for daemon-mode
+//! for a target file using `loctree::impact::analyze_impact`. Pre-refactor / pre-delete safety check for daemon-mode
 //! agents.
 //!
 //! Severity heuristic (per plan):
@@ -27,8 +26,7 @@ pub struct ImpactParams {
     /// When false, the request short-circuits BFS at depth 1.
     #[serde(default)]
     pub transitive: bool,
-    /// Workspace project root override. Reserved for Plan 13
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
 }

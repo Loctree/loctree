@@ -229,15 +229,6 @@ useEffect(() => {
               └─────────────────────────┘
 ```
 
-### Why OXC?
-
-- **Speed**: 3-5x faster than tree-sitter for JS/TS
-- **Accuracy**: Full TypeScript support, JSX-aware
-- **Rust-native**: No FFI overhead, compiles with loctree
-- **Battle-tested**: Used by Biome, oxlint, and other production tools
-
----
-
 ## Integration with Findings
 
 React lint results are included in the standard `findings.json` output:
@@ -272,23 +263,6 @@ React lint results are included in the standard `findings.json` output:
   ]
 }
 ```
-
----
-
-## Real-World Validation
-
-Tested across multiple production codebases:
-
-| Project | Type | Files Scanned | Issues Found | False Positives |
-|---------|------|---------------|--------------|-----------------|
-| Vista (Tauri + React) | Large app | 746 | 9-13* | 0 |
-| TheBeingsSpace (Vite) | Medium app | ~200 | 1 | 0 |
-| Nextra docs (Next.js) | Docs site | ~50 | 1 | 0 |
-| Fresh CNA project | Starter | ~20 | 0 | 0 |
-
-*Varies by branch - older code has more issues*
-
-Every finding was manually verified. **Zero false positives** in testing.
 
 ---
 
@@ -329,29 +303,6 @@ Every finding was manually verified. **Zero false positives** in testing.
      analytics.track('page_view');  // Don't care if unmounted
    }, []);
    ```
-
----
-
-## Performance
-
-| Metric | Value |
-|--------|-------|
-| Parse + analyze 1 file | ~1-2ms |
-| Full Vista scan (746 files) | ~2-3s |
-| Memory overhead | Negligible |
-| Binary size impact | +~50KB |
-
-React lint runs as part of the standard `loct findings` scan. No additional passes required.
-
----
-
-## Future Roadmap
-
-- [ ] **`react/exhaustive-deps`** - missing dependencies in useEffect
-- [ ] **`react/stale-closure`** - closures capturing stale values
-- [ ] **Custom hook awareness** - recognize cleanup in common libraries
-- [ ] **Auto-fix suggestions** - generate cleanup code
-- [ ] **SARIF output** - for IDE/CI integration
 
 ---
 

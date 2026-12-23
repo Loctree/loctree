@@ -1,4 +1,4 @@
-//! Cut 11 — measurement-honesty enums for the pill renderer.
+//! measurement-honesty enums for the pill renderer.
 //!
 //! The pill is the brand-defining product surface. Every numeric metric in
 //! it carries provenance: either we measured it (`Measured(n)`), or we

@@ -857,7 +857,7 @@ mod tests {
             Some("resource")
         );
         assert_eq!(resource_kind("Views/MainWindow.xib"), Some("resource"));
-        // W2-02 scorecard: JVM bundles, XML descriptors, and plain text are
+        // scorecard: JVM bundles, XML descriptors, and plain text are
         // literal truth rg sees — they must classify as resources/docs so the
         // scan-only path admits them into the snapshot universe.
         assert_eq!(
@@ -1460,14 +1460,14 @@ mod tests {
 
     #[test]
     fn swift_xcode_test_targets_are_classified_as_tests() {
-        assert!(is_test_file("macos/CodescribeTests/SuiteFixtures.swift"));
+        assert!(is_test_file("macos/ExampleAppTests/SuiteFixtures.swift"));
         assert!(is_test_file(
-            "macos/CodescribeTests/OverlayAutoCollapseTests.swift"
+            "macos/ExampleAppTests/OverlayAutoCollapseTests.swift"
         ));
         assert!(is_test_file("AppUITests/Smoke.swift"));
         assert!(!is_test_file("core/test_coverage.rs"));
         assert!(!is_test_file(
-            "macos/Codescribe/Screens/Overlay/OverlayState.swift"
+            "macos/ExampleApp/Screens/Overlay/OverlayState.swift"
         ));
         assert!(!is_test_file("src/attestation.swift"));
     }
@@ -1501,7 +1501,7 @@ mod tests {
         assert!(unknown_patterns.is_empty());
     }
     #[test]
-    fn d30_webpack_bundle_signature_is_not_authored_source() {
+    fn webpack_bundle_signature_is_not_authored_source() {
         assert_eq!(
             artifact_class(
                 "assets/graph.js",
@@ -1520,7 +1520,7 @@ mod tests {
         );
     }
     #[test]
-    fn d30_license_banner_does_not_hide_inline_minification() {
+    fn license_banner_does_not_hide_inline_minification() {
         let script = format!(
             "/*!\n{}*/\n{}",
             "license line\n".repeat(20),
