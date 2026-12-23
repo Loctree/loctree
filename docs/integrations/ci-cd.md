@@ -1,193 +1,93 @@
-# CI/CD Integration
+# CI command guide
 
-Integrate loctree into your continuous integration pipeline to catch dead code, circular imports, and duplicates before they reach production.
+Run Loctree from the checkout root. The [GitHub Actions example](../ci/README.md)
+shows how to install the CLI and enforce an import rule. The same commands
+work in a shell job on another CI service.
 
-## GitHub Actions
+## Choose a report
 
-### Basic Workflow
+| Command | What the job receives |
+| --- | --- |
+| `loct scan` | A saved snapshot for subsequent queries. |
+| `loct findings` | A short, human-readable report. |
+| `loct findings --summary` | JSON with top-level `files`, `loc`, `health_score`, `dead_parrots`, `duplicate_groups` and `cycles` fields, among others. |
+| `loct findings --json` | Full JSON with a `summary` object and detailed findings. |
+| `loct agent` | A fresh analysis and one JSON bundle on stdout. Its score is under `summary.health_score`. It also saves `agent.json`. |
+| `loct auto` | A scan and cached reports, including `findings.json`, `agent.json` and `manifest.json`. Use a report command above for JSON on stdout. |
+| `loct lint --sarif` | SARIF on stdout for a code scanning tool. |
 
-```yaml
-# .github/workflows/loctree.yml
-name: Loctree Analysis
+Use the same report command for each run of a score-based check. The
+findings and agent reports can produce different scores for the same
+checkout. An empty analysis can also yield a null score.
 
-on:
-  pull_request:
-  push:
-    branches: [main, develop]
+## Decide when to fail
 
-jobs:
-  analyze:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+A successful report command can return zero even when it lists issues.
+For example, `loct dead --json` returns an array of candidates and
+`loct cycles --json` returns an object with `classifiedCycles`. Neither
+command accepts `--fail`.
 
-      - name: Install loctree
-        run: npm install -g @loctree/loctree
+To fail a job on dead exports, breaking cycles or structural cycles, use
+`jq` to test the summary. Pick the categories that matter for your
+project. A structural cycle alone does not establish a runtime failure.
 
-      - name: Run analysis
-        run: loct findings > findings.json
-
-      - name: Check for issues
-        run: |
-          DEAD=$(jq '.dead_exports | length' findings.json)
-          CYCLES=$(jq '.cycles | length' findings.json)
-          if [ "$DEAD" -gt 0 ] || [ "$CYCLES" -gt 0 ]; then
-            echo "Found $DEAD dead exports and $CYCLES cycles"
-            exit 1
-          fi
+```sh
+set -eu
+loct findings --summary > summary.json
+jq -e '
+  .files > 0 and
+  .dead_parrots == 0 and
+  .cycles.breaking == 0 and
+  .cycles.structural == 0
+' summary.json
 ```
 
-### With Caching
+Here `jq -e` returns a nonzero status if the check fails. For a score
+threshold, define the threshold in your job and pass it to `jq`.
+The variable below belongs to the shell script.
 
-```yaml
-jobs:
-  analyze:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache npm
-        uses: actions/cache@v3
-        with:
-          path: ~/.npm
-          key: ${{ runner.os }}-npm-loctree
-
-      - name: Install loctree
-        run: |
-          if ! command -v loct &> /dev/null; then
-            npm install -g @loctree/loctree
-          fi
-
-      - name: Analyze
-        run: loct --fail-stale
+```sh
+set -eu
+min_score=70
+loct findings --summary > summary.json
+jq -e --argjson min "$min_score" '
+  .health_score | type == "number" and . >= $min
+' summary.json
 ```
 
-### PR Comment with Report
+## Exit statuses
 
-```yaml
-      - name: Generate report
-        run: loct findings --summary > report.json
+Interpret the status together with the command and its diagnostics.
 
-      - name: Comment on PR
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v6
-        with:
-          script: |
-            const fs = require('fs');
-            const report = fs.readFileSync('report.json', 'utf8');
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: '## Loctree Analysis\n```\n' + report + '\n```'
-            });
+| Command | Status | Meaning |
+| --- | --- | --- |
+| `loct lint --fail` | 0 | Lint completed without error-level findings. |
+| `loct lint --fail` | 1 | An error-level finding failed the check. Other command errors can also return 1. |
+| `loct lint --policy PATH --fail` | 2 | For example, the requested policy file does not exist. |
+| `loct snapshot-path --json` | 0 | The snapshot exists. |
+| `loct snapshot-path --json` | 2 | The path was resolved but the snapshot is missing. |
+
+## Snapshot reuse
+
+For a new checkout, run `loct scan` first. The default snapshot uses SQLite.
+Use `loct snapshot-path --json` to inspect its location and format instead
+of assuming a fixed path inside the checkout. For a portable copy, run
+`loct snapshot export snapshot.json`.
+
+To choose a cache directory, set `LOCT_CACHE_DIR` to the same absolute path
+for the scan and subsequent queries. Keep the directory outside the
+source tree. A package manager's download cache is separate from the
+Loctree snapshot.
+
+If a job requires a previously saved snapshot, check for it explicitly
+before querying. The first command checks existence. The second rejects
+stale data when the source has changed.
+
+```sh
+set -eu
+loct snapshot-path --json
+loct findings --summary --fail-stale
 ```
 
-## Pre-commit Hook
-
-### Using pre-commit framework
-
-```yaml
-# .pre-commit-config.yaml
-repos:
-  - repo: local
-    hooks:
-      - id: loctree-dead
-        name: Check dead exports
-        entry: loct dead --fail
-        language: system
-        pass_filenames: false
-
-      - id: loctree-cycles
-        name: Check circular imports
-        entry: loct cycles --fail
-        language: system
-        pass_filenames: false
-```
-
-### Manual git hook
-
-```bash
-#!/bin/sh
-# .git/hooks/pre-push
-
-echo "Running loctree analysis..."
-loct --quiet
-
-DEAD=$(loct dead --json | jq '. | length')
-if [ "$DEAD" -gt 0 ]; then
-  echo "ERROR: $DEAD dead exports found"
-  echo "Run 'loct dead' for details"
-  exit 1
-fi
-
-echo "Loctree: OK"
-```
-
-## CLI Flags for CI
-
-| Command / Flag | Description | Use Case |
-|------|-------------|----------|
-| `--json` | JSON output | Parsing in scripts |
-| `--quiet` | No progress output | Clean logs |
-| `--fail-stale` | Fail if snapshot outdated | Enforce fresh analysis |
-| `--fresh` | Force full rescan | Ensure accuracy |
-| `findings --summary` | Health score only | Quick status |
-
-## Exit Codes
-
-| Code | Meaning |
-|------|---------|
-| 0 | Success, no issues |
-| 1 | Issues found (dead, cycles) |
-| 2 | Configuration error |
-| 3 | Snapshot missing/stale |
-
-## Badge
-
-Add to your README:
-
-```markdown
-[![loctree](https://img.shields.io/badge/analyzed_with-loctree-a8a8a8)](https://crates.io/crates/loctree)
-```
-
-Result: [![loctree](https://img.shields.io/badge/analyzed_with-loctree-a8a8a8)](https://crates.io/crates/loctree)
-
-## GitLab CI
-
-```yaml
-# .gitlab-ci.yml
-loctree:
-  stage: test
-  image: node:20
-  script:
-    - npm install -g @loctree/loctree
-    - loct --fail-stale
-  cache:
-    paths:
-      - ~/.npm
-```
-
-## CircleCI
-
-```yaml
-# .circleci/config.yml
-version: 2.1
-jobs:
-  loctree:
-    docker:
-      - image: cimg/node:20.0
-    steps:
-      - checkout
-      - run: npm install -g @loctree/loctree
-      - run: loct --json > results.json
-      - store_artifacts:
-          path: results.json
-```
-
----
-
-*𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI*
+To rebuild during a query, use `loct findings --summary --fresh` instead.
+See the [command reference](../cli/commands.md) for additional options.

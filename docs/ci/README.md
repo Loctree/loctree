@@ -1,24 +1,19 @@
-# Loctree CI/CD Integration
+# Run Loctree in CI
 
-> Artifact-first structural analysis for your CI pipeline
+Use `loct lint --fail` to block changes that violate an error-level rule.
+Use `loct findings --summary` to collect counts for a separate check.
 
-## Quick Start
+## GitHub Actions
 
-Add this badge to your README:
-
-```markdown
-[![loctree](https://raw.githubusercontent.com/Loctree/loctree/main/assets/loctree-badge.svg)](https://github.com/Loctree/loctree)
-```
-
-Result: [![loctree](https://raw.githubusercontent.com/Loctree/loctree/main/assets/loctree-badge.svg)](https://github.com/Loctree/loctree)
-
-## GitHub Actions Workflow
-
-### Minimal (Python/JS/TS projects)
+Save this workflow as `.github/workflows/loctree.yml`. It scans the checkout,
+prints a compact JSON summary and runs structural lint. Each command runs
+in its own step so a failure stops the job.
 
 ```yaml
 name: Loctree
 on: [push, pull_request]
+permissions:
+  contents: read
 
 jobs:
   analyze:
@@ -27,79 +22,39 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: npm install -g @loctree/loctree
-      - run: loct auto
-      - run: |
-          HEALTH=$(loct agent | jq -r '.summary.health_score')
-          echo "Health: $HEALTH/100"
-          [ "$HEALTH" -lt 50 ] && exit 1 || exit 0
+          node-version: 22
+      - run: npm install -g @loctree/loctree@0.17.3
+      - run: loct scan
+      - run: loct findings --summary
+      - run: loct lint --fail
 ```
 
-### Full (with SARIF + PR comments)
+## Enforce an import rule
 
-See [examples/ci/loctree-ci-v2.yml](../../examples/ci/loctree-ci-v2.yml)
+To prevent files under `src/views/` from importing files under `src/db/`
+directly, save this rule in `.loctree/policy.toml` and commit it with the
+project. Adapt both patterns to your directory layout.
 
-## Key Commands for CI
-
-| Command | Purpose | Exit Code |
-|---------|---------|-----------|
-| `loct auto` | Full scan → cached artifacts | Always 0 |
-| `loct lint --fail` | Structural lint | 1 if issues |
-| `loct dead --confidence high` | Dead exports | Always 0 |
-| `loct cycles` | Circular imports | Always 0 |
-| `loct health --json` | Quick summary | Always 0 |
-
-## Artifacts Generated
-
-After `loct auto`, you get:
-
-```
-<cache-dir>/
-├── snapshot.json    # Full dependency graph (jq-queryable)
-├── findings.json    # All issues (dead, cycles, twins...)
-├── agent.json       # AI-optimized bundle with health_score
-└── manifest.json    # Index for tooling
+```toml
+[[forbid_import]]
+id = "no-direct-db"
+from_glob = "src/views/**"
+to_glob = "src/db/**"
+severity = "error"
 ```
 
-## Health Score
+Loctree loads this file automatically if present. To require the policy
+file, use `loct lint --policy .loctree/policy.toml --fail` in the last
+step. A missing explicit policy makes the command fail.
 
-The `agent.json` contains a `health_score` (0-100):
+## Save a report
 
-```bash
-# Extract with jq
-HEALTH=$(loct agent | jq -r '.summary.health_score')
+Choose the format your CI system accepts. For example, generate a
+SARIF file and configure your runner to collect it even if the step fails.
+
+```sh
+loct lint --fail --sarif > loctree.sarif
 ```
 
-### Score Interpretation
-
-| Score | Status | Meaning |
-|-------|--------|---------|
-| 80-100 | 🟢 | Excellent structural health |
-| 50-79 | 🟡 | Some issues, review recommended |
-| 0-49 | 🔴 | Critical issues, fix before merge |
-
-## SARIF Integration
-
-Generate SARIF for GitHub Code Scanning:
-
-```yaml
-- run: loct lint --sarif > loctree.sarif
-- uses: github/codeql-action/upload-sarif@v3
-  with:
-    sarif_file: loctree.sarif
-    category: loctree
-```
-
-## Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `HEALTH_THRESHOLD` | 50 | Minimum health score to pass |
-| `FAIL_ON_FINDINGS` | false | Exit 1 if any findings |
-| `MAX_DEAD_EXPORTS` | ∞ | Max dead exports allowed |
-| `MAX_CYCLES` | 0 | Max circular imports allowed |
-
----
-
-𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+For JSON field names, cache handling and exit statuses, see the
+[CI command guide](../integrations/ci-cd.md).
