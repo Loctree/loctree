@@ -1,16 +1,4 @@
-//! Impact analysis module for understanding consequences of file changes.
-//!
-//! Provides "what breaks if you modify/remove this file" analysis by traversing
-//! the reverse dependency graph to find all direct and transitive consumers.
-//!
-//! A zero-consumer result is *absence of
-//! evidence*, not evidence of absence. Removal advice is fail-closed behind
-//! [`GraphCoverage`] — until every removal-relevant surface (package manifests,
-//! build scripts, CI workflows, test harnesses, framework dispatch) is proven
-//! accounted for, the zero-consumer path emits
-//! [`COVERAGE_INCOMPLETE_DIAGNOSTIC`] instead of removal advice. Fixtures
-//! encode "coverage incomplete" simply by using `GraphCoverage::default()`
-//! (all surfaces `false`); "coverage proven" fixtures set every flag `true`.
+//! Return unknown when the graph does not cover all consumers.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -78,12 +66,6 @@ impl GraphCoverage {
     }
 }
 
-/// Edge labels that declare containment rather than usage. A Rust
-/// `mod x;` line binds `x.rs` into the crate tree; the declaring file must
-/// change when `x.rs` goes, but nothing that imports the declaring file
-/// consumes `x.rs` through that line. Walking through such an edge turns
-/// every module's radius into the whole crate (340 of 415 files for each
-/// module in one project).
 pub const DECLARATION_EDGE_LABELS: &[&str] = &["mod"];
 
 /// True when the reverse walk must list the consumer but not expand it.

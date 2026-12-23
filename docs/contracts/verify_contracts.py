@@ -2,10 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["jsonschema>=4.21"]
 # ///
-"""Verify the contracts (loctree.overlay.intent.v1 +
-loctree.anchors.v1). Checks include the four-variant
-revision matrix, schema-validation of the cross-revision pair and matrix
-overlays, and the appended-refs assertion.
+"""Validate the anchor and overlay schemas, fixture revisions and mirrored data.
 
 Run: LOCTREE_SUITE_ROOT=... AICX_ROOT=... uv run docs/contracts/verify_contracts.py
 """
@@ -19,12 +16,12 @@ import sys
 try:
     import jsonschema
 except ImportError:
-    sys.exit("FAIL: pip install jsonschema (środowisko weryfikatora)")
+    sys.exit("FAIL: install jsonschema with pip")
 
 suite_root = os.environ.get("LOCTREE_SUITE_ROOT")
 aicx_root = os.environ.get("AICX_ROOT")
 if not suite_root or not aicx_root:
-    sys.exit("FAIL: export LOCTREE_SUITE_ROOT and AICX_ROOT (DRIVER §3)")
+    sys.exit("FAIL: export LOCTREE_SUITE_ROOT and AICX_ROOT")
 
 base = pathlib.Path(suite_root) / "docs/contracts"
 
@@ -47,19 +44,19 @@ for f in valid:
     v.validate(json.loads(f.read_text()))
 for f in invalid:
     errs = list(v.iter_errors(json.loads(f.read_text())))
-    assert errs, f"FAIL: {f.name} przeszedł walidację, a miał być odrzucony"
+    assert errs, f"FAIL: {f.name} passed validation but should be invalid"
 
 # --- identity + evidence obligations on the primary valid fixture ---
 d = json.loads(valid[0].read_text())
 assert any(e.get("attributions") for e in d["entries"]), (
-    "FAIL: brak typed attribution w valid fixture"
+    "FAIL: missing typed attribution in the valid fixture"
 )
 for e in d["entries"]:
-    assert "intent_id" in e and "content_hash" in e, f"FAIL: brak tożsamości w {e}"
+    assert "intent_id" in e and "content_hash" in e, f"FAIL: missing identity in {e}"
     for r in e.get("relations", []):
         assert all(
             k in r for k in ("intent_id", "evidence_ref", "confidence", "observed_at")
-        ), f"FAIL: relacja bez dowodu: {r}"
+        ), f"FAIL: relation lacks evidence: {r}"
 
 # --- cross-revision stability contract (4 assertions) ---
 ra = json.loads((fx / "cross_revision_revA.json").read_text())
@@ -68,29 +65,29 @@ v.validate(ra)
 v.validate(rb)
 ida = {e["intent_id"] for e in ra["entries"]}
 idb = {e["intent_id"] for e in rb["entries"]}
-assert ida <= idb, "FAIL cross-rev: intent_id z revA zniknęły w revB"
+assert ida <= idb, "FAIL cross-rev: intent IDs missing from revision B"
 common = ida & idb
 cha = {e["intent_id"]: e["content_hash"] for e in ra["entries"]}
 chb = {e["intent_id"]: e["content_hash"] for e in rb["entries"]}
 assert any(cha[i] != chb[i] for i in common), (
-    "FAIL cross-rev: append nie zmienił żadnego content_hash (fixture nie testuje mutacji)"
+    "FAIL cross-rev: append must change at least one content hash"
 )
 refs_a = {e["intent_id"]: {r["evidence_event_id"] for r in e["refs"]} for e in ra["entries"]}
 refs_b = {e["intent_id"]: {r["evidence_event_id"] for r in e["refs"]} for e in rb["entries"]}
 assert any(refs_a[i] < refs_b[i] for i in common), (
-    "FAIL cross-rev: żaden wspólny klaster nie dopiął nowych refs (append bez śladu)"
+    "FAIL cross-rev: append must add a reference to a shared cluster"
 )
 for i in common:
-    assert refs_a[i] <= refs_b[i], f"FAIL cross-rev: refs z revA zgubione w revB dla {i}"
+    assert refs_a[i] <= refs_b[i], f"FAIL cross-rev: revision B lost references for {i}"
 for e in rb["entries"]:
     for r in e.get("relations", []):
-        assert r["intent_id"] in idb, f"FAIL cross-rev: wisząca relacja {r['intent_id']}"
+        assert r["intent_id"] in idb, f"FAIL cross-rev: dangling relation {r['intent_id']}"
 
 # --- four-variant revision matrix ---
 matrix = json.loads((fx / "revision_matrix.json").read_text())
 variants = matrix["variants"]
 for name in ("baseline", "rerun_identical", "attribution_bump", "source_event_change"):
-    assert name in variants, f"FAIL matrix: brak wariantu {name}"
+    assert name in variants, f"FAIL matrix: missing variant {name}"
     v.validate(variants[name]["overlay"])
 
 def revs(name):
@@ -102,24 +99,24 @@ sr0, ov0 = revs("baseline")
 sr1, ov1 = revs("rerun_identical")
 sr2, ov2 = revs("attribution_bump")
 sr3, ov3 = revs("source_event_change")
-assert sr1 == sr0 and ov1 == ov0, "FAIL matrix: identyczny re-run zmienił rewizję"
+assert sr1 == sr0 and ov1 == ov0, "FAIL matrix: identical rerun changed the revision"
 assert sr2 == sr0 and ov2 != ov0, (
-    "FAIL matrix: attribution_version-only MUSI zachować store_revision i zmienić overlay_revision"
+    "FAIL matrix: attribution change must preserve store_revision and change overlay_revision"
 )
 assert variants["attribution_bump"]["inputs"]["attribution_version"] != variants["baseline"]["inputs"]["attribution_version"], (
-    "FAIL matrix: attribution_bump nie zmienia attribution_version w inputs"
+    "FAIL matrix: attribution_bump must change attribution_version in inputs"
 )
 assert sr3 != sr0 and ov3 != ov0, (
-    "FAIL matrix: zmiana źródłowego eventu MUSI zmienić store_revision ORAZ overlay_revision"
+    "FAIL matrix: source event change must change both revisions"
 )
 pairs = [("baseline", sr0, ov0), ("rerun_identical", sr1, ov1), ("attribution_bump", sr2, ov2), ("source_event_change", sr3, ov3)]
 for na, sa, oa in pairs:
     for nb, sb, ob in pairs:
         assert not (sa != sb and oa == ob), (
-            f"FAIL matrix: {na} vs {nb} — store_revision różny przy identycznym overlay_revision (zakazany kwadrant)"
+            f"FAIL matrix: {na} and {nb} have different store revisions with the same overlay revision"
         )
 
-# --- evidence_event_id fidelity to frozen C0A derivation v1 ---
+# --- evidence_event_id fidelity to derivation v1 ---
 def all_evidence_ids(doc):
     """Yield every evidence_event_id in the overlay, so each can be identity-checked."""
     for e in doc["entries"]:
@@ -129,11 +126,11 @@ def all_evidence_ids(doc):
 for f in valid + [fx / "cross_revision_revA.json", fx / "cross_revision_revB.json"]:
     doc = json.loads(f.read_text())
     for ev in all_evidence_ids(doc):
-        assert ev.startswith("ev1:"), f"FAIL: {f.name}: evidence_event_id poza derivation v1: {ev}"
-        assert "/" not in ev and "\\" not in ev, f"FAIL: {f.name}: ścieżka w identity: {ev}"
+        assert ev.startswith("ev1:"), f"FAIL: {f.name}: unsupported evidence ID format: {ev}"
+        assert "/" not in ev and "\\" not in ev, f"FAIL: {f.name}: path in identity: {ev}"
         tail = ev.rsplit(":", 1)[-1]
         assert len(tail) == 16 and all(c in "0123456789abcdef" for c in tail), (
-            f"FAIL: {f.name}: evidence_event_id bez hex16 ogona: {ev}"
+            f"FAIL: {f.name}: expected a 16-digit hexadecimal suffix: {ev}"
         )
 
 # --- mirror byte-identity in both repos ---
@@ -158,6 +155,6 @@ for h in (
     "[U]",
     "[R]",
 ):
-    assert h.lower() in spec.lower(), f"FAIL: spec bez {h}"
+    assert h.lower() in spec.lower(), f"FAIL: missing specification heading {h}"
 
-print("VERIFIER GREEN")
+print("Contract verification passed")

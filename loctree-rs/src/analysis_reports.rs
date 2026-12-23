@@ -771,7 +771,7 @@ mod tests {
         assert!(json["orphan_files"]["total"].as_u64().is_some());
     }
 
-    /// Artifact fence (w1-b): lockfiles, generated bundles and docs are not
+    /// Artifact fence: lockfiles, generated bundles and docs are not
     /// "orphans to review" — they are extracted to artifact_orphans.
     #[test]
     fn audit_orphans_extract_generated_and_docs() {

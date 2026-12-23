@@ -84,10 +84,6 @@ const K8S_DIR_HINTS: &[&str] = &[
 /// is the whole point of `env-truth` — and the main snapshot typically never
 /// indexes dotfiles as analyzable source in the first place, so there is
 /// nothing useful to reuse for them anyway.
-///
-/// This crate has no dependency on `ignore`.
-/// The snapshot-reuse path is the
-/// documented fallback for closing this gap without one.
 pub fn discover_candidates(
     roots: &[PathBuf],
     restricted_paths: &[PathBuf],
@@ -124,7 +120,7 @@ pub fn discover_candidates(
             {
                 continue;
             }
-            // The walk honors the repository's own .gitignore
+            // (audit): the walk honors the repo's own.gitignore
             // patterns (segment-matched, additive over SKIP_DIRS) for every
             // source bucket — EXCEPT the dotenv/envrc/SOPS family, whose
             // whole point is to be audited even when gitignored. The
@@ -423,6 +419,7 @@ mod tests {
         assert_eq!(candidates.k8s_yaml.len(), 1);
     }
 
+    /// `s4.env.example` is a dotenv TEMPLATE by monorepo convention
     /// (`<service>.env.example`) even though it has no leading `.env` — the
     /// old leading-dot-only match made it invisible to env-truth entirely.
     #[test]
@@ -471,7 +468,7 @@ mod tests {
             "the snapshot's own file list must recover the file the raw walk skipped"
         );
     }
-    /// The walk honors the repository's own .gitignore for source
+    /// (audit): the walk honors the repo's own.gitignore for source
     /// buckets — only the dotenv/SOPS family keeps its deliberate
     /// audited-even-when-ignored exception.
     #[test]

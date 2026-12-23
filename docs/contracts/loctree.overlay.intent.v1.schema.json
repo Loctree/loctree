@@ -36,15 +36,15 @@
       "$ref": "#/$defs/anchorCatalogRevision"
     },
     "store_revision": {
-      "description": "C6 canonical-store revision: sr1:<sha256-hex>. Hash over scoped corpus membership + canonical source content + extraction schema + parser producer version. Attribution versions can never alter it.",
+      "description": "Canonical store revision: sr1:<sha256-hex>. Hash over scoped corpus membership + canonical source content + extraction schema + parser producer version. Attribution versions can never alter it.",
       "$ref": "#/$defs/storeRevision"
     },
     "overlay_revision": {
-      "description": "A1 overlay revision: ov1:<sha256-hex>. Hash over repo_id + store_revision + snapshot_commit + anchor_catalog_revision + overlay schema + attribution/dedup versions + model + threshold.",
+      "description": "Overlay revision: ov1:<sha256-hex>. Hash over repo_id + store_revision + snapshot_commit + anchor_catalog_revision + overlay schema + attribution/dedup versions + model + threshold.",
       "$ref": "#/$defs/overlayRevision"
     },
     "producer_version": {
-      "description": "Version of the overlay producer (A1) that emitted this document.",
+      "description": "Version of the overlay producer that emitted this document.",
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.+-]+)?$"
     },

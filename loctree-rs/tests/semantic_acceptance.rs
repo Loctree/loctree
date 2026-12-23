@@ -132,7 +132,6 @@ fn shell_rich_noise_drops_after_semantic() {
     );
 
     // Acceptance: high-confidence dead_parrots count should drop materially.
-    // Compare the threshold with the measured baseline.
     // assert!(counts.dead_parrots_high_confidence <= EXPECTED_THRESHOLD);
 }
 

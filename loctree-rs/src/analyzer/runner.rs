@@ -67,8 +67,7 @@ pub fn default_analyzer_exts() -> HashSet<String> {
         // structural maps without pretending import/export analysis exists.
         "kt",
         "kts",
-        // listed as source-code (binary check) but excluded from snapshot
-        // scan — slice/find returned "not in snapshot" for `*.swift` files.
+        // Include Swift sources in the snapshot so slice and find can query them.
         "swift",
         "m",
         "mm",
@@ -963,9 +962,7 @@ pub fn run_import_analyzer(root_list: &[PathBuf], parsed: &ParsedArgs) -> io::Re
 mod tests {
     use super::default_analyzer_exts;
 
-    /// `*.swift` files were treated as source-code by the binary-detection
-    /// list but excluded from the snapshot-scan extension set, so `slice`
-    /// and `find` returned "not in snapshot" for every Swift file.
+    /// Include Swift sources in the snapshot so slice and find can query them.
     #[test]
     fn default_analyzer_exts_includes_c_family() {
         let exts = default_analyzer_exts();
@@ -1003,9 +1000,6 @@ mod tests {
         }
     }
 
-    /// Previously, `Cargo.toml`,
-    /// workflow YAML, and repo-local markdown plans were missing from the
-    /// snapshot, forcing shell fallback for docs/manifest truth.
     #[test]
     fn default_analyzer_exts_includes_manifest_docs_and_workflows() {
         let exts = default_analyzer_exts();
@@ -1035,9 +1029,7 @@ mod tests {
         }
     }
 
-    /// Regression for the 2026-05-31 design-system hook: Rust/Leptos repos
-    /// can carry product-critical styling in CSS-family assets even when Rust
-    /// is the dominant language.
+    /// Keep Rust and Leptos stylesheets in the scan.
     #[test]
     fn default_analyzer_exts_includes_design_assets() {
         let exts = default_analyzer_exts();

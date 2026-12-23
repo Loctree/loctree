@@ -183,12 +183,7 @@ const OS_STANDARD_ENV: &[&str] = &[
 /// every color-coded shell script prints a false `orphan-code-reference`
 /// for its own palette.
 ///
-/// This is a name-based exemption, not a true same-file declare-and-read
-/// correlation (no sensor exists yet for plain shell script `VAR=value`
-/// assignments as declarations - that would be a real new sensor in
-/// `discovery.rs`/a new parser, out of scope here and flagged for the
-/// integrator). It only ever suppresses noise for this specific, narrow,
-/// well-known name set - it can't hide a real gap for any other name.
+/// These names are exempt because shell variable assignments are not indexed.
 const SHELL_ANSI_COLOR_NAMES: &[&str] = &[
     "RED",
     "GREEN",
@@ -494,7 +489,7 @@ mod tests {
                 .any(|w| matches!(w, EnvWarning::OrphanDeclaration { .. }))
         );
     }
-    /// The one-letter exemption needs shell-read facts. `R`
+    /// (audit): the one-letter exemption needs shell-read facts. `R`
     /// read only from shell scripts is the colour shorthand; `R` read from
     /// Rust is a real contract and must stay orphan evidence.
     #[test]

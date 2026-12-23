@@ -1138,10 +1138,10 @@ mod tests {
     fn test_header_closes_emphasis_and_carries_provenance() {
         let findings = AuditFindings {
             provenance: Some(ReportProvenance {
-                version: "0.14.2+g9b3a958c".into(),
+                version: "0.14.2+gabcd1234".into(),
                 generated_at: "2026-08-14T12:46:42Z".into(),
                 root: "/repo".into(),
-                git_commit: Some("9b3a958c".into()),
+                git_commit: Some("abcd1234".into()),
                 repo_name: None,
                 git_branch: None,
             }),
@@ -1156,14 +1156,14 @@ mod tests {
             header.starts_with('_') && header.ends_with('_'),
             "italic must be closed:\n{header}"
         );
-        assert!(header.contains("0.14.2+g9b3a958c"), "{header}");
+        assert!(header.contains("0.14.2+gabcd1234"), "{header}");
         assert!(header.contains("2026-08-14T12:46:42Z"), "{header}");
         assert!(header.contains("`repo`"), "{header}");
         assert!(
             !header.contains("/repo"),
             "root path must not leak: {header}"
         );
-        assert!(header.contains("commit 9b3a958c"), "{header}");
+        assert!(header.contains("commit abcd1234"), "{header}");
         assert!(!header.contains("loctree-"), "{header}");
     }
 

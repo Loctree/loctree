@@ -551,7 +551,7 @@ name = "b"
     }
 
     #[test]
-    fn g3_parses_path_dependency_not_listed_as_workspace_member() {
+    fn parses_path_dependency_not_listed_as_workspace_member() {
         let dir = tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("crates/a/src")).expect("a");
         fs::create_dir_all(dir.path().join("crates/b/src")).expect("b");

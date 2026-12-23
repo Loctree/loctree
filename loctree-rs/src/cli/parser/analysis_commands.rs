@@ -124,15 +124,6 @@ EXAMPLES:
                 i += 2;
             }
             _ if !arg.starts_with('-') => {
-                // A bare positional is the `--path` display filter, not a
-                // scan-root override. `loct dead <subpath>`
-                // used to push straight into `opts.roots`, silently
-                // narrowing the SCAN root — producing false-dead results
-                // for symbols whose only reference lived outside that
-                // subpath, and forcing a full rescan on the next
-                // wider-root call because the cached snapshot no longer
-                // matched). Multi-root invocation now needs the explicit
-                // `--root`/`--project` flag above.
                 if opts.path_filter.is_some() {
                     return Err(format!(
                         "Unexpected extra path '{arg}': 'dead' takes at most one bare path \
@@ -247,9 +238,6 @@ EXAMPLES:
     Ok(Command::Cycles(opts))
 }
 
-/// Build a friendly "unknown option" error for `find`, redirecting the most
-/// common docs/runtime drift mistakes to the real syntax
-/// instead of the bare generic message.
 fn find_unknown_option_error(arg: &str) -> String {
     let hint = match arg {
         "--format" => Some(
@@ -399,8 +387,6 @@ EXAMPLES:
                 i += 2;
             }
             "--file" | "-f" | "--path" => {
-                // `--path` is a natural alias for file-scope filtering.
-                // The same flag works on dead and routes.
                 let flag = arg.as_str();
                 let value = args
                     .get(i + 1)
@@ -469,7 +455,6 @@ EXAMPLES:
                 opts.group_by_file = true;
                 i += 1;
             }
-            // Accept the short grep spelling for a count.
             "--count-only" | "--slim" | "-c" => {
                 opts.count_only = true;
                 i += 1;
@@ -485,11 +470,6 @@ EXAMPLES:
                 i += 1;
             }
             "--mode" => {
-                // Support the familiar `--mode <x>` form. Users
-                // repeatedly type `loct find --mode where-symbol` / `--mode literal` and
-                // hit `Unknown option '--mode'`). Dispatch cleanly onto the existing mode
-                // flags where the mapping is 1:1; refuse ambiguous/unknown modes with a
-                // pointed message instead of the generic unknown-option error.
                 let value = args.get(i + 1).ok_or_else(|| {
                     "--mode requires a value: literal | regex | where-symbol | who-imports | \
                      dead | exported | fuzzy. Each is also a direct flag (e.g. `--where-symbol`)."
@@ -562,10 +542,6 @@ EXAMPLES:
                 i += 2;
             }
             "--" => {
-                // Support `loct find --literal -- "--config-dir"` and similar for dash-prefixed
-                // literals. The `--` separator
-                // ends option parsing; following tokens (even starting with -) are taken as queries.
-                // This also aids --literal queries that look like flags.
                 i += 1;
                 while i < args.len() {
                     queries.push(args[i].clone());
@@ -735,8 +711,6 @@ EXAMPLES:
             target: target.to_string(),
             limit: None,
             all: false,
-            // Preserve find --root/--project so who-imports does not silently
-            // re-home to cwd.
             roots: opts.roots.clone(),
         }));
     }
@@ -916,7 +890,6 @@ EXAMPLES:
                 opts.group_by_file = true;
                 i += 1;
             }
-            // Accept the short grep spelling for a count.
             "--count-only" | "--slim" | "-c" => {
                 opts.count_only = true;
                 i += 1;
@@ -951,8 +924,6 @@ EXAMPLES:
                 i += 2;
             }
             "--" => {
-                // Support `loct occurrences -- "--config-dir"` (dash-prefixed literal idents).
-                // Mirrors the find --literal -- <str> fix.
                 i += 1;
                 if i < args.len() && opts.ident.is_empty() {
                     opts.ident = args[i].clone();
@@ -1585,9 +1556,6 @@ mod tests {
         );
     }
 
-    // Check compatibility with the mode alias. Users type
-    // `loct find --mode where-symbol` / `--mode literal` and used to hit
-    // `Unknown option '--mode'`. The alias must dispatch 1:1 onto the mode flags.
     #[test]
     fn test_parse_find_mode_where_symbol_alias() {
         let args = vec!["--mode".into(), "where-symbol".into(), "Foo".into()];
@@ -1649,8 +1617,6 @@ mod tests {
         }
     }
 
-    // Help advertised --root/--compact while
-    // the parser rejected them. Keep help ↔ parser on one contract.
     #[test]
     fn test_parse_find_accepts_root_project_path_and_compact() {
         let args = vec![
@@ -1687,11 +1653,6 @@ mod tests {
         }
     }
 
-    // `--project` worked on find but not on
-    // occurrences, so the same spelling worked on one command and errored on the
-    // other. Occurrences is the literal oracle agents cross-check find against —
-    // an agent that scoped find to a sibling project and then reached for
-    // occurrences got a hard parse error mid-investigation.
     #[test]
     fn test_parse_occurrences_accepts_project_as_root_alias() {
         for flag in ["--root", "--project"] {
@@ -1871,9 +1832,6 @@ mod tests {
         assert!(err.contains("--mode requires a value"), "got: {err}");
     }
 
-    // Friendly unknown-option error redirects the common docs-drift flags
-    // (`--format markdown`, `--group-by`, ...) instead of the
-    // bare generic message.
     #[test]
     fn test_parse_find_unknown_format_flag_redirects_to_json() {
         let args = vec!["--format".into(), "markdown".into(), "Foo".into()];
@@ -1993,9 +1951,6 @@ mod tests {
         }
     }
 
-    // Contract: `loct twins` has no `--strict` flag. The `health` summary footer
-    // must not advertise `loct twins --strict`. Pin the
-    // runtime truth so the hint is never re-added pointing at a rejected option.
     #[test]
     fn test_parse_twins_rejects_strict_flag() {
         let args = vec!["--strict".into()];

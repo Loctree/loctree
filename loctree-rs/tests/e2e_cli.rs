@@ -1322,7 +1322,7 @@ mod git_commands {
             .assert()
             .success()
             .stdout(predicate::str::contains("not_implemented"))
-            .stdout(predicate::str::contains("Phase 2"));
+            .stdout(predicate::str::contains("is unavailable in this version"));
     }
 
     #[test]
@@ -1335,7 +1335,7 @@ mod git_commands {
             .assert()
             .success()
             .stdout(predicate::str::contains("not_implemented"))
-            .stdout(predicate::str::contains("Phase 3"));
+            .stdout(predicate::str::contains("is unavailable in this version"));
     }
 
     #[test]
@@ -1348,7 +1348,7 @@ mod git_commands {
             .assert()
             .success()
             .stdout(predicate::str::contains("not_implemented"))
-            .stdout(predicate::str::contains("Phase 3"));
+            .stdout(predicate::str::contains("is unavailable in this version"));
     }
 
     #[test]
@@ -1405,7 +1405,7 @@ mod impact_mode {
     }
 
     #[test]
-    /// Zero consumers in the import graph is absence of evidence, not
+    /// zero consumers in the import graph is absence of evidence, not
     /// removal safety. The CLI must emit the fail-closed incomplete-coverage
     /// diagnostic and never a removal-safety claim.
     fn impact_no_consumers_reports_incomplete_coverage() {
@@ -3715,11 +3715,11 @@ mod instant_commands {
             .success()
             .stdout(predicate::str::contains("0"));
 
-        // A module-directory facade and a use statement with a trailing item
+        // regression: module-dir facade + use-with-trailing-item
         // (use crate::pipeline::streaming::StreamItem in c.rs) must make the
         // streaming/mod.rs report c.rs as consumer via impact/slice/who-imports.
         // This covers the cross-module crate::...::modname::Item case and
-        // mod.rs facade aggregation.
+        // mod.rs facade aggregation (fail.md 2997, 3144, dispatch /).
         loct()
             .current_dir(&fixture)
             .env("LOCT_CACHE_DIR", cache.path())
@@ -4142,10 +4142,6 @@ mod analysis_commands {
 
     #[test]
     fn follow_all_json_emits_single_aggregated_object() {
-        // `loct --help` advertised `follow all`
-        // and global `--json`, but `loct follow all --json` errored
-        // ("not available yet"). It must now emit ONE valid JSON object with
-        // per-scope machine-readable counts.
         let fixture = fixtures_path().join("circular_imports");
 
         let assert = loctree()
@@ -5906,8 +5902,6 @@ mod management_commands {
             .stdout(predicate::str::starts_with("{").or(predicate::str::starts_with("[")));
     }
 
-    // CLI flag drift: `loct find --mode <x>` used to fail with
-    // `Unknown option '--mode'`. It now aliases 1:1 onto the mode flags.
     #[test]
     fn find_mode_alias_where_symbol_does_not_error() {
         let fixture = fixtures_path().join("simple_ts");
@@ -6086,7 +6080,7 @@ mod management_commands {
         std::fs::create_dir_all(&src_dir).unwrap();
         std::fs::write(
             src_dir.join("hub.ts"),
-            "export function hub() { return 'plan23'; }\n",
+            "export function hub() { return 'example'; }\n",
         )
         .unwrap();
 
@@ -7284,13 +7278,13 @@ mod env_truth {
         assert!(stdout.contains("sha256:"));
     }
 
-    /// The default report stays small even on a large project
+    /// default report stays small even on a exampleapp-like surface
     /// (the 2026-line wall regression).
     #[test]
     fn default_report_is_bounded_under_200_lines() {
         let temp = TempDir::new().unwrap();
         stage_env_drift(&temp, 30, 2);
-        // Add many one-off declarations to increase the size of the
+        // Add a exampleapp-like pile of one-off declarations to fatten the
         // would-be full dump.
         let mut extra = String::new();
         for i in 0..120 {
@@ -7448,6 +7442,7 @@ mod env_truth {
         );
     }
 
+    /// acceptance: `.env.example` never appears in the source ranking;
     /// drift between the template and the live `.env` is reported as
     /// `template_drift` instead.
     #[test]
@@ -7521,7 +7516,7 @@ mod occurrences_cli {
     /// local `let mut` init and the increments, every result tagged
     /// `source: "literal"` and never a fuzzy suggestion.
     #[test]
-    fn occurrences_finds_local_idents_sample_class() {
+    fn occurrences_finds_local_idents_exampleapp_class() {
         let fixture = fixtures_path().join("occurrences_local_idents");
 
         let output = loctree()
@@ -8081,13 +8076,6 @@ mod occurrences_cli {
         );
     }
 
-    // The find JSON envelope key changed with the mode
-    // (`literal_matches` vs `regex_matches`) and nothing announced it. A parser
-    // written against one key reads the other mode as zero occurrences with
-    // `coverage: None` — i.e. "not found" instead of "wrong key", which is the
-    // one failure shape the coverage line exists to prevent. Both modes must now
-    // also answer to a stable `matches` alias, without dropping the historical
-    // per-mode key that loctree-lsp and loctree-mcp still read.
     #[test]
     fn find_json_exposes_mode_stable_matches_alias() {
         let temp = TempDir::new().unwrap();
@@ -8225,7 +8213,7 @@ mod occurrences_cli {
 
         run_git(temp.path(), &["init"]);
         run_git(temp.path(), &["config", "user.email", "n3@example.invalid"]);
-        run_git(temp.path(), &["config", "user.name", "N3"]);
+        run_git(temp.path(), &["config", "user.name", "Test User"]);
         run_git(temp.path(), &["add", "."]);
         run_git(temp.path(), &["commit", "-m", "init"]);
 
@@ -8832,7 +8820,7 @@ mod find_literal_cli {
 }
 
 // ============================================
-// occurrence_kind taxonomy + whole_token + aggregation (W1 output quality)
+// occurrence_kind taxonomy + whole_token + aggregation (output quality)
 // ============================================
 // Drives the real `loct` binary over a CSS/TSX fixture to prove, end to end,
 // that the literal layer now classifies (no blanket `unknown`), can tighten the
@@ -10464,7 +10452,7 @@ mod dead_truth {
         );
     }
 
-    /// Detect runtime entry files launched through a
+    /// Empiria: exampleapp stt-bridge — runtime entry files spawned only by
     /// string literal. The fixture carries both a Cargo [[bin]]
     /// (`src/bin/stt_bridge.rs`) and a package.json bin
     /// (`daemon/voice_daemon.js`, spawned via `spawn('voice-daemon')`).
@@ -10831,10 +10819,6 @@ mod dead_truth {
         }
     }
 
-    /// Dash-prefixed
-    /// literals must not be parsed as CLI options. `find --literal -- <str>`
-    /// and `occurrences -- <str>` must work (or the lenient post-literal path).
-    /// The bug is not closed until a test would catch regression on the parser.
     #[test]
     fn find_and_occurrences_accept_dashed_literals_via_separator_or_lenient() {
         let (fixture, cache) = dead_truth_fixture("dead_truth_spawn");

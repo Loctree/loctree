@@ -87,7 +87,7 @@ fn explicit_literal_keeps_the_flat_per_hit_output() {
     );
 }
 
-/// A quote-include is a `Local` edge only when the header
+/// (audit): a quote-include is a `Local` edge only when the header
 /// exists in the scanned universe; `missing.h` must not become a graph node.
 #[test]
 fn c_include_edges_require_an_existing_target() {
@@ -178,7 +178,7 @@ fn makefile_recipe_script_paths_become_call_edges_only_when_the_script_exists() 
 /// persists the recipe resolution (`resolved_path`) into the cached analysis;
 /// `--fresh` reuses that analysis and used to re-derive the edge as a plain
 /// `import`, so `loct diff --auto-scan-base` reported every recipe edge as
-/// removed+added (62 Makefile edges flipping per diff in one project).
+/// removed+added.
 #[test]
 fn makefile_recipe_call_edges_keep_their_label_across_an_incremental_rescan() {
     let fixture = fixtures_path().join("recipes_h8_makefile_dispatch");

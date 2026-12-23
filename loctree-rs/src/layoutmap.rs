@@ -204,11 +204,7 @@ pub fn detect_tailwind(root: &Path) -> bool {
     false
 }
 
-/// Best-effort `.gitignore`-aware augmentation of the hardcoded ignore
-/// list in [`is_ignored`]. Full gitignore semantics (negation, per-directory
-/// precedence, nested `.gitignore` files, `**` globs) are out of scope for a
-/// dependency-free implementation. Full support would require
-/// a library such as `ignore`.
+/// Extend the default exclusions with simple patterns from the root .gitignore.
 ///
 /// Reads `<root>/.gitignore` once and treats each plain (non-glob) line as
 /// an additional "path contains this segment" rule, layered ON TOP OF (never
@@ -707,7 +703,7 @@ mod tests {
             "non-ignored app.css must still be scanned"
         );
     }
-    /// Gitignore-derived patterns match on path segments, not
+    /// (audit): gitignore-derived patterns match on path segments, not
     /// raw substrings, and the common `*.ext` glob works.
     #[test]
     fn gitignore_patterns_match_segments_not_substrings() {

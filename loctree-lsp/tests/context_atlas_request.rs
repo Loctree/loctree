@@ -97,7 +97,7 @@ fn project_override_wins_over_workspace_root() {
 }
 
 #[test]
-fn manifest_path_layout_matches_plan_01() {
+fn manifest_path_layout_matches_atlas_layout() {
     let path = context_atlas::manifest_path_for(&PathBuf::from("/repo"));
     assert_eq!(
         path,

@@ -1051,7 +1051,7 @@ fn scan_single_root(
 
     resolve_event_constants_across_files(&mut analyses);
 
-    // A C-family quote-include is `Local` only when its
+    // (audit): a C-family quote-include is `Local` only when its
     // lexically joined target actually exists in the scanned universe.
     // parse_includes_resolved has no root to probe, so the existence check
     // happens here, against the indexed file set: a missing header (or a
@@ -1086,7 +1086,7 @@ fn scan_single_root(
         }
     }
 
-    // A Makefile recipe line naming an explicit script path
+    // (post-audit): a Makefile recipe line naming an explicit script path
     // (`$(PY) tools/probe.py`) is a dispatch fact — the honest replacement
     // for the bare-name call synthesis removed as fabrication. The
     // parser records candidates as `Dynamic`+`Unknown`; here each one is
@@ -1166,12 +1166,6 @@ fn scan_single_root(
             .iter()
             .map(|analysis| (analysis.path.as_str(), analysis.language.as_str()))
             .collect();
-        // A bare-name usage is only trustworthy when exactly one file exports
-        // that type name *in the using file's own language*. With two or
-        // more same-language exporters (nested `enum Error` in several files,
-        // same type name across Xcode targets) the edge target is a guess,
-        // and guessing wrong floods fan-in with module-sized clusters
-        // across unrelated modules.
         let mut implicit_exporter_count: HashMap<(&str, &str), usize> = HashMap::new();
         for (name, path) in &implicit_symbol_exports {
             if let Some(lang) = path_language.get(path.as_str()) {

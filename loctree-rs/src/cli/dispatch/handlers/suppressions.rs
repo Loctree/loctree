@@ -7,17 +7,10 @@
 //!    style of `loct findings --summary` so operators get visual parity.
 //! 2. `--json` — full structured array (one record per occurrence).
 //! 3. Filtered human listing when `--type` is provided without `--summary`
-//!    or `--json` (each match printed `file:line  kind  snippet`).
+//!    or `--json` (each match printed `file:line kind  snippet`).
 //!
-//! # Tier boundary (read once, internalize forever)
+//! # Detection limits (read once, internalize forever)
 //!
-//! This handler performs literal matching. It does not call semantic similarity
-//! search, embedding-based suggestion, or LLM classification — and it MUST
-//! NOT in any future revision. Adding "this suppression looks suspicious"
-//! enrichment requires a separate layer (see
-//! `analyzer::suppression_inventory` module docs). Future agents touching
-//! this file: keep the path literal-only or add an explicit
-//! `feature = "semantic"` flag boundary.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 

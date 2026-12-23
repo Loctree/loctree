@@ -101,8 +101,8 @@ shutil.copyfile(os.environ["FAKE_AICX_EXTRACT"], out)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         text = result.stdout.decode("utf-8")
         self.assertLess(len(result.stdout), 12_000)
-        self.assertIn("CURRENT ASK: preserve the canonical direct-file contract", text)
-        self.assertIn("CURRENT HANDOFF: fixtures are green and activation is next", text)
+        self.assertIn("CURRENT ASK: list the sample files", text)
+        self.assertIn("CURRENT RESPONSE: the folder contains one file", text)
         self.assertNotIn("dedup-ref", text)
         self.assertNotIn("SECRET_REASONING_MUST_NOT_LEAK", text)
         recent = text.split("RECENT TURNS", 1)[1].split("APPENDIX", 1)[0]
@@ -115,9 +115,9 @@ shutil.copyfile(os.environ["FAKE_AICX_EXTRACT"], out)
             lines,
             [
                 "[10:00:00] user — First ask",
-                "[10:01:00] assistant — First handoff",
-                "[10:02:00] user — CURRENT ASK: preserve the canonical direct-file contract",
-                "[10:03:00] assistant — CURRENT HANDOFF: fixtures are green and activation is next",
+                "[10:01:00] assistant — First response",
+                "[10:02:00] user — CURRENT ASK: list the sample files",
+                "[10:03:00] assistant — CURRENT RESPONSE: the folder contains one file",
             ],
         )
 
@@ -126,7 +126,7 @@ shutil.copyfile(os.environ["FAKE_AICX_EXTRACT"], out)
         unsafe.write_bytes(
             b"**[11:00:00] user:**\n\n> SAFE ASK\x00\x1b\xff\n\n"
             b"**[11:01:00] assistant analysis:**\n\n> PRIVATE_CHAIN\n\n"
-            b"**[11:02:00] assistant:**\n\n> SAFE HANDOFF\n"
+            b"**[11:02:00] assistant:**\n\n> SAFE RESPONSE\n"
         )
         result = self.precompact(FAKE_AICX_EXTRACT=str(unsafe))
         self.assertEqual(result.returncode, 0)
@@ -134,7 +134,7 @@ shutil.copyfile(os.environ["FAKE_AICX_EXTRACT"], out)
         self.assertEqual(result.returncode, 0)
         text = result.stdout.decode("utf-8")
         self.assertIn("SAFE ASK", text)
-        self.assertIn("SAFE HANDOFF", text)
+        self.assertIn("SAFE RESPONSE", text)
         self.assertNotIn("PRIVATE_CHAIN", text)
         self.assertNotIn("\x00", text)
         self.assertNotIn("\x1b", text)

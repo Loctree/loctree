@@ -1,23 +1,5 @@
-//! Resource ceilings and bounded readers for cache/doctor enumeration.
-//!
-//! `loct doctor --cache --scope --json` on a temporary clone walked the
-//! *global* cache, `fs::read` every `snapshot.json` fully into memory and
-//! peaked at 20.8 GiB RSS in 54 s — more than ten times the declared 2 GiB
-//! probe ceiling. Two structural causes, both fixed here:
-//!
-//! 1. Whole-file reads: snapshot metadata was obtained by loading the whole
-//!    `snapshot.json` (potentially hundreds of MB per bucket) into a `Vec<u8>`
-//!    plus a full serde DOM parse. [`read_snapshot_metadata_bounded`] replaces
-//!    that with a streaming `from_reader` parse (memory bounded by the largest
-//!    single JSON token) behind a hard file-size ceiling.
-//! 2. Unbounded walks: per-bucket `walkdir` size sampling had no entry or
-//!    time cap. [`bounded_dir_size`] caps both and reports truncation
-//!    honestly instead of silently pretending completeness.
-//!
-//! The constants below are the product contract. `DOCTOR_RSS_CEILING_BYTES`
-//! and `DOCTOR_WALL_CEILING_SECS` mirror the audit acceptance criteria
-//! ("temp-clone doctor < 2 GiB and < 120 s") and are enforced end-to-end by
-//! `loctree-rs/tests/cache_rss_bounds.rs`.
+//! Bound resource use when listing cached snapshots. Read metadata without
+//! loading every analysis graph into memory.
 
 use std::fs;
 use std::io::BufReader;

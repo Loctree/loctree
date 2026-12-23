@@ -1,7 +1,6 @@
 .git
 .github
 .loctree
-.local-artifacts
 target
 **/target
 **/node_modules

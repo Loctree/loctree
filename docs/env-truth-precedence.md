@@ -1,27 +1,6 @@
-# `loct env-truth` — Precedence Doctrine
+# Environment variable precedence
 
-> Higher rank means "more likely to win at deploy time." This is a heuristic
-> ranking, NOT a verified runtime claim. The orchestrator labels every fact
-> as `SemanticGuess` so downstream agents do not mistake the ranking for
-> ground truth.
-
-## Why this check exists
-
-An authentication failure persisted for ten days because a stale
-`SealedSecret` payload silently overrode a freshly-edited `.env`. Nobody
-caught it. Reason: every project that combines plain `.env` + Docker
-Compose + k8s manifests + sealed/SOPS secrets + GitHub Actions secrets has
-the same blind spot — there is no tool that surfaces the **precedence
-chain** of env declarations and warns when **stale source overrides fresh
-source**.
-
-Loctree checks environment declarations as part of a broader analysis:
-
-- Structural analysis.
-- Runtime semantics (idioms, dispatch and environment reads).
-- Intent and history (AICX).
-- **Configuration analysis, including environment declarations and drift.**
-- Live runtime inspection (outside the scope of this check).
+The ranking estimates which source wins at deployment. Verify the effective value in the running process.
 
 ## What we never do
 
@@ -163,22 +142,16 @@ A stale-overrides-fresh warning fires when:
 - the highest-precedence source is materially older than a lower-rank source by
 - at least `stale_threshold_days` (default: 7).
 
-The `SealedSecretSuspectedStale` check fires when
+The sealed secret warning (`SealedSecretSuspectedStale`) fires when
 the highest-precedence source is `SealedSecret` / `SOPS` / `ExternalSecret`
 **and** any lower-rank `Plain` source is materially fresher. That covers
 the "stale ciphertext masks rotated plaintext" pattern even when the
 fresh plain source is several precedence layers below the sealed payload.
 
-## Out of scope
+## Scope
 
-- AWS Secrets Manager / GCP Secret Manager / HashiCorp Vault — runtime
-  introspection.
-- Live process env (`/proc/PID/environ`) — runtime introspection.
-- Multi-environment matrix diff (dev / staging / prod) — possible
-  follow-up `loct env-diff <env-a> <env-b>`.
-- Cross-repo scan — env-truth audits a single repo tree.
-- Pulumi / Terraform variable extraction — possible follow-up.
-- Auto-fix / auto-rotate suggestions — surfacing only.
+The analysis examines files in one repository. It does not retrieve live
+process variables, query external secret stores or rotate credentials.
 
 ## Output discipline
 
@@ -196,10 +169,3 @@ on:
 Markdown output is operator-runbook friendly: H1 / H2 hierarchy, tables,
 authority labels rendered in italics. Suitable for `loct env-truth --md > ENV.md`
 and pasting into a runbook.
-
-## See also
-
-- `loctree-rs/src/analyzer/env_truth/` — implementation.
-- `loctree-rs/tests/fixtures/env_drift/` — drift fixture replicating the
-  stale secret pattern.
-- `docs/semantic-spec.md` — read-side environment contracts and the AICX overlay.

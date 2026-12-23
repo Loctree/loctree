@@ -320,8 +320,7 @@ EXAMPLES:
     loct repo-view
     loct repo-view /path/to/project";
 
-pub(super) const PRISM_HELP: &str =
-    "loct prism - Compare task framings and score conceptual smear
+pub(super) const PRISM_HELP: &str = "loct prism - Compare task framings and score conceptual smear
 
 USAGE:
     loct prism --task <TEXT> --task <TEXT> [OPTIONS]
@@ -583,7 +582,7 @@ RELATED COMMANDS:
 pub(super) const DEAD_HELP: &str = "loct dead - Detect unused exports / dead code
 
 USAGE:
-    loct dead [OPTIONS] [PATHS...]
+    loct dead [OPTIONS] [PATH]
 
 DESCRIPTION:
     Detects unused exports with confidence levels and optional
@@ -595,6 +594,7 @@ OPTIONS:
     --full, --all        Show all results (ignore --top limit)
     --with-tests         Include test files
     --with-helpers       Include helper files
+    --root <DIR>         Select the scan root before applying the path filter
     --with-shadows       Detect shadow exports (same symbol, multiple files)
     --workspace-closed   Treat pub in library crates as crate-internal
     --help, -h           Show this help message
@@ -932,7 +932,7 @@ EXAMPLES:
     loct findings --project /path/to/repo --summary
     loct findings --summary | jq '.health_score'";
 
-pub(super) const QUERY_HELP: &str = "loct query - Graph queries (who-imports, who-exports, etc.)
+pub(super) const QUERY_HELP: &str = "loct query - Graph queries (who-imports, where-symbol, etc.)
 
 USAGE:
     loct query <KIND> <TARGET> [OPTIONS]
@@ -1124,7 +1124,7 @@ DESCRIPTION:
 
 OPTIONS:
     --include-tests    Include test files in analysis
-    --limit <N>        Maximum results per section (default: 20)
+    --limit <N>        Maximum results per section (default: unlimited)
     --json             Output as JSON for AI tools
     --help, -h         Show this help message
 
@@ -1192,7 +1192,8 @@ OPTIONS:
 
 PAGINATION:
     Order: class-ranked exact twins, routes, dead parrots, then barrel families.
-    Without --limit, all eligible findings after --offset are emitted.
+    Text shows up to 20 groups by default. Use --all to remove the cap.
+    JSON includes all eligible findings after --offset unless --limit is set.
     --limit 0 emits no findings; has_more reports whether eligible findings remain.
     When --limit omits dead parrots from the current page, output reports the
     omitted count rather than claiming zero dead parrots.
@@ -1380,10 +1381,7 @@ DESCRIPTION:
     suppression file at .loctree/suppressions.toml). This command detects
     silencers engineers left in code to mute external linters/checkers.
 
-    Literal-only detection (regex matching). Semantic enrichment
-    (suspicious/stale/similar-to-fixed classification) requires
-    additional analysis. Literal detection is
-    locked to this literal surface.
+    Literal matching only. The command does not classify suppressions by intent.
 
 OPTIONS:
     --type <KIND>        Filter to one kind (repeatable). Tokens:
@@ -1726,9 +1724,6 @@ DESCRIPTION:
     Inspect cached project identities and provide the stable command surface
     for snapshot scope validation and cache cleanup.
 
-    The cache list displays cache identities. Use --scope to validate them.
-    Use --fix to remove invalid entries.
-
 OPTIONS:
     --list                 List all cached projects (default if no mode is selected)
     --cache                Inspect cache identity and latest scan metadata
@@ -1922,8 +1917,7 @@ EXAMPLES:
     loct cache clean --older-than 30d      # Remove entries older than 30 days
     loct cache prune --max-size 1GB --force # Agent-safe ENOSPC recovery";
 
-pub(super) const ENV_TRUTH_HELP: &str =
-    "loct env-truth - Audit env declaration drift
+pub(super) const ENV_TRUTH_HELP: &str = "loct env-truth - Audit env declaration drift
 
 USAGE:
     loct env-truth [OPTIONS] [PATHS...]
@@ -2175,7 +2169,7 @@ USAGE:
 
 DESCRIPTION:
     Runs the 5-section Loctree onboarding experience:
-      1. What Loctree Is    Structural perception for the agent era
+      1. What Loctree Is    Source structure and dependencies
       2. How It Works       100% local AST scan -> SQLite cache -> CLI + MCP
       3. Preferences        Configure scope, cache retention, parser, library mode
       4. Quick Start        Concrete next commands + MCP snippet after Finish

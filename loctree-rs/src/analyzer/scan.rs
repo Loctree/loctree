@@ -251,7 +251,7 @@ pub(crate) struct AnalyzeContext<'a> {
 /// `analyzer.parser` field in `.loctree/config.toml` via
 /// [`crate::config::LoctreeConfig::parser_strategy`]. We keep this resolution
 /// inside `scan` (rather than threading the value through `AnalyzeContext`) so
-/// every existing call site stays compatible while Stage 1 is opt-in.
+/// every existing call site stays compatible when the alternative parser is disabled.
 fn ts_parser_strategy_active() -> bool {
     if let Ok(env) = env::var("LOCTREE_PARSER") {
         return matches!(
@@ -285,10 +285,7 @@ fn is_scan_only_resource_extension(ext: &str) -> bool {
 ///
 /// Produces a `FileAnalysis` populated from `loctree-ast` extractors:
 /// `imports`, `exports`, and `symbol_usages` (call sites). Tauri command
-/// returned analysis carries empty values for those fields, which is
-/// faithful to the parser strategy promise (opt-in, parity not yet 100%).
-///
-/// The TypeScript parser follows the same contract as the command line.
+/// metadata, dynamic imports and reexports remain empty.
 pub fn ts_dispatch_js(content: &str, path: &Path, relative: String) -> FileAnalysis {
     use crate::types::{
         ExportSymbol as LExport, ImportEntry as LImport, ImportKind, ImportResolutionKind,
@@ -411,7 +408,7 @@ pub fn ts_dispatch_js(content: &str, path: &Path, relative: String) -> FileAnaly
 /// Read a file as UTF-8 after re-asserting that its canonical form is a
 /// descendant of `allowed_root`.
 ///
-/// Callers have already
+/// Path validation helper for [`analyze_file`]: callers have typically already
 /// validated `path` against `allowed_root` upstream, but Semgrep's
 /// `tainted-path` analysis only follows local data-flow. The
 /// [`crate::fs_utils::SanitizedPath`] gate inside
@@ -463,7 +460,7 @@ pub(crate) fn analyze_file(path: &Path, ctx: &AnalyzeContext) -> io::Result<File
         ));
     }
 
-    // The allowed root may come from the command line
+    // Path validation: `ctx.root_canon` arrives from `--root`, `LOCT_CACHE_DIR`,
     // or the MCP payload, so even though `canonical` was checked against it
     // 20-odd lines above, that guard is invisible to Semgrep's local
     // `tainted-path` data-flow analysis. `read_file_within_root` re-runs

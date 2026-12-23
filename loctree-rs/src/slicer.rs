@@ -1758,11 +1758,6 @@ mod tests {
 
     #[test]
     fn test_slice_empty_target_is_absent_not_ambiguous() {
-        // An empty / whitespace target must resolve to None WITHOUT tripping the
-        // "Ambiguous slice target" branch. Regression for the 2026-06-26
-        // `loct context --full --markdown` composed an empty
-        // default target, `path.ends_with("")` matched every file, and the slicer
-        // spammed the whole repo list as an ambiguity warning.
         let snapshot = create_test_snapshot();
         let config = SliceConfig::default();
 

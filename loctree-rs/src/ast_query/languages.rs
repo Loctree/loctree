@@ -79,11 +79,7 @@ pub fn language_for_path(path: &str, file_language: &str) -> Option<&'static str
     canonical_language(&ext).or_else(|| canonical_language(file_language))
 }
 
-/// True when `raw` names Zig (`.zig` or `.zon`).
-///
-/// `tree-sitter-zig`. Structural Zig extraction is handled in `analyzer/zig.rs`.
-/// Once `tree-sitter-zig` is added to `Cargo.toml` (see `SEAM_REQUEST`), add
-/// `"zig"` to `SUPPORTED_LANGUAGES`, `canonical_language`, and `language_for_id`.
+/// Return whether the file uses a Zig extension.
 pub fn is_zig_language_alias(raw: &str) -> bool {
     let key = raw.trim().to_ascii_lowercase();
     matches!(key.strip_prefix('.').unwrap_or(&key), "zig" | "zon")

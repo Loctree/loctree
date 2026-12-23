@@ -347,7 +347,7 @@ fn health_truth_unresolved_and_entrypoint_dead_stay_off_the_score() {
 ///
 /// `text`, `body` and `makeNSView` are a stored property and two protocol
 /// witnesses, repeated across two views because SwiftUI and NSViewRepresentable
-/// require those names. The analyzer classifies them; this asserts the aggregation
+/// require those names. `` classifies them; this asserts the aggregation
 /// reads that classification on every path it feeds — SMELL through
 /// `twins_same_language` / `duplicate_exports`, and HIGH through the twin
 /// parrots, whose import count is zero for every declaration in a Swift module.
@@ -522,7 +522,7 @@ fn dead_find_agreement_holds_for_swift_call_shapes() {
     );
 }
 
-/// Regression fence for `c69205db`, at the verdict surface rather than the probe.
+/// Regression fence, at the verdict surface rather than the probe.
 ///
 /// The fence already has unit coverage, but only over
 /// `probe_framework_dispatched_declaration` itself — nothing asserted that a
@@ -650,7 +650,7 @@ fn crowds_not_in_health_metrics() {
         "a repository with zero issues scores 100 — no crowd count can move it"
     );
 
-    // End to end: after removing `crowd`, audit exposes no `crowds` key
+    // End to end: since removed `crowd`, audit exposes no `crowds` key
     // at all and the scored summary stays crowd-free.
     let (fixture, cache) = swift_fixture("swift_health_truth");
     let audit = audit_json(fixture.path(), cache.path());

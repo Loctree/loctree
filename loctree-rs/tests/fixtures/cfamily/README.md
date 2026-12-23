@@ -1,13 +1,12 @@
 # C-family symbol_graph fixtures
 
 Minimal Swift + Objective-C fixtures for the `symbol_graph` layer
-(`loctree-rs/src/symbols/`). These are **documented inputs**. The
+(`loctree-rs/src/symbols/`). The
 files are read as text by loctree, never compiled — SourceKit/clang diagnostics
 in an editor are expected and irrelevant.
 
 Each fixture deliberately exercises a slice of the `SymbolEdgeKind` /
-`OccurrenceRole` surface so tree-sitter extraction and
-usage and deep edge analysis have concrete acceptance targets.
+`OccurrenceRole` surface for declaration and usage queries.
 
 ## `swift/` — intra-module symbols + NotificationCenter pair
 

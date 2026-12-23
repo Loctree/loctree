@@ -1765,7 +1765,7 @@ pub fn detect_exact_twins_with_frameworks(
 
 /// Platform predicate of a `#[cfg(...)]` attribute, kept structural so that
 /// pairwise disjointness can be proven for `all`/`any`/`not` combinations
-/// with nested conditions. Negation keeps the exact
+/// Negation keeps the exact
 /// `target_os` value it negates: `not(target_os = "tvos")` stays compatible
 /// with `target_os = "watchos"`. Non-platform atoms (`feature = "…"`, `test`,
 /// …) become `Unknown`; they can never prove disjointness and negating one
@@ -3020,13 +3020,7 @@ mod tests {
     /// `cross_language` bucketing and for the JSON report's per-location
     /// `language` field (both derived from this function).
     ///
-    /// Note (known limit, documented rather than faked): `TwinLocation` has
-    /// no `language` field of its own — `audit_report.rs` and `for_ai.rs`
-    /// construct it directly,
-    /// so threading `FileAnalysis::language` onto the struct would
-    /// require touching those call sites too. This test locks in the
-    /// narrower, still-real fix: the extension table itself stops
-    /// collapsing Swift/Zig into "other".
+    /// TwinLocation has no language field. Recognize Swift and Zig by extension.
     #[test]
     fn detect_language_recognizes_swift_and_zig() {
         assert_eq!(detect_language("Sources/App/Widget.swift"), Language::Swift);
@@ -3534,7 +3528,7 @@ mod source_evidence_tests {
         assert!(twins[0].exclude_from_score);
     }
 
-    // Test complex cfg
+    // atoms complex cfg
     // predicates (all/any/not) and #[path]-routed platform variants.
 
     #[test]

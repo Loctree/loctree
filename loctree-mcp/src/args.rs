@@ -172,7 +172,7 @@ pub(crate) enum Command {
 pub(crate) enum TokenAction {
     /// Mint a token. The plaintext is printed once and never persisted.
     Create {
-        /// Human-readable token ID, such as `mobile-client`.
+        /// Human-readable token id, for example `example-tailnet`.
         #[arg(long)]
         id: String,
         /// Granted scope; repeatable. Defaults to `context-read`, which is the
@@ -291,7 +291,7 @@ mod tests {
             "token",
             "create",
             "--id",
-            "developer",
+            "example",
             "--scope",
             "context-read",
             "--scope",
@@ -313,7 +313,7 @@ mod tests {
                         ..
                     },
             }) => {
-                assert_eq!(id, "developer");
+                assert_eq!(id, "example");
                 assert_eq!(scopes, vec!["context-read", "admin"]);
                 assert_eq!(namespaces, vec!["loctree"]);
                 assert_eq!(expires_in_days, Some(30));

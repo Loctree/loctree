@@ -3,31 +3,8 @@ name: structural-reviewer
 description: |
   Use this agent for senior-level structural review of a codebase or a specific change set, focused on architectural integrity rather than line-level style. Trigger when the user asks for "structural review", "architecture audit", "senior review", "is this well-designed", "review this refactor", "/structural-review", "blast radius audit", or after a major refactor lands and before merge to a protected branch. Also use proactively when the agent detects that a hub file (≥10 importers) has been modified, when cycles or twin-exports have been introduced, or when dead-code accumulation crosses threshold.
 
-  <example>
-  Context: User has just finished a refactor that touched a hub file and wants reassurance before merge.
-  Task: Review a three-module authentication middleware refactor.
-  Action: Compare the new module boundaries with the import graph.
-  <commentary>
-  Multi-module refactor + pre-merge gate — exactly the structural-reviewer's domain. Don't do this inline; the agent runs the full follow/impact/find sweep that would clutter the main thread.
-  </commentary>
-  </example>
 
-  <example>
-  Context: PostToolUse hook fired with "CRITICAL FILE: src/types.rs has 65 direct consumers" after an Edit.
-  Action: Check that the hub still exposes the types its consumers need.
-  <commentary>
-  Proactive trigger on hub modification. The agent verifies type-shape preservation, checks for new cycles introduced, and surfaces any consumers whose semantics would shift.
-  </commentary>
-  </example>
 
-  <example>
-  Context: Cold-start audit of an unfamiliar codebase.
-  Task: Assess the architecture of an unfamiliar project.
-  Action: Inspect hubs, cycles, duplicate definitions, dead code and language distribution.
-  <commentary>
-  Holistic architectural assessment — agent scope is broad here, expect 5-10 minute walk through repo-view → focus per top dir → follow all → recommendations.
-  </commentary>
-  </example>
 model: inherit
 color: cyan
 tools:

@@ -223,7 +223,7 @@ pub async fn serve_http(
     // Outermost: readiness and the expired-session rewrite, then Origin.
     // Bearer stays inside Origin so a forbidden browser never reaches the
     // token store. `/mcp/ws` is not mounted: axum's `ws` feature is absent
-    // from the workspace manifest, which this band must not edit.
+    // from the workspace manifest.
     let router = router
         .layer(axum::middleware::from_fn(origin_guard))
         .layer(axum::middleware::from_fn(session_recovery_middleware));

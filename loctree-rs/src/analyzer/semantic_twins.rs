@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! [memory] 4 members
-//!   services/a/memory_governor.py   services/b/memory_arbiter.py
-//!   services/c/resource_guard.py    services/d/memory_guard.py
+//!   services/a/memory_governor.py services/b/memory_arbiter.py
+//!   services/c/resource_guard.py services/d/memory_guard.py
 //!   why: shared env MEMORY_LIMIT_GB x4, shared import psutil x4
 //! ```
 //!

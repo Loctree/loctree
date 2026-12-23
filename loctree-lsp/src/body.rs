@@ -42,8 +42,7 @@ pub struct BodyParams {
     /// whose `file` ends with this path are returned.
     #[serde(default)]
     pub file: Option<String>,
-    /// Workspace project root override for project selection
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
 }

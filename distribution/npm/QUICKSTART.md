@@ -113,6 +113,5 @@ the install; it only skips the post-install validation log.
 ## Next steps
 
 - [README.md](./README.md) — overview of the single-wrapper layout
-- [PUBLISHING.md](./PUBLISHING.md) — maintainer publish flow
 - Source: https://github.com/Loctree/loctree
 - Issues: https://github.com/Loctree/loctree/issues

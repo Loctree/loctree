@@ -1,7 +1,7 @@
 //! Read-only query helpers over [`SymbolGraph`].
 //!
-//! Simple linear-scan implementations
-//! back `find --where-symbol`, `slice`, and `impact` once extraction populates
+//! The first implementation used linear scans — enough to
+//! back `find --where-symbol`, `slice`, and `impact` once extraction populated
 //! the graph. The resolver makes `blast_radius` a transitive closure over a
 //! reverse-edge adjacency map and adds the file-level consumer projection
 //! that `slice` composes beside import consumers.

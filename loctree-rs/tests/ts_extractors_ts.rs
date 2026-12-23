@@ -69,7 +69,7 @@ fn ts_dispatch_records_call_sites_as_symbol_usages() {
         .iter()
         .map(|u| u.name.as_str())
         .collect();
-    // Stage 1 records every call_expression: greet(...), formatDate(...),
+    // The extractor records every call_expression: greet(...), formatDate(...),
     // console.log(...) (twice), main(). `name` is the trailing identifier
     // for member expressions.
     assert!(names.contains(&"greet"), "greet call missing: {names:?}");

@@ -5,6 +5,7 @@
 //! `loct find` CLI, mapped to JSON for daemon-mode agent consumption.
 //!
 //!
+//!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
 use std::path::PathBuf;
@@ -52,11 +53,10 @@ pub struct FindParams {
     ///   only `cross_matches` (files where 2+ terms meet); the other
     ///   match buckets are emptied so callers don't reason on partial OR
     ///   hits.
-    ///   bytes for identifier-boundary occurrences and returns them in
-    ///   `literal_matches`; the AST/fuzzy buckets are emptied. At parity
-    ///   with `loct occurrences` / `loct find --literal` — same multi-
-    ///   literal engine (`NameA|NameB` → `match_mode: multi_literal`).
-    ///   "Not found" means not found.
+    /// - `literal` scans source bytes for whole identifiers and returns
+    ///   the matches in `literal_matches`. The AST and fuzzy result lists
+    ///   are empty. As with `loct find --literal`, separate multiple names
+    ///   with `|` to select `match_mode: multi_literal`.
     #[serde(default = "default_mode")]
     pub mode: String,
     /// Optional language tag filter (`rust`, `typescript`, `python`, ...).
@@ -77,8 +77,7 @@ pub struct FindParams {
     /// Cap each match list to this many entries (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Workspace project root override for project selection
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
     /// Opaque cursor returned by any paginated match bucket.
@@ -142,10 +141,10 @@ pub struct FindResponse {
     pub symbol_id: Option<SymbolIdV1>,
     /// Wire version of the symbol-id contract in this response. Always
     /// emitted so clients can probe before relying on body-sensitive
-    /// identifiers.
+    /// behavior (current value: `"v1-string"`).
     pub symbol_id_version: &'static str,
     /// **Literal mode only.** Exact identifier-boundary occurrences from the
-    /// literal search engine, byte-for-byte identical to `loct occurrences` /
+    /// truth layer, byte-for-byte identical to `loct occurrences` /
     /// `loct find --literal`. Absent (omitted from JSON) for every other mode,
     /// so existing clients are unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]

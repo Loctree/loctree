@@ -1896,9 +1896,6 @@ mod tests {
         assert!(md.contains("AicxOperator"));
     }
 
-    /// Absolute AICX store
-    /// paths must never leak into rendered context output, including the
-    /// per-entry chunk hint and the Source-chunk-pointers footer.
     #[test]
     fn pill_aicx_memory_does_not_leak_absolute_aicx_store_paths() {
         let mut pack = fixture_pack();

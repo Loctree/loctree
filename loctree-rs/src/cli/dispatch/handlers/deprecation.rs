@@ -7,7 +7,6 @@
 //!   - `zombie` → use `dead` (same output)
 //!   - `sniff` → use `loct findings` (same output)
 //!
-//! Removal of redundant commands planned for 0.9.0.
 
 /// Print a deprecation warning to stderr (does not break piped output)
 pub fn warn_deprecated(old_cmd: &str, new_cmd: &str) {

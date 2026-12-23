@@ -687,10 +687,9 @@ mod tests {
 
     #[test]
     fn intent_is_failure_rejects_prevention_guidance() {
-        // Prevention advice does not describe an actual failure.
         let intent = make_intent(
             "intent",
-            "Do not modify source files unless smoke test reveals a regression.",
+            "Do not update the baseline unless tests detect a regression.",
         );
         assert_eq!(authority_for_intent(&intent), IntentAuthority::Operator);
     }

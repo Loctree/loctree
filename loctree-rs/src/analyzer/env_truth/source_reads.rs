@@ -794,9 +794,6 @@ mod tests {
         assert!(reads.iter().all(|read| !read.access_kind.contains("TOKEN")));
     }
 
-    /// The live STT
-    /// contract keys are read through `effective_env_string(..)`, never through
-    /// `env::var`, so a `env::var`-only scanner reported them as non-existent.
     #[test]
     fn accessor_wrappers_count_as_reads() {
         let mut reads = Vec::new();

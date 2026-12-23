@@ -1,12 +1,4 @@
-//! Layer 3: RuntimeSemanticAnalyzer, per-runtime semantic interpretation of
-//! the symbol model emitted by Layer 1/2 sensors.
-//!
-//! Distinguish sensors (parsers
-//! deciding "this is a function") and semantic analyzers (deciding "this
-//! function is reachable through case dispatch and classified as `usage`
-//! help-printer idiom").
-//!
-//! Tree-sitter, when adopted, lives in Layer 1; it does not enter this module.
+//! Interpret extracted symbols using runtime conventions such as shell dispatch.
 
 use crate::types::{FileAnalysis, Language};
 use serde::{Deserialize, Serialize};

@@ -4,8 +4,7 @@
  * The VS Code shell for the Context Pill: a `WebviewViewProvider` that owns
  * webview SECURITY (strict CSP + per-render nonce + an inbound message
  * allowlist), ambient binding to the active editor, and posting the
- * `ContextPillViewModel` to the rendered surface
- * in `media/contextPill.{js,css}`.
+ * `ContextPillViewModel` to the webview.
  *
  * This shell does NOT compute analysis: it delegates to `assembleViewModel`
  * over the real `LoctreeGateway` (which structurally satisfies `PillGateway`)

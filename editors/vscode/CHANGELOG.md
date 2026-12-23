@@ -24,9 +24,7 @@ bug, not a supported configuration.
 - Context Atlas card surface is English-only (no mixed-language labels).
 
 ### Fixed
-- Marketplace listing metadata: `repository` / `bugs` / `qna` pointed at the
-  development repository, which produced a dead link for every
-  marketplace visitor. They now point at public Loctree surfaces.
+- Marketplace listing metadata: `repository` / `bugs` / `qna` now link to the public repository.
 - README status bar section referenced a `$(loctree-logo)` codicon that does not
   exist; the entry point actually renders as `$(type-hierarchy)`.
 - Refreshed the lockfile for `fast-uri`, `linkify-it`, `brace-expansion`,

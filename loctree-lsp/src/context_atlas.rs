@@ -7,6 +7,7 @@
 //! themselves. No 124 KB inline payload, no host-truncation risk.
 //!
 //!
+//!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
 
 use std::path::{Path, PathBuf};
@@ -19,8 +20,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, Deserialize, Default, JsonSchema)]
 pub struct ContextAtlasParams {
     /// Optional project root override. When `None`, the LSP backend
-    /// substitutes its workspace root. Only clients managing multiple
-    /// workspaces need this override.
+    /// substitutes its workspace root. Single-workspace clients can omit this field.
     #[serde(default)]
     pub project: Option<PathBuf>,
 }

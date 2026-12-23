@@ -171,12 +171,6 @@ fn swift_slice_reports_symbol_consumers_without_imports() {
         .stdout(predicate::str::contains("DocumentStore"));
 }
 
-/// A nested
-/// `enum Error` flattened into file exports used to give the defining file a
-/// module-sized implicit fan-in: every Swift file using the STDLIB `Error`
-/// became an "importer", and hub ranking mirrored module size. Implicit
-/// edges are now created only for unambiguous, non-stdlib-shadowed type
-/// names, and `who-imports` verifies real symbol usage.
 #[test]
 fn swift_implicit_edges_ignore_stdlib_shadowed_and_ambiguous_names() {
     let cache = tempdir().unwrap();

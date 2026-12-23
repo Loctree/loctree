@@ -1107,7 +1107,7 @@ fn enclosing_site(
 }
 
 #[cfg(test)]
-mod integrator_contract {
+mod memory_link_contract {
     use super::*;
 
     #[test]

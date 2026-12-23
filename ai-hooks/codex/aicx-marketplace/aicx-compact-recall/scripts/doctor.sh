@@ -77,11 +77,9 @@ else
   note "installed payload was tested independently; reinstall before final identity/registry gate"
 fi
 
-# Real C5X direct-file smoke in an isolated HOME. Copy one operator transcript
-# into the disposable home so path validation and discovery cannot touch live
-# Claude/Codex stores during the hook subprocess.
-operator_home="$HOME"
-transcript=$(find "$operator_home/.codex/sessions" -type f -name '*.jsonl' -print0 2>/dev/null \
+# Copy the most recent transcript so the hook only reads a temporary home.
+source_home="$HOME"
+transcript=$(find "$source_home/.codex/sessions" -type f -name '*.jsonl' -print0 2>/dev/null \
   | xargs -0 ls -1t 2>/dev/null | head -n 1 || true)
 [ -f "$transcript" ] || fail "no Codex transcript available for direct-file smoke"
 sid=$(basename "$transcript" | sed -E 's/^.*-([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$/\1/')
@@ -99,9 +97,9 @@ printf '%s' "$payload" | HOME="$home_tmp" USERPROFILE="$home_tmp" \
   AICX_BIN="$aicx_bin" AICX_HOOK_AGENT=codex bash "$plugin/scripts/aicx-precompact.sh"
 elapsed=$((SECONDS - start))
 extract="$home_tmp/.aicx/extracts/codex/${sid}_conversation.md"
-[ -s "$extract" ] || fail "real C5X direct-file conversation extract missing"
+[ -s "$extract" ] || fail "Codex direct-file conversation extract missing"
 [ "$elapsed" -lt 10 ] || fail "precompact extraction took ${elapsed}s (budget <10s)"
-pass "real C5X direct-file extract (${elapsed}s)"
+pass "Codex direct-file extract (${elapsed}s)"
 
 jq -nc --arg sid "$sid" '{session_id:$sid,hook_event_name:"SessionStart",source:"compact"}' \
   | HOME="$home_tmp" USERPROFILE="$home_tmp" AICX_HOOK_AGENT=codex \
@@ -112,5 +110,5 @@ grep -q '^▓▓▓ STATE' "$recall_tmp" || fail "state section missing"
 [ "$(wc -c <"$recall_tmp")" -lt 12000 ] || fail "recall exceeds 12KB budget"
 pass "post-compact recall digest ($(wc -c <"$recall_tmp" | tr -d ' ') bytes)"
 
-printf 'ACTIVATION BOUNDARY: already-running Codex processes require restart/resume/new session; fresh registry proof is not hot-reload proof.\n'
+printf 'Restart Codex or resume the session in a new process to load updated hooks.\n'
 printf 'AICX compact recall source is healthy; source=%s installed=%s.\n' "$source_version" "$installed_version"

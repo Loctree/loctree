@@ -1,21 +1,6 @@
-//! Custom LSP request: `loctree/follow`
-//!
-//! Consolidates the analyzer's structural-signal surface (cycles,
-//! dead exports, twins, hotspots, commands, events, pipelines, ...)
-//! under one verb so daemon-mode agents have one entry point for
-//! "show me the structural smells in this scope" instead of reaching
-//! for seven separate requests.
-//!
-//!
-//! ## Stage 2 truth pass (2026-05-08)
-//!
-//! Stage 2 wired `commands`, `events`, and `pipelines` from the data
-//! that already lives in [`Snapshot::command_bridges`] and
-//! [`Snapshot::event_bridges`]. Stage 3 wires `trace` through the analyzer's
-//! handler trace engine so editor clients can inspect handler evidence through
-//! this same gateway.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders ⓒ 2025-2026 Vetcoders
+//! The `loctree/follow` request returns structural findings for a selected scope.
+//! Commands, events and pipelines use snapshot bridges. Trace requests use
+//! the handler analyzer to locate the relevant implementation.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -41,9 +26,7 @@ const FOLLOW_ITEMS_CURSOR_KIND: &str = "loctree/follow.items";
 
 /// Full advertised scope vocabulary for `loctree/follow`.
 ///
-/// Stays as the wire contract list — every scope a client may pass.
-/// To distinguish "advertised AND wired" from "advertised but stubbed"
-/// (Stage 2 truth pass), see [`IMPLEMENTED_SCOPES`] / [`STUB_SCOPES`].
+/// All recognized scopes. See [`IMPLEMENTED_SCOPES`] and [`STUB_SCOPES`] for availability.
 pub const SUPPORTED_SCOPES: &[&str] = &[
     "cycles",
     "dead",
@@ -90,8 +73,7 @@ pub struct FollowParams {
     /// Cap on emitted items per bucket (default 25).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Workspace project root override for project selection
-    /// (multi-workspace context).
+    /// Workspace project root override. Used in multi-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
     /// Opaque cursor returned by `items.next_cursor`.

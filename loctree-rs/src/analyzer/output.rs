@@ -1561,19 +1561,7 @@ Top duplicate exports (showing {} actionable, {} cross-lang silenced):",
             find_coverage_gaps(&snapshot)
         };
 
-        // One health vector, one number.
-        //
-        // This surface built its own `HealthMetrics` from the raw section
-        // counters. The result could differ from both CLI surfaces.
-        // points below `findings --summary` before ffc13063's successor fixed
-        // those two. It was never fixed here, so on 257a5f82 the HTML gauge
-        // In one case it showed 71 while both CLI surfaces said 84, the discrepancy
-        // the one-scorer rule exists to prevent. Every disagreeing field was
-        // an ungated counter: every strict cycle scored as breaking, lazy
-        // cycles scored as structural (the canonical vector never scores
-        // them), raw dead-export sensor rows instead of graded defects, and
-        // ungated twin/duplicate groups.
-        //
+        // Raw section totals include ungraded exports and lazy cycles.
         // The vector is built by `health_inputs::structural_defects` now, from
         // the same snapshot material, with the same gates. Handler dimensions
         // stay out of the score for the same reason they do on the other two

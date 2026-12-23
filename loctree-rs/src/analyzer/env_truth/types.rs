@@ -257,7 +257,7 @@ pub struct OrphanRead {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EnvWarning {
     /// A higher-precedence declaration is materially older than a
-    /// lower-precedence one. The classic example-app incident: stale SealedSecret
+    /// lower-precedence one. A stale SealedSecret
     /// (highest precedence, slow update cadence) overrides a freshly-edited
     /// `.env` / ConfigMap.
     StaleOverridesFresh {

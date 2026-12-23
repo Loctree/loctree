@@ -10,13 +10,6 @@ set -euo pipefail
 #   APPLE_API_KEY_ID                App Store Connect API key id
 #   APPLE_API_ISSUER_ID             App Store Connect API issuer id
 #
-# History: the original v0.10.x script was deleted at the v0.10.2 baseline
-# (6d398f11) while publish.yml kept calling it. It also authenticated with an
-# Apple ID app-specific password (APPLE_ID / APPLE_TEAM_ID /
-# APPLE_APP_SPECIFIC_PASSWORD) that publish.yml never passed, and signed only
-# `loctree`/`loct` — leaving `loct-mcp` staged by the MCP jobs unsigned, which
-# notarization rejects. This restored version consumes the API-key envs the
-# workflow actually passes and signs every file in the dist dir.
 
 if [[ $# -lt 2 ]]; then
   echo "Usage: $0 <dist-dir> <output-zip>" >&2

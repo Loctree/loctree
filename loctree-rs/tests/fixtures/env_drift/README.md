@@ -1,8 +1,8 @@
-# env_drift fixture
+# Environment precedence fixtures
 
-Synthesises the example-app April-2026 incident pattern.
+These files declare the same database setting in several deployment formats.
 
-- `.env` — fresh local credentials (operator just rotated `DATABASE_URL`).
+- `.env` provides a recently updated local value.
 - `k8s/sealed-secret.yaml` — production SealedSecret with **stale** ciphertext
   for the same `DATABASE_URL`. Tests mtime this file to ~30 days old.
 - `k8s/configmap.yaml` — ConfigMap with **mismatching** plain `DATABASE_URL`

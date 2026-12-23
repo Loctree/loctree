@@ -1,5 +1,6 @@
 //! Multi-token auth with per-token scopes and namespace ACLs.
 //!
+//! Authentication for the MCP server.
 //! Each token is hashed with argon2id at rest. Plaintext is shown once on
 //! creation and never persisted.
 //!
@@ -42,7 +43,7 @@ fn argon2id() -> Argon2<'static> {
 /// A single token entry persisted in tokens.json (v2 schema).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TokenEntry {
-    /// Human-readable identifier, such as "mobile-client".
+    /// Human-readable identifier (for example, "example-phone").
     pub id: String,
     /// Argon2id hash of the token. Plaintext is never stored.
     pub token_hash: String,
@@ -511,7 +512,7 @@ impl AuthManager {
         Ok(result)
     }
 
-    /// Backward-compatible alias for existing callers.
+    /// Compatibility alias for existing callers.
     pub(crate) async fn authorize(
         &self,
         bearer_token: &str,

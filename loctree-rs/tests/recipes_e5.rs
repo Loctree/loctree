@@ -1,10 +1,4 @@
-//!
-//! Covers the findings whose fix lives inside `scan_roots`'s multi-file
-//! exercised as a same-crate inline unit test the way the single-file
-//! end-to-end against small purpose-built fixtures, mirroring the
-//! conventions already proven in `tests/e2e_cli.rs`.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Exercise cross-file resolution through the CLI on small multi-file projects.
 
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
@@ -66,7 +60,7 @@ fn edge_str<'a>(edge: &'a Value, key: &str) -> Option<&'a str> {
 /// the import-edge loop only looks at `analysis.imports` (empty here; there
 /// is nothing to `use`).
 #[test]
-fn g1_rust_path_qualified_call_becomes_a_call_edge() {
+fn rust_path_qualified_call_becomes_a_call_edge() {
     let fixture = fixtures_path().join("recipes_e5_rust_call");
     let edges = snapshot_edges(&fixture);
 
@@ -86,7 +80,7 @@ fn g1_rust_path_qualified_call_becomes_a_call_edge() {
 /// so `ReexportEntry.resolved` (and the corresponding "reexport" graph edge)
 /// stayed `None`/absent forever for every Rust `pub use`.
 #[test]
-fn g4_2_rust_pub_use_reexport_resolves_to_defining_file() {
+fn rust_pub_use_reexport_resolves_to_defining_file() {
     let fixture = fixtures_path().join("recipes_e5_rust_reexport");
     let edges = snapshot_edges(&fixture);
 
@@ -107,7 +101,7 @@ fn g4_2_rust_pub_use_reexport_resolves_to_defining_file() {
 /// impact/cycles' root-relative-keyed lookups. Uses the existing
 /// `zig_project` fixture (main.zig -> helpers.zig), read-only.
 #[test]
-fn g6_zig_import_edges_are_root_relative() {
+fn zig_import_edges_are_root_relative() {
     let fixture = fixtures_path().join("zig_project");
     let edges = snapshot_edges(&fixture);
 
@@ -136,7 +130,7 @@ fn g6_zig_import_edges_are_root_relative() {
 /// of language) looked "unambiguous" even when that one exporter was in a
 /// different language than the usage site.
 #[test]
-fn g8_cross_language_implicit_symbol_edge_is_rejected() {
+fn cross_language_implicit_symbol_edge_is_rejected() {
     let fixture = fixtures_path().join("recipes_e5_swift_python_cross_lang");
     let edges = snapshot_edges(&fixture);
 
@@ -157,7 +151,7 @@ fn g8_cross_language_implicit_symbol_edge_is_rejected() {
 /// global exporter" with no language or call-shape check, wiring
 /// caller.rs -> widget.py out of nothing.
 #[test]
-fn g1_bare_identifier_never_becomes_a_cross_language_call_edge() {
+fn bare_identifier_never_becomes_a_cross_language_call_edge() {
     let fixture = fixtures_path().join("recipes_e5_rust_call_negative");
     let edges = snapshot_edges(&fixture);
 
@@ -178,7 +172,7 @@ fn g1_bare_identifier_never_becomes_a_cross_language_call_edge() {
 /// which file. `crate::diff::analyze()` must wire caller.rs -> diff.rs and
 /// never caller.rs -> perf.rs, even though both export `analyze`.
 #[test]
-fn g1_qualified_call_with_homonyms_resolves_via_qualifier() {
+fn qualified_call_with_homonyms_resolves_via_qualifier() {
     let fixture = fixtures_path().join("recipes_e5_rust_call_homonyms");
     let edges = snapshot_edges(&fixture);
 
@@ -306,7 +300,7 @@ pub fn mentions(_: Option<crate::semantic::Classifier>) {
 }
 
 #[test]
-fn g1_module_mentions_do_not_fabricate_reverse_cross_crate_calls() {
+fn module_mentions_do_not_fabricate_reverse_cross_crate_calls() {
     let fixture = rust_call_identity_fixture();
     let edges = snapshot_edges(fixture.path());
     let caller = "engine/src/callers/mentions.rs";
@@ -326,7 +320,7 @@ fn g1_module_mentions_do_not_fabricate_reverse_cross_crate_calls() {
 }
 
 #[test]
-fn g1_calls_resolve_exact_crate_module_and_receiver_identity() {
+fn calls_resolve_exact_crate_module_and_receiver_identity() {
     let fixture = rust_call_identity_fixture();
     let edges = snapshot_edges(fixture.path());
     for (caller, expected) in [
@@ -362,7 +356,7 @@ fn g1_calls_resolve_exact_crate_module_and_receiver_identity() {
 }
 
 #[test]
-fn g1_unresolved_namespaces_and_foreign_namesakes_stay_uncertain() {
+fn unresolved_namespaces_and_foreign_namesakes_stay_uncertain() {
     let fixture = rust_call_identity_fixture();
     let edges = snapshot_edges(fixture.path());
     let targets: Vec<_> = edges
@@ -376,7 +370,7 @@ fn g1_unresolved_namespaces_and_foreign_namesakes_stay_uncertain() {
 }
 
 #[test]
-fn g1_function_local_module_alias_does_not_escape_its_scope() {
+fn function_local_module_alias_does_not_escape_its_scope() {
     let fixture = rust_call_identity_fixture();
     let edges = snapshot_edges(fixture.path());
     let mut targets: Vec<_> = edges
@@ -392,7 +386,7 @@ fn g1_function_local_module_alias_does_not_escape_its_scope() {
 }
 
 #[test]
-fn g1_ambiguous_module_alias_does_not_choose_a_global_exporter() {
+fn ambiguous_module_alias_does_not_choose_a_global_exporter() {
     let fixture = rust_call_identity_fixture();
     let edges = snapshot_edges(fixture.path());
     assert!(
@@ -425,11 +419,11 @@ fn caller_edge_targets<'a>(edges: &'a [Value], caller: &str) -> Vec<&'a str> {
 ///
 /// These tests were not executed when they were added. Predicted failures
 /// of the resolver as it stands, not a measured red/green result:
-/// - `g1_leaf_helper_call_targets_worker_file_not_sibling_helper` — every
+/// - `leaf_helper_call_targets_worker_file_not_sibling_helper` — every
 ///   filesystem. The item name `helper` is also the sibling file name.
-/// - `g1_leaf_config_new_targets_worker_file_not_sibling_config` —
+/// - `leaf_config_new_targets_worker_file_not_sibling_config` —
 ///   case-insensitive filesystems only. See that test.
-/// - `g1_store_entry_kventry_new_targets_entry_file` — not an expected
+/// - `store_entry_kventry_new_targets_entry_file` — not an expected
 ///   failure. `store/` is a real submodule directory.
 fn rust_leaf_sibling_call_fixture() -> TempDir {
     let fixture = TempDir::new().expect("fixture");
@@ -482,7 +476,7 @@ fn rust_leaf_sibling_call_fixture() -> TempDir {
 }
 
 #[test]
-fn g1_leaf_helper_call_targets_worker_file_not_sibling_helper() {
+fn leaf_helper_call_targets_worker_file_not_sibling_helper() {
     let fixture = rust_leaf_sibling_call_fixture();
     let edges = snapshot_edges(fixture.path());
     let caller = "src/callers/helper_sibling.rs";
@@ -503,7 +497,7 @@ fn g1_leaf_helper_call_targets_worker_file_not_sibling_helper() {
 /// the segment stays an item of `worker.rs`, and the edge is already
 /// `src/api/worker.rs`.
 #[test]
-fn g1_leaf_config_new_targets_worker_file_not_sibling_config() {
+fn leaf_config_new_targets_worker_file_not_sibling_config() {
     let fixture = rust_leaf_sibling_call_fixture();
     let edges = snapshot_edges(fixture.path());
     let caller = "src/callers/config_sibling.rs";
@@ -515,7 +509,7 @@ fn g1_leaf_config_new_targets_worker_file_not_sibling_config() {
 }
 
 #[test]
-fn g1_store_entry_kventry_new_targets_entry_file() {
+fn store_entry_kventry_new_targets_entry_file() {
     let fixture = rust_leaf_sibling_call_fixture();
     let edges = snapshot_edges(fixture.path());
     let caller = "src/callers/store_entry.rs";
@@ -598,8 +592,8 @@ fn impact_consumer_files(fixture: &std::path::Path, target: &str) -> Vec<String>
 
 /// `history.rs` declares `audio_retention` with `#[path]` and has no
 /// `history/` directory. `item.rs` is a sibling module, not that path.
-fn g6_path_history_fixture() -> TempDir {
-    let cargo = cargo_lib("g6_path_history");
+fn path_history_fixture() -> TempDir {
+    let cargo = cargo_lib("path_history");
     write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         (
@@ -636,29 +630,29 @@ fn g6_path_history_fixture() -> TempDir {
 }
 
 #[test]
-fn g6_path_use_reaches_declared_file() {
-    let fixture = g6_path_history_fixture();
+fn path_use_reaches_declared_file() {
+    let fixture = path_history_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "use_lease.rs", &["state/audio_retention.rs"]);
 }
 
 #[test]
-fn g6_path_call_reaches_declared_file() {
-    let fixture = g6_path_history_fixture();
+fn path_call_reaches_declared_file() {
+    let fixture = path_history_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "call_lease.rs", &["state/audio_retention.rs"]);
 }
 
 #[test]
-fn g6_path_field_reaches_declared_file() {
-    let fixture = g6_path_history_fixture();
+fn path_field_reaches_declared_file() {
+    let fixture = path_history_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "field_lease.rs", &["state/audio_retention.rs"]);
 }
 
 #[test]
-fn g6_path_impact_lists_declared_consumer() {
-    let fixture = g6_path_history_fixture();
+fn path_impact_lists_declared_consumer() {
+    let fixture = path_history_fixture();
     let consumers = impact_consumer_files(fixture.path(), "state/audio_retention.rs");
     for caller in ["use_lease.rs", "call_lease.rs", "field_lease.rs"] {
         assert!(
@@ -669,8 +663,8 @@ fn g6_path_impact_lists_declared_consumer() {
 }
 
 #[test]
-fn g6_path_renamed_module_skips_decoy_sibling() {
-    let cargo = cargo_lib("g6_path_rename");
+fn path_renamed_module_skips_decoy_sibling() {
+    let cargo = cargo_lib("path_rename");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod engine;\npub mod caller;\n"),
@@ -690,8 +684,8 @@ fn g6_path_renamed_module_skips_decoy_sibling() {
 }
 
 #[test]
-fn g6_path_other_directory_reaches_declared_file() {
-    let cargo = cargo_lib("g6_path_dir");
+fn path_other_directory_reaches_declared_file() {
+    let cargo = cargo_lib("path_dir");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod ledger;\npub mod caller;\n"),
@@ -707,14 +701,14 @@ fn g6_path_other_directory_reaches_declared_file() {
 }
 
 #[test]
-fn g6_path_leaf_item_stays_on_declaring_file() {
-    let fixture = g6_path_history_fixture();
+fn path_leaf_item_stays_on_declaring_file() {
+    let fixture = path_history_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "leaf_item.rs", &["state/history.rs"]);
 }
 
-fn g6_glob_file_parent_fixture() -> TempDir {
-    let cargo = cargo_lib("g6_glob_file");
+fn glob_file_parent_fixture() -> TempDir {
+    let cargo = cargo_lib("glob_file");
     write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod ledger;\n"),
@@ -730,8 +724,8 @@ fn g6_glob_file_parent_fixture() -> TempDir {
     ])
 }
 
-fn g6_glob_mod_rs_parent_fixture() -> TempDir {
-    let cargo = cargo_lib("g6_glob_mod");
+fn glob_mod_rs_parent_fixture() -> TempDir {
+    let cargo = cargo_lib("glob_mod");
     write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod ledger;\n"),
@@ -748,22 +742,22 @@ fn g6_glob_mod_rs_parent_fixture() -> TempDir {
 }
 
 #[test]
-fn g6_glob_file_parent_reaches_path_target() {
-    let fixture = g6_glob_file_parent_fixture();
+fn glob_file_parent_reaches_path_target() {
+    let fixture = glob_file_parent_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "ledger/reducer.rs", &["ledger/slot_ops.rs"]);
 }
 
 #[test]
-fn g6_glob_mod_rs_parent_reaches_path_target() {
-    let fixture = g6_glob_mod_rs_parent_fixture();
+fn glob_mod_rs_parent_reaches_path_target() {
+    let fixture = glob_mod_rs_parent_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "ledger/reducer.rs", &["ledger/slot_ops.rs"]);
 }
 
 #[test]
-fn g6_glob_parent_import_reaches_snapshot() {
-    let cargo = cargo_lib("g6_glob_import");
+fn glob_parent_import_reaches_snapshot() {
+    let cargo = cargo_lib("glob_import");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod snapshot;\npub mod watch;\n"),
@@ -782,8 +776,8 @@ fn g6_glob_parent_import_reaches_snapshot() {
 }
 
 #[test]
-fn g6_glob_impact_lists_glob_consumer() {
-    let fixture = g6_glob_file_parent_fixture();
+fn glob_impact_lists_glob_consumer() {
+    let fixture = glob_file_parent_fixture();
     let consumers = impact_consumer_files(fixture.path(), "ledger/slot_ops.rs");
     assert!(
         consumers.iter().any(|file| file == "ledger/reducer.rs"),
@@ -792,8 +786,8 @@ fn g6_glob_impact_lists_glob_consumer() {
 }
 
 #[test]
-fn g6_glob_undeclared_sibling_is_not_a_target() {
-    let cargo = cargo_lib("g6_glob_negative");
+fn glob_undeclared_sibling_is_not_a_target() {
+    let cargo = cargo_lib("glob_negative");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod child;\n"),
@@ -811,8 +805,8 @@ fn g6_glob_undeclared_sibling_is_not_a_target() {
     );
 }
 
-fn g6_brace_fixture(mcp: &str) -> TempDir {
-    let cargo = cargo_lib("g6_brace");
+fn brace_fixture(mcp: &str) -> TempDir {
+    let cargo = cargo_lib("brace");
     write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod aicx;\n"),
@@ -826,8 +820,8 @@ fn g6_brace_fixture(mcp: &str) -> TempDir {
 }
 
 #[test]
-fn g6_brace_nested_self_reaches_shell() {
-    let fixture = g6_brace_fixture(
+fn brace_nested_self_reaches_shell() {
+    let fixture = brace_fixture(
         "use super::{Intent, shell::{self}};\n\npub fn go() {\n    shell::parse();\n}\n",
     );
     let edges = snapshot_edges(fixture.path());
@@ -835,17 +829,16 @@ fn g6_brace_nested_self_reaches_shell() {
 }
 
 #[test]
-fn g6_brace_nested_alias_reaches_shell() {
-    let fixture = g6_brace_fixture(
-        "use super::{shell::{self as sh}};\n\npub fn go() {\n    sh::parse();\n}\n",
-    );
+fn brace_nested_alias_reaches_shell() {
+    let fixture =
+        brace_fixture("use super::{shell::{self as sh}};\n\npub fn go() {\n    sh::parse();\n}\n");
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "aicx/mcp.rs", &["aicx/shell.rs"]);
 }
 
 #[test]
-fn g6_brace_impact_lists_brace_consumer() {
-    let fixture = g6_brace_fixture(
+fn brace_impact_lists_brace_consumer() {
+    let fixture = brace_fixture(
         "use super::{Intent, shell::{self}};\n\npub fn go() {\n    shell::parse();\n}\n",
     );
     let consumers = impact_consumer_files(fixture.path(), "aicx/shell.rs");
@@ -856,7 +849,7 @@ fn g6_brace_impact_lists_brace_consumer() {
 }
 
 #[test]
-fn g6_reexport_item_reaches_defining_file() {
+fn reexport_item_reaches_defining_file() {
     let cargo = cargo_lib("mycrate");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
@@ -872,7 +865,7 @@ fn g6_reexport_item_reaches_defining_file() {
 }
 
 #[test]
-fn g6_reexport_alias_reaches_defining_file() {
+fn reexport_alias_reaches_defining_file() {
     let cargo = cargo_lib("mycrate");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
@@ -891,8 +884,8 @@ fn g6_reexport_alias_reaches_defining_file() {
 }
 
 #[test]
-fn g6_reexport_chain_reaches_defining_file() {
-    let cargo = cargo_lib("g6_reexport_chain");
+fn reexport_chain_reaches_defining_file() {
+    let cargo = cargo_lib("reexport_chain");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod cli;\npub use cli::Command;\n"),
@@ -910,7 +903,7 @@ fn g6_reexport_chain_reaches_defining_file() {
 }
 
 #[test]
-fn g6_reexport_workspace_reaches_defining_file() {
+fn reexport_workspace_reaches_defining_file() {
     let fixture = write_fixture(&[
         (
             "Cargo.toml",
@@ -948,7 +941,7 @@ fn g6_reexport_workspace_reaches_defining_file() {
 }
 
 #[test]
-fn g6_reexport_impact_lists_reexport_consumer() {
+fn reexport_impact_lists_reexport_consumer() {
     let cargo = cargo_lib("mycrate");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
@@ -966,8 +959,8 @@ fn g6_reexport_impact_lists_reexport_consumer() {
     );
 }
 
-fn g6_parent_config_fixture() -> TempDir {
-    let cargo = cargo_lib("g6_parent_config");
+fn parent_config_fixture() -> TempDir {
+    let cargo = cargo_lib("parent_config");
     write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod config;\n"),
@@ -981,22 +974,22 @@ fn g6_parent_config_fixture() -> TempDir {
 }
 
 #[test]
-fn g6_parent_super_item_reaches_parent() {
-    let fixture = g6_parent_config_fixture();
+fn parent_super_item_reaches_parent() {
+    let fixture = parent_config_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "config/churn.rs", &["config/mod.rs"]);
 }
 
 #[test]
-fn g6_parent_super_brace_reaches_parent() {
-    let fixture = g6_parent_config_fixture();
+fn parent_super_brace_reaches_parent() {
+    let fixture = parent_config_fixture();
     let edges = snapshot_edges(fixture.path());
     assert_exact_edge_targets(&edges, "config/grouped.rs", &["config/mod.rs"]);
 }
 
 #[test]
-fn g6_parent_impact_lists_parent_consumer() {
-    let fixture = g6_parent_config_fixture();
+fn parent_impact_lists_parent_consumer() {
+    let fixture = parent_config_fixture();
     let consumers = impact_consumer_files(fixture.path(), "config/mod.rs");
     assert!(
         consumers.iter().any(|file| file == "config/churn.rs"),
@@ -1005,8 +998,8 @@ fn g6_parent_impact_lists_parent_consumer() {
 }
 
 #[test]
-fn g6_parent_super_super_reaches_ancestor() {
-    let cargo = cargo_lib("g6_parent_ancestor");
+fn parent_super_super_reaches_ancestor() {
+    let cargo = cargo_lib("parent_ancestor");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod a;\n"),
@@ -1019,8 +1012,8 @@ fn g6_parent_super_super_reaches_ancestor() {
 }
 
 #[test]
-fn g6_parent_impl_reaches_parent() {
-    let cargo = cargo_lib("g6_parent_impl");
+fn parent_impl_reaches_parent() {
+    let cargo = cargo_lib("parent_impl");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod parent;\n"),
@@ -1032,8 +1025,8 @@ fn g6_parent_impl_reaches_parent() {
 }
 
 #[test]
-fn g6_parent_glob_reaches_file_parent() {
-    let cargo = cargo_lib("g6_parent_foo_file");
+fn parent_glob_reaches_file_parent() {
+    let cargo = cargo_lib("parent_foo_file");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod foo;\n"),
@@ -1045,8 +1038,8 @@ fn g6_parent_glob_reaches_file_parent() {
 }
 
 #[test]
-fn g6_parent_glob_reaches_mod_rs_parent() {
-    let cargo = cargo_lib("g6_parent_foo_mod");
+fn parent_glob_reaches_mod_rs_parent() {
+    let cargo = cargo_lib("parent_foo_mod");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod foo;\n"),
@@ -1058,8 +1051,8 @@ fn g6_parent_glob_reaches_mod_rs_parent() {
 }
 
 #[test]
-fn g6_parent_glob_reaches_path_declarer() {
-    let cargo = cargo_lib("g6_parent_path");
+fn parent_glob_reaches_path_declarer() {
+    let cargo = cargo_lib("parent_path");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod owner;\n"),
@@ -1074,8 +1067,8 @@ fn g6_parent_glob_reaches_path_declarer() {
 }
 
 #[test]
-fn g6_parent_inline_cfg_test_adds_no_parent_edge() {
-    let cargo = cargo_lib("g6_parent_inline");
+fn parent_inline_cfg_test_adds_no_parent_edge() {
+    let cargo = cargo_lib("parent_inline");
     let fixture = write_fixture(&[
         ("Cargo.toml", cargo.as_str()),
         ("lib.rs", "pub mod nested;\n"),

@@ -38,7 +38,7 @@ jobs:
 
 ### Full (with SARIF + PR comments)
 
-See [examples/ci/loctree-ci-v2.yml](../examples/ci/loctree-ci-v2.yml)
+See [examples/ci/loctree-ci-v2.yml](../../examples/ci/loctree-ci-v2.yml)
 
 ## Key Commands for CI
 

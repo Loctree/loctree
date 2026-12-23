@@ -1,6 +1,5 @@
 # Loctree Tauri idiom catalog (default).
 # Override via <workspace>/.loctree/idioms/tauri.toml.
-# Source of truth: Layer 3 Tauri runtime semantics.
 
 [[idiom]]
 name = "#[tauri::command]"

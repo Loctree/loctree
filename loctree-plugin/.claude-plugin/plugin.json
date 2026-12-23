@@ -1,7 +1,7 @@
 {
   "name": "loctree",
   "version": "0.14.1",
-  "description": "CANONICAL loctree agent plugin (suite). Structural perception — slice before edit, impact before delete, find before create (incl. multi-literal OR A|B on MCP/LSP/CLI), prism before review. Powered by loctree-mcp + loctree-lsp. Deprecated peer path: suite ./plugin/ (redirect only).",
+  "description": "CANONICAL loctree agent plugin (suite). Structural perception — slice before edit, impact before delete, find before create (incl. multi-literal OR A|B on MCP/LSP/CLI), prism before task review. Powered by loctree-mcp + loctree-lsp. Deprecated peer path: suite ./plugin/ (redirect only).",
   "author": {
     "name": "VetCoders",
     "email": "agents@vetcoders.io",
@@ -20,7 +20,7 @@
     "impact-analysis",
     "polyglot",
     "prism",
-    "review",
-    "vibecrafted"
+    "task review",
+    "code-analysis"
   ]
 }

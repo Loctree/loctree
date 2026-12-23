@@ -1,17 +1,4 @@
-//! Regression suite: no crowd bomb in `audit`, honest `audit` /
-//! `findings`, one canonical barrel-twin pick, bounded stdout, calibrated
-//! `dist`.
-//!
-//! Two layers, on purpose:
-//!
-//! * **Library tests** call the public builders directly (crowd bounding, the
-//!   audit report, the twin selector, the byte budget). They are deterministic
-//!   and need no process.
-//! * **CLI tests** run the real `loct` binary on tiny TempDir fixtures and
-//!   assert on the text/JSON a user would actually see.
-//!
-//! Flags that live in `cli/parser/**` (`--all`, `--full-crowds`) are not
-//! exercised here: that parser belongs to another band.
+//! Audit output limits, duplicate groups and distance calculations.
 
 use assert_cmd::Command;
 use loctree::analysis_reports::audit_json_report;
@@ -112,7 +99,7 @@ fn audit_json_omits_removed_crowds_field() {
     let report = audit_json_report(&AuditFindings::default(), None);
     assert!(
         report.get("crowds").is_none(),
-        "D1-B: removed crowds field must not appear in audit JSON: {report}"
+        "Removed crowds field must not appear in audit JSON: {report}"
     );
     assert!(
         serde_json::to_vec(&report).expect("serialize").len() < 5 * 1024 * 1024,
@@ -147,7 +134,7 @@ fn provenance(root: &str) -> ReportProvenance {
         version: "0.16.0+gtest".to_string(),
         generated_at: "2026-12-15T08:15:50.045811123Z".to_string(),
         root: root.to_string(),
-        git_commit: Some("33c54ef89c835e069db08114e5edf212208c7063".to_string()),
+        git_commit: Some("abcd1234abcd1234abcd1234abcd1234abcd1234".to_string()),
         repo_name: Some("loctree".to_string()),
         git_branch: Some("develop".to_string()),
     }
@@ -166,7 +153,7 @@ fn audit_report_header_has_repo_name_branch_short_sha_and_readable_utc_time() {
         .expect("header line");
 
     assert!(header.contains("`loctree`"), "{header}");
-    assert!(header.contains("branch `develop` @ 33c54ef8"), "{header}");
+    assert!(header.contains("branch `develop` @ abcd1234"), "{header}");
     assert!(header.contains("2026-12-15T08:15:50Z"), "{header}");
     assert!(
         !header.contains("045811123"),
@@ -199,7 +186,7 @@ fn audit_report_header_falls_back_to_the_root_directory_name() {
         !header.contains("/work/"),
         "no absolute path leak: {header}"
     );
-    assert!(header.contains("commit 33c54ef8"), "{header}");
+    assert!(header.contains("commit abcd1234"), "{header}");
 }
 
 #[test]

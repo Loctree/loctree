@@ -1501,7 +1501,7 @@ mod tests {
         assert!(unknown_patterns.is_empty());
     }
     #[test]
-    fn d30_webpack_bundle_signature_is_not_authored_source() {
+    fn webpack_bundle_signature_is_not_authored_source() {
         assert_eq!(
             artifact_class(
                 "assets/graph.js",
@@ -1520,7 +1520,7 @@ mod tests {
         );
     }
     #[test]
-    fn d30_license_banner_does_not_hide_inline_minification() {
+    fn license_banner_does_not_hide_inline_minification() {
         let script = format!(
             "/*!\n{}*/\n{}",
             "license line\n".repeat(20),

@@ -372,7 +372,7 @@ export async function assembleViewModel(gw: PillGateway, scope: Scope): Promise<
     };
   }
 
-  // Literal scope: occurrence-list pill. It does NOT use the shared
+  // Literal scope: occurrence-list pill . It does NOT use the shared
   // impact/health sections (blast/findings/exports/body all stay empty) — a
   // literal is a string match, not a structural target. Assemble from the first
   // page of `literal_matches`, grouped by file.

@@ -20,10 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Both jobs run on
-          # ephemeral GitHub-hosted runners, so no self-hosted host is trusted
-          # with repository code at all. `tests/preflight_contract.sh` fences
-          # this: it refuses any `self-hosted` label reappearing here.
           - name: linux-hosted
             runner: ubuntu-latest
           - name: macos-hosted

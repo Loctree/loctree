@@ -1,17 +1,4 @@
-//! CLI <-> MCP literal parity at the shared-engine seam.
-//!
-//! `loctree-mcp` is a bin crate, so the server itself cannot be imported here;
-//! its `find` tool (modes `literal` and `occurrences`) is exercised end to end
-//! by `find_occurrences_alias_reads_tracked_config_and_marks_more` inside
-//! `src/main.rs`, and `+N more` budget markers by `src/budget.rs`.
-//!
-//! What this file pins is the contract both surfaces are built on: the literal
-//! universe is "snapshot files + tracked config/infra text", scanned by one
-//! engine. The MCP and CLI glue call exactly these two library entry points, so
-//! a query like `LU_LOCAL_API_BASE` cannot return 8 hits on one surface and 0 on
-//! the other without this test (or the glue) changing.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Compare CLI and MCP literal search results.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -28,24 +15,20 @@ fn literal_universe_includes_tracked_config_beside_indexed_sources() {
     fs::create_dir_all(root.join("config")).unwrap();
     fs::write(
         root.join("src/app.ts"),
-        "export const base = process.env.LU_LOCAL_API_BASE;\n",
+        "export const base = process.env.LOCAL_API_BASE;\n",
     )
     .unwrap();
     fs::write(
         root.join(".env.example"),
-        "LU_LOCAL_API_BASE=http://localhost\n",
+        "LOCAL_API_BASE=http://localhost\n",
     )
     .unwrap();
     fs::write(
         root.join("deploy/app.yaml"),
-        "env:\n  - name: LU_LOCAL_API_BASE\n    value: http://svc\n",
+        "env:\n  - name: LOCAL_API_BASE\n    value: http://svc\n",
     )
     .unwrap();
-    fs::write(
-        root.join("config/api.toml"),
-        "base = \"LU_LOCAL_API_BASE\"\n",
-    )
-    .unwrap();
+    fs::write(root.join("config/api.toml"), "base = \"LOCAL_API_BASE\"\n").unwrap();
 
     // The snapshot carries only the analyzed source; everything else is text universe.
     let indexed: HashSet<String> = ["src/app.ts".to_string()].into_iter().collect();
@@ -61,7 +44,7 @@ fn literal_universe_includes_tracked_config_beside_indexed_sources() {
 
     let hits = scan_files_for_literal_query(
         &borrowed,
-        "LU_LOCAL_API_BASE",
+        "LOCAL_API_BASE",
         ScanOptions::default(),
         FileScope::default(),
     );
@@ -81,7 +64,7 @@ fn literal_universe_includes_tracked_config_beside_indexed_sources() {
     // the CLI/MCP 8-vs-0 divergence this band closes.
     let source_only = scan_files_for_literal_query(
         &borrowed[..1],
-        "LU_LOCAL_API_BASE",
+        "LOCAL_API_BASE",
         ScanOptions::default(),
         FileScope::default(),
     );

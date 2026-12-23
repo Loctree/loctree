@@ -367,9 +367,6 @@ pub fn handle_twins_command(opts: &TwinsOptions, global: &GlobalOptions) -> Disp
         None
     };
 
-    // Detect route-level twins — runtime contract drift surface.
-    // Two FastAPI handlers
-    // registered `POST /api/stt`, but the twin detector reported zero groups.
     let mut route_twins = if !opts.dead_only {
         detect_route_twins(&snapshot.files)
     } else {
@@ -828,7 +825,7 @@ pub fn handle_sniff_command(opts: &SniffOptions, global: &GlobalOptions) -> Disp
     let mut dead_count = 0;
 
     let twins = if !opts.dead_only {
-        // The sniff surface was the one remaining direct
+        // (audit): the sniff surface was the one remaining direct
         // `detect_exact_twins` caller — every twins-reporting surface goes
         // through the canonical helper over the same files/include_tests
         // input, with the snapshot's semantic facts applied when present.
@@ -1154,7 +1151,7 @@ mod tagmap_tests {
     use crate::tagmap::tagmap_symbol_usage_kind;
 
     #[test]
-    fn g9_context_only_match_is_not_a_primary_hit() {
+    fn context_only_match_is_not_a_primary_hit() {
         // Two usages share one source line whose *context* mentions "pdu"
         // only in a trailing comment; neither usage's *name* has anything to
         // do with "pdu". Before the fix both surfaced as primary
@@ -1185,7 +1182,7 @@ mod tagmap_tests {
     }
 
     #[test]
-    fn g9_name_match_is_a_primary_hit() {
+    fn name_match_is_a_primary_hit() {
         let keyword_lower = "pdu".to_ascii_lowercase();
         let keyword_normalized = tagmap_normalize(&keyword_lower);
         let hit = tagmap_symbol_usage_kind(
@@ -1198,7 +1195,7 @@ mod tagmap_tests {
     }
 
     #[test]
-    fn g9_no_match_returns_none() {
+    fn no_match_returns_none() {
         let keyword_lower = "pdu".to_ascii_lowercase();
         let keyword_normalized = tagmap_normalize(&keyword_lower);
         assert_eq!(

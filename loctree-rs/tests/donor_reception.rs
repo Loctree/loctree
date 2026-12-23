@@ -1,4 +1,4 @@
-//! Public contracts for the four div0 donor changes, exercised through the CLI.
+//! Public contracts for four integration scenarios, exercised through the CLI.
 use assert_cmd::cargo::cargo_bin_cmd;
 use git2::{Repository, Signature};
 use serde_json::Value;

@@ -152,7 +152,7 @@ impl Default for CacheConfig {
 
 /// Cold-scan parser strategy. `oxc` is the default and tracks current
 /// behavior; `ts` switches JS/TS dispatch over to the
-/// tree-sitter extractor pipeline. Per-language opt-in is intentionally
+/// tree-sitter pipeline. This setting applies to the whole workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalyzerConfig {
@@ -576,8 +576,6 @@ pub fn parse_cache_age(s: &str) -> Option<u64> {
 /// because they want ~1 billion bytes, not 1_073_741_824. Whitespace
 /// is stripped; case is folded.
 ///
-/// A cache can grow to many gigabytes without a
-/// retention policy.
 pub fn parse_cache_size(s: &str) -> Option<u64> {
     let trimmed: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     if trimmed.is_empty() {

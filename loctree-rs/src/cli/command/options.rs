@@ -815,9 +815,6 @@ pub struct TwinsOptions {
 /// finding-suppression file `.loctree/suppressions.toml`). The name collision
 /// is intentional for ergonomics but the surfaces are unrelated.
 ///
-/// Only literal matches are reported here.
-/// For semantic enrichment, see the
-/// `analyzer::suppression_inventory` module docs for the tier boundary.
 #[derive(Debug, Clone, Default)]
 pub struct SuppressionsOptions {
     /// Root directory to scan (defaults to current directory).
@@ -1171,7 +1168,7 @@ pub struct HelpOptions {
 /// Cache subcommand action.
 #[derive(Debug, Clone)]
 pub enum CacheAction {
-    /// List cached buckets. Project-local by default (audit class H): the
+    /// List cached buckets. Project-local by default: the
     /// global inventory walks and stat-samples every bucket, so it requires
     /// the explicit `--all` opt-in.
     List {
@@ -1190,9 +1187,6 @@ pub enum CacheAction {
         project: Option<PathBuf>,
         /// Only clean entries older than this duration (e.g., "7d", "30d")
         older_than: Option<String>,
-        /// Cap total cache size; evict oldest buckets until the remainder
-        /// fits the budget (e.g., "1GB", "500MB", or plain bytes).
-        /// Source hak: 2026-05-23 div0 system-cleanup (16.6 GB cache).
         max_size: Option<String>,
         /// Skip confirmation prompt
         force: bool,

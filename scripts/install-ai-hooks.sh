@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Install the Loctree-first discipline and AICX compaction continuity.
-#
-# This is a runtime installer, not a pile of copy commands. It owns the hook
-# registrations it creates, removes the legacy Memex hook payload, preserves
-# unrelated user hooks, and runs the AICX doctor before claiming success.
+# Install Loctree search hooks and optional AICX conversation recall.
+# Update the selected packages and preserve unrelated hook registrations.
 
 set -euo pipefail
 
@@ -43,8 +40,8 @@ detect_gemini() { command -v gemini >/dev/null 2>&1 || [[ -d "$HOME/.gemini" ]];
 # accordingly; an unrecognised answer aborts the run.
 select_packages() {
     header "Select hook packages"
-    printf '  1) loctree  - map-first guard + structural augmentation\n'
-    printf '  2) aicx     - protected pre/post-compact continuity\n'
+    printf '  1) loctree  - search guard and structural context\n'
+    printf '  2) aicx     - conversation recall after compaction\n'
     printf '  3) all      - both (recommended)\n'
     local choice
     read -rp 'Select [1/2/3]: ' choice
@@ -191,7 +188,7 @@ install_claude() {
     fi
 
     update_claude_settings "$settings"
-    pass "preserved unrelated Claude hooks and removed legacy Memex registrations"
+    pass "updated Claude hook registrations"
 
     if $INSTALL_AICX; then
         if [[ "${AI_HOOKS_SKIP_DOCTOR:-0}" == "1" ]]; then
@@ -288,7 +285,7 @@ install_codex() {
 }
 
 # Installs the Gemini augmentation payload with PostToolUse rewritten to AfterTool,
-# and deliberately installs no AICX hook because that lifecycle is unproven there.
+# without registering AICX recall hooks.
 install_gemini() {
     header "Gemini"
     local hooks_dir="$HOME/.gemini/hooks"
@@ -301,7 +298,7 @@ install_gemini() {
         pass "installed Gemini Loctree augmentation payload"
     fi
     if $INSTALL_AICX; then
-        warn "AICX compact lifecycle is not yet proven for Gemini; no fake continuity hook was installed"
+        warn "AICX conversation recall is unavailable for Gemini"
     fi
 }
 
@@ -326,7 +323,6 @@ run_for_cli() {
 # CLI= (or every detected one), and prints the hook-registry restart notice.
 main() {
     header "AI Hooks Runtime Installer"
-    printf 'Loctree gives sight. AICX preserves continuity.\n'
     select_packages_from_env
 
     local cli_arg="${CLI:-}"
@@ -347,8 +343,8 @@ main() {
     fi
 
     header "Installation complete"
-    $INSTALL_LOCTREE && info "Loctree-first: ordinary first-choice grep/rg is paused; command grep/rg is the deliberate fallback."
-    $INSTALL_AICX && info "AICX continuity: installed only on runtimes with a verified lifecycle contract."
+    $INSTALL_LOCTREE && info "Use loct slice FILE to inspect dependencies and loct impact FILE to find affected consumers."
+    $INSTALL_AICX && info "AICX recall supports Claude and Codex."
     info "Restart or resume running agents; hook registries are not hot-reloaded."
 }
 

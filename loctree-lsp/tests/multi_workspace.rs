@@ -16,7 +16,7 @@ use loctree_lsp::{
 use serde_json::json;
 use tempfile::TempDir;
 
-/// Example monorepo: root + apps/web + apps/api/src + packages/ui.
+/// Example monorepo shape: root + apps/web + apps/api/src + packages/ui.
 ///
 /// Each `.loctree/` carries a `snapshot.json` marker so discovery
 /// treats the parent as a real addressable sub-project. Empty

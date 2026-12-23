@@ -1,14 +1,5 @@
-//! Resource checks for cache and doctor enumeration.
-//!
-//! `loct doctor --cache --scope --json` on a temporary clone walked the
-//! global cache and peaked at 20.8 GiB RSS in 54 s. The repaired contract:
-//!
-//! 1. `--cache`/`--scope` are project-local by default; the global walk
-//!    requires the explicit `--list` (doctor) / `--all` (cache list) opt-in.
-//! 2. Enumeration streams snapshot metadata (no whole-file reads), caps
-//!    per-bucket walks, budgets wall clock, and reports truncation honestly.
-//! 3. Ceiling constants are part of the product contract and enforced here
-//!    against a live binary run, not just documented.
+//! Bound resource use when listing cached snapshots. Read metadata without
+//! loading every analysis graph into memory.
 
 use assert_cmd::Command;
 use serde_json::{Value, json};

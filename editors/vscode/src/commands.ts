@@ -334,7 +334,7 @@ const LOAD_MORE_SENTINEL = Symbol('loctree.loadMore');
  *
  * Pages are accumulated across "Load more…" selections: each subsequent page
  * is fetched via `loadMore(offset)` and appended, so the user never has the
- * whole occurrence set dumped at once (P0 #3). The title reflects
+ * whole occurrence set dumped at once. The title reflects
  * `returned / total` of what has been loaded so far.
  */
 async function presentOccurrences(
@@ -743,7 +743,7 @@ export function registerCommands(
         const LITERAL_PAGE_SIZE = 50;
 
         // Sharpest literal mode: identifier-boundary whole-token scan, per-file
-        // rollup, first page of 50 starting at offset 0 (P0 #2).
+        // rollup, first page of 50 starting at offset 0.
         const queryLiteralPage = async (
             offset: number
         ): Promise<
@@ -794,7 +794,7 @@ export function registerCommands(
             return;
         }
 
-        // Disambiguate by the active file (P0 #4): common names like
+        // Disambiguate by the active file: common names like
         // parse/run/init/load/render resolve to the symbol in the file the
         // user is editing, not the first match in the snapshot. The file is
         // passed relative to the workspace root, and a hover-grade line cap.

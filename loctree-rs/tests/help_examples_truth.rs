@@ -1,7 +1,7 @@
 //! Help-examples-as-tests: every jq example `--help-full` advertises must be
 //! EXECUTABLE against a real snapshot — no nulls, no filter errors.
 //!
-//! Born from a live dead-end (2026-08-19): help promised `.dead_parrots[]`
+//! help promised `.dead_parrots[]`
 //! and `.cycles[]`, README promised `.summary.health_score`, while the
 //! snapshot's top-level keys were barrels/edges/files/metadata/... — agents
 //! got "cannot use null as iterable" from the product's own front door.

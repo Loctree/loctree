@@ -299,9 +299,7 @@ pub struct Collectors<'a> {
 /// callsite contract.
 ///
 /// Re-exported from `loctree-ast` so the cold-scan dispatcher and downstream
-/// analyzers share one shape for tree-sitter call extraction. Stage 1 emits
-/// this from the TS/JS extractors; Stage 2 will swap it into `SymbolUsage`
-/// once parity for member-call resolution lands.
+/// analyzers share one shape for tree-sitter call extraction.
 pub use loctree_ast::CallEntry;
 
 /// An import statement (JS/TS/Python).
@@ -462,13 +460,7 @@ pub struct ExportSymbol {
 /// bare `String`, while the underlying format stays compatible with
 /// every fact already keyed by `<file>::<name>` in the snapshot.
 ///
-/// **Version 2 contract.** The full per-symbol tracking
-/// requires
-/// a stable byte-range / node-id hash so the id survives line moves and
-/// rolls when a body is rewritten. That depends on the
-/// tree-sitter substrate, which is not yet integrated.
-/// Until then, callers must
-/// treat v1 ids as file-coarse: they survive renames within a file only
+/// Treat v1 ids as file-coarse: they survive renames within a file only
 /// when the symbol name is unchanged, and they cannot tell apart "moved
 /// to line N" from "rewritten in place".
 ///
@@ -509,8 +501,7 @@ impl SymbolIdV1 {
 
     /// True when this id carries no string content. Used by serde's
     /// `skip_serializing_if` so back-compatible callers that did not
-    /// populate `symbol_id` keep emitting the same wire shape they did
-    /// before v2.
+    /// populate `symbol_id` keep emitting the same wire shape.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

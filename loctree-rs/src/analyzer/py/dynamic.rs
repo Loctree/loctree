@@ -73,7 +73,7 @@ pub fn detect_sys_modules_injection(content: &str) -> Vec<SysModulesInjection> {
 pub(super) fn detect_dynamic_exec_templates(content: &str) -> Vec<DynamicExecTemplate> {
     let mut templates = Vec::new();
 
-    // Pattern: exec(, eval(, compile(
+    // Pattern: exec(eval(compile(
     let exec_patterns = ["exec(", "eval(", "compile("];
 
     for (line_num, line) in content.lines().enumerate() {

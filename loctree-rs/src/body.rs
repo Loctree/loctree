@@ -1857,10 +1857,6 @@ pub fn neighbor() { let other = 1; other }
 
     #[test]
     fn test_extract_balances_assignment_collection_not_fixed_window() {
-        // A module-level tuple/list/dict constant
-        // has no `{` fn-body brace, so it fell into the fixed 40-line window and
-        // over-captured trailing code. An assignment that opens `(`/`[`/`{` should
-        // balance that bracket and stop at its close.
         let src =
             "FRAMEWORK_LAUNCHER_MARKERS = (\n    \"a\",\n    \"b\",\n)\n\nOTHER = 1\nmore = 2";
         let lines: Vec<&str> = src.lines().collect();
@@ -1893,7 +1889,7 @@ pub fn neighbor() { let other = 1; other }
         assert!(!b.truncated, "a closed indent block is not truncated");
     }
 
-    // ── AST-extent controls ──────────────
+    // ── AST-extent controls  ──────────────
 
     #[test]
     fn test_extract_python_def_indent_extent_excludes_siblings() {
@@ -2221,7 +2217,7 @@ pub fn neighbor() { let other = 1; other }
         let source_path = tmp.path().join("markers.py");
         std::fs::write(
             &source_path,
-            "FRAMEWORK_LAUNCHER_MARKERS = (\n    \"vibecrafted\",\n    \"loctree\",\n)\n",
+            "FRAMEWORK_LAUNCHER_MARKERS = (\n    \"example\",\n    \"loctree\",\n)\n",
         )
         .expect("write source");
 

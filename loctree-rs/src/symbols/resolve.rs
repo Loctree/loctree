@@ -438,7 +438,7 @@ fn enclosing_symbol(
 
 /// Parse supertype names out of a declaration signature (first source line of
 /// the declaration). Swift `class Foo<T: Equatable>: Bar, Baz where ...`,
-/// ObjC `@interface Foo : Bar <P1, P2>`, C++ `class D : public B`.
+/// ObjC `@interface Foo: Bar <P1, P2>`, C++ `class D : public B`.
 fn supertypes_from_signature(signature: &str, language: LanguageId) -> Vec<String> {
     let sig = strip_generic_params(signature);
     let head = sig.split(['{', ';']).next().unwrap_or("");

@@ -36,7 +36,7 @@ fn theme_variables(content: &str) -> Vec<LocalSymbol> {
             "{" => {
                 // Only the `@theme` block itself is a token scope: a nested
                 // block (`@keyframes`/`@media` inside `@theme`) never
-                // introduces a theme token of its own.
+                // declares theme tokens.
                 blocks.push(theme_header);
                 statement_start = true;
                 theme_header = false;
@@ -115,7 +115,7 @@ mod tests {
             .iter()
             .map(|s| (s.name.as_str(), s.kind.as_str(), s.line))
             .collect();
-        // A nested block
+        // Depth control: a variable inside a nested block
         // (`@keyframes`/`@media` within `@theme`) is never a theme token;
         // namespace resets like `--color-*: initial` are.
         assert_eq!(

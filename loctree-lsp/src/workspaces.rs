@@ -400,7 +400,7 @@ pub(crate) fn watcher_scope(
 /// Directory names pruned during workspace discovery.
 ///
 /// They never host meaningful sub-projects and walking `node_modules`
-/// made monorepo discovery slow. Pruning is mandatory, not a
+/// was the original Example monorepo bug — pruning is mandatory, not a
 /// performance suggestion.
 const PRUNED_DIRS: &[&str] = &[
     ".git",

@@ -5,28 +5,8 @@
 //! `# mypy:`, and `# shellcheck disable` directive in the repo as a structured
 //! record (kind / file / line / snippet / rule_id).
 //!
-//! # Literal matching
-//!
-//! This module performs **regex /
-//! literal string matching only**. There is NO embedding-based similarity,
-//! NO LLM classification, NO "this suppression looks suspicious because
-//! semantically similar ones in other files were fixed" scoring. Every match
-//! is reported verbatim with the exact line snippet that triggered it.
-//!
-//! Semantic enrichment (suspicious / stale / similar-to-fixed) lives in the
-//! semantic layer. Any future change
-//! to this module that crosses that boundary MUST be gated behind a clean
-//! `feature = "semantic"` flag (or runtime tier check) and MUST NOT degrade
-//! the local path.
-//!
-//! Why this matters: the silencer surface is one of the highest-leverage
-//! "forgotten gems" detectors in any repo (parked `#[allow(dead_code)]`
-//! frequently flags real work the team forgot about). Keeping it local
-//! means every operator can run `loct suppressions --summary` on day one
-//! without paying for semantic infrastructure. Semantic add-ons later are
-//! pure delta value, never the gate.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! Matches are lexical. The inventory includes the source snippet so callers
+//! can review a directive in context without inferring the author's intent.
 
 use regex::Regex;
 use serde::Serialize;
@@ -46,11 +26,6 @@ use crate::types::Options;
 
 /// Kind of silencer detected at a source-side call site.
 ///
-/// These are the source-side annotations engineers leave in code to mute
-/// linters/checkers — NOT to be confused with `crate::suppressions::SuppressionType`
-/// which models loctree's own finding-suppression file (`.loctree/suppressions.toml`).
-/// Different concepts, similar word — the name collision is documented in
-/// the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SilencerKind {
@@ -1266,13 +1241,6 @@ fn scan_nosemgrep_line(
     if !want(filter, SilencerKind::Nosemgrep) {
         return;
     }
-    // Skip Rust/JS doc-comment context (`///`, `//!`) and lines where the
-    // token sits inside a string literal — these are *documentation about*
-    // silencers, not active silencers. Heuristic: if the `nosemgrep` token
-    // is preceded by a `"` on the same line, it's almost certainly inside a
-    // string literal (test fixture / help text). This is intentionally
-    // conservative; semantic detection of "is this token active?" lives in
-    // a separate pass.
     let trimmed = line.trim_start();
     if trimmed.starts_with("///") || trimmed.starts_with("//!") {
         return;

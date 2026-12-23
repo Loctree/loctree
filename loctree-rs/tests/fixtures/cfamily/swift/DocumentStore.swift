@@ -1,4 +1,4 @@
-// Minimal Swift fixture for symbol graph extraction.
+// Minimal Swift fixture for symbol_graph extraction extraction.
 // Exercises: type definition, protocol conformance, intra-module reference
 // (no `import` between same-module files), and a NotificationCenter
 // post/observe pair keyed on a `Notification.Name` constant.

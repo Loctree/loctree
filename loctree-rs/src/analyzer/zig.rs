@@ -8,9 +8,6 @@
 //! - Identifier usage occurrences (`symbol_usages`, `symbol_usage_names`, `local_uses`)
 //!   for `scan`, `body`, `slice`, `impact`, and `dead`.
 //!
-//! Upgrade path: if the Integrator enables a `tree-sitter-zig` crate in `Cargo.toml`
-//! (see `ast_query/languages.rs`), this module can delegate AST walking directly to
-//! tree-sitter while preserving the exact `FileAnalysis` outputs below.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

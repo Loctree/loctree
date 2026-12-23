@@ -520,14 +520,6 @@ enum SymbolImportEvidence {
 
 /// Verify a regular import edge against a symbol-scoped `who-imports` query.
 ///
-/// A regular (non-reexport, non-implicit) edge only proves "importer
-/// resolves to this file" — reaching the file that defines the queried
-/// symbol otherwise credited EVERY importer of that file as a consumer of
-/// THAT symbol, even when its actual `use` statement named an unrelated
-/// sibling export from the same module (atuin: `who-imports
-/// effective_data_dir` returned 92 files while only 2 actually used it.
-/// Mirrors `implicit_reference_match`'s symbol-precise
-/// discipline, checked against `ImportEntry.symbols` instead of usage sites.
 fn symbol_import_evidence(
     snapshot: &Snapshot,
     edge: &crate::snapshot::GraphEdge,
@@ -662,28 +654,12 @@ pub fn query_who_imports(snapshot: &Snapshot, target: &str) -> QueryResult {
                         to_check.push(edge.from.clone());
                     }
                 } else if edge.is_implicit_symbol() {
-                    // Implicit module-scope edge (Swift-style): a heuristic
-                    // guess, not an import. Only report it when the alleged
-                    // importer actually references the symbol, and point at
-                    // the real reference line. Blind reporting turned every
-                    // file in a Swift module into an "importer"
-                    // in the results.
                     if let Some(m) =
                         implicit_reference_match(snapshot, &edge.from, &current, symbol_name)
                     {
                         results.push(m);
                     }
                 } else {
-                    // Regular import - this proves "importer resolves to
-                    // this file". A symbol-scoped query additionally
-                    // requires the import to actually name the symbol
-                    // because reaching the file that defines
-                    // it is not proof every one of its importers consumes
-                    // THIS symbol rather than a sibling export. Glob imports,
-                    // and importers we have no mirrored ImportEntry data for,
-                    // stay counted (can't prove absence either way);
-                    // file-mode queries (symbol_name == None) are unaffected
-                    // — they ask about the FILE, not a symbol inside it.
                     match symbol_name {
                         Some(sym) => {
                             match symbol_import_evidence(snapshot, edge, &current, sym) {
@@ -1611,11 +1587,6 @@ mod tests {
         );
     }
 
-    /// Swift multi-file module regression:
-    /// `who-imports` must verify `implicit_symbol` edges
-    /// against real symbol usages instead of reporting module membership.
-    /// The snapshot deliberately carries the noisy pre-guard edges (as stale
-    /// snapshots in the field still do).
     fn swift_module_snapshot() -> Snapshot {
         use crate::snapshot::{GraphEdge, IMPLICIT_SYMBOL_EDGE_LABEL};
         use crate::types::{ExportSymbol, SymbolUsage};
@@ -1709,11 +1680,6 @@ mod tests {
         assert_eq!(consumer.line, Some(21));
     }
 
-    /// A symbol-scoped `who-imports` must not
-    /// credit every importer of the DEFINING FILE as a consumer of the
-    /// queried symbol. Module `m` exports both `a` and `b`; file `x` only
-    /// `use`s `a`, file `y` only `use`s `b`. `who-imports a` must return `x`
-    /// alone, not `y`.
     #[test]
     fn who_imports_symbol_excludes_importers_of_sibling_symbols() {
         let mut snapshot = Snapshot::new(vec!["src".to_string()]);
@@ -1850,12 +1816,6 @@ mod tests {
         );
     }
 
-    /// A vendored copy at
-    /// `lua-api-crates/mux/src/pane.rs` must not collide with a genuine
-    /// `mux/src/pane.rs` that also exists in the snapshot. `paths_match`'s
-    /// suffix heuristic alone cannot tell the two apart; `who-imports` must
-    /// require an exact match once the query resolves to a real, distinct
-    /// file.
     #[test]
     fn who_imports_does_not_collide_vendored_path_with_genuine_file() {
         let mut snapshot = Snapshot::new(vec!["src".to_string()]);

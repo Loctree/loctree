@@ -31,8 +31,7 @@ pub struct SliceParams {
     /// (currently 2) when omitted.
     #[serde(default)]
     pub depth: Option<usize>,
-    /// Workspace project root override for project selection
-    /// (multi-workspace context); ignored in single-workspace mode.
+    /// Workspace project root override. Used for multi-workspace routing and ignored in single-workspace mode.
     #[serde(default)]
     pub project: Option<PathBuf>,
     /// Opaque cursor returned by `deps.next_cursor` or

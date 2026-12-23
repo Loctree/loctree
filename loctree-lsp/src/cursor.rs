@@ -130,7 +130,7 @@ mod tests {
 
     fn make_state() -> CursorState {
         CursorState {
-            snapshot_id: "release_1.5.0@7a64f2cb".into(),
+            snapshot_id: "release_1.5.0@abc12345".into(),
             offset: 50,
             kind: "loctree/find".into(),
         }
@@ -169,7 +169,7 @@ mod tests {
     fn kind_mismatch_is_detected() {
         let token = make_state().encode().unwrap();
         let err =
-            CursorState::decode(&token, "release_1.5.0@7a64f2cb", "loctree/slice").unwrap_err();
+            CursorState::decode(&token, "release_1.5.0@abc12345", "loctree/slice").unwrap_err();
         assert_eq!(err.code(), "cursor_kind_mismatch");
         assert!(
             !err.retry(),

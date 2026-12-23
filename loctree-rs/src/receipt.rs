@@ -219,8 +219,8 @@ mod tests {
     #[test]
     fn identity_receipt_verdict_fresh_on_mutual_prefix() {
         let (authority, diag) = identity_verdict(
-            Some("aeada272868478e7e0a1c61090326694b46ed85d"),
-            Some("aeada272"),
+            Some("abcd5678abcd5678abcd5678abcd5678abcd5678"),
+            Some("abcd5678"),
         );
         assert_eq!(authority, ReceiptAuthority::Fresh);
         assert!(diag.is_none());
@@ -228,8 +228,8 @@ mod tests {
 
     #[test]
     fn identity_receipt_verdict_stale_on_wrong_commit() {
-        // A receipt for an earlier commit must be marked stale.
-        let (authority, diag) = identity_verdict(Some("5132faae"), Some("1cb669d4"));
+        // A snapshot from a different commit cannot be fresh.
+        let (authority, diag) = identity_verdict(Some("deaf5678"), Some("abcd1234"));
         assert_eq!(authority, ReceiptAuthority::Stale);
         assert!(diag.unwrap().contains("does not match live HEAD"));
     }
@@ -288,11 +288,11 @@ mod tests {
     fn identity_receipt_serde_roundtrip() {
         let mut receipt = QueryReceipt::unbound();
         receipt.root = Some("/tmp/repo".to_string());
-        receipt.head_full = Some("aeada272868478e7e0a1c61090326694b46ed85d".to_string());
+        receipt.head_full = Some("abcd5678abcd5678abcd5678abcd5678abcd5678".to_string());
         receipt.dirty_fingerprint = Some("clean".to_string());
         receipt.snapshot_fingerprint =
             Some("sha256:loctree-snapshot-authority-v1:deadbeef".to_string());
-        receipt.snapshot_commit = Some("aeada272".to_string());
+        receipt.snapshot_commit = Some("abcd5678".to_string());
         receipt.authority = ReceiptAuthority::Fresh;
 
         let json = serde_json::to_string(&receipt).expect("serialize");

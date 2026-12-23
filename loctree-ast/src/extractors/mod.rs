@@ -1,14 +1,5 @@
-//! `LangExtractor` trait and shared per-language extraction
-//! contract for tree-sitter-backed exports / imports / calls.
-//!
-//! This module is intentionally **thin** and **leaf** — it does not depend on
-//! `loctree-rs` types so it stays cycle-free. Mirroring shapes (`ExportSymbol`,
-//! `ImportEntry`, `CallEntry`) live here as v1 contract; the cold-scan
-//! dispatcher in `loctree-rs` adapts these into the existing `loctree::types`
-//! representations behind a feature flag (`analyzer.parser = "ts"`).
-//!
-//! Stage 1 ships TS/JS only. Other languages (`py`, `rs`, `go`, `css`, `dart`,
-//! SFC) stay queued for Stage 2 — see `docs/plans/lsp/19-cross-language-unified-surface.md`.
+//! Shared types for tree-sitter export, import and call extraction.
+//! The analyzer adapts these types to the snapshot representation.
 
 use crate::{LangParser, LoctreeTree};
 
@@ -27,8 +18,7 @@ pub use ts::TsExtractor;
 ///
 /// Mirrors `loctree::types::ExportSymbol` so the cold-scan dispatcher can
 /// translate without the `loctree-ast` crate taking a reverse dependency on
-/// `loctree`. Once Stage 2 lands and OXC removal is in scope, this becomes the
-/// canonical shape and the duplicate is collapsed.
+/// `loctree`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportSymbol {
     /// Exported name as written in source.
@@ -39,8 +29,7 @@ pub struct ExportSymbol {
     pub export_type: String,
     /// 1-based line number of the declaration, when available.
     pub line: Option<usize>,
-    /// Byte range of the declaration (covers the full export
-    /// statement node, not just the identifier).
+    /// Byte range of the entire export statement.
     pub byte_range: (usize, usize),
 }
 
@@ -77,10 +66,7 @@ pub struct ImportBinding {
 /// call shape — minimum-viable callsite record.
 ///
 /// `name` is the function/method identifier being called. `callee` is the full
-/// callee expression as written (`foo`, `obj.method`, `ns.fn`). Subsequent
-/// stages may upgrade this into structured callee references; Stage 1 keeps it
-/// string-shaped to land the dispatch surface without a deeper graph
-/// commitment.
+/// callee expression as written (`foo`, `obj.method`, `ns.fn`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallEntry {
     /// Trailing identifier of the call expression (rightmost segment of a
@@ -96,18 +82,15 @@ pub struct CallEntry {
 }
 
 /// trait — extends `LangParser` with the three primary cold-scan
-/// extraction surfaces. Stage 1 implements this for TS/JS only.
+/// extraction surfaces for TypeScript and JavaScript.
 pub trait LangExtractor: LangParser {
     /// Walk the tree and emit every export the language considers public
     /// (named, default, re-export). The returned vec preserves source order.
     fn extract_exports(&self, tree: &LoctreeTree) -> Vec<ExportSymbol>;
 
-    /// Walk the tree and emit every import statement (static, type-only,
-    /// side-effect, namespace, dynamic when expressible). Stage 1 covers
-    /// `import_statement` only. Dynamic imports are not yet supported.
+    /// Extract static import statements, excluding dynamic `import()` calls.
     fn extract_imports(&self, tree: &LoctreeTree) -> Vec<ImportEntry>;
 
-    /// Walk the tree and emit every call expression. Stage 1 ships this as
-    /// best-effort. Call resolution may differ from OXC.
+    /// Collect call expressions without resolving their targets.
     fn extract_calls(&self, tree: &LoctreeTree) -> Vec<CallEntry>;
 }

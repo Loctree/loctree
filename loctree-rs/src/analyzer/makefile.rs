@@ -68,7 +68,7 @@ pub fn is_recipe_script_source(source: &str) -> bool {
         .any(|ext| source.len() > ext.len() && source.ends_with(ext))
 }
 
-/// Extract explicit script paths from recipe lines.
+/// (post-audit): extract explicit script paths from recipe lines.
 ///
 /// `focus tools/` used to see the Makefile as a consumer only through the
 /// bare-name call synthesis that removed as fabrication. The honest

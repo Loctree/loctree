@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
-# ============================================================================
-# aicx-precompact.sh — extract current session before compaction
-# ============================================================================
-# TRIGGER: PreCompact hook (manual or auto)
-# PURPOSE: Persist the current Codex conversation from the hook-provided
-#          transcript path directly, without any catalog or corpus scan.
-#
-# REQUIRES: aicx CLI in PATH (~/.cargo/bin/) or AICX_BIN
-# BUDGET: Codex direct-file extraction is normally <1s. No network.
-# OUTPUT: no additionalContext — silent extract; recall belongs to PostCompact.
-# ============================================================================
+# Save the conversation before compaction for use by aicx-postcompact.sh.
+# Requires jq and the aicx CLI. Extraction failures do not block compaction.
 
 set -uo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -45,7 +36,7 @@ elif [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
   if "$aicx_bin" extract codex --file "$transcript_path" --conversation -o "$tmp_extract" \
     >/dev/null 2>"$HOME/.aicx/state/precompact-${agent}-${session_id}.log"; then
     mv -f "$tmp_extract" "$extract"
-    # Atomic freshness manifest: raw → extract. Postcompact refuses stale files.
+    # Store transcript metadata beside the extract for the recall check.
     printf '{"session_id":%s,"agent":%s,"transcript_path":%s,"raw_bytes":%s,"raw_mtime":%s,"extract_path":%s,"ok":true}\n' \
       "$(printf '%s' "$session_id" | jq -Rs .)" \
       "$(printf '%s' "$agent" | jq -Rs .)" \
@@ -57,10 +48,10 @@ elif [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
     rm -f "$HOME/.aicx/state/precompact-${agent}-${session_id}.log"
   else
     rm -f "$tmp_extract"
-    # Fail-closed: never leave a prior extract as "JUST COMPACTED" truth.
+    # Discard earlier extracts if the current extraction failed.
     if [ -f "$extract" ]; then
       rm -f "$extract" "$extract.freshness.json"
-      printf 'PreCompact extract FAILED for %s; removed stale extract so PostCompact cannot lie\n' "$session_id" \
+      printf 'PreCompact extract FAILED for %s; removed the stale extract\n' "$session_id" \
         >>"$HOME/.aicx/state/precompact-${agent}-${session_id}.log"
     fi
   fi

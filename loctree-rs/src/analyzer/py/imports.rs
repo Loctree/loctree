@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn g10_2_resolves_stdlib_over_colliding_local_dir() {
+    fn resolves_stdlib_over_colliding_local_dir() {
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         // An unrelated local package that happens to shadow the stdlib

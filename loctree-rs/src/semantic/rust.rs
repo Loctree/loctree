@@ -12,10 +12,10 @@
 //!
 //! Layer 1 sensor at `analyzer/rust/` is read-only from this module.
 //!
+//! Out of scope:
 //!   - The default pass recognizes derives from syntax. Optional compiler evidence
 //!     is collected by `analyzer::rust::expand` before semantic classification.
 //!   - Tauri command detection
-//! The current implementation uses regular expressions and a state machine.
 //!
 //! Known limitations of the regex/state-machine approach:
 //!   - Strings containing `{` or `}` inside an `impl` block can mislead the
@@ -33,11 +33,7 @@ use crate::semantic::{
 };
 use crate::types::{FileAnalysis, Language, Visibility};
 
-// Declare the axum route detector in this module.
-// An explicit `#[path]` attribute makes the
-// sibling file `semantic/rust_routes.rs` reachable as
-// `semantic::rust::rust_routes` without touching any file outside this
-// module. See the module documentation for details.
+// Keep the Axum detector available through semantic::rust::rust_routes.
 #[path = "rust_routes.rs"]
 pub(crate) mod rust_routes;
 
@@ -733,8 +729,7 @@ fn byte_offset_to_line(content: &str, offset: usize) -> usize {
 /// Strip `// ... ` line comments and `/* ... */` block comments, replacing
 /// stripped chars with spaces so BYTE-offset semantics are preserved: each
 /// stripped char becomes as many spaces as its UTF-8 byte length, so byte
-/// offsets into the stripped text are byte offsets into the original (the
-/// declaration-offset contract for UTF-8).
+/// offsets into the stripped text are byte offsets into the original.
 ///
 /// Naive but adequate after Layer 1 has already filtered non-Rust content:
 ///   - Rust string literals and char literals are skipped intact.

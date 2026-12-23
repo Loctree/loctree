@@ -18,10 +18,10 @@
 //! consume `FileAnalysis::exports` and re-read source content via the validated
 //! semantic I/O layer.
 //!
+//! Out-of-scope:
 //!   - Type-aware reachability (Pyright / mypy integration)
 //!   - AsyncIO event-loop reachability beyond decorator surface
 //!   - Django URL conf parsing (urls.py path() / re_path())
-//! The current implementation uses regular expressions.
 
 use std::path::Path;
 
@@ -1596,7 +1596,7 @@ def runtime():
     }
 
     #[test]
-    fn h5a_dynamic_key_env_read_is_recorded_even_when_name_unresolved() {
+    fn dynamic_key_env_read_is_recorded_even_when_name_unresolved() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let content = r#"
 import os
@@ -1629,7 +1629,7 @@ def load(env_key):
     }
 
     #[test]
-    fn h5a_dynamic_key_forms_cover_getenv_and_subscript() {
+    fn dynamic_key_forms_cover_getenv_and_subscript() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let content = r#"
 import os

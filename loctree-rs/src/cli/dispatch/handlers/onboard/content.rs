@@ -6,8 +6,8 @@
 
 use crate::config::{ConfigScope, OnboardingPreferences};
 
-pub const SECTION_1_TITLE: &str = "1. What Loctree Is (Co to)";
-pub const SECTION_1_SUBTITLE: &str = "Structural perception for the agent era";
+pub const SECTION_1_TITLE: &str = "1. What Loctree Is";
+pub const SECTION_1_SUBTITLE: &str = "Source structure and dependencies";
 
 pub const SECTION_1_POINTS: &[(&str, &str)] = &[
     (
@@ -24,25 +24,25 @@ pub const SECTION_1_POINTS: &[(&str, &str)] = &[
     ),
 ];
 
-pub const SECTION_2_TITLE: &str = "2. How It Works (Jak działa)";
-pub const SECTION_2_SUBTITLE: &str = "100% local & offline — shared truth for CLI and MCP";
+pub const SECTION_2_TITLE: &str = "2. How It Works";
+pub const SECTION_2_SUBTITLE: &str = "Local analysis shared by the CLI and MCP server";
 
 pub const SECTION_2_STAGES: &[(&str, &str)] = &[
     (
         "Stage 1 · Local AST Scan",
-        "Parses source files offline via OXC (JS/TS) and tree-sitter (Rust, Python, C-family) without network egress.",
+        "Extracts symbols and dependencies from local source files.",
     ),
     (
         "Stage 2 · SQLite Snapshot Cache",
         "Persists per-checkout structural facts incrementally in snapshot.db (outside git working trees, LOCT_CACHE_DIR overridable).",
     ),
     (
-        "Stage 3 · Sub-Second Shared Queries",
+        "Stage 3 · Shared Queries",
         "Powers both `loct` CLI and `loctree-mcp` from the same snapshot authority and deterministic receipts.",
     ),
 ];
 
-pub const SECTION_3_TITLE: &str = "3. User Preferences (Konfigurator -> config.toml)";
+pub const SECTION_3_TITLE: &str = "3. User Preferences (config.toml)";
 pub const SECTION_3_SUBTITLE: &str =
     "Choose config scope, cache retention, parser engine, and library filtering";
 
@@ -61,11 +61,11 @@ pub const QUICK_START_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "loct slice <file>",
-        "Surgical 3-layer file context: core + dependencies + consumers",
+        "File context: core + dependencies + consumers",
     ),
     (
         "loct findings",
-        "Canonical structural health findings JSON for agents and CI",
+        "Review structural findings or add --json for automation",
     ),
     (
         "loct twins --subsystems",
@@ -88,10 +88,7 @@ pub const MCP_SNIPPET_JSON: &str = r#"{
 
 pub const RERUN_COMMANDS: &[(&str, &str)] = &[
     ("loct onboard", "Re-open the 5-section terminal wizard"),
-    (
-        "loct onboard --web",
-        "Re-open the local offline Mineral Editorial configurator",
-    ),
+    ("loct onboard --web", "Re-open the local web configurator"),
 ];
 
 pub const MAX_SIZE_PRESETS: &[&str] = &["1GB", "2GB", "5GB", "8GB"];

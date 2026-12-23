@@ -772,18 +772,9 @@ pub(crate) fn analyze_rust_file(
         }
     }
 
-    // To resolve imports inside functions,
-    // harvest `use` statements from the *full original* content (not production_content).
-    // This guarantees fn-body uses like `use crate::watch::{WatchConfig, watch_and_rescan};`
-    // are preserved. Combined with
-    // CrateModuleMap resolution + our strip pass-through, this emits the true
-    // consumer edges so impact/slice/who-imports report the real importer set
-    // (e.g. the CLI handler for watch.rs). Dupe guard prevents double-count.
-    // `#[cfg(test)]` modules stay in this pass: crate-name imports such as
-    // `use loctree::types::...` live there and still produce file edges.
-    // `super` is counted from the inline module that contains the `use`, not
-    // from the file. A file-level `use super::*` is already on the first pass;
-    // the glob climber owns that parent edge.
+    // Scan function-local imports as well as file-level imports. Keep test modules
+    // so crate-qualified imports still produce edges. Resolve `super` relative to
+    // the containing module and deduplicate imports found by the first pass.
     for caps in regex_rust_use().captures_iter(content) {
         let original = caps
             .get(1)
@@ -2123,7 +2114,7 @@ unsafe fn unsafe_helper() {}
 
     #[test]
     fn rust_pub_fn_modifiers_resolve_to_exports() {
-        // Regression (export-side twin of bc31b072): a `pub` fn carrying leading
+        // Regression: a `pub` fn carrying leading
         // modifiers must land in `exports`, not leak into `local_symbols` where it
         // would be mislabeled private. The `pub` fn regex's modifier group
         // `(?:(?:async|const|unsafe)\s+)*` had no `extern` branch, so
@@ -2282,7 +2273,7 @@ fn main() {}
             resolve_rust_import(&imp_license.source, &main_rs_path, &src_dir, root);
         assert_eq!(resolved_license.as_deref(), Some("LICENSE"));
 
-        // Acceptance Check 2: Unresolved path with variable -> jawny unresolved, nie cicho brak
+        // Report a variable path as unresolved instead of dropping the import.
         let imp_dyn = analysis_main
             .imports
             .iter()
@@ -2434,7 +2425,7 @@ fn main() {
     }
 
     #[test]
-    fn a3_raw_string_fixture_pub_fn_is_not_a_real_export_or_local() {
+    fn raw_string_fixture_pub_fn_is_not_a_real_export_or_local() {
         // A `pub fn hello() {}` embedded in a raw-string fixture literal
         // (e.g. a test file holding a sample source) must never be treated
         // as a real declaration by the raw-content pub-decl regex loop.
@@ -2464,7 +2455,7 @@ pub fn hello() {}
     }
 
     #[test]
-    fn g4_1_use_as_alias_splits_symbol_name_and_alias() {
+    fn use_as_alias_splits_symbol_name_and_alias() {
         let content = r#"
 use crate::os::home_unix as platform;
 "#;
@@ -2493,7 +2484,7 @@ use crate::os::home_unix as platform;
     }
 
     #[test]
-    fn h4_brace_nested_use_group_has_no_brace_polluted_symbols() {
+    fn brace_nested_use_group_has_no_brace_polluted_symbols() {
         let content = r#"
 use std::{fs, process::{Command, Stdio}};
 "#;
@@ -2514,7 +2505,7 @@ use std::{fs, process::{Command, Stdio}};
     }
 
     #[test]
-    fn g9_doc_comment_and_string_literal_tokens_are_not_symbol_usages() {
+    fn doc_comment_and_string_literal_tokens_are_not_symbol_usages() {
         let content = r#"//! mentions pdu_helper
 fn pdu_helper() {}
 
@@ -2574,7 +2565,7 @@ fn other() {
     }
 
     #[test]
-    fn h1_non_canonical_emit_method_with_bare_ident_is_not_an_event() {
+    fn non_canonical_emit_method_with_bare_ident_is_not_an_event() {
         let content = r#"
 struct Layout;
 impl Layout {
@@ -2593,7 +2584,7 @@ fn apply(layout: &Layout, committed: bool) {
     }
 
     #[test]
-    fn h1_bare_all_caps_identifier_listen_arg_is_not_an_event() {
+    fn bare_all_caps_identifier_listen_arg_is_not_an_event() {
         let content = r#"
 struct Server;
 impl Server {
@@ -2613,7 +2604,7 @@ fn start(server: &Server) {
     }
 
     #[test]
-    fn h1_doc_comment_emit_call_is_not_an_event() {
+    fn doc_comment_emit_call_is_not_an_event() {
         let content = r#"
 /// window.emit("foo", ());
 fn noop() {}
@@ -2646,7 +2637,7 @@ impl S {
         );
     }
     #[test]
-    fn d30_event_regex_source_is_not_runtime_calls() {
+    fn event_regex_source_is_not_runtime_calls() {
         let analysis =
             analyze_rust_file(include_str!("../regexes.rs"), "src/regexes.rs".into(), &[]);
         assert!(

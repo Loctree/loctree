@@ -1,5 +1,5 @@
 /*
- * W3 parity guard — ContributedLspCommands must match loctree-lsp.xml action ids.
+ * parity guard — ContributedLspCommands must match loctree-lsp.xml action ids.
  *
  * 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents ⓒ 2025-2026 Vetcoders
  */

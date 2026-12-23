@@ -30,7 +30,7 @@ For first-contact orientation: `repo-view` first (cheap), then `context` if more
 
 Structure as a one-paragraph elevator pitch + a small table:
 
-> This Rust workspace has 11 files and 4,281 lines of code. The main entry point is a terminal interface. The dependency graph has no cycles.
+Report the language, file count, entry points and most imported modules.
 
 Then a 3-column table: Language | Files | LOC.
 

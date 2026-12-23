@@ -1263,11 +1263,6 @@ pub struct OccurrenceResults {
 ///   (`.` in `foo.bar`, `(` in `init(`) is that term's exact text, not a
 ///   veto of the split. Real regex OR is `--regex`.
 ///
-/// Covers queries where a caller types
-/// `find 'global_async_runtime|get_tokio_runtime'`, get `fixed_string` total 0
-/// (looking for the pipe character), and fall back to `grep -E` — and the
-/// follow-on class where `foo.bar|baz` used to degrade the same way because
-/// `.` / `(` in *any* term vetoed the split.
 ///
 /// Escaped `\|` keeps the pipe inside a segment.
 pub fn expand_literal_patterns(raw_queries: &[String]) -> Vec<String> {
@@ -1712,7 +1707,7 @@ pub struct FileScope<'a> {
     /// Relative path/prefix to keep, e.g. `src/app.css` or `src/cli`. Leading
     /// `./` and platform separators are normalized. A file matches when it is
     /// exactly this path, ends with `/<scope>`, or lives under that directory
-    /// / path prefix.
+    /// path prefix.
     pub file: Option<&'a str>,
 }
 
@@ -2278,7 +2273,7 @@ pub(crate) fn scope_classification(path: &str, content: Option<&str>) -> ScopeCl
         return ScopeClassification::Production;
     }
 
-    // Extensionless scripts (`bin/vc-theme`, first line `#!/usr/bin/env bash`)
+    // Extensionless scripts (`bin/theme`, first line `#!/usr/bin/env bash`)
     // still carry a real source language; shebang-sniff before the honest
     // Unknown default rather than losing them to a blank extension.
     if ext.is_empty()
@@ -2633,9 +2628,6 @@ fn equals_after_last_token(prefix: &str) -> bool {
 /// buckets — deliberately NOT the shared `excluded:` summary shape, which
 /// still means real exclusion in diff/watch/analysis fences.
 ///
-/// Denominator is the **indexed** universe, not the full working tree. Saying
-/// "repo files" here was a false-completeness signal when gitignored /
-/// unindexed paths still held matches.
 fn coverage_line_for(
     files_scanned: usize,
     files_in_universe: usize,
@@ -3413,7 +3405,7 @@ pub fn enrich_with_snapshot(results: &mut OccurrenceResults, snapshot: &Snapshot
     results.namesakes = index.namesakes();
 }
 
-/// B2 point 2: a short, snapshot-proven label joined from an existing
+/// a short, snapshot-proven label joined from an existing
 /// `FileAnalysis` record whose line matches `occ`, or a coarse file-level
 /// fact when no line-exact record applies. Every branch reads a field the
 /// analyzer already extracted — never a guess.
@@ -3458,7 +3450,7 @@ fn semantic_label_for(file: &FileAnalysis, occ: &LiteralOccurrence) -> Option<St
 /// Count import-edge fan-in per file from the snapshot graph.
 ///
 /// `implicit_symbol` edges (Swift module-scope guesses) are excluded so
-/// the result does not
+/// enclosing_facts fan-in matches hub/metrics truth — never
 /// report module-cluster size as "fan-in".
 fn file_fan_in(snapshot: &Snapshot) -> std::collections::HashMap<String, usize> {
     let mut fan_in: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -3511,12 +3503,7 @@ fn enclosing_facts_for(
 /// 1-indexed inclusive line ranges of `#[cfg(test)]`-gated inline modules
 /// (`#[cfg(test)] mod tests { .. }`) in Rust source text.
 ///
-/// Local twin of `analyzer::rust::preprocess::cfg_test_line_ranges` — kept
-/// private here rather than imported because `analyzer::rust::preprocess` is
-/// a private submodule of `analyzer::rust` (not reachable from
-/// `analyzer::occurrences` without a re-export in `analyzer::rust::mod`,
-/// which is unavailable here). This uses the same
-/// character walk as `strip_cfg_test_modules`, but
+/// As in the Rust preprocessor, walk one character at a time. This function
 /// records line spans instead of stripped content. External module
 /// declarations (`#[cfg(test)] mod foo;`) carry no body lines and are not
 /// included.
@@ -3822,7 +3809,7 @@ struct SnapshotOccurrenceIndex {
     /// `FileAnalysis::language` per snapshot path. Used to gate the global
     /// same-name-uniqueness fallback in [`Self::resolve_occurrence`] so a
     /// shell `x=` never resolves to a same-named Python definition just
-    /// because it happens to be the only one in the snapshot (A1).
+    /// because it happens to be the only one in the snapshot.
     languages: std::collections::HashMap<String, String>,
     /// Forward import-edge targets per file (`from` -> set of `to`), mirroring
     /// [`file_fan_in`]'s source but keyed the other direction. Used by the
@@ -3834,7 +3821,7 @@ struct SnapshotOccurrenceIndex {
     /// from the queried sites' imports (including Rust `mod` declarations) via
     /// [`rust_import_target_path`] so [`Self::qualified_definition`] can narrow
     /// `definition_candidates` to the qualifier's own module before falling
-    /// back to global same-name uniqueness (A2).
+    /// back to global same-name uniqueness.
     qualifier_targets: std::collections::HashMap<(String, String), String>,
 }
 
@@ -4198,7 +4185,7 @@ impl SnapshotOccurrenceIndex {
                     // equally unrelated even though the language matches.
                     // Only trust the sole candidate over a proven import/edge,
                     // or same language when the hit actually LOOKS like a call
-                    // of that name (A1).
+                    // of that name.
                     (self.definition_candidates.len() == 1)
                         .then(|| self.definition_candidates.first().cloned())
                         .flatten()
@@ -4212,7 +4199,7 @@ impl SnapshotOccurrenceIndex {
         }
     }
 
-    /// A1 gate: do the occurrence's file and the candidate's file share a
+    /// do the occurrence's file and the candidate's file share a
     /// known language, per the snapshot's own `FileAnalysis::language`?
     /// `false` whenever either side's language is unknown to the snapshot —
     /// absence of proof is not proof of a match.
@@ -4226,7 +4213,7 @@ impl SnapshotOccurrenceIndex {
         }
     }
 
-    /// A1 gate: is there a proven snapshot import edge from `from` to `to`?
+    /// is there a proven snapshot import edge from `from` to `to`?
     fn has_edge(&self, from: &str, to: &str) -> bool {
         self.edge_targets
             .get(from)
@@ -4471,7 +4458,7 @@ fn context_match_column(context: &str, column: usize, matched_text: &str) -> Opt
 }
 
 /// Extract the `<qualifier>` immediately preceding a `<qualifier>::<ident>`
-/// call/path site on its own line — A2's raw-text half of qualified-call
+/// call/path site on its own line — the text-based part of qualified-call
 /// resolution. `column` is a 1-based char column INTO `context` (translate a
 /// full-line [`LiteralOccurrence::column`] through [`context_match_column`]
 /// first — `context` may be a windowed excerpt of a long line).
@@ -5284,17 +5271,17 @@ mod tests {
 
     #[test]
     fn scope_classification_shebang_sniffs_extensionless_scripts() {
-        // A1/A6: `bin/vc-theme` with no extension but a real bash shebang must
+        // `bin/theme` with no extension but a real bash shebang must
         // not collapse into Unknown when content is available to sniff.
         let content = "#!/usr/bin/env bash\necho hi\n";
         assert_eq!(
-            scope_classification("bin/vc-theme", Some(content)),
+            scope_classification("bin/theme", Some(content)),
             ScopeClassification::Production,
             "shebang-sniffed extensionless script should classify as production"
         );
         // Without content, the honest Unknown default is unchanged (no regression).
         assert_eq!(
-            scope_classification("bin/vc-theme", None),
+            scope_classification("bin/theme", None),
             ScopeClassification::Unknown,
             "no content available to sniff — stay honest, do not guess"
         );
@@ -5628,11 +5615,11 @@ mod tests {
 
         let hits = scan_files_with_scope(
             [
-                ("src/cli/dispatch.rs", "fn handle_find() { TOKEN_W1_01 }"),
+                ("src/cli/dispatch.rs", "fn handle_find() { TOKEN_SCOPED }"),
                 ("src/cli/entrypoint.rs", "fn main() {}"),
-                ("src/lib.rs", "TOKEN_W1_01 in the wrong tree"),
+                ("src/lib.rs", "TOKEN_SCOPED in the wrong tree"),
             ],
-            "TOKEN_W1_01",
+            "TOKEN_SCOPED",
             ScanOptions::default(),
             dir.scan_scope(),
         );
@@ -5647,8 +5634,6 @@ mod tests {
 
     #[test]
     fn scan_files_with_regex_finds_pattern_and_labels_context() {
-        // A literal search can miss a regex pattern
-        // like `100\.[0-9]+\.[0-9]+`. `--regex` actually evaluates the pattern.
         let re = regex::Regex::new(r"100\.[0-9]+\.[0-9]+\.[0-9]+").unwrap();
         let res = scan_files_with_regex(
             [
@@ -5733,7 +5718,7 @@ mod tests {
         );
     }
 
-    /// div0 field crash (2026-09-28): `context` is a WINDOWED snippet of a
+    /// Regression: `context` is a WINDOWED snippet of a
     /// long line, but resolution passed [`qualifier_before`] the occurrence's
     /// full-line column — `chars[idx - 1]` then read past the snippet
     /// ("index out of bounds: the len is 206 but the index is 314") and a
@@ -5785,9 +5770,8 @@ mod tests {
 
     #[test]
     fn sanitize_context_neutralizes_terminal_hostile_codepoints() {
-        // A raw Shift-Out inside a terminal-capture fixture
-        // of the session. Each hostile codepoint gets a *visible* stand-in so
-        // the excerpt stays readable evidence, not a silent deletion.
+        // A raw Shift-Out can switch a terminal into DEC Special Graphics.
+        // Use visible placeholders so control characters remain identifiable.
         for (raw, expected) in [
             ('\u{0E}', '␎'),          // SO — the charset switch that poisoned the pane
             ('\u{1B}', '␛'),          // ESC — CSI/OSC sequence lead-in
@@ -6045,7 +6029,7 @@ mod tests {
     }
 
     #[test]
-    fn a1_same_name_across_languages_does_not_resolve_without_edge() {
+    fn same_name_across_languages_does_not_resolve_without_edge() {
         // A shell `runtime_root=` and a Python `def runtime_root` share a name
         // but nothing else. The old global-uniqueness fallback resolved the
         // shell hit to the Python definition just because it was the
@@ -6163,7 +6147,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_path_qualified_call_resolves_through_mod_declaration() {
+    fn path_qualified_call_resolves_through_mod_declaration() {
         // `diff::analyze(x)` in a file with `mod diff;`, with FOUR `analyze`
         // definitions across the snapshot (including one in diff.rs itself).
         // Global same-name uniqueness can never resolve this ambiguously; the
@@ -6237,7 +6221,7 @@ mod tests {
     }
 
     #[test]
-    fn a4_cfg_test_ranges_resolve_against_snapshot_root_not_cwd() {
+    fn cfg_test_ranges_resolve_against_snapshot_root_not_cwd() {
         // `occ.file` is root-relative, and the old code read it
         // against the process cwd. Here the fixture lives in a temp dir the
         // test NEVER chdirs into; only the snapshot's `metadata.roots` knows
@@ -6268,7 +6252,7 @@ mod tests {
     }
 
     #[test]
-    fn h9_tracked_count_comes_from_the_given_root_not_cwd() {
+    fn tracked_count_comes_from_the_given_root_not_cwd() {
         // cwd A, project B. The tracked denominator must be B's,
         // and with no root it must stay unknown instead of counting whatever
         // repo the process happens to sit in.
@@ -6301,7 +6285,7 @@ mod tests {
     }
 
     #[test]
-    fn a4_cfg_test_mod_hits_downgrade_scope_to_test() {
+    fn cfg_test_mod_hits_downgrade_scope_to_test() {
         // A production `fn analyze` is called again inside an inline
         // `#[cfg(test)] mod tests { .. }` in the SAME file. That call site is
         // test-scoped even though `scope_classification` (path-only) reads the
@@ -6345,7 +6329,7 @@ mod tests {
     }
 
     #[test]
-    fn a5_symbol_usage_count_is_not_file_fan_in() {
+    fn symbol_usage_count_is_not_file_fan_in() {
         // Four files import src/util.rs (file-level fan-in 4), but the
         // specific exported symbol `helper` has zero call sites in this
         // query's hit set. `fan_in` may honestly report 4; `symbol_usages`
@@ -6393,7 +6377,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_namesakes_verdict_flags_distinct_unconnected_definitions() {
+    fn namesakes_verdict_flags_distinct_unconnected_definitions() {
         let mut res = scan_files([("src/a.rs", "pub fn widget() {}\n")], "widget");
         let snapshot: Snapshot = serde_json::from_str(
             r#"{
@@ -6426,7 +6410,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_semantic_label_joins_log_message_at_matching_line() {
+    fn semantic_label_joins_log_message_at_matching_line() {
         let mut res = scan_files(
             [("src/service.rs", "fn run() {\n    let startup = true;\n}\n")],
             "startup",
@@ -7072,7 +7056,7 @@ class AgentConstraints {\n\
     }
 
     #[test]
-    fn h9_tracked_exceeding_scanned_exposes_the_coverage_gap() {
+    fn tracked_exceeding_scanned_exposes_the_coverage_gap() {
         // A fake `tracked` count ahead of `analyses.len()` — no real `git`
         // process spawned — must surface the shortfall instead of the old
         // tautological indexed==scanned==100% claim.
@@ -7102,7 +7086,7 @@ class AgentConstraints {\n\
     }
 
     #[test]
-    fn h9_tracked_at_or_below_scanned_stays_complete() {
+    fn tracked_at_or_below_scanned_stays_complete() {
         let a = FileAnalysis::new("src/a.rs".into());
         let b = FileAnalysis::new("src/b.rs".into());
         let universe = IndexedUniverse::from_analyses_with_tracked(&[a, b], Some(2));
@@ -7118,7 +7102,7 @@ class AgentConstraints {\n\
     }
 
     #[test]
-    fn h9_no_tracked_count_stays_honestly_unknown() {
+    fn no_tracked_count_stays_honestly_unknown() {
         // Non-git dirs (or a failed git call) must not invent a tracked
         // count — `from_analyses`'s own git call already returns `None` for
         // these; this exercises the same contract through the injectable core.
@@ -7150,7 +7134,6 @@ class AgentConstraints {\n\
 
     #[test]
     fn expand_literal_patterns_splits_agent_pipe_or() {
-        // Split a pipe-separated list before searching for its terms.
         let patterns =
             expand_literal_patterns(&["global_async_runtime|get_tokio_runtime".to_string()]);
         assert_eq!(

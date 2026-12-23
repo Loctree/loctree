@@ -45,7 +45,7 @@ It is evidence, not an oracle. Snapshot scope, analyzer coverage, generated code
 | Dead / cycles / twins / hotspots / IPC traces | `follow(project, scope, handler?, class?, limit?, offset?)` | `loct follow <scope>` / `loct twins` / `loct dead` |
 | Structural delta vs Git ref | `diff(project, since, to?, include_artifacts?, with_aicx?, aicx_project?)` | `loct diff --since <REF> [--with-aicx]` |
 | Source-side silencer inventory (literal) | `suppressions(project, kinds?, include_fixtures?)` | `loct suppressions [--kind ...] [--json]` |
-| Conceptual smear gate (`0..15`) before review | `prism(project, task=["a", "b"], aicx_project?)` | `loct prism --task "a" --task "b"` |
+| Conceptual smear gate (`0..15`) | `prism(project, task=["a", "b"], aicx_project?)` | `loct prism --task "a" --task "b"` |
 
 CLI-only surfaces: `loct cache list|stats|prune`, `loct onboard`, `loct env-truth`, `loct findings`, `loct audit`, `loct coverage`, `loct doctor`, `loct routes`, `loct hotspots`, `loct occurrences`, `loct query`, `loct tagmap`.
 

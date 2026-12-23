@@ -184,7 +184,7 @@ pub fn server_capabilities(
                     "implemented_scopes": follow::IMPLEMENTED_SCOPES,
                     "stub_scopes": follow::STUB_SCOPES,
                     "stub_reason": {
-                        "trace": "handler-graph walker not yet portable from CLI; use `loct trace --handler <name>` until Stage 3+"
+                        "trace": "Use `loct trace --handler <name>` to trace a handler."
                     }
                 }),
             ),
@@ -209,7 +209,7 @@ pub fn server_capabilities(
                     "supported_scopes": ["file", "project"],
                     "deferred_scopes": ["symbol"],
                     "deferral_reason": {
-                        "symbol": "Stable byte-range SymbolId requires tree-sitter integration."
+                        "symbol": "Symbol scope requires stable byte-range identifiers."
                     }
                 }),
             ),
@@ -845,6 +845,7 @@ impl Backend {
     /// Custom request handler for `loctree/astQuery`.
     ///
     /// Reparses snapshot files on demand through `loctree-ast`. The handler
+    /// this implementation, the handler
     /// also consults the per-URI [`LiveAstStore`] before falling back to
     /// disk — open JS/TS/TSX documents query their live (possibly
     /// unsaved) tree-sitter tree, while closed files keep the on-disk

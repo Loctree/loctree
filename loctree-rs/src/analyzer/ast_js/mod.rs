@@ -182,7 +182,7 @@ pub(crate) fn analyze_js_file_ast(
 
     visitor.visit_program(&ret.program);
 
-    // Import evidence pass. A file importing any @tauri-apps
+    // (audit): import evidence pass. A file importing any @tauri-apps
     // API (or the legacy `tauri` module) confirms its wrapper-shaped command
     // calls; without that import, a `*Command*`-named wrapper stays an
     // unconfirmed smell, and member-call events on receivers that are not a
@@ -493,8 +493,7 @@ impl<'a> Visit<'a> for JsVisitor<'a> {
                     // pattern-form literal instead — each `${...}` collapsed to
                     // `*` — so route-shaped dynamic literals stay visible to
                     // downstream consumers (e.g. route/endpoint detection).
-                    // NOTE: `StringLiteral` (types.rs) has no `is_dynamic` flag
-                    // so the pattern form is recorded via the plain `value` field.
+                    // StringLiteral stores dynamic patterns in its value field.
                     let mut pattern = String::new();
                     for (i, quasi) in tpl.quasis.iter().enumerate() {
                         pattern.push_str(&quasi.value.raw);

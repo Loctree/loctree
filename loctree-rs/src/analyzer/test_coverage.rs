@@ -337,10 +337,7 @@ fn external_reexport_names(file: &FileAnalysis) -> HashSet<&str> {
 ///
 /// This is a best-effort, FILE-granularity signal only: it does not attempt
 /// to map a specific inline test to the specific export it exercises -
-/// `FileAnalysis` carries no such per-symbol data today, and adding a
-/// dedicated sensor field would require changes to both Rust and Zig.
-/// The parser could record this once per file
-/// instead of every downstream consumer re-reading the file from disk.
+/// FileAnalysis has no per-symbol test data.
 fn inline_test_region(file: &FileAnalysis, content: &str) -> Option<String> {
     match file.language.as_str() {
         "rs" => {
@@ -469,8 +466,7 @@ fn find_uncovered_exports(
     for file in prod_files {
         let external_reexports = external_reexport_names(file);
         for export in &file.exports {
-            // types, consts, re-exports and FFI externs are excluded from
-            // this list entirely (integrator decision - supersedes the
+            // Only functions and methods are testable exports.
             if !super::coverage_gaps::is_testable_export_kind(&export.kind) {
                 continue;
             }
@@ -661,8 +657,7 @@ mod tests {
         );
     }
 
-    /// `exports_without_tests` at all - the kind allowlist
-    /// defense-in-depth for any future kind the allowlist might admit.
+    /// Only functions and methods count as testable exports. Exclude re-exports.
     #[test]
     fn find_uncovered_exports_skips_reexports_by_kind() {
         let mut prod_file = make_prod_file(
@@ -827,7 +822,7 @@ mod tests {
         assert_eq!(report.coverage_percent, 100.0);
         assert_eq!(report.exports_without_tests.len(), 0);
     }
-    /// A file with an inline test module exercising ONLY `add`
+    /// (audit): a file with an inline test module exercising ONLY `add`
     /// must not hand coverage to the untouched `other` export.
     #[test]
     fn inline_test_credit_is_per_symbol_not_per_file() {
@@ -880,7 +875,7 @@ mod tests {
         );
     }
 
-    /// An EMPTY `#[cfg(test)] mod tests {}` proves nothing.
+    /// (audit): an EMPTY `#[cfg(test)] mod tests {}` proves nothing.
     #[test]
     fn empty_inline_test_module_credits_nothing() {
         let tmp = tempfile::tempdir().unwrap();

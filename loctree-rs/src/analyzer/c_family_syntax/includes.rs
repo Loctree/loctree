@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_quote_include_resolves_relative_to_including_file() {
+    fn quote_include_resolves_relative_to_including_file() {
         // main.c sits next to util.h (same directory, "src/").
         let src = "#include \"util.h\"\n#include <stdio.h>\n";
         let imports = parse_includes_resolved(src, "src/main.c");
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_quote_include_climbs_parent_dir_with_dotdot() {
+    fn quote_include_climbs_parent_dir_with_dotdot() {
         let src = "#include \"../shared/util.h\"\n";
         let imports = parse_includes_resolved(src, "src/nested/main.c");
         let entry = &imports[0];
@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_parse_includes_unresolving_shape_is_unchanged() {
+    fn parse_includes_unresolving_shape_is_unchanged() {
         // The production call site (c_family_syntax/mod.rs) still calls the
         // 1-arg `parse_includes`, with no including-file path in scope.
         // It must keep behaving exactly as before this fix.
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn g7_include_edge_target_agrees_with_resolved_path() {
+    fn include_edge_target_agrees_with_resolved_path() {
         let imports = parse_includes_resolved("#include \"util.h\"\n", "src/a.m");
         let edges = include_edges("src/a.m", &imports, LanguageId::ObjC);
         // SymbolId::from_parts encodes as "file::kind::name::hash"; the
@@ -259,11 +259,11 @@ mod tests {
             edges[0].to
         );
     }
-    /// `..` climbing above the repo root is not a resolvable
+    /// (audit): `..` climbing above the repo root is not a resolvable
     /// local include — the old code dropped the excess `..` and fabricated
     /// an in-repo path.
     #[test]
-    fn n10_root_escape_include_stays_unknown() {
+    fn root_escape_include_stays_unknown() {
         let imports = parse_includes_resolved("#include \"../../outside.h\"\n", "src/a.c");
         let entry = imports
             .iter()

@@ -415,7 +415,7 @@ mod tests {
         let findings = legb_findings_in_workspace(src, &file, tmp.path());
         assert_eq!(findings.iter().map(|f| f.line).collect::<Vec<_>>(), [3, 5]);
     }
-    // Test the following LEGB cases.
+    // Test local, enclosing, global and built-in name resolution.
 
     #[test]
     fn read_before_local_import_is_unbound_local() {

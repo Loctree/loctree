@@ -585,7 +585,7 @@ fn run_for_ai(root_list: &[PathBuf], parsed: &ParsedArgs) -> std::io::Result<()>
 /// DB-first structural truth: the snapshot comes from the same freshness
 /// authority as every query command (cached `snapshot.db` when trustworthy),
 /// instead of a cold `scan_roots(cached_analyses: None)` over the whole tree.
-/// Generic JS/TS/Rust syntax & style linting is delegated to `oxlint` / `clippy`
+/// Generic JS/TS/Rust syntax & style linting is delegated to `oxlint` / `clippy`.
 ///
 /// `--summary` always emits the summary JSON (its documented contract). The
 /// full artifact is JSON only on request (`--json`); a bare `loct findings`

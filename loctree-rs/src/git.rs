@@ -492,11 +492,7 @@ impl GitRepo {
         })?;
         crate::snapshot::record_lock_owner(&lock_file);
 
-        // `confined-v1-` namespaces exports produced by this validation
-        // generation. Pre-migration trees (bare `<oid>` directories and their
-        // `<oid>.complete` markers) were never revalidated after symlink
-        // validation was introduced.
-        // codex `aa85a6db`).
+        // Use a distinct cache namespace so older, unvalidated trees cannot be reused.
         let dest = cache_dir.join(format!("confined-v1-{oid_str}"));
         let marker = cache_dir.join(format!("confined-v1-{oid_str}.complete"));
         if dest.is_dir() && marker.is_file() {
@@ -1079,14 +1075,8 @@ fn symlink_target_stays_inside(rel: &Path, target: &str) -> bool {
     true
 }
 
-/// Post-installation check of one installed symlink against the final export
-/// tree. The lexical check above runs against an empty stage, so it cannot
-/// see that a target path travels *through another symlink* whose own target
-/// shifts the resolution outside the export (`p/q/x -> ../..` then
-/// `p/q/y -> x/..`). Walking the real tree closes that chain escape. An absolute
-/// path or a symlink along the
-/// target path, and any `..` that would climb past `root`, disqualifies the
-/// link.
+/// Validate installed symlinks against the final tree. Reject any target that
+/// traverses a symlink or escapes the export root.
 #[cfg(unix)]
 fn export_link_resolves_inside(root: &Path, parent: &Path, target: &Path) -> bool {
     use std::path::Component;

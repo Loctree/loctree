@@ -3,8 +3,7 @@
 **Product:** Loctree Suite (`loct` CLI, `loctree-mcp`, `loctree-lsp`, `loctree`
 library, `report-leptos` / reports, and the VS Code / JetBrains /
 Claude Code editor integrations).
-**Notices version:** 1.0 — generated 2026-06-02 against workspace version `0.11.3`
-(branch `feat/jetbrains-plugin`, commit `b7dff5e6`).
+**Notices version:** 1.0 — generated 2026-06-02 against workspace version `0.11.3`.
 **Owner:** LibraxisAI — support@loctree.com
 
 > **Loctree's own source code is licensed under BUSL-1.1.** See [`LICENSE`](../LICENSE)
@@ -16,7 +15,7 @@ Claude Code editor integrations).
 This document satisfies the attribution and notice-reproduction obligations of the
 permissive and weak-copyleft licenses used by Loctree's dependencies. It is a
 **release artifact** and MUST be shipped with every binary, installer, and editor
-package (see [`commercial/RELEASE_COMPLIANCE_CHECKLIST.md`](../commercial/RELEASE_COMPLIANCE_CHECKLIST.md)).
+package.
 
 ---
 
@@ -114,8 +113,7 @@ source available — satisfied by the public upstream repositories:
 - `option-ext` → https://github.com/soc/option-ext
 
 > If Loctree ever **forks or patches** these crates, the modified files must be
-> released under MPL-2.0 and the source offer updated. Tracked in the release
-> checklist.
+> released under MPL-2.0 and the source offer updated.
 
 ### 2.6 Multi-licensed crates where Loctree elects the permissive option
 
@@ -269,13 +267,3 @@ cargo license -j > licenses/loctree_rs.json          # from loctree-rs/
 cargo license  --avoid-build-deps                    # grouped human review
 # then refresh the grouped tables above and bump the Notices version
 ```
-
-The release gate ([`commercial/RELEASE_COMPLIANCE_CHECKLIST.md`](../commercial/RELEASE_COMPLIANCE_CHECKLIST.md))
-blocks any release whose dependency graph introduces a license not already
-cleared in this document.
-
----
-
-*This file enumerates third-party obligations only. It is not legal advice; see
-[`commercial/LICENSE_COMPLIANCE_REPORT.md`](../commercial/LICENSE_COMPLIANCE_REPORT.md)
-for the audited risk analysis and the legal-review checklist.*

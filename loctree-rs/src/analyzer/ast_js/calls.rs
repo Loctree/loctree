@@ -590,7 +590,7 @@ mod tests {
         assert!(matches!(lazy_import.kind, ImportKind::Dynamic));
     }
 
-    /// H1 RED: `server.listen(PORT)` where PORT is a bare, unresolved
+    /// `server.listen(PORT)` where PORT is a bare, unresolved
     /// identifier (not a string-literal-valued const) must not fabricate an
     /// event listener named "PORT".
     #[test]
@@ -621,7 +621,7 @@ mod tests {
         );
     }
 
-    /// H1 RED: `emitter.emit(someVar)` where someVar is a bare, unresolved
+    /// `emitter.emit(someVar)` where someVar is a bare, unresolved
     /// identifier must not fabricate an event named after the variable.
     #[test]
     fn test_bare_identifier_emit_arg_not_registered_as_event() {
@@ -652,7 +652,7 @@ mod tests {
         );
     }
 
-    /// H2 RED: a bare `*Command`-named function whose argument is a
+    /// a bare `*Command`-named function whose argument is a
     /// hyphenated, event-style label (not a valid Rust command identifier)
     /// must not be treated as a Tauri invoke command bridge.
     #[test]
@@ -846,7 +846,7 @@ export const myValue = 42;
         );
     }
     #[test]
-    fn d30_unknown_expressions_are_not_exact_event_names() {
+    fn unknown_expressions_are_not_exact_event_names() {
         let content = r#"
             emit(resolveName(), {});
             emit(events.current, {});

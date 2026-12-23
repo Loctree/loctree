@@ -1,4 +1,4 @@
-//! Namespace security configuration for HTTP requests.
+//! Namespace configuration for HTTP requests.
 //!
 //! NOT wired into the runtime. The HTTP transport (`crate::http::auth`)
 //! enforces authentication and the `context-read` scope, but it does not map a
@@ -46,10 +46,7 @@ impl Default for NamespaceSecurityConfig {
     reason = "parked config parser; no namespace seam in the HTTP surface yet"
 )]
 impl NamespaceSecurityConfig {
-    /// Load security config from a TOML file.
-    ///
-    /// The HTTP layer handles runtime wiring. This helper keeps
-    /// parsing local to the security module and exposes a typed interface.
+    /// Read namespace settings from a TOML file.
     pub(crate) fn from_toml_str(contents: &str) -> Result<Self> {
         let mut config = Self::default();
 

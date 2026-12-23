@@ -312,8 +312,7 @@ fn rank_top_files(
 /// carries — no need to reach back into a raw `Snapshot`) before
 /// truncating; ties break alphabetically so output stays deterministic.
 ///
-/// Demoting known-dead files is not implemented — `ContextPack` doesn't
-/// carry a cheap per-file "is dead" signal at this call site.
+/// ContextPack has no per-file dead code signal, so this ranks by fan-in alone.
 fn rank_top_files_by_fan_in(
     files: &BTreeSet<String>,
     imports: &[StructuralImport],
@@ -638,10 +637,8 @@ fn prism_recommendation(score: u8) -> &'static str {
     match score {
         0..=4 => "Keep local. No polarization pass required from prism evidence alone.",
         5..=8 => "Capture a local note or tag before implementation continues.",
-        9..=12 => "Create a context-corpus entry and review the results if product truth is split.",
-        _ => {
-            "Review the competing options and document the release decision."
-        }
+        9..=12 => "Record the differences and verify whether separate tasks are needed.",
+        _ => "Separate the tasks and document the expected result for each.",
     }
 }
 

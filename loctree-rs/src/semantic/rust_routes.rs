@@ -1,4 +1,4 @@
-//! Axum route detector.
+//! Detect Axum routes in Rust files.
 //!
 //! This module detects axum's
 //! `.route("path", get(handler))` registration pattern (typically chained
@@ -7,7 +7,6 @@
 //!
 //! ## Wiring
 //!
-//! The route detector runs during analysis:
 //! `analyzer/rust/mod.rs` calls [`detect_axum_routes`] per file at scan
 //! time on original source, so syntax spans retain truthful line numbers.
 //! Comments, string examples and `#[cfg(test)]` items do not count. It assigns the result to

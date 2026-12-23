@@ -872,9 +872,6 @@ mod tests {
 
     #[test]
     fn test_version_after_subcommand_is_literal_query_not_version() {
-        // `loct find --literal --version`
-        // printed loct's OWN version instead of searching for the literal string
-        // "--version". `--version` is global only BEFORE a subcommand.
         let args = vec!["find".into(), "--literal".into(), "--version".into()];
         let result = parse_command(&args).unwrap().unwrap();
         match result.command {
@@ -892,8 +889,6 @@ mod tests {
 
     #[test]
     fn test_double_dash_terminator_carries_flaglike_literal() {
-        // The POSIX `--` workaround must actually work
-        // end-to-end through the global parser: `loct find --literal -- --version`.
         let args = vec![
             "find".into(),
             "--literal".into(),

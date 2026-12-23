@@ -1,10 +1,4 @@
-//! Regression suite: SQLite size, heavy build-dir ignores, subdirectory
-//! read-only safety, `body --file` prefilter, D2-A findings (lint off by
-//! default), `context` target budget and likely tests, and `doctor --json`
-//! parity with its stale in-tree atlas warning.
-//!
-//! Every assertion states the contract it pins; a red test here is a finding to
-//! investigate against the implementation.
+//! Snapshot size, ignored paths, read-only queries and output budgets.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use git2::{Repository, Signature};
@@ -349,7 +343,7 @@ fn findings_default_path_runs_no_disk_lint() {
     for lint in ["react_lint", "ts_lint", "memory_lint"] {
         assert!(
             json.get(lint).is_none(),
-            "D2-B: `{lint}` must be removed from findings JSON: {json}"
+            "`{lint}` must be removed from findings JSON: {json}"
         );
     }
     assert_eq!(json["delegated_linting"]["js_ts"], "oxlint");
@@ -370,7 +364,7 @@ fn findings_default_path_runs_no_disk_lint() {
     for lint in ["react_lint", "ts_lint", "memory_lint"] {
         assert!(
             summary.get(lint).is_none(),
-            "D2-B: summary carries no `{lint}` field: {summary}"
+            "summary carries no `{lint}` field: {summary}"
         );
     }
 

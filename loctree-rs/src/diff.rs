@@ -886,12 +886,12 @@ mod tests {
         assert_eq!(exports.len(), 1);
     }
 
-    /// Artifact fence (w1-b): deleting public_dist/ must not flood the diff
+    /// Artifact fence: deleting public_dist/ must not flood the diff
     /// with "removed exports" from generated bundles.
     #[test]
     fn compare_fenced_cuts_generated_removed_exports() {
         let dist_file = FileAnalysis {
-            path: "public_dist/loctree-landing-2401b7f4.js".to_string(),
+            path: "public_dist/loctree-landing-abcd1234.js".to_string(),
             exports: vec![ExportSymbol::new(
                 "wasm_bindgen".to_string(),
                 "function",

@@ -1024,7 +1024,7 @@ mod tests {
 
     #[test]
     fn fixture_tauri_conf_zero_gaps_shows_tauri_surface() {
-        // Acceptance fixture 1: projekt z tauri.conf.json i zero gapów → Tauri surface widoczna
+        // Show the Tauri section when a manifest exists even without gaps.
         let tauri_tmp = tempdir().expect("tauri tmp dir");
         let tauri_root = tauri_tmp.path();
         fs::write(
@@ -1098,7 +1098,7 @@ mod tests {
     fn fixture_nontauri_repo_with_gaps_has_no_tauri_gate() {
         use crate::analyzer::report::CommandGap;
 
-        // Acceptance fixture 2: non-Tauri repo z gapami → brak Tauri gate
+        // Gaps alone do not enable the Tauri section.
         let nontauri_tmp = tempdir().expect("nontauri tmp dir");
         let nontauri_root = nontauri_tmp.path();
         fs::write(

@@ -11,8 +11,6 @@
 //! Loctree slice composers that operate inside a single `loct context`
 //! invocation, so multiple consumers do not re-shell-out for the same window.
 //!
-//! AICX adds memory to the agent-pack alongside the
-//! structural and runtime/risk overlays.
 //!
 //! # Runtime discovery
 //!
@@ -1066,13 +1064,8 @@ pub struct AicxClient {
     search_cache: Mutex<HashMap<SearchCacheKey, Vec<AicxSearchResult>>>,
 }
 
-/// Per-operation failure tracker for the MCP transport.
-///
-/// Replaces the legacy global `mcp_failed: Mutex<bool>` flag.
-/// A single timeout no longer trips the breaker. The budget
-/// counts consecutive failures within a rolling time window, trips only
-/// after the threshold is exceeded, and auto-resets when the window
-/// passes.
+/// Track consecutive transport failures per operation within a rolling time window.
+/// Reset the budget when the window expires.
 #[derive(Debug)]
 struct FailureBudget {
     state: Mutex<FailureBudgetState>,

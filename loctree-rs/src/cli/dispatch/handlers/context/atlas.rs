@@ -1343,7 +1343,7 @@ fn card_line_label(card: &ContextAtlasCard) -> String {
 
 /// Dispatch a card kind to its dense-markdown renderer. Unknown kinds fall
 /// back to the generic JSON card so a future card never ships silently empty
-/// (kanon v4: `render_json_card` stays as fallback, zero calls for 00-05).
+/// (`render_json_card` stays as fallback, zero calls for 00-05).
 /// Cards 00 (core) and 03 (intent) are rendered directly by
 /// `materialize_context_atlas` — both read the overlay layer, not the
 /// pack alone.
@@ -1602,7 +1602,7 @@ fn render_core_card(pack: &ContextPack, source: &IntentCardSource) -> CardBody {
     );
 
     md.push_str("\n## Risk Summary\n\n");
-    // Projection of the hotspots domain (owner: karta 01) — top-5 pointer
+    // Projection of the hotspots domain (owner: card 01) — top-5 pointer
     // lines only, never the full register.
     let mut ranked: Vec<&HighFanInFile> = pack.risk.high_fan_in.iter().collect();
     ranked.sort_by(|a, b| b.importers.cmp(&a.importers).then(a.file.cmp(&b.file)));
@@ -1727,8 +1727,8 @@ fn render_structural_card(pack: &ContextPack) -> CardBody {
         }
     }
 
-    // Hotspots share the Hubs section — karta 01 owns the hotspots domain
-    // (manifest `domain_owners`); karta 05 keeps a one-line reference only.
+    // Hotspots share the Hubs section — card 01 owns the hotspots domain
+    // (manifest `domain_owners`); card 05 keeps a one-line reference only.
     if pack.risk.hotspots.is_empty() {
         md.push_str(&empty_section_line("hotspots in pack", hubs.len()));
     } else {
@@ -1747,7 +1747,7 @@ fn render_structural_card(pack: &ContextPack) -> CardBody {
     }
 
     md.push_str("\n## Consumers per hub (DECISION-COMPLETE: all edges inline, grouped)\n\n");
-    // target -> importer-dir -> importer basenames. Grammar (kanon v4):
+    // target -> importer-dir -> importer basenames. Grammar:
     // `hub ← dir/{a,b}` expands deterministically to `edge:<hub>:<dir>/<a>` …
     let mut edges: BTreeMap<&str, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     let mut resolved_edges = 0usize;
@@ -1850,7 +1850,7 @@ fn render_structural_card(pack: &ContextPack) -> CardBody {
 
     md.push_str("\n## Reachability — domain owner: this card\n\n");
     // Reachability = import graph (this card) composed with runtime
-    // entrypoints; the domain lives here per manifest `domain_owners`, karta
+    // entrypoints; the domain lives here per manifest `domain_owners`, card
     // 02 keeps a one-line reference.
     let reachability = &pack.runtime.reachability;
     if reachability.is_empty() {
@@ -2567,7 +2567,7 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
     md.push_str("runtime execution, delivery acceptance, and verification results: not measured; structural freshness does not establish product health\n");
 
     md.push_str("\n## Actions\n\n");
-    // Command guidance is owned by karta 00 (Safe Next Commands) — a copy of
+    // Command guidance is owned by card 00 (Safe Next Commands) — a copy of
     // power_path here would duplicate the domain; 05 keeps the pointer plus
     // an honest corpus count.
     md.push_str(&format!(
@@ -2579,7 +2579,7 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
         "This Risk Register does not include full source content. Use `loct slice`/`loct impact` for exact file-level surgery.",
     ));
     // Receipt is empty since the hotspots domain (with its fact ids)
-    // moved to karta 01 per manifest `domain_owners`. The machine payload
+    // moved to card 01 per manifest `domain_owners`. The machine payload
     // still carries the risk slice — cross-card payload duplication is legal;
     // markdown-surface and receipt duplication is not.
     finish_card(
@@ -2589,17 +2589,7 @@ fn render_risk_card_with_intent(pack: &ContextPack, intent_stale: Option<&str>) 
     )
 }
 
-/// Hard cap on lines for each Atlas card body (JSON payload only — frame
-/// lines like the header / lead / footer are added on top). Mirrors the
-/// and surface the truncation honestly when it does.
-///
-/// The Memory Trail card was emitting
-/// 740 lines / 35 KB out of a ~50 KB atlas (87 % of total bytes). Without
-/// a per-card cap, one fat slice silently pushed the other five cards
-/// payload to `ATLAS_CARD_JSON_LINE_CAP` lines and appends a clear
-/// `// truncated: N more lines, run \`loct context --full --json\` for
-/// raw data` marker so the operator never reads a clipped card as
-/// canonical truth.
+/// Maximum JSON payload lines per card, excluding headings and footers.
 pub(crate) const ATLAS_CARD_JSON_LINE_CAP: usize = 1000;
 
 fn render_json_card(
@@ -2691,7 +2681,7 @@ fn payload_is_empty(value: &serde_json::Value) -> bool {
     }
 }
 
-/// FactSet of karta 01 — the owner of the hubs/edges + hotspots + authority +
+/// FactSet of card 01 — the owner of the hubs/edges + hotspots + authority +
 /// reachability domains (manifest `domain_owners`): one
 /// `edge:<target>:<importer>` per resolved import edge, `hub:<file>` per
 /// high-fan-in file, `hotspots:<file>` per hotspot, `authority:<Label>` per
@@ -2732,7 +2722,7 @@ fn structural_coverage_receipt(pack: &ContextPack) -> Vec<FactId> {
 }
 
 /// FactSet of the runtime payload: dispatch edges, env contracts per consumer
-/// file, and entrypoint hints (karta 02 grammar). Unreached surfaces moved to
+/// file, and entrypoint hints (card 02 grammar). Unreached surfaces moved to
 /// card 01 with the reachability domain.
 fn runtime_coverage_receipt(runtime: &RuntimeSlice) -> Vec<FactId> {
     let mut facts = Vec::new();
@@ -2757,7 +2747,7 @@ fn runtime_coverage_receipt(runtime: &RuntimeSlice) -> Vec<FactId> {
 }
 
 /// FactSet of the verification payload: `gate:<command>` per verification gate
-/// and `test:<path>` per likely test (karta 04 grammar) — the payload now
+/// and `test:<path>` per likely test (card 04 grammar) — the payload now
 /// carries `verification_gates`, so the `gate:` facts are in.
 fn verification_coverage_receipt(action: &ActionSlice) -> Vec<FactId> {
     let mut facts: Vec<FactId> = action
@@ -2824,7 +2814,7 @@ mod tests {
 
     /// Test-side mirror of the verifier grammar (`tools/atlas_factset_check.py`):
     /// reconstruct base-fact ids from rendered card lines. Grammar frozen in
-    /// `docs/contracts/atlas-card-format.md` (kanon v4).
+    /// `docs/contracts/atlas-card-format.md`.
     fn parse_card_facts(md: &str) -> BTreeSet<String> {
         let mut facts = BTreeSet::new();
         for raw in md.lines() {
@@ -3421,10 +3411,6 @@ mod tests {
         assert_eq!(catalog_tasks, task_dirs.len());
     }
 
-    /// A large JSON card body
-    /// must be truncated to the per-card line cap and append a clearly
-    /// labelled tail so the operator never reads a clipped card as
-    /// canonical truth.
     #[test]
     fn cap_json_payload_truncates_with_marker_pointing_at_sibling() {
         let big: String = (0..1500)
@@ -3472,9 +3458,6 @@ mod tests {
         );
     }
 
-    /// A card exceeding its limit must keep
-    /// the complete payload around (for the sibling artifact) and embed an
-    /// on-card marker pointing at that concrete file.
     #[test]
     fn render_json_card_overflow_carries_full_payload_and_marker() {
         let pack = ContextPack::empty(ProjectIdentity {
@@ -3588,9 +3571,6 @@ mod tests {
         );
     }
 
-    /// The manifest must explicitly
-    /// flag partial cards and name the concrete complete artifact, instead of
-    /// silently quoting a line count for a clipped card.
     #[test]
     fn manifest_marks_partial_cards_and_points_to_full_artifact() {
         let manifest = ContextAtlasManifest {
@@ -3856,7 +3836,7 @@ mod tests {
     /// Cards carry a filled coverage receipt
     /// whose fact ids follow the frozen `kind:path[:detail]` grammar, with
     /// domain ownership per manifest `domain_owners` — hubs + hotspots +
-    /// authority + reachability on karta 01, gates on karta 04, karta 05
+    /// authority + reachability on card 01, gates on card 04, card 05
     /// receipt empty (reference-only card).
     #[test]
     fn coverage_receipts_cover_structural_runtime_and_risk_facts() {
@@ -3890,7 +3870,7 @@ mod tests {
         assert_eq!(
             fact_count_of("risk"),
             0,
-            "hotspots moved to card 01, so the risk receipt is empty"
+            "hotspots domain moved to card 01 — risk receipt is empty"
         );
 
         let receipts = receipt_fact_map(&atlas_dir);
@@ -4256,7 +4236,7 @@ mod tests {
                 {
                     "intent_id": "int1:hubthesis0000001",
                     "target": { "kind": "path", "path": "src/types.rs" },
-                    "thesis": "centralizacja shared types utrzymana; rozbicie odrzucone",
+                    "thesis": "keep shared types together",
                     "status": "current",
                     "authority": "operator_confirmed",
                     "verification_status": "verified",
@@ -4269,7 +4249,7 @@ mod tests {
                 {
                     "intent_id": "int1:repothesis000001",
                     "target": { "kind": "repo" },
-                    "thesis": "force-feed pełnej struktury; on-demand zakazany dla warstwy bazowej",
+                    "thesis": "load the index at startup",
                     "status": "current",
                     "authority": "agent_derived",
                     "verification_status": "unverified",
@@ -4355,23 +4335,23 @@ mod tests {
         assert!(md.contains("\nsrc/types.rs\n"));
         assert!(
             md.contains(
-                "  ✓[V] 2026-07-12 · operator_confirmed · centralizacja shared types utrzymana; rozbicie odrzucone · session 11111111 §turn-42"
+                "  ✓[V] 2026-07-12 · operator_confirmed · keep shared types together · session 11111111 §turn-42"
             ),
             "hub thesis must follow the golden grammar: {md}"
         );
         // Repo-wide thesis keeps the opaque chunk ref verbatim.
         assert!(md.contains("## Repo-wide"));
-        assert!(md.contains("  ✓[U] 2026-07-13 · agent_derived · force-feed"));
+        assert!(md.contains("  ✓[U] 2026-07-13 · agent_derived · load the index"));
         assert!(md.contains("· chunk:deadbeef01"));
         // Anti-recommendation renders ✗ and the current+refuted entry is
         // demoted there — ✓[R] never appears.
         assert!(md.contains("## Anti-recommendations (AicxFailure)"));
-        assert!(md.contains("✗[V] 2026-06-30 · operator_confirmed · shadow-cleanup"));
+        assert!(md.contains("✗[V] 2026-06-30 · operator_confirmed · preserve existing"));
         assert!(md.contains("✗[R] 2026-07-01 · inferred · producer-side contract violation"));
         assert!(!md.contains("✓[R]"), "refuted ⊥ current: {md}");
         // Superseded history collected at the end, ⊘-marked.
         let superseded_pos = md.find("## Superseded").expect("superseded section");
-        assert!(md[superseded_pos..].contains("⊘[V] 2026-06-04 · agent_derived · per-plik"));
+        assert!(md[superseded_pos..].contains("⊘[V] 2026-06-04 · agent_derived · replace files"));
         for section in ["## Per-hub", "## Repo-wide", "## Anti-recommendations"] {
             assert!(
                 md.find(section).expect("section") < superseded_pos,

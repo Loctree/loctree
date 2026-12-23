@@ -7,11 +7,6 @@
 //! and one is patched while the other isn't, agents only fix half the surface
 //! and bug remains live behind whichever registration loses the race.
 //!
-//! An earlier scan reported `0 twin
-//! groups` while two FastAPI handlers registered the same `POST /api/stt` in
-//! `analyze_server.py:2099` and `review_server.py:276`. Filter the noise out
-//! of the twin signal so route collisions are visible at the `loct twins`
-//! / `loct findings` surface, not buried in a separate `loct routes` flag.
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
@@ -226,10 +221,6 @@ mod tests {
         }
     }
 
-    /// Two FastAPI handlers
-    /// registered the same `POST /api/stt`; existing twin detector reported
-    /// `0 twin groups`. Group must surface with severity Medium (distinct
-    /// files) and both registration locations.
     #[test]
     fn detect_route_twins_groups_duplicate_paths() {
         let files = vec![

@@ -5,16 +5,7 @@
 //!
 //! The CLI uses the same API through compatibility re-exports.
 //!
-//! # Layout
-//!
-//! - The command defines the `ContextPack` schema.
-//! - The structural slice describes the source graph.
-//! - The runtime slice uses `SemanticFacts` and Tauri bridges.
-//! - The risk and action slices synthesize the findings.
-//!
-//! This module owns the runtime slice composer and runtime sub-types (idiom tags,
-//! dispatch edges, reachability, env contracts, Tauri bridges, framework
-//! hints). It shares the `AuthorityLabel` enum with the other slices.
+//! The runtime slice summarizes dispatch, reachability and environment data.
 
 #[cfg(test)]
 use crate::test_env as env;
@@ -67,10 +58,6 @@ const MAKE_RUNTIME_TARGET_LIMIT: usize = 6;
 /// token hits (path +5 / export +3) so `launch.sh` is not buried by recency
 /// hotspots that merely share a word (G-TASK-RANKING).
 const EXACT_NAME_TASK_BOOST: usize = 50;
-/// Task prose that carries no structural signal. Matched as substrings
-/// (`the` → `theme`, `for` → `format`) these words buried the files a task
-/// actually named under every file with a long export list
-/// in the results.
 const TASK_STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "into", "that", "this", "when", "then", "than", "not",
     "are", "was", "were", "has", "have", "had", "add", "fix", "make", "use", "using", "via", "per",
@@ -241,9 +228,7 @@ pub struct ContextOptions {
 
 /// Provenance label attached to every fact in the ContextPack.
 ///
-/// The structural slice emits `RepoVerified` exclusively (everything in the slice
-/// derives from the live snapshot built from real source). The composers
-/// for runtime, risk/action and the AICX overlay reuse this enum.
+/// Structural, runtime and memory entries share these labels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorityLabel {
@@ -852,7 +837,7 @@ pub enum ContextLoadError {
     StaleAnalysisProfile {
         root: PathBuf,
     },
-    /// Wrong-commit regression: a snapshot loaded right after a
+    /// Wrong-commit class: a snapshot loaded right after a
     /// scan — including `--fresh` — names a different commit than live git.
     /// Fail closed: no receipt may claim fresh authority over that answer.
     PostScanIdentityMismatch {
@@ -1802,7 +1787,7 @@ pub fn compose_structural_slice(opts: &ContextOptions, snapshot: &Snapshot) -> S
     let target_str = target_str_owned.trim_start_matches("./");
     let normalized_target = snapshot.normalize_path(target_str);
 
-    // Reuse the slicer's BFS to avoid duplicating graph traversal.
+    // Reuse the slicer's BFS.
     let slice_config = SliceConfig {
         include_consumers: true,
         max_depth: 2,
@@ -3114,9 +3099,6 @@ fn compose_risk_slice_shared(
         })
         .collect();
 
-    // Successful zero-file corpus is not `missing_snapshot` and not a normal
-    // populated `fresh` tree — consumers need an explicit empty state
-    // on a successful scan with no files.
     let empty_corpus = snapshot.files.is_empty();
 
     RiskSlice {
@@ -3136,13 +3118,8 @@ fn compose_risk_slice_shared(
 
 /// Map a [`RiskCacheScope`] to the authority label the agent should trust.
 ///
-/// `Unknown` means we genuinely could not determine snapshot/git alignment
-/// (no `.loctree/` root resolved, git probe failed). Reporting that with a
-/// `RepoVerified` label is a semantic contradiction — the agent is told
-/// "this fact comes from a git+snapshot comparison" while the system
-/// actually says "I never ran the comparison". To prevent this,
-/// `Unknown` maps to `StaleOrUnknown`; every other variant did do the
-/// comparison and is repo-verified.
+/// When Git or the snapshot is unavailable, the comparison did not run.
+/// Label that result as `StaleOrUnknown` instead of `RepoVerified`.
 fn cache_scope_authority(scope: &RiskCacheScope) -> AuthorityLabel {
     match scope {
         RiskCacheScope::Unknown => AuthorityLabel::StaleOrUnknown,
@@ -3489,7 +3466,6 @@ pub fn compose_memory_slice(
             continue;
         }
         chunks.insert(intent.source_chunk_path.clone());
-        // Check the source's authority.
         //
         // The kind-based label (`decision`/`task`/...) tells us what the
         // operator/agent claimed. The per-row `oracle_status` tells us how
@@ -3631,10 +3607,6 @@ fn intent_authority_label(authority: IntentAuthority) -> AuthorityLabel {
 ///
 /// `oracle_status: None` preserves the kind-based label — the wire
 /// shape predates the oracle envelope, so we have nothing to gate on.
-/// Once AICX universally stamps the envelope, this branch
-/// becomes dead code; the trait surface in
-/// [`crate::aicx::IntentSource`] is the seam where we will tighten
-/// the contract.
 pub(crate) fn gate_authority_on_oracle(
     kind_authority: AuthorityLabel,
     oracle: Option<&crate::aicx::OracleStatus>,
@@ -4708,7 +4680,7 @@ fn is_bare_context(opts: &ContextOptions) -> bool {
 ///   the per-call `LOCT_AICX_TIMEOUT_SECS` ceiling applies),
 /// - anything else (including the bare session-start path) → no client.
 ///
-/// The bare path no longer uses the budgeted client. Its 300 ms budget timed out
+/// retired the bare-path budgeted client: the 300 ms budget timed out
 /// on 100% of bare invocations against a live store (`aicx intents` needs
 /// tens of seconds there), so the bare path now consumes the
 /// `aicx overlay` cache instead — see [`compose_cached_overlay_state`]. The
@@ -5604,11 +5576,6 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
     }
     md.push('\n');
 
-    // Put synthesis first for --full so Risk/Action survive
-    // read-truncation (Read tool ~450 lines, MCP token caps). Pill is already
-    // synthesis-first; --full was enumeration wall first. Move Risk+Action here
-    // (after identity, before bulk Files/Symbols/Imports/Consumers tables).
-    // Full enumeration follows as drill-down.
     for line in crate::context_render::consumer_coverage_document_lines(
         pack.structural
             .consumer_coverage
@@ -6028,10 +5995,7 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
         md.push('\n');
     }
 
-    // Risk Hotspots / High Fan-In tables are emitted once in the early Risk
-    // Slice (synthesis-first, above). Do not re-emit them here — a prior
-    // "neutralized" late block still duplicated those tables and a comment
-    // incorrectly claimed otherwise.
+    // Render each risk table once, even when the report starts with a summary.
     md.push_str(
         "## Memory Slice
 
@@ -6055,10 +6019,6 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
             );
             for entry in &pack.memory.entries {
                 let text = summarize_entry(&entry.text).text.replace('|', "\\|");
-                // Never leak raw
-                // `~/.aicx/store/...` absolute paths into commitable markdown
-                // output. Use the same opaque `chunk:<hash>` reference the
-                // pill renderer emits.
                 let chunk = chunk_ref(&entry.source_chunk);
                 md.push_str(&format!(
                     "| `{}` | `{}` | {} | {} | {} | *{:?}* | `{}` |
@@ -6339,7 +6299,7 @@ mod tests {
         assert_eq!(consumer.authority, AuthorityLabel::RepoVerified);
     }
 
-    /// A2 regression fixture — a Python barrel package (`pkg/__init__.py`
+    /// a Python barrel package (`pkg/__init__.py`
     /// re-exporting `pkg/core.py`) consumed by three importer modules, so the
     /// barrel is a hub the risk hotspots can prove from the edge graph alone.
     ///
@@ -6431,7 +6391,7 @@ mod tests {
         });
 
         // a high-LOC file with an empty path. Before the
-        // 2026-06-26 `retain_context_targets` fix it would rank into the default
+        // `retain_context_targets` fix it would rank into the default
         // scope and blank the whole structural slice.
         let mut leaked = FileAnalysis::new(String::new());
         leaked.loc = 999;
@@ -6440,7 +6400,7 @@ mod tests {
         snapshot
     }
 
-    /// A2 acceptance — for a Python project whose hub data is non-empty, the
+    /// for a Python project whose hub data is non-empty, the
     /// bare default-scope context pack must emit a `structural` slice whose
     /// `files` and `symbols` are non-empty AND drawn only from the same edge
     /// graph the risk hotspots are proven from. Locks the empty-card asymmetry
@@ -7157,7 +7117,7 @@ mod tests {
         snapshot
     }
 
-    /// F7 — `--file leaf.rs` must scope risk to leaf's BFS-2 neighborhood,
+    /// `--file leaf.rs` must scope risk to leaf's BFS-2 neighborhood,
     /// not to `leaf` alone. Before this fix, `risk_scope_files` collapsed to
     /// `vec![file]` whenever a file was scoped, so a real hub one hop away
     /// from the scoped file never crossed the fan-in threshold and the atlas
@@ -7238,8 +7198,6 @@ mod tests {
 
     #[test]
     fn compose_risk_slice_empty_corpus_is_empty_snapshot_not_missing() {
-        // A successful zero-file scan must not read as
-        // missing_snapshot — emit empty_snapshot so verified absence is explicit.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
         snapshot.metadata.roots = vec![tmp.path().display().to_string()];
@@ -7403,7 +7361,7 @@ mod tests {
         ]);
 
         let mut snapshot = Snapshot::new(vec![root.display().to_string()]);
-        snapshot.metadata.git_commit = Some("1cb669d4".to_string());
+        snapshot.metadata.git_commit = Some("abcd1234".to_string());
         let err = verify_post_scan_identity(&snapshot, root).expect_err("mismatch must refuse");
         assert!(
             matches!(err, ContextLoadError::PostScanIdentityMismatch { .. }),
@@ -7421,7 +7379,7 @@ mod tests {
     fn identity_receipt_post_scan_gate_passes_without_git_identity() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut snapshot = Snapshot::new(vec![tmp.path().display().to_string()]);
-        snapshot.metadata.git_commit = Some("1cb669d4".to_string());
+        snapshot.metadata.git_commit = Some("abcd1234".to_string());
         verify_post_scan_identity(&snapshot, tmp.path()).expect("no live git — nothing to refuse");
     }
 
@@ -8614,7 +8572,7 @@ python_version = "3.12"
     }
 
     #[test]
-    fn markdown_full_is_synthesis_first_w6_4() {
+    fn markdown_full_is_synthesis_first() {
         // regression: Risk/Action (synthesis) must appear before the bulk
         // Files/Symbols/Consumers enumeration in full md, so truncation (MCP
         // caps, Read ~25k tokens / ~450 lines per fail.md 3352) still delivers
@@ -8645,8 +8603,7 @@ python_version = "3.12"
 
     #[test]
     fn markdown_hotspots_and_high_fan_in_emit_once() {
-        // Earlier versions duplicated the hotspot and high fan-in
-        // tables while a comment claimed "No dupe". Count headers, not rows.
+        // Render each risk table once, even when the report starts with a summary.
         let mut pack = ContextPack::empty(ProjectIdentity::default());
         pack.risk.hotspots.push(HotspotFile {
             file: "src/hub.rs".to_string(),
@@ -9202,7 +9159,6 @@ python_version = "3.12"
         }
     }
 
-    /// Check authority using `loctree_scope_safe`.
     ///
     /// Unit-level guard on [`super::gate_authority_on_oracle`]: an AICX-tier
     /// kind authority (`AicxOperator` / `AicxAgent` / `AicxFailure`) MUST
@@ -9273,7 +9229,6 @@ python_version = "3.12"
         }
     }
 
-    /// Test authority gating through `compose_memory_slice`.
     ///
     /// The kind-based mapping in pack.rs has long promoted `decision` /
     /// `task` rows to `AicxOperator` / `AicxAgent` regardless of how
@@ -9283,9 +9238,6 @@ python_version = "3.12"
     /// MUST reflect that or downstream agents silently treat fuzzy hits
     /// as canonical operator decisions.
     ///
-    /// This test mirrors `compose_memory_slice_populates_retrieval_mode_from_oracle_status`
-    /// (same envelope shape) but asserts on the per-entry `authority`
-    /// field rather than the per-entry `retrieval_mode`.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(aicx_env)]

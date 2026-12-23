@@ -3301,11 +3301,6 @@ fn resolve_rust_module_path_inner(
     require_all_segments: bool,
     depth: usize,
 ) -> Option<PathBuf> {
-    // Resolve a crate-relative (or relative) module path (e.g. "foo::bar" or "foo::bar::Item"
-    // or "foo::{A,B}") to the *file that owns the module* (the .rs or mod.rs surface).
-    // Trailing ::Item or ::{...} (the imported symbol(s)) must not prevent resolution
-    // to the defining module file. This powers consumer edges for impact/slice/who-imports
-    // on leaf modules and on module-directory facades (mod.rs).
     if depth > 8 || module.is_empty() {
         return None;
     }
@@ -3927,7 +3922,7 @@ mod tests {
     }
 
     #[test]
-    fn g5_namespace_package_rejects_bare_dir_with_only_deep_py_file() {
+    fn namespace_package_rejects_bare_dir_with_only_deep_py_file() {
         // A `scripts` dir with no package shape at all: only non-Python
         // content at the top, and a single .py file buried several levels
         // down. Nothing about this directory looks like a namespace package
@@ -3951,7 +3946,7 @@ mod tests {
     }
 
     #[test]
-    fn g5_namespace_package_accepts_directly_package_shaped_dir() {
+    fn namespace_package_accepts_directly_package_shaped_dir() {
         // Sanity check: a directory that DOES directly look like a namespace
         // package (holds a .py file itself, or a direct child that is a
         // regular/namespace package) must still resolve — the fix bounds the
@@ -4110,7 +4105,7 @@ mod tests {
     }
 
     #[test]
-    fn g4_4_module_file_then_subdirectory_resolves_to_submodule() {
+    fn module_file_then_subdirectory_resolves_to_submodule() {
         // store.rs declares `pub mod entry;` backed by a store/entry.rs file
         // living *alongside* store.rs (not inside a store/mod.rs facade).
         // `crate::store::entry::KvEntry` must resolve to store/entry.rs, not
@@ -4622,7 +4617,7 @@ mod tests {
     }
 
     #[test]
-    fn g3_path_dependency_resolves_without_workspace_membership() {
+    fn path_dependency_resolves_without_workspace_membership() {
         // Crate A depends on Crate B via `path = "../b"`, but there is NO
         // `[workspace]` manifest at all (wezterm-style: some crates are wired
         // together purely through path deps, never registered as workspace
@@ -4660,7 +4655,7 @@ mod tests {
     }
 
     #[test]
-    fn g4_3_dependency_name_never_falls_back_to_coincidental_local_file() {
+    fn dependency_name_never_falls_back_to_coincidental_local_file() {
         // `rmp` is declared as a REGISTRY dependency (no path — this is not a
         // path-dep scenario), and an unrelated local file `rmp.rs` happens
         // to share the name. `use rmp::Serializer;` must not coincidentally
@@ -4689,7 +4684,7 @@ mod tests {
     }
 
     #[test]
-    fn g4_3_local_module_with_matching_mod_declaration_still_resolves() {
+    fn local_module_with_matching_mod_declaration_still_resolves() {
         // Sanity check for the gate above: a *genuine* local module that
         // happens to share a dependency's name (declared via `mod rmp;`)
         // must still resolve locally — the gate only refuses the

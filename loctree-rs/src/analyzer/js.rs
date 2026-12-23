@@ -53,7 +53,7 @@ safeInvoke<Foo.Bar>("cmd_generic_safe");
 invokeSnake<MyType>("cmd_generic_snake");
 invoke<Inline<Ok>>("cmd_generic_invoke");
 invokeAudioCamel<Baz>("cmd_audio_generic");
-// Wrapper function patterns (Bug #2 fix)
+// Wrapper function patterns
 invokePinCommand('get_pin_status', () => ({}));
 myInvokeHelper<Response>('some_command', payload);
 customCommandWrapper("another_cmd", options);
@@ -95,7 +95,7 @@ customCommandWrapper("another_cmd", options);
         assert!(commands.contains(&"cmd_generic_snake".to_string()));
         assert!(commands.contains(&"cmd_generic_invoke".to_string()));
         assert!(commands.contains(&"cmd_audio_generic".to_string()));
-        // Wrapper function patterns (Bug #2 fix)
+        // Wrapper function patterns
         assert!(
             commands.contains(&"get_pin_status".to_string()),
             "Should detect invokePinCommand wrapper"

@@ -1,6 +1,6 @@
 //! consumer seam: `aicx overlay` transport, full-key cache, detached refresh.
 //!
-//! # Cache layout
+//! # Architecture
 //!
 //! The bare `loct context` render NEVER waits for the producer. It reads the
 //! last validated overlay document from `.loctree/aicx-overlay.v1.json`,
@@ -1154,7 +1154,7 @@ mod tests {
             r#"{{
   "schema": "{OVERLAY_SCHEMA_VERSION}",
   "repo_id": "Loctree/loctree",
-  "snapshot_commit": "176fdba9",
+  "snapshot_commit": "abcd1234",
   "anchor_catalog_revision": "acr1:{acr}",
   "store_revision": "sr1:{sr}",
   "overlay_revision": "ov1:{ov}",
@@ -1237,7 +1237,7 @@ mod tests {
             parse_overlay("not json { ["),
             Err(OverlayError::Parse(_))
         ));
-        let raw = valid_overlay_json().replace("176fdba9", "NOTHEX");
+        let raw = valid_overlay_json().replace("abcd1234", "NOTHEX");
         assert!(matches!(
             parse_overlay(&raw),
             Err(OverlayError::Contract(_))
@@ -1395,7 +1395,7 @@ mod tests {
         let key = valid_doc().key();
         let matching = LocalTruth {
             repo_id: Some("Loctree/loctree".into()),
-            snapshot_commit: Some("176fdba9".into()),
+            snapshot_commit: Some("abcd1234".into()),
             anchor_catalog_revision: Some(format!("acr1:{}", "3".repeat(64))),
         };
         assert_eq!(staleness_reason(&key, &matching), None);
@@ -1461,7 +1461,7 @@ mod tests {
 
         let local = LocalTruth {
             repo_id: Some("Loctree/loctree".into()),
-            snapshot_commit: Some("176fdba9".into()),
+            snapshot_commit: Some("abcd1234".into()),
             anchor_catalog_revision: Some(format!("acr1:{}", "3".repeat(64))),
         };
         let state = compose_overlay_state(dir.path(), &local);

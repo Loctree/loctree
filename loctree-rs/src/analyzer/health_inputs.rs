@@ -1,71 +1,10 @@
-//! One health vector, one number.
+//! Shared inputs for structural health scores.
 //!
-//! [`super::health_score::calculate_health_score`] has been the single scoring
-//! formula for the Markdown report. The
-//! split-brain came back anyway, and the reason is structural: the formula is
-//! pure, so the drift cannot live in it — it lives in the *argument*.
-//!
-//! Each change that hardened a defect gate landed in exactly one producer:
-//!
-//! * Namesake duplicate groups stop counting (`findings.rs` only).
-//! * Twin parrots score only where the graded dead detector
-//!   independently calls the symbol a defect (`findings.rs` only).
-//! * `counts_as_dead_defect` — the confidence/entrypoint fence, copied
-//!   verbatim into `audit_report.rs`, never into `for_ai.rs`.
-//!
-//! The discrepancy was visible in
-//! one snapshot of this repository: `loct findings --summary` said 85,
-//! `loct --for-ai` said 72. Same commit, same files, same formula — five
-//! disagreeing input fields:
-//!
-//! | field                 | findings (gated) | for-ai (raw) |
-//! |-----------------------|------------------|--------------|
-//! | `breaking_cycles`     | 5 (classified)   | 16 (every strict cycle) |
-//! | `structural_cycles`   | 1 (classified)   | 0 (lazy cycles) |
-//! | `duplicate_exports`   | 56 (class-gated) | 183 |
-//! | `twins_same_language` | class-gated      | ungated |
-//! | `twins_dead_parrots`  | evidence-gated   | ungated |
-//!
-//! So the gates live here, once. Every surface that reports a health number
-//! builds its [`HealthMetrics`] through this module, from the snapshot — which
-//! means a new gate cannot land on one surface only.
-//!
-//! Surfaces whose collector genuinely cannot observe the full vector (the audit
-//! collector sees cycles, dead exports and twins — not barrels, cascades or
-//! duplicate exports) do not get to emit a silent third number: they carry
-//! [`AUDIT_BASIS`] next to the figure so the difference is named, not guessed.
-//!
-//! # What this module does *not* guarantee
-//!
-//! One layer of the same lesson is still open, and measuring it is cheaper than
-//! rediscovering it. This module makes every surface apply the same *gates*. It
-//! does not make them read the same *inputs*: `dead_candidates`,
-//! `raw_duplicate_symbols` and `cascade_imports` arrive as arguments, collected
-//! by whichever scan the calling surface ran.
-//!
-//! Measured on 257a5f82 over one snapshot of this repository, after
-//! `analyzer/output.rs` (the HTML report gauge) was moved onto this module:
-//!
-//! | field                 | findings | report gauge | agrees? |
-//! |-----------------------|---------:|-------------:|---------|
-//! | `breaking_cycles`     |        5 |            5 | computed here |
-//! | `structural_cycles`   |        1 |            1 | computed here |
-//! | `twins_same_language` |        2 |            2 | computed here |
-//! | `barrel_chaos_count`  |       99 |           99 | computed here |
-//! | `dead_exports`        |        0 |            4 | **passed in** |
-//! | `twins_dead_parrots`  |        0 |            4 | **passed in** |
-//! | `duplicate_exports`   |       56 |           46 | **passed in** |
-//! | `cascade_imports`     |       23 |          145 | **passed in** |
-//!
-//! The split falls exactly along that line: every field this module derives
-//! from the snapshot agrees, and every field handed to it as an argument does
-//! not. `findings.rs` reads a persisted snapshot; `output.rs` runs inside a
-//! scan and reaches the canonical builder with its own dead-export scan (a
-//! different [`DeadFilterConfig`](crate::analyzer::dead_parrots::DeadFilterConfig))
-//! and its own notion of a cascade. 85 vs 79 on that commit.
-//!
-//! Closing it means giving the collectors one origin, not adding another gate
-//! here — a gate cannot repair a disagreement about what was counted.
+//! Compute cycle and twin classifications from the same snapshot. Callers
+//! supply dead-export candidates, raw duplicates and cascade imports. A
+//! difference in file scope or filtering can change those counts even when
+//! two callers use the same scoring formula. Audit results identify their
+//! narrower set of metrics with [`AUDIT_BASIS`].
 
 use std::collections::HashSet;
 
@@ -459,11 +398,11 @@ mod tests {
             raw.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
         );
     }
-    /// Every twins-reporting surface goes through
+    /// (audit): every twins-reporting surface goes through
     /// [`canonical_exact_twins`]. A direct `detect_exact_twins(` call
     /// anywhere else re-opens the drift this module exists to close.
     #[test]
-    fn n13_no_surface_calls_detect_exact_twins_directly() {
+    fn no_surface_calls_detect_exact_twins_directly() {
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let allowed = ["analyzer/twins.rs", "analyzer/health_inputs.rs"];
         let mut offenders = Vec::new();

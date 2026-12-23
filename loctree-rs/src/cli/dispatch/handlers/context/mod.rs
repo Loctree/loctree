@@ -167,12 +167,7 @@ fn should_write_context_html_artifacts(opts: &ContextOptions, human_status: bool
         return false;
     }
 
-    // A bare `loct context` is the latency-sensitive session-start path.
-    // Rendering the full HTML report clones
-    // the snapshot into report-shaped structures and can add tens of seconds
-    // on a large repository. Keep that product artifact behind the existing
-    // explicit `--full` request; the lightweight Context Atlas cards are
-    // still materialized for every run.
+    // Keep the interactive context command responsive by skipping synchronous HTML rendering.
     opts.full
 }
 
@@ -412,7 +407,7 @@ fn mirror_context_report_to_local_atlas_dir(snapshot_root: &Path) -> io::Result<
 
     std::fs::create_dir_all(&local_dir)?;
 
-    // Use the helper below,
+    // Path validation: each asset is mirrored through `mirror_static_asset`,
     // which takes a `&'static str` and only joins it onto trusted roots.
     // Listing assets as separate literal arguments (rather than a `&[&str]`
     // iterated by reference) keeps Semgrep's taint analysis able to see
@@ -523,9 +518,7 @@ pub fn render_context_pack_markdown(pack: &ContextPack) -> String {
 mod tests {
     use super::*;
 
-    // Test the TTY contract. The bare
-    // session-start path must never synchronously render the full HTML
-    // report — that is the tens-of-seconds cliff behind the <2s budget.
+    // Keep the interactive context command responsive by skipping synchronous HTML rendering.
     #[test]
     fn bare_context_never_renders_the_full_html_report_on_the_session_start_path() {
         let opts = ContextOptions::default();

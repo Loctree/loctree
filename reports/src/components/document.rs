@@ -254,7 +254,7 @@ fn ReportEvidenceFooter(sections: Vec<ReportSection>) -> impl IntoView {
             <pre class="evidence-repro" aria-label="Reproduction command">{repro}</pre>
             <p class="evidence-fineprint">
                 "This is a generated Loctree report — analyzer-derived static evidence, "
-                "safe to attach to a ticket or open from disk. No SaaS state, no entitlement data, "
+                "safe to attach to a ticket or open from disk. No hosted state, no entitlement data, "
                 "no checkout. See "
                 <a href="https://loct.io/cloud" style="color:var(--theme-text-secondary);text-decoration:underline">"loct.io/cloud"</a>
                 " for hosted Loctree."

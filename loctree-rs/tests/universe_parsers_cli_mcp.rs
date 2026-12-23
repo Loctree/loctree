@@ -1,10 +1,4 @@
-//! Regression suite: text universe, parser accuracy, CLI flag contract.
-//!
-//! Everything here goes through the crate's PUBLIC surface. The TypeScript
-//! multiline `async` method canary lives next to the parser
-//! (`analyzer/ast_js/mod.rs`) because `analyze_js_file_ast` is `pub(crate)`.
-//!
-//! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+//! File discovery, parser accuracy and CLI arguments.
 
 use std::collections::HashSet;
 use std::fs;
@@ -59,11 +53,11 @@ fn config_fixture() -> tempfile::TempDir {
     .unwrap();
     fs::write(
         root.join(".env.example"),
-        "LU_LOCAL_API_BASE=http://localhost\n",
+        "LOCAL_API_BASE=http://localhost\n",
     )
     .unwrap();
     // A real .env is NEVER part of the universe.
-    fs::write(root.join(".env"), "LU_LOCAL_API_BASE=secret-value\n").unwrap();
+    fs::write(root.join(".env"), "LOCAL_API_BASE=secret-value\n").unwrap();
     fs::write(root.join("notes.txt"), "proxy_pass in a txt file\n").unwrap();
     temp
 }
@@ -175,7 +169,7 @@ fn literal_scan_over_text_universe_hits_with_exact_lines() {
 
     let env = scan_files_for_literal_query(
         &borrowed,
-        "LU_LOCAL_API_BASE",
+        "LOCAL_API_BASE",
         ScanOptions::default(),
         FileScope::default(),
     );
@@ -493,7 +487,7 @@ fn find_literal_file_scope_resolves_tracked_text_universe_config_files() {
         );
     };
     git(&["init", "-q"]);
-    git(&["config", "user.email", "maintainers@example.org"]);
+    git(&["config", "user.email", "tests@vetcoders.io"]);
     git(&["config", "user.name", "Loctree Tests"]);
 
     fs::create_dir_all(root.join("src")).unwrap();

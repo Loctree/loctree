@@ -121,9 +121,6 @@ pub enum Command {
     /// Manage false positive suppressions (loctree's own finding-suppression file).
     Suppress(SuppressOptions),
 
-    /// Source-side silencer inventory (`#[allow(...)]`, `@ts-ignore`,
-    /// `# noqa`, `// nosemgrep`, `unsafe { ... }`, etc.). Literal regex
-    /// detection only.
     Suppressions(SuppressionsOptions),
 
     /// Analyze bundle distribution using source maps.

@@ -1,9 +1,4 @@
-# Loctree Semantic Spec
-
-## Doctrine
-
-(Four-layer model, parser as sensor, semantic
-analyzer as product. ~30 lines.)
+# Loctree semantic analysis
 
 ## C-Family Support (Swift, Objective-C, C, C++)
 
@@ -12,7 +7,7 @@ Tree-sitter provides Layer 1 extraction for C-family languages.
 - **Provenance/confidence honesty:** Basic parsing relies on heuristic provenance. Relationships like `NotificationCenter` and `@selector` bridges are inferred heuristically.
 - **Deep-mode tiers:** Deep-index features are available via SCIP (`deep-index`) and IndexStore (`deep-index-macos`) for exact compiler-grade provenance, requiring manual opt-in at build time.
 
-## Shell idiom catalog (~25 entries)
+## Shell idiom catalog
 
 For each idiom, document:
 
@@ -46,7 +41,7 @@ For each idiom, document:
 
 (25 total. Aliases share classifier and runtime_role with the canonical name.)
 
-## Make idiom catalog (~10 entries)
+## Make idiom catalog
 
 | name | classifier | runtime_role | reasoning |
 |------|------------|--------------|-----------|
@@ -55,7 +50,7 @@ For each idiom, document:
 | install | PublicEntrypoint | PublicEntrypoint | Conventional install target. |
 | clean | PublicEntrypoint | PublicEntrypoint | Conventional clean target. |
 | test | PublicEntrypoint | PublicEntrypoint | Conventional test target. |
-| precheck | PublicEntrypoint | PublicEntrypoint | Vetcoders convention: quick explicit validation gate. |
+| precheck | PublicEntrypoint | PublicEntrypoint | Explicit validation target. |
 | build | PublicEntrypoint | PublicEntrypoint | Conventional build target. |
 | release | PublicEntrypoint | PublicEntrypoint | Conventional release target. |
 | .DEFAULT | Metadata | Metadata | GNU Make special target. |

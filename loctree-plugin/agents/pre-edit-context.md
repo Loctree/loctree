@@ -1,24 +1,9 @@
 ---
 name: pre-edit-context
 description: |
-  Use this agent immediately before performing an Edit, Write, or MultiEdit on a non-trivial source file when the parent agent needs structural orientation it doesn't have. Returns a concise briefing of file dependencies, consumers, exports, hub status, and recent activity. Trigger when the user says "before I edit X, give me context", "what's around this file", "/pre-edit-context", or proactively when the parent agent is about to mutate a file with unknown blast radius. The point of this agent is to absorb the perception cost out of the parent's main thread — the parent gets a 200-word briefing instead of running 4 MCP calls itself.
+  Use this agent immediately before performing an Edit, Write, or MultiEdit on a non-trivial source file when the parent agent needs structural orientation it doesn't have. Returns a concise briefing of file dependencies, consumers, exports, hub status, and recent activity.
 
-  <example>
-  Context: User wants to make a non-trivial change to src/launch.rs.
-  Task: Add a launch mode in src/launch.rs after a short structural review.
-  Action: Inspect dependencies, consumers and recent edits before changing the file.
-  <commentary>
-  Briefing-as-task pattern. Parent agent stays clean for the actual edit; this agent absorbs the slice/impact/find/focus calls and returns a tight summary.
-  </commentary>
-  </example>
 
-  <example>
-  Context: Parent agent receives a hub-file warning from PostToolUse hook after a previous edit.
-  Action: Check the updated hub and its dependents before making the next edit.
-  <commentary>
-  Proactive use after a hub edit warning. Agent fetches fresh slice + impact for the next file in the queue.
-  </commentary>
-  </example>
 model: inherit
 color: green
 tools:

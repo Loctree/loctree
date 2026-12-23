@@ -81,7 +81,6 @@ impl<'a> JsVisitor<'a> {
 
     /// Handle member expression to track namespace member access.
     ///
-    /// This fixes Issue #5 - namespace member access not tracked.
     /// When using `NS.member` where NS is from `import * as NS`, we track
     /// which members are actually used.
     pub(super) fn handle_member_expression(&mut self, member: &MemberExpression<'a>) {
@@ -262,7 +261,6 @@ mod tests {
         );
     }
 
-    /// Test for Issue #5: Namespace member access should be tracked
     /// When using `import * as namespace`, accessing `namespace.member` should be detected
     /// as usage of the `member` export from the imported module.
     #[test]

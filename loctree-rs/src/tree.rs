@@ -117,7 +117,7 @@ struct WalkContext<'a> {
 /// Enumerate the entries of a directory after re-asserting that its
 /// canonical form is a descendant of `allowed_root`.
 ///
-/// Callers have already
+/// Path validation helper for [`walk`]: callers have typically already
 /// validated `dir` against `allowed_root` upstream, but Semgrep's
 /// `tainted-path` analysis only follows local data-flow. The
 /// [`crate::fs_utils::SanitizedPath`] gate inside `read_dir_within`
@@ -143,7 +143,7 @@ fn walk(
         return Ok(false);
     }
 
-    // The allowed root may come from the command line
+    // Path validation: `ctx.root_canon` arrives from `--root`, `LOCT_CACHE_DIR`,
     // or the MCP payload, so even though `dir_canon` was checked against it
     // a few lines above, that guard is invisible to Semgrep's local
     // `tainted-path` data-flow analysis. `read_dir_within_root` re-runs

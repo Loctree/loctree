@@ -790,12 +790,6 @@ mod tests {
         );
     }
 
-    /// When the
-    /// cached `infra.git_context.commit` differs from the live git HEAD,
-    /// `patch_snapshot` MUST refresh the cache and stamp the snapshot with
-    /// the fresh commit. Before this fix, every incremental patch between
-    /// two periodic full-rescans stamped the stale daemon-start commit
-    /// even though file contents and `generated_at` were fresh.
     #[test]
     fn test_patch_snapshot_refreshes_stale_git_commit() {
         let temp = TempDir::new().unwrap();

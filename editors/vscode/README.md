@@ -11,33 +11,12 @@ context packs, and blast-radius navigation directly from a pre-built structural
 snapshot — no grepping, no re-reading the repo, no waiting on an LSP index.
 Works in VS Code, Cursor, Windsurf, and other VS Code-compatible editors.
 
-<!-- Screenshots help readers understand this panel-based
-     product. Capture the shots below, save them under editors/vscode/media/,
-     then uncomment the matching line in place.
-
-1. editors/vscode/media/screenshot-context-panel.png
-   The Loctree Context panel open in the sidebar mid-query, showing the
-   Literal/Find/Body/Impact/Slice/Context Pack tabs — this is the "main
-   surface" claim above, so it should be the first thing a visitor sees.
-   ![Loctree Context panel](media/screenshot-context-panel.png)
-
-2. editors/vscode/media/screenshot-findings.png
-   The Findings explorer with a populated Health header and grouped findings
-   (Dead Exports / Circular Imports / Twins / Hotspots).
-   ![Findings explorer](media/screenshot-findings.png)
-
-3. editors/vscode/media/screenshot-status-bar.png
-   The status bar entry ($(type-hierarchy) Loctree Context) with the hover
-   tooltip showing findings telemetry and a stale-snapshot indicator.
-   ![Status bar](media/screenshot-status-bar.png)
--->
-
 ## Install
 
 **Not yet on the VS Code Marketplace or Open VSX.** The extension builds and
 tests cleanly on every commit (`.github/workflows/vscode-extension.yml`), but
 no release has been published through the manual publish workflow yet — see
-[docs/release/vscode-marketplace.md](../../docs/release/vscode-marketplace.md).
+[Release downloads](https://github.com/Loctree/loctree/releases).
 `code --install-extension libraxis.loctree` will fail until that happens.
 
 Until then, install from a locally built VSIX:
@@ -102,7 +81,7 @@ required to get started. To produce analysis, scan your project once with the CL
    npm install -g @loctree/loctree
 
    # Or via Homebrew
-   brew install loctree/cli/loct
+   brew install loctree/tap/loct
    ```
    Smoke-test: `loct --version`.
 

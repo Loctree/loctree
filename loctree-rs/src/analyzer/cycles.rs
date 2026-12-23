@@ -254,7 +254,7 @@ fn is_rust_mod_use_pattern(nodes: &[String], edges: &[(String, String, String)])
         // real edge in this graph carries — it made this function true for
         // nearly any cycle regardless of path, which in turn made
         // `determine_compilability`'s hard-bidirectional arm fall through to
-        // `Structural` unconditionally (loct cycles always said 0 breaking;
+        // `Structural` unconditionally (loct cycles always said 0 breaking). The path relationship is the actual signal.
         let is_use_to_parent = (kind == "use" || kind == "import")
             && (is_parent_child_module(from, to) || is_parent_child_module(to, from));
 
@@ -1166,9 +1166,6 @@ mod tests {
 
     #[test]
     fn shared_node_cycles_stay_separate_without_phantom_edge() {
-        // Two real cycles sharing
-        // `types.rs` must not be merged into a longer trail by inventing a
-        // `types.rs -> menu.rs` edge.
         let edges = vec![
             (
                 "icons.rs".to_string(),
@@ -1611,8 +1608,6 @@ mod tests {
     #[test]
     fn is_fixture_cycle_flags_test_fixture_paths() {
         use super::is_fixture_cycle;
-        // The intentional
-        // tests/fixtures/circular_imports fixture was counted as a real cycle.
         let nodes = vec![
             "loctree-rs/tests/fixtures/circular_imports/src/c.ts".to_string(),
             "loctree-rs/tests/fixtures/circular_imports/src/b.ts".to_string(),
@@ -1657,8 +1652,6 @@ mod tests {
     #[test]
     fn classified_cycle_carries_fixture_provenance() {
         use super::find_cycles_classified;
-        // Fixture cycle:
-        // a.ts -> b.ts -> c.ts -> a.ts under tests/fixtures/circular_imports.
         let base = "loctree-rs/tests/fixtures/circular_imports/src";
         let edges = vec![
             (

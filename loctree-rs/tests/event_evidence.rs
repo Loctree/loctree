@@ -24,7 +24,7 @@ fn run(root: &Path, cache: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
-fn d30_cli_event_evidence_agrees_across_events_pipelines_and_sarif() {
+fn cli_event_evidence_agrees_across_events_pipelines_and_sarif() {
     let root = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
     std::fs::create_dir_all(root.path().join("src")).unwrap();
@@ -151,7 +151,7 @@ emit('a-b'); listen('a_b', () => {});
 }
 
 #[test]
-fn d33_html_physical_lines_and_same_line_provenance_agree() {
+fn html_physical_lines_and_same_line_provenance_agree() {
     let root = TempDir::new().expect("HTML fixture");
     let cache = TempDir::new().expect("private cache");
     let bundle = format!(

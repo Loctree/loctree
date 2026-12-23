@@ -1,25 +1,9 @@
 ---
 name: refactor-impact-scout
 description: |
-  Use this agent BEFORE planning a refactor — module split, module merge, signature change to a public API, file rename, dependency direction reversal, framework migration. Returns a migration plan with: blast radius (transitive consumers), twins to consolidate or split, hotspots that must be touched together, cycles that must be broken first, and a phased PR-by-PR proposal. Trigger when the user says "I want to refactor X", "plan this refactor", "migration scout", "/refactor-scout", "before refactor", "what's the blast radius", or proactively when the parent agent detects an in-flight refactor with no migration plan attached.
+  Use this agent BEFORE planning a refactor — module split, module merge, signature change to a public API, file rename, dependency direction reversal, framework migration. Returns a migration plan with: blast radius (transitive consumers), twins to consolidate or split, hotspots that must be touched together, cycles that must be broken first, and a phased PR-by-PR proposal.
 
-  <example>
-  Context: User wants to extract a sub-module from a hub file.
-  Task: Split src/types.rs into modules for configuration, launch and state.
-  Action: Group the consumers by the types they import and plan the migration.
-  <commentary>
-  This is exactly the agent's domain: hub fragmentation with high consumer count. Agent returns the dependency-direction plan + which consumers can stay on a re-export shim during transition.
-  </commentary>
-  </example>
 
-  <example>
-  Context: User wants to rename a public-API symbol used across the workspace.
-  Task: Assess the impact of renaming LaunchCommand to LaunchSpec.
-  Action: Map definitions and uses, then propose a compatible migration.
-  <commentary>
-  Public-API rename with broad fan-out. Agent decides whether to do single-PR rename (small N) or two-PR deprecate-then-rename (large N).
-  </commentary>
-  </example>
 model: inherit
 color: yellow
 tools:

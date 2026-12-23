@@ -26,13 +26,8 @@ pub const AICX_BINARY_ENV: &str = "LOCT_AICX_BINARY";
 
 /// Default ceiling on how long a single `aicx` invocation may run.
 ///
-/// The original timeout was 5 s, but `aicx intents` on a
-/// busy repository (~100 rows in 7 s
-/// wall clock) routinely exceeds that budget, leaving the memory slice
-/// silently empty. 15 s gives realistic stores headroom while still
-/// bounding worst-case latency. Operators can override per-process via
-/// `LOCT_AICX_TIMEOUT_SECS` (e.g. `5` to restore the old conservative
-/// limit, or `60` for forensic wide-window queries).
+/// Large stores can take several seconds to answer. Use
+/// `LOCT_AICX_TIMEOUT_SECS` to adjust the per-process limit.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Environment variable used to override [`DEFAULT_TIMEOUT`] (in seconds).
@@ -793,7 +788,7 @@ mod tests {
                     "date": "2026-04-28",
                     "timestamp": "2026-04-28T00:00:00Z",
                     "frame_kind": "tool_call",
-                    "session": "df9d7e52",
+                    "session": "aaaaaaaa",
                     "cwd": "/tmp",
                     "matches": ["snippet a", "snippet b"],
                     "path": "/Users/x/.aicx/foo.md"
@@ -818,7 +813,7 @@ mod tests {
 
     #[test]
     fn parse_steer_handles_three_line_blocks() {
-        let payload = "Loctree/loctree | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n  /Users/tester/.aicx/store/foo.md\n\nLoctree/loctree | codex | 2026-04-25 | reports\n  run_id: mrbl-001  prompt_id: implementation-task  model: opus-4.7\n  /Users/tester/.aicx/store/bar.md\n";
+        let payload = "Loctree/loctree | claude | 2026-04-19 | conversations\n  run_id: -  prompt_id: -  model: -\n  /Users/tester/.aicx/store/foo.md\n\nLoctree/loctree | codex | 2026-04-25 | reports\n  run_id: mrbl-001  prompt_id: example-task  model: opus-4.7\n  /Users/tester/.aicx/store/bar.md\n";
         let parsed = parse_steer(payload);
         assert_eq!(parsed.len(), 2);
 
@@ -831,7 +826,7 @@ mod tests {
         assert_eq!(parsed[1].agent, "codex");
         assert_eq!(parsed[1].kind, "reports");
         assert_eq!(parsed[1].run_id.as_deref(), Some("mrbl-001"));
-        assert_eq!(parsed[1].prompt_id.as_deref(), Some("implementation-task"));
+        assert_eq!(parsed[1].prompt_id.as_deref(), Some("example-task"));
         assert_eq!(parsed[1].model.as_deref(), Some("opus-4.7"));
         assert_eq!(
             parsed[1].source_chunk_path,
@@ -920,9 +915,7 @@ mod tests {
 
     #[test]
     fn parse_search_propagates_content_semantic_oracle_status() {
-        // Embedded semantic backend — the high-quality retrieval path.
-        // must see `embedded_semantic` so they can stop warning operators
-        // about degraded retrieval.
+        // A working embedded backend must report semantic retrieval to callers.
         let payload = r#"{
             "oracle_status": {
                 "source_layer": "layer_2_embedded_semantic",

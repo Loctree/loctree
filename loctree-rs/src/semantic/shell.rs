@@ -12,9 +12,9 @@
 //!
 //! Layer 1 sensor at `analyzer/shell.rs` is read-only from this module.
 //!
+//! Out-of-scope:
 //!   - Function-pointer dispatch beyond `var="handler"; "$var"` (detected, not resolved)
 //!   - Eval-string dispatch resolution (markers only)
-//! The current implementation uses regular expressions and a state machine.
 
 use std::collections::BTreeSet;
 use std::path::Path;

@@ -112,7 +112,7 @@ pub(crate) fn regex_rust_pub_item(kind: &str) -> Regex {
     // For 'fn', also matches 'const fn' to capture const functions in impl blocks
     // `extern` (with optional ABI string, e.g. `extern "C"`) keeps FFI exports on the
     // export surface — without it a `pub extern "C" fn` leaked into local_symbols and
-    // was mislabeled as private.
+    // was mislabeled private.
     // Also matches associated functions inside impl blocks (not just items at line start)
     let modifiers = if kind == "fn" {
         r#"(?:(?:async|const|unsafe|extern(?:\s+"[^"]+")?)\s+)*"#
@@ -447,7 +447,7 @@ pub async fn handler_multiline() {}"#;
 fn test_tauri_command_with_doc_comments() {
     let re = regex_tauri_command_fn();
 
-    // Rust doc comments (///) are common before functions
+    // Rust doc comments are common before functions
     // They should work just like regular // comments
     let with_doc_comments = r#"#[tauri::command]
 /// Process the incoming data and return the result.

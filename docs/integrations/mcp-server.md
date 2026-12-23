@@ -3,30 +3,9 @@
 `loctree-mcp` exposes Loctree's structural code intelligence through Model
 Context Protocol over stdio or streamable HTTP.
 
-It is the **agent access surface** in the Loctree flow: the same snapshot-first
-structural authority the CLI reads, served to agents.
-
-```text
-Repo checkout → snapshot authority → structural / context pack → CLI / MCP / LSP → editor surfaces
-```
-
-The MCP product surface is intentionally small: **12 tools**. It is not a
-mirrored CLI. Report commands such as `health`, `findings`, `audit`, and
-`coverage` stay in `loct`.
-
-## Architecture
-
-```text
-Claude Desktop/Code
-    |
-    v
-loctree-mcp
-    |
-    |- auto-scans project on first use
-    |- keeps a bounded snapshot cache in memory
-    |- materializes Context Atlas cards for context requests
-    `- exposes 12 agent-facing tools
-```
+Use it to explore the project snapshot from an MCP client. The server exposes
+12 tools. Run `tools/list` in your client to check the available tools.
+For reports such as `findings` and `coverage`, use the CLI.
 
 ## Installation
 
@@ -43,7 +22,7 @@ npm install -g @loctree/loctree
 npx -y --package=@loctree/loctree loctree-mcp
 
 # Or via Homebrew for the core CLI; MCP/LSP formulae follow the thin-repo release tracks
-brew install loctree/cli/loct
+brew install loctree/tap/loct
 ```
 
 > `loctree-mcp` is published on crates.io (`cargo install --locked loctree-mcp`) as of 0.13.0. `cargo install` compiles
@@ -56,7 +35,7 @@ Smoke-test:
 loctree-mcp --version
 ```
 
-For contributors building from source, see [dev/01_installation.md](../dev/01_installation.md).
+For contributors building from source, see [the installation guide](../installation.md#building-from-source).
 
 ### Docker / Glama
 
@@ -120,7 +99,7 @@ the explicit `--package` form above.
 | `tree` | Directory layout with LOC counts; unlimited depth by default, plus CLI-parity path/files/match/summary/top/hidden/ignored/artifact controls. |
 | `follow` | Field-level follow-up for `dead`, `cycles`, `twins`, `hotspots`, `trace`, `commands`, `events`, and `pipelines`. |
 | `suppressions` | Source-side silencer inventory: Rust `#[allow]`/`#[ignore]`/`unsafe`, `nosemgrep`, `@ts-ignore`, `eslint-disable`, `# noqa`, `# type: ignore`, shellcheck disables. |
-| `prism` | Score conceptual smear across task framings and emit `loctree.prism.v1` JSON for review. |
+| `prism` | Score conceptual smear across task framings; emits `loctree.prism.v1` JSON. |
 
 All tools read from the same snapshot and accept `project`, auto-scanning on
 first use. Non-git scratch directories require `force_no_git=true`.
@@ -220,5 +199,5 @@ loct scan
 
 ## See Also
 
-- [loctree CLI Reference](../dev/03_cli_reference.md)
+- [loctree CLI Reference](../cli/commands.md)
 - [CI/CD Integration](./ci-cd.md)

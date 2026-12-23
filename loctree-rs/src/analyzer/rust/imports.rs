@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// Read a Rust module file after re-asserting that its canonical form is a
 /// descendant of `allowed_root` (the crate root).
 ///
-/// Although the
+/// Path validation helper for [`CrateModuleMap::scan_module`]: although the
 /// recursive scanner only ever builds module paths via `PathBuf::join` on
 /// `self.crate_root`, the crate root itself originates from operator input
 /// (`--root`, `LOCT_CACHE_DIR`, MCP payload). The
@@ -198,7 +198,7 @@ impl CrateModuleMap {
 
     /// Recursively scan a module file and register its submodules.
     ///
-    /// The path comes from a crate
+    /// Path validation: `file_path` arrives either as the operator-supplied crate
     /// entry point (lib.rs / main.rs under `crate_root`) or as a value derived
     /// from `PathBuf::join` over `self.crate_root` further down the recursion.
     /// Both flows ultimately trace back to `crate_root`, which itself arrives
@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn h4_brace_nested_group_yields_flat_names_without_braces() {
+    fn brace_nested_group_yields_flat_names_without_braces() {
         // `use std::{fs, process::{Command, Stdio}};` — the nested group must
         // expand to its own names, not `{Command` / `Stdio}` fragments.
         let result = parse_rust_brace_names("fs, process::{Command, Stdio}");
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn h4_brace_unbalanced_nested_group_is_dropped_not_corrupted() {
+    fn brace_unbalanced_nested_group_is_dropped_not_corrupted() {
         // Defensive: even if a caller hands in an already-mangled/truncated
         // group, no emitted name may contain a stray `{`/`}`.
         let result = parse_rust_brace_names("fs, process::{Command, Stdio");

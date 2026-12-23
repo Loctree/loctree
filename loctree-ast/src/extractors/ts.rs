@@ -1,14 +1,12 @@
 //! TypeScript / TSX `LangExtractor` implementation.
 //!
-//! Stage 1 covers:
+//! Supported constructs:
 //! - exports: `export function`, `export class`, `export const|let|var`,
 //!   `export default <expr>`, `export type|interface`, `export { ... }`,
 //!   `export * from`.
 //! - imports: `import_statement` with default / namespace / named bindings.
 //! - calls: every `call_expression`; `name` is the trailing identifier of a
 //!   member expression, otherwise the full callee text.
-//!
-//! Extraction may differ from OXC.
 
 use std::sync::OnceLock;
 

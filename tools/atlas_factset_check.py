@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """atlas_factset_check.py — machine proof that atlas cards are decision-complete.
 
-Primary mode (version 4)::
+Primary mode::
 
     python3 tools/atlas_factset_check.py <atlas_dir> [--seed N] [--no-mutation]
 
@@ -25,13 +25,12 @@ theatre — the self-test keeps this tool honest on every invocation.
 
 Exit code: 0 only when every comparison and the mutation self-test pass.
 
-Legacy mode (forcefeed probe)::
+Legacy mode::
 
     python3 tools/atlas_factset_check.py --payload <file> [--receipt <manifest.json>] [--out <file>]
 
 Substring completeness check over a captured bootstrap feed. Exit 0 always
-(the probe's caller decides). Kept verbatim so ``tools/forcefeed-probe/run.sh``
-continues to work.
+(the probe's caller decides). The caller evaluates the resulting counts.
 """
 
 from __future__ import annotations
@@ -46,17 +45,15 @@ from pathlib import Path
 DEFAULT_MUTATION_SEED = 0x5EEDCAFE
 MUTATION_SAMPLES = 3
 
-# One thesis per line: `lifecycle[[local prose]] · data ·
-# authority · teza · ref`. Its fact id (`thesis:<intent_id>`) comes from the
-# overlay contract and is NOT derivable from the line (kanon v4) — thesis
-# facts verify cross-payload: receipt ↔ payload id equality plus markdown
-# thesis-line COUNT parity (both directions).
+# Each line gives lifecycle, evidence, date, authority, thesis and reference.
+# Compare receipt IDs with the overlay and check the number of rendered
+# lines separately because the text does not include the intent ID.
 THESIS_LINE_RE = re.compile(r"^\s*[✓⊘✗]\[[VUR]\] \d{4}-\d{2}-\d{2} · ")
 
 # --------------------------------------------------------------------------
 # FactSet grammar — mirror of the test-side parser in
 # loctree-rs/src/cli/dispatch/handlers/context/atlas.rs (mod tests) and the
-# grammar frozen in docs/contracts/atlas-card-format.md (kanon v4).
+# grammar frozen in docs/contracts/atlas-card-format.md.
 # --------------------------------------------------------------------------
 
 
@@ -150,7 +147,7 @@ def derive_expected(card_name: str, payloads: dict[str, dict]) -> set[str]:
 
     ``payloads`` maps the two-digit card prefix (``"01"``) to its parsed
     ``.full.json``. The receipt follows the manifest
-    ``domain_owners`` map, not payload locality: karta 01 owns the hotspots /
+    ``domain_owners`` map, not payload locality: card 01 owns the hotspots /
     authority / reachability domains whose machine data still lives in the
     02/05 payloads (payload duplication is legal, markdown/receipt is not).
     """
@@ -381,7 +378,7 @@ def fact_present(fact_id: str, payload: str) -> bool:
 
 
 def legacy_check(payload_path: Path, receipt_path: Path | None = None) -> dict:
-    """Legacy forcefeed mode: which expected fact ids a captured feed does and does
+    """Legacy payload mode: which expected fact ids a captured feed does and does
     not contain, extended by any card ids the manifest declares. Never raises."""
     payload = payload_path.read_text(errors="ignore") if payload_path.exists() else ""
     expected = DEFAULT_FACTS[:]
@@ -418,9 +415,9 @@ def main() -> None:
     parser.add_argument("atlas_dir", nargs="?", type=Path, help="context-atlas directory (primary FactSet mode)")
     parser.add_argument("--seed", type=lambda v: int(v, 0), default=DEFAULT_MUTATION_SEED, help="mutation self-test seed")
     parser.add_argument("--no-mutation", action="store_true", help="skip the built-in mutation self-test")
-    parser.add_argument("--payload", type=Path, default=None, help="legacy forcefeed mode: captured feed file")
-    parser.add_argument("--receipt", type=Path, default=None, help="legacy forcefeed mode: manifest.json")
-    parser.add_argument("--out", type=Path, default=None, help="legacy forcefeed mode: JSON output path")
+    parser.add_argument("--payload", type=Path, default=None, help="legacy payload mode: captured feed file")
+    parser.add_argument("--receipt", type=Path, default=None, help="legacy payload mode: manifest.json")
+    parser.add_argument("--out", type=Path, default=None, help="legacy payload mode: JSON output path")
     args = parser.parse_args()
 
     if args.payload is not None:
@@ -433,7 +430,7 @@ def main() -> None:
         sys.exit(0)
 
     if args.atlas_dir is None:
-        parser.error("pass an atlas directory (FactSet mode) or --payload (legacy forcefeed mode)")
+        parser.error("pass an atlas directory (FactSet mode) or --payload (legacy payload mode)")
     sys.exit(check_atlas(args.atlas_dir, args.seed, not args.no_mutation))
 
 

@@ -65,7 +65,6 @@ loct --version
 ```
 distribution/npm/
 ├── README.md            (this file)
-├── PUBLISHING.md        (local bootstrap + exact-tag OIDC contract for 7 identities)
 ├── QUICKSTART.md        (end-user install recipe)
 ├── LICENSE              (BUSL-1.1)
 ├── sync-version.mjs     (bump the 5 package.json files in lockstep)
@@ -88,7 +87,6 @@ node distribution/npm/sync-version.mjs 0.13.0
 node distribution/npm/sync-version.mjs --check 0.13.0
 ```
 
-See [PUBLISHING.md](./PUBLISHING.md) for the full publish flow.
 
 ## License
 

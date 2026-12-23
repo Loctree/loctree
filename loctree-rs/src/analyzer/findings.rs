@@ -245,11 +245,6 @@ pub struct QuickWin {
     pub file: String,
     /// The declaration this win is about, when the win is symbol-scoped.
     ///
-    /// Without it a `delete_candidate` for one dead constant renders as
-    /// `delete_candidate: <path>` and reads as a verdict on the whole file —
-    /// a reader who then checks whether the *file* is used finds it very much
-    /// alive and dismisses a true finding. Carrying the symbol keeps the
-    /// proposal at the size it was actually made at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     /// 1-based line of `symbol`, when known.
@@ -809,10 +804,7 @@ fn calculate_summary(input: &SummaryInput) -> FindingsSummary {
         }
     }
 
-    // One health vector, one number: the metrics are built by
-    // `health_inputs::structural_defects`, never inline here. Inlining is what
-    // let every later defect gate land on this surface only, while `--for-ai`
-    // continued to use stale counters.
+    // Score classified defects rather than raw detector output.
     let duplicate_symbols: Vec<String> = input
         .duplicates
         .iter()

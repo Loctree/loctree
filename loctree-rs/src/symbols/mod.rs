@@ -1,11 +1,6 @@
 //! Symbol graph schema — the semantic-topology layer that lives **beside**
 //! `import_graph`, not inside it.
 //!
-//! This module defines the types for C-family (Swift / ObjC / ObjC++ / C / C++)
-//! awareness described in `docs/research/2026-05-29-loctree-c-family-awareness.md`
-//! (`4 schema, `7 integration blueprint). Tree-sitter extraction and
-//! usage edges from SCIP or IndexStore populate these types.
-//! This module also provides round-trip checks and fixtures.
 //!
 //! ## Why a new module instead of `types.rs`
 //!

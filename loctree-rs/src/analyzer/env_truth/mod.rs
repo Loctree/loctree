@@ -1,6 +1,6 @@
 //! `loct env-truth`: declaration-side env audit.
 //!
-//! Shows where environment variables are
+//! Shows **where** env vars are
 //! declared (dotenv, dockerfile, docker-compose, k8s, helm, GHA, npm,
 //! tauri.conf, sops markers) and cross-references the read side already
 //! produced by semantic analysis (`semantic_facts.env_contracts`).
@@ -113,6 +113,7 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
     let mut bucket: HashMap<String, Vec<EnvSource>> = HashMap::new();
     let mut env_file_chain: Vec<PathBuf> = Vec::new();
 
+    // TEMPLATE fence: `.env.example` / `*.sample` / `*.template` are
     // shapes, never live sources. They are routed away from the precedence
     // ranking entirely and compared key-by-key in template-drift mode below.
     let mut template_keys: Vec<(String, Vec<String>)> = Vec::new();
@@ -643,9 +644,6 @@ pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String 
 
 /// State the read-scan surface explicitly.
 ///
-/// "No reader found" is only actionable next to "here is where we looked".
-/// Without this line an operator reads an empty `Reads:` block as proof that a
-/// key is dead and deletes a live flag.
 fn render_source_read_coverage(report: &EnvTruthReport, md: &mut String) {
     md.push_str("\n### Read-side coverage\n\n");
     match &report.source_reads {
@@ -805,10 +803,7 @@ fn render_template_drift(report: &EnvTruthReport, md: &mut String) {
 
 fn render_value_presence(v: &ValuePresence, show_hashes: bool) -> String {
     match v {
-        // Label EXPLICITLY as a hash so operators do not read the SHA-256
-        // first-12-hex as if it were the literal value.
-        // A numeric threshold could look like a hash.
-        // Without hashes, the label is simply `plain`.
+        // Label hashes explicitly so the displayed prefix cannot be mistaken for a value.
         ValuePresence::Plain { value_hash } => {
             if show_hashes {
                 format!("plain hash `sha256:{value_hash}`")
@@ -1014,11 +1009,6 @@ spec:
         compute_env_truth(&cfg, Some(snapshot))
     }
 
-    /// The live STT
-    /// contract keys had no heading at all. `semantic_facts.env_contracts`
-    /// only ever carried shell / Python / Make readers, so a contract consumed
-    /// exclusively by Rust looked like a contract nobody consumes — and a
-    /// catalogue that omits a live key invites an agent to delete it.
     #[test]
     fn rust_only_readers_earn_their_own_declaration() {
         let tmp = fresh_repo();
@@ -1217,12 +1207,6 @@ spec:
         }
     }
 
-    /// A workflow variable such as `HEALTH_THRESHOLD`
-    /// declared at workflow `env:` block was read three times in the same
-    /// workflow's shell `run:` step (`$HEALTH_THRESHOLD`) yet env-truth
-    /// reported `orphan-declaration: declared but never read`. Cross-block
-    /// shell reads now merge into the read index so the warning stays
-    /// silent for in-workflow self-references.
     #[test]
     fn workflow_shell_var_read_in_run_block_suppresses_orphan_declaration() {
         let tmp = fresh_repo();
@@ -1284,11 +1268,6 @@ jobs:
         );
     }
 
-    /// Makefile variables such as
-    /// `CURRENT_VERSION := ...` are make-local symbols, not runtime env reads.
-    /// Old cached snapshots may still contain the previous
-    /// `required_for = Makefile variable assignment` contract, so env-truth
-    /// filters that namespace before it can become an orphan env read.
     #[test]
     fn makefile_variable_assignments_are_not_orphan_env_reads() {
         let tmp = fresh_repo();
@@ -1331,16 +1310,11 @@ jobs:
         );
     }
 
-    /// The markdown
-    /// renderer used to print `plain '{value_hash}'` which operators
-    /// read as the literal value. Now `value_hash` MUST be wrapped with
-    /// an explicit `hash` / `sha256:` label so no one mistakes a hash
-    /// for a value.
     #[test]
     fn render_value_presence_labels_hash_explicitly() {
         let rendered = render_value_presence(
             &ValuePresence::Plain {
-                value_hash: "1a6562590ef1".into(),
+                value_hash: "abcdef123456".into(),
             },
             true,
         );
@@ -1360,7 +1334,7 @@ jobs:
     fn render_value_presence_hides_hash_by_default() {
         let rendered = render_value_presence(
             &ValuePresence::Plain {
-                value_hash: "1a6562590ef1".into(),
+                value_hash: "abcdef123456".into(),
             },
             false,
         );

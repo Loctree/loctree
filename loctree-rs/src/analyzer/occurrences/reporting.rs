@@ -225,7 +225,7 @@ mod tests {
                     "CHANGELOG.md",
                     "- respect suppressions in loct twins command\n",
                 ),
-                ("docs/tracking.md", "twins detection tracking\n"),
+                ("docs/NOTES.md", "twins detection example\n"),
                 ("src/twins.rs", "let seen = 1;\nfn twins() {}\ntwins();\n"),
             ],
             "twins",

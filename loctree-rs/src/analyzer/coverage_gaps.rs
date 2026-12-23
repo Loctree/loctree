@@ -26,8 +26,6 @@ use std::collections::{HashMap, HashSet};
 /// `pydantic.BaseModel`) are not exports of the repo; flagging them as
 /// "production usage that lacks a test" drowns real coverage gaps in noise.
 ///
-/// `loct coverage` used to report external
-/// imports as "missing exports".
 fn import_is_local_repo_symbol(import: &ImportEntry, local_paths: &HashSet<&str>) -> bool {
     match import.resolution {
         ImportResolutionKind::Local => true,
@@ -43,7 +41,7 @@ fn import_is_local_repo_symbol(import: &ImportEntry, local_paths: &HashSet<&str>
     }
 }
 
-/// Identify which export kinds have behavior a test could cover.
+/// which export kinds have behavior a test could cover.
 ///
 /// `export_without_test` gaps and the `coverage_percent` denominator only
 /// apply to functions/methods, including the Python `def` and Swift `func`
@@ -447,11 +445,6 @@ fn find_export_gaps(
         }
 
         for import in &file.imports {
-            // External symbols (stdlib, npm/pip packages, dynamic imports,
-            // unresolved bare specifiers) are not our exports. Flagging them
-            // as production-used-but-untested generates ~30 false coverage
-            // gaps for `from typing import Annotated`, `from rich.progress
-            // import BarColumn`, etc. — drowning real gaps in noise.
             if !import_is_local_repo_symbol(import, &local_paths) {
                 continue;
             }
@@ -812,9 +805,6 @@ mod tests {
         }
     }
 
-    /// `from typing import
-    /// Annotated` triggered a coverage gap for stdlib symbol. Filter must
-    /// drop stdlib resolution before computing production_usage.
     #[test]
     fn find_export_gaps_skips_stdlib_imports() {
         let files = vec![
@@ -848,9 +838,6 @@ mod tests {
         );
     }
 
-    /// `from rich.progress import
-    /// BarColumn` (bare specifier, resolution Unknown) flagged as gap. Same
-    /// noise reduction applies to npm/pip package imports.
     #[test]
     fn find_export_gaps_skips_bare_specifier_imports() {
         let files = vec![
@@ -987,10 +974,7 @@ mod tests {
     #[test]
     fn find_export_gaps_keeps_local_imports() {
         let files = vec![
-            file_with_exports(
-                "recorder/internal_util.py",
-                vec![("process_video", "def")],
-            ),
+            file_with_exports("recorder/internal_util.py", vec![("process_video", "def")]),
             file_with_imports(
                 "recorder/cli.py",
                 vec![local_import("./internal_util", "process_video")],
@@ -1064,6 +1048,7 @@ mod tests {
         assert_eq!(real.severity, Severity::Medium);
     }
 
+    /// Import spelling alone
     /// cannot prove callable behavior. The parser-backed Python VALUE control
     /// in coverage_callable_cli covers the real constant false positive.
     #[test]

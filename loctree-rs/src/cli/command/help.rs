@@ -484,9 +484,7 @@ impl Command {
                 "Experimental path-heuristic refactoring preview (not proof of safety)"
             }
             Command::Cache(_) => "Manage snapshot cache (list, clean)",
-            Command::EnvTruth(_) => {
-                "Audit env declaration sources for resolution-order drift"
-            }
+            Command::EnvTruth(_) => "Audit env declaration sources for resolution-order drift",
             Command::PruneOldArtifacts(_) => {
                 "Prune old per-branch snapshot artifacts from local `.loctree/` dirs"
             }
@@ -530,7 +528,9 @@ impl Command {
             "              loct find --discover X --with-aicx --aicx-project owner/repo\n",
         );
         help.push_str("  Compare:    loct prism --task \"auth\" --task \"auth api\"\n");
-        help.push_str("  Decide:     use prism/follow/findings output to choose the next step\n\n");
+        help.push_str(
+            "  Decide:     use prism/follow/findings output to choose the next change\n\n",
+        );
 
         help.push_str("CAPABILITIES:\n");
         help.push_str("  JS/TS AST:   ast_js powered by oxc parser\n");
@@ -912,7 +912,6 @@ mod tests {
         assert!(find.contains("--paths-only"));
         assert!(find.contains("-c, --count-only"));
         assert!(find.contains("--offset"));
-        // Advertised flags must stay parseable.
         for flag in ["--root", "--compact", "--project", "--path"] {
             assert!(find.contains(flag), "find help missing {flag}");
         }

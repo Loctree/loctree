@@ -680,7 +680,7 @@ fn find_dead_exports_with_sources(
                 continue;
             }
             if is_shell_file && exp.kind != "function" {
-                // Exported env vars such as PATH and VIBECRAFTED_HOME are
+                // Exported env vars such as PATH and EXAMPLE_HOME are
                 // process contracts, not dead-code candidates.
                 continue;
             }
@@ -1591,7 +1591,7 @@ pub fn cross_check_dead_exports(
                     push_hit(&mut string_hits, sym, &fa.path, lit.line, true, &mut seen);
                 }
             }
-            // Stem hits need spawn/exec context (F1: same-stem string-hit
+            // Stem hits need spawn/exec context (same-stem string-hit
             // fencing must not broadcast to every candidate in the file).
             // The snapshot's `string_literals` fact carries only the
             // literal's own text, not its surrounding line, so it cannot be
@@ -2072,16 +2072,6 @@ mod tests {
         );
     }
 
-    // An AppKit override (`canBecomeKey`) was promoted
-    // to a delete quick-win with confidence=high. An override is dispatched by the
-    // superclass, so "no references from Swift code" is what a correct override
-    // looks like — not evidence that it is dead.
-    // In one sample, ~90% of findings marked as dead with high confidence
-    // were AppKit/SwiftUI witnesses — a forwarding NSWindowDelegate proxy, a
-    // ButtonStyle `makeBody`, NSViewRepresentable lifecycle, a Markdown visitor,
-    // LocalizedError. Following the report's own "Quick Win: remove 16 dead
-    // exports" would have deleted a working conscious-close path. Each case here
-    // is one named symbol from that report.
     #[test]
     fn swift_framework_witnesses_are_not_high_confidence_dead() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2651,9 +2641,7 @@ mod tests {
         assert_eq!(result[0].symbol, "unusedHelper");
     }
 
-    fn write_sidecar_fixture(
-        spawn_src: &str,
-    ) -> (tempfile::TempDir, crate::snapshot::Snapshot) {
+    fn write_sidecar_fixture(spawn_src: &str) -> (tempfile::TempDir, crate::snapshot::Snapshot) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("src")).unwrap();

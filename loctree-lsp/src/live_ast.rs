@@ -502,9 +502,7 @@ impl LiveAstStore {
             "incremental_edits": true,
             "position_encoding": "utf-16",
             "extractors": false,
-            "extractors_reason": "Per-language export and import extraction is not yet available. The \
-                                  notification carries `lang`/`version`/`has_error`/`root_kind` \
-                                  + `parse_duration_ms` only until extractors land."
+            "extractors_reason": "Notifications contain parse metadata only."
         })
     }
 
@@ -550,7 +548,7 @@ impl Notification for LoctreeDocumentChanged {
 /// classify added / removed / moved / rewritten without a full
 /// per-language extractor.
 ///
-/// A per-language extractor can replace the inline tree walker with
+/// will replace the inline tree walker that produces these with
 /// a `LangExtractor::extract_exports` trait surface that also fills in
 /// imports, re-exports, and type-level kinds. Until then this carries
 /// only function and class declarations — see the doc comment on
@@ -726,15 +724,10 @@ impl Notification for LoctreeSymbolChanged {
 /// Walk the live tree-sitter tree and collect top-level function /
 /// class declarations as [`LiveSymbol`]s.
 ///
-/// Uses a tree-sitter
+/// Uses tree-sitter
 /// [`Query`] over the live tree to capture `function_declaration` and
 /// `class_declaration` (TS/JS) plus the TS-only `abstract_class_declaration`.
-/// Imports, re-exports, type aliases, and inner symbols stay invisible
-/// until an extractor implements `LangExtractor::extract_exports` for each
-/// language.
-///
-/// The notification kinds and the cache
-/// shape stay stable across that swap.
+/// Imports, re-exports, type aliases, and inner symbols stay outside this query.
 pub fn extract_live_symbols(tree: &LoctreeTree) -> Vec<LiveSymbol> {
     let parsers = Parsers::new_default();
     let Some(parser) = parsers.lookup(tree.lang) else {
@@ -994,10 +987,7 @@ pub fn symbol_changed_capability_json() -> serde_json::Value {
         "version": SymbolIdV1::VERSION,
         "scope": "open_documents_js_ts_tsx",
         "extraction": "v1-minimum",
-        "extractionNote": "The parser walks function_declaration / class_declaration / \
-                          abstract_class_declaration top-level nodes only. The parser’s \
-                          LangExtractor will replace the walker with full per-language \
-                          extractor coverage; the notification shape stays stable.",
+        "extractionNote": "Only top-level functions, classes and abstract classes are included.",
     })
 }
 

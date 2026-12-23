@@ -388,7 +388,7 @@ fn context_has_identifier(context: &str, ident: &str) -> bool {
         .any(|token| token.eq_ignore_ascii_case(ident))
 }
 
-/// Configure the roots the MCP server may access.
+/// Environment variable that holds the server tenant root allowlist.
 ///
 /// Format: one or more absolute paths separated by the platform path
 /// separator (`:` on Unix, `;` on Windows). When set, every resolved
@@ -512,7 +512,7 @@ fn assemble_lexical_path(input: &str) -> io::Result<PathBuf> {
 ///
 /// `loctree-mcp` exposes filesystem-rooted tools (`context`, `slice`,
 /// `find`, `impact`, ...) to a calling agent over the MCP wire. The
-/// server needs a defensive security
+/// `project` parameter is therefore **untrusted input** in the hosted
 /// posture: a hosted client, a misbehaving local agent, or a prompt
 /// injection inside otherwise-trusted agent traffic can put arbitrary
 /// strings into it. Without validation, `PathBuf::from(project)` would
@@ -1179,21 +1179,8 @@ fn context_deadline_from_value(value: Option<&str>) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// Environment override for the markdown-body char budget applied to
-/// `context(format=markdown)`.
-///
-/// The full ContextPack markdown
-/// hit 149,891 chars and was rejected by the MCP runtime token cap, forcing
-/// every agent off the recommended session-start surface onto a non-Loctree
-/// fallback exactly when structural orientation matters most. The default
-/// 38,000-char body budget keeps the JSON-wrapped response (atlas pointers +
-/// receipt + newline/quote escaping overhead) at roughly half the ~25k-token
-/// MCP cap — a verified worst-case page of ≈44 KB / ~12.5k tokens on
-/// a large repository, below the ~88 KB / ~25k-token ceiling that rejected
-/// the original 149,891-char dump. Full fidelity is preserved through section
-/// pagination. Raise it for clients with a larger cap; the pack is split on its
-/// top-level `## ` sections (synthesis-first, so early sections carry the most
-/// value) and walked via the `next_section` cursor.
+/// Limit the Markdown body to leave room for JSON escaping and metadata.
+/// Follow `next_section` to retrieve additional sections.
 const CONTEXT_MARKDOWN_BUDGET_ENV: &str = "LOCT_MCP_CONTEXT_MAX_CHARS";
 /// Default body budget in characters — roughly half the observed MCP token
 /// ceiling once JSON escaping is accounted for.
@@ -1792,10 +1779,6 @@ fn default_follow_scope() -> String {
 ///
 /// Mirrors `loct suppressions [OPTIONS] [ROOT]`.
 ///
-/// The local scan uses literal matches. No embedding similarity, no LLM
-/// classification, and no assessment of whether a suppression is suspicious.
-/// See the
-/// `loctree::analyzer::suppression_inventory` module docs for the boundary.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct SuppressionsParams {
     /// Project directory (default: current directory)
@@ -2106,7 +2089,7 @@ impl LoctreeServer {
     /// Every MCP tool funnels its caller-supplied `project` string through this
     /// helper before any filesystem operation. The validation below sits in
     /// front of `PathBuf::from`/`canonicalize` precisely so the MCP server is
-    /// responsible for enforcing the boundary. The caller (a local agent
+    /// safe on a shared server where the calling agent (Claude,
     /// or a hosted client) is not trusted to stay inside the
     /// repo. See `validate_project_path` for the rule set and rejection model.
     ///
@@ -2660,13 +2643,6 @@ impl LoctreeServer {
         let atlas = materialize_context_atlas(&pack, &project, None).ok();
 
         if matches!(params.format, ContextFormat::Markdown) {
-            // The full pack markdown can hit ~150k chars and blow past the MCP
-            // token cap. We never truncate the leading section because that
-            // strands agents on a head + "go read the cards" and breaks their
-            // flow. Instead paginate on top-level `## ` sections under a char
-            // budget; the whole pack still comes back in one response when it
-            // fits, so small repos are unchanged, and every section stays
-            // reachable through the `next_section` cursor.
             let full_markdown = render_context_markdown(&pack);
             let page = paginate_context_markdown(
                 &full_markdown,
@@ -3382,7 +3358,7 @@ impl LoctreeServer {
             return tool_json_response("find", Some(&project), payload);
         }
 
-        // Mode: literal - exact identifier-boundary scan (W1 literal truth layer).
+        // Mode: literal - exact identifier-boundary scan (literal truth layer).
         // Reuses the shared multi-literal scanner, so `matches` is
         // byte-for-byte identical to `loct occurrences` / `loct find --literal`
         // for the same snapshot (including agent pipe-OR `A|B`). Fuzzy
@@ -3870,8 +3846,7 @@ impl LoctreeServer {
                 "files": transitive.iter().map(|entry| &entry.file).collect::<Vec<_>>(),
                 "entries": transitive
             },
-            // Fail closed: the graph cannot prove removal safety until
-            // Account for all GraphCoverage surfaces.
+            // Return unknown when the graph does not cover all consumers.
             "safe_to_delete": false,
             "removal_assessment": removal_assessment,
             // Walk accounting: `mod` declarers listed but not expanded,
@@ -4158,9 +4133,6 @@ impl LoctreeServer {
             Some(focus) => focus,
             None => {
                 let suggestions = suggest_directories(&snapshot, &params.directory, 3);
-                // A correct path can still yield no files if .loctignore parks it
-                // outside the snapshot. Surface that
-                // precise cause instead of the blanket "Check the path."
                 let ignore_hint =
                     loctree::fs_utils::loctignore_exclusion_hint(&project, &params.directory);
                 let error = match &ignore_hint {
@@ -4337,16 +4309,6 @@ impl LoctreeServer {
                         .map(|a| a.loc)
                         .sum();
 
-                    // Find weakest link (edge with fewest symbols crossing).
-                    // For a valid cycle,
-                    // only consider edges where symbols_crossed > 0. A pair
-                    // with symbols_crossed == 0 is a graph phantom — the
-                    // chain hop reaches the next node but no snapshot edge
-                    // actually carries a symbol across that pair. The legacy
-                    // selector treated that as the *strongest* signal (lowest
-                    // count wins), producing reports like
-                    // `weakest_link: {from: A, to: B, symbols_crossed: 0}`
-                    // even though no such edge exists. Filter first.
                     let mut weakest: Option<(&String, &String, usize)> = None;
                     for i in 0..chain.len() {
                         let from = &chain[i];
@@ -4475,11 +4437,6 @@ impl LoctreeServer {
                 })
                 .collect();
 
-            // CLI `loct twins` returns both exact_twins and route_twins.
-            // MCP `follow(scope='twins')` was only
-            // returning exact_twins, leaving agents blind to runtime
-            // route-level collisions (e.g. duplicate `POST /api/stt`)
-            // that the operator sees from the CLI. Restore parity.
             let route_signals: Vec<_> = route_twins
                 .iter()
                 .skip(windows[1].0)
@@ -4751,7 +4708,7 @@ impl LoctreeServer {
     /// Inventory source-side silencers across the project (literal-only).
     #[tool(
         name = "suppressions",
-        description = "Source-side silencer inventory. LITERAL-ONLY detection: surfaces every Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (with Rust 2024 env-var boilerplate triaged as 'unsafe-env-var'), Semgrep nosemgrep comments, TypeScript @ts-ignore, @ts-expect-error, @ts-nocheck, ESLint eslint-disable, Python # noqa, Python # type: ignore, Python # pylint: disable, Python # mypy:, Shell # shellcheck disable. Returns structured JSON: { matches: [{ kind, file, line, snippet, rule_id }], counts: { kind: count }, files_per_kind: { kind: file_count }, total, total_files }. Filter with kinds=[...]. NO semantic enrichment — semantic classification (suspicious/stale/similar-to-fixed) is outside the scope of this command. Distinct from .loctree/suppressions.toml (that's loctree's OWN finding-suppression file; different concept, similar name)."
+        description = "Source-side silencer inventory. LITERAL-ONLY detection: surfaces every Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (with Rust 2024 env-var boilerplate triaged as 'unsafe-env-var'), Semgrep nosemgrep comments, TypeScript @ts-ignore, @ts-expect-error, @ts-nocheck, ESLint eslint-disable, Python # noqa, Python # type: ignore, Python # pylint: disable, Python # mypy:, Shell # shellcheck disable. Returns structured JSON: { matches: [{ kind, file, line, snippet, rule_id }], counts: { kind: count }, files_per_kind: { kind: file_count }, total, total_files }. Filter with kinds=[...]. The inventory does not classify suppressions by intent. Distinct from .loctree/suppressions.toml (that's loctree's OWN finding-suppression file; different concept, similar name)."
     )]
     async fn suppressions(&self, Parameters(params): Parameters<SuppressionsParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -4850,10 +4807,6 @@ impl LoctreeServer {
 // Server Handler Implementation
 // ============================================================================
 
-/// Build-time identity stamp (populated by `build.rs`). Surfaced in the MCP
-/// `initialize` handshake so an agent can detect that the running binary lags
-/// its repo's source HEAD straight from `serverInfo.version` / `instructions`,
-/// without reverse-engineering the tool schema.
 const BUILD_VERSION: &str = env!("LOCTREE_MCP_BUILD_VERSION");
 /// Short commit the binary was built from, or `unknown` outside a checkout.
 const GIT_COMMIT: &str = env!("LOCTREE_MCP_GIT_COMMIT");
@@ -4885,7 +4838,7 @@ const INSTRUCTIONS_BODY: &str = "Loctree MCP provides one sharp agent surface: 1
                  - tree(project) - Directory structure with LOC counts.\n\
                  - follow(scope) - Pursue signals: dead, cycles, twins, hotspots, trace, commands, events, pipelines.\n\n\
                  SILENCER SURFACE:\n\
-                 - suppressions(project, kinds?) - Source-side silencer inventory: Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (env-var boilerplate split out), Semgrep nosemgrep, TypeScript @ts-ignore, ESLint eslint-disable, Python # noqa, Python # type: ignore, Shell # shellcheck disable. Detects literal markers without semantic classification.\n\n\
+                 - suppressions(project, kinds?) - Source-side silencer inventory: Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (env-var boilerplate split out), Semgrep nosemgrep, TypeScript @ts-ignore, ESLint eslint-disable, Python # noqa, Python # type: ignore, Shell # shellcheck disable. Literal-only detection. No semantic classification.\n\n\
                  POLARIZATION GATE:\n\
                  - prism(task=[a, b, ...]) - Score conceptual smear across task framings. Emits loctree.prism.v1 JSON.\n\n\
                  Reports such as health/findings/audit/coverage stay in the `loct` CLI, not the MCP tool list.\n\
@@ -6623,10 +6576,7 @@ pub fn public_entry() {
             results.iter().all(|item| item["file"] == "src/handler.rs"),
             "file filter should remove same-name symbols in other files: {output}"
         );
-        // `fn find`, not `fn find_helper`: the exact anchor wins over the
-        // prefix match. The
-        // generic, JS-shaped `function {name}` this used to assert no longer
-        // exists for `.rs` paths (see `rust_where_symbol_context`).
+        // An exact Rust declaration should outrank a longer name with the same prefix.
         assert_eq!(
             results[0]["context"].as_str().unwrap_or_default(),
             "fn find",
@@ -7208,12 +7158,6 @@ pub fn public_entry() {
         assert_eq!(marker["action"], "consolidate into single module");
     }
 
-    /// MCP
-    /// `follow(scope='twins')` must include route-level twins (FastAPI /
-    /// Flask / Tauri duplicate `(method, path)` registrations) to match
-    /// CLI `loct twins`. Previously, MCP returned
-    /// only symbol-level twins while CLI returned both, so agents (MCP)
-    /// and operators (CLI) saw different views of repo twin reality.
     #[tokio::test]
     async fn follow_twins_includes_route_twins() {
         let project = fixture_project();
@@ -7858,7 +7802,7 @@ pub fn page() {
     #[test]
     fn enforce_allowed_root_is_noop_when_unset() {
         // No allowlist configured -> any canonical path passes; this
-        // is the normal configuration for anyone
+        // preserves the local-trust behavior for operators
         // running the server locally without setting LOCTREE_MCP_ALLOWED_ROOTS.
         enforce_allowed_root(Path::new("/anywhere"), None)
             .expect("unset allowlist must be a no-op");
@@ -8186,18 +8130,13 @@ pub fn page() {
     }
 
     #[test]
-    fn public_mcp_tool_surface_is_polarized_to_twelve_tools() {
+    fn public_mcp_tool_surface_is_limited_to_twelve_tools() {
         // The MCP surface stays intentionally bounded to the library-backed
         // agent workflow. `body` and `diff` close the consumer-parity gap;
         // report commands still belong in the `loct` CLI
         // (health/findings/audit/coverage). Adding a tool here remains a
         // surface-area decision; rename or update the assertion deliberately.
         //
-        // The `suppressions` tool closes a
-        // gap in suppression visibility. Existing
-        // logic under `analyzer/search.rs::search_suppressions` was invisible
-        // to clients. This tool exposes that logic and limits results to
-        // literal matches.
         let source = include_str!("main.rs");
         let mut tools = Vec::new();
         let mut in_tool_attr = false;
@@ -8239,13 +8178,8 @@ pub fn page() {
         );
     }
 
-    /// Tier-boundary regression guard: the `suppressions` MCP tool MUST
-    /// stay literal-only in its public description. If a future change
-    /// adds semantic enrichment without an explicit feature-flag boundary,
-    /// this test fails. See the
-    /// `loctree::analyzer::suppression_inventory` module docs.
     #[test]
-    fn suppressions_mcp_tool_description_advertises_literal_only_free_tier() {
+    fn suppressions_mcp_tool_description_advertises_literal_matching() {
         let source = include_str!("main.rs");
         // Find the tool-description block for `name = "suppressions"`.
         let mut found = false;
@@ -8282,10 +8216,8 @@ pub fn page() {
              to describe how matches are selected. Found: {description_line}"
         );
         assert!(
-            desc_lower.contains("literal") || desc_lower.contains("semantic"),
-            "suppressions tool description MUST name the tier boundary \
-             explicitly (literal detection or semantic enrichment). \
-             Found: {description_line}"
+            desc_lower.contains("does not classify suppressions by intent"),
+            "Describe the limits of literal matching. Found: {description_line}"
         );
     }
 

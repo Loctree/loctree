@@ -264,14 +264,6 @@ struct FromImportContext<'a> {
 
 /// Process a `from X import Y, Z` statement and update analysis.
 ///
-/// This is extracted to handle both single-line and multiline imports uniformly.
-/// Normalize a `from <module> import ...` module string while PRESERVING the
-/// leading relative-import dots (`.`, `..`) that encode the package level and
-/// that `resolve_python_relative` counts. A naive `trim_end_matches('.')`
-/// reduced a pure-dots module (`.`, `..`) to "" and dropped the whole import
-/// edge, so `from . import (CONST, ...)` recorded nothing and intra-package
-/// symbols looked dead. Only a stray trailing dot
-/// on the NON-dot remainder is trimmed (e.g. `pkg.` → `pkg`).
 fn normalize_relative_import_module(raw: &str) -> &str {
     let raw = raw.trim();
     let leading_dots = raw.len() - raw.trim_start_matches('.').len();
@@ -1350,11 +1342,11 @@ pub(crate) fn analyze_py_file(
     // Detect type hint usages (dict[str, MyClass], defaultdict(MyClass), etc.)
     extract_type_hint_usages(content, &mut analysis.local_uses);
 
-    // Detect class references in tuple/list/dict literals (issue #2)
+    // Detect class references in tuple/list/dict literals
     // This catches patterns like: (ClassName, 'value'), [Foo, Bar], {'key': Baz}
     extract_class_from_containers(content, &mut analysis.local_uses);
 
-    // Detect bare class name usage in function arguments and returns (issue #3)
+    // Detect bare class name usage in function arguments and returns
     // This catches: return ClassName, issubclass(x, ClassName), isinstance(obj, MyClass)
     extract_bare_class_references(content, &mut analysis.local_uses);
 
@@ -1614,7 +1606,7 @@ runpy.run_path(variable)
                 .resolved_path
                 .as_deref()
         };
-        // Resolve a relative path against the same
+        // Beside the calling file first, then the scan
         // root as the launch directory; escapes stay confined.
         assert_eq!(target("plugin.py"), Some("nested/plugin.py"));
         assert_eq!(target("shared.py"), Some("shared.py"));
@@ -1654,11 +1646,6 @@ api = fastapi.FastAPI(lifespan=hooks.lifespan_ctx)
 
     #[test]
     fn python_module_level_const_assignments_are_local_symbols() {
-        // A query for `loct body FRAMEWORK_LAUNCHER_MARKERS`
-        // returned "(no source body found)" because module-level tuple/const
-        // assignments were never recorded as symbols, so where-symbol/body found
-        // nothing. They must land in local_symbols (NOT exports, to avoid new
-        // dead-export false positives).
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         let path = root.join("markers.py");
@@ -1771,10 +1758,6 @@ api = fastapi.FastAPI(lifespan=hooks.lifespan_ctx)
 
     #[test]
     fn tracks_bare_dot_relative_import_edge() {
-        // A bare-dot import such as `from . import (CONST, ...)` (a
-        // relative import of package __init__ symbols) recorded NO import edge,
-        // so intra-package consts were false dead. Root cause was
-        // trim_end_matches('.') reducing module "." to "" → early return.
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("pkg")).expect("mkdir pkg");
@@ -2271,7 +2254,7 @@ def test_something(sample_fixture):
     }
 
     #[test]
-    fn g5_from_import_resolves_to_submodule_file_not_package_init() {
+    fn from_import_resolves_to_submodule_file_not_package_init() {
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("pkg")).expect("mkdir");
@@ -2304,7 +2287,7 @@ def test_something(sample_fixture):
     }
 
     #[test]
-    fn g5_from_import_star_still_resolves_to_package_init() {
+    fn from_import_star_still_resolves_to_package_init() {
         // Sanity check: `from pkg import *` has no single name to prefer as a
         // submodule, so it must keep resolving to the package facade
         // (needed for read_all_from_resolved to find `__all__`).
@@ -3445,10 +3428,10 @@ def genuinely_dead():
             dead
         );
     }
-    /// `from pkg import a, b` must reach BOTH a.py and b.py,
+    /// (audit): `from pkg import a, b` must reach BOTH a.py and b.py,
     /// and swapping the name order must not change the resolved target set.
     #[test]
-    fn n09_multi_name_from_import_resolves_every_submodule() {
+    fn multi_name_from_import_resolves_every_submodule() {
         let dir = tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::create_dir_all(root.join("pkg")).expect("mkdir");

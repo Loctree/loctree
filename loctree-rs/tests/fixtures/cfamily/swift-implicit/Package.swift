@@ -1,5 +1,5 @@
 // swift-tools-version:5.9
-// Implicit-edge regression fixture.
+// Swift module visibility regression fixture.
 //
 // Module layout matters: the whole defect exists because Swift files in ONE
 // target see each other without `import`. AgentKit is that single module
