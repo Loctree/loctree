@@ -14,8 +14,7 @@ channel (stdout, logs, agent context packs, CI artifacts).
 
 ## Default precedence table
 
-The orchestrator ships with this default ranking. Operator can override
-the whole table via `.loctree/config.toml` (see "Override" below).
+You can override the default ranking in `.loctree/config.toml`.
 
 | Rank | `EnvSourceKind`                  | What it represents                                      |
 |-----:|----------------------------------|---------------------------------------------------------|
@@ -70,57 +69,32 @@ the deploy artifact and SealedSecrets are decorative.
 `stale-overrides-fresh` warning fires. The CLI `--stale-threshold-days` flag
 takes precedence over this config value; the hardcoded default is 7 days.
 
-## Read side — how a variable earns a reader
+## How Loctree finds environment variable reads
 
-The precedence table above ranks **declarations**. The other half of the audit
-is the read side, and for a long time it came from one place only:
-`semantic_facts.env_contracts`, which covers the shell / Python / Make readers.
-A repo whose live contract is consumed by Rust therefore looked like a repo
-with no consumers at all — live keys got no heading, and keys that *were*
-declared got libelled `orphan-declaration: declared but never read`. That is a
-catalogue that actively invites an agent to delete a working flag.
+Loctree combines shell, Python and Make reads from
+`semantic_facts.env_contracts` with a scan of Rust source files.
 
-Source files are now scanned directly. Rust hides its env reads behind three
-shapes, and each carries a different strength of proof, so the required name
-shape tightens as the proof weakens:
+| Rust pattern | Example | Key format |
+|---|---|---|
+| Environment API | `std::env::var("APP_PORT")` | Uppercase string literal |
+| Helper with `env` in its name | `env_bool("DEBUG", false)` | Uppercase string literal |
+| `const` or `static` binding with `ENV`, `KEY`, `SETTING` or `VAR` in its name | `const CONFIG_KEYS: &[&str] = &["APP_PORT"]` | Uppercase string literal with at least one underscore |
 
-| Tier | Shape | Example | Name requirement |
-|---|---|---|---|
-| 1 | the env API itself | `std::env::var("STT_ENDPOINT")` | any SCREAMING_SNAKE literal |
-| 2 | accessor whose identifier says `env` | `effective_env_string("STT_ENGINE", ..)`, `env_bool("X", ..)` | any SCREAMING_SNAKE literal |
-| 3 | `const` / `static` key registry | `const PROMOTED_SETTINGS_KEYS: &[&str] = &["ASR_MODE", ..]` | binding named `ENV`/`KEY`/`SETTING`/`VAR` **and** key literal with ≥1 underscore |
+The scanner skips calls that set a child process environment with
+`.env(...)` or `.envs(...)`. It also skips helpers whose names contain a
+write operation such as `set`, `remove` or `clear` as a separate segment.
+For example, `set_env_var` writes a value, while `env_settings` may read one.
 
-Tier 3 is the **promoted-key** shape: the key never reaches `env::var` because
-the app routes it through a settings brain. It is the weakest evidence, hence
-the double fence — a `const ALLOWED_METHODS: &[&str] = &["GET", "POST"]` can
-never contribute an env variable.
+If a call spans lines, the scanner checks the next line for the key and
+records the read on the line where the call starts. Comments and strings
+can match these patterns. A match does not prove that the code runs.
 
-Two shapes are deliberately **not** reads, because calling them reads would
-re-create the same class of lie in the opposite direction:
+### Checking coverage
 
-- **Mutation verbs** — an accessor with a `set` / `remove` / `unset` / `save` /
-  `persist` / `restore` / `seed` / `inject` / `reset` / `clear` / `export` /
-  `write` / `store` segment writes the environment. Matching is segment-wise on
-  `_`, so `env_settings(..)` stays a reader while `set_env_var(..)` does not.
-- **Child-process builders** — `command.env("K", "V")` / `.envs(..)` populate a
-  child environment. Only the bare method name is rejected; every genuine
-  reader wrapper has a more descriptive name.
-
-Calls that rustfmt broke across lines are followed with exactly one line of
-lookahead, and the read is attributed to the call line. One line, because
-rustfmt's first argument is the key or nothing is.
-
-Detection is line-oriented and therefore comment- and string-blind. This is an
-inventory that must not miss a live contract key, not a reachability proof.
-
-### Coverage is stated, never implied
-
-`source_reads` in the JSON report (and the **Read-side coverage** block in the
-Markdown) names the access classes recognised, the number of source files
-opened, and the read sites found. `null` / "scan did not run" means there was no
-snapshot to enumerate source files — not that nothing was found. An empty
-`Reads:` block is only actionable next to a statement of where we looked;
-without it, an operator reads silence as proof that a key is dead.
+Check `source_reads` in JSON or **Read-side coverage** in Markdown before
+removing a variable. This section lists the patterns checked, files opened
+and read sites found. A null value means the scanner had no snapshot to
+enumerate files. A count of zero means it ran and found no matching reads.
 
 ## Authority labeling
 
@@ -131,22 +105,17 @@ Every declaration emits an `authority: AuthorityLabel`:
 - `StaleOrUnknown` — declaration appears via `orphan_reads` (read site
   exists in `semantic_facts.env_contracts` but no source file declared it).
 
-CI gates and downstream agents should treat `SemanticGuess` as advisory:
-"this is likely the resolution order, but you should verify before
-making destructive decisions."
+Verify the resolution order before acting on a `SemanticGuess`.
 
 ## Stale-overrides-fresh threshold
 
-A stale-overrides-fresh warning fires when:
+Loctree warns when the highest-ranked source is older than a lower-ranked
+source by at least `stale_threshold_days` (7 days by default).
 
-- the highest-precedence source is materially older than a lower-rank source by
-- at least `stale_threshold_days` (default: 7).
-
-The sealed secret warning (`SealedSecretSuspectedStale`) fires when
-the highest-precedence source is `SealedSecret` / `SOPS` / `ExternalSecret`
-**and** any lower-rank `Plain` source is materially fresher. That covers
-the "stale ciphertext masks rotated plaintext" pattern even when the
-fresh plain source is several precedence layers below the sealed payload.
+If the highest-ranked source is a SealedSecret, SOPS or ExternalSecret,
+Loctree also checks for a newer plain value at any lower rank. The
+`SealedSecretSuspectedStale` warning can indicate that the encrypted
+value still in use predates a credential change.
 
 ## Scope
 
@@ -166,6 +135,4 @@ on:
 - `value_present.kind` discriminator: `plain` / `encrypted` / `env_from` /
   `secret` / `empty`.
 
-Markdown output is operator-runbook friendly: H1 / H2 hierarchy, tables,
-authority labels rendered in italics. Suitable for `loct env-truth --md > ENV.md`
-and pasting into a runbook.
+Run `loct env-truth --md > ENV.md` to save the Markdown report.

@@ -122,7 +122,7 @@ end
 -- Setup with your preferred on_attach and capabilities
 local function loctree_on_attach(client, bufnr)
   -- Diagnostics are pushed; code actions are advertised by loctree-lsp.
-  -- Hover/navigation/references belong to the native language server.
+  -- Loctree offers structural hover. Use a language server for definitions and references.
   -- Generic mappings below are installed only when this client advertises them.
   local opts = { noremap = true, silent = true, buffer = bufnr }
 

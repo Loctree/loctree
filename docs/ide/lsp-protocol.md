@@ -1,167 +1,59 @@
-# LSP Protocol Reference
+# Loctree language server protocol
 
-Technical reference for the `loctree-lsp` Language Server Protocol implementation.
+Run `loctree-lsp --capabilities` to print the default `initialize` result as
+JSON. When the editor starts the server, use the capabilities in the actual
+response. They depend on the client's initialization options.
 
-## Server Capabilities
+## Server capabilities
 
-```json
-{
-  "textDocumentSync": {
-    "openClose": true,
-    "save": { "includeText": false }
-  },
-  "hoverProvider": true,
-  "definitionProvider": true,
-  "referencesProvider": true,
-  "codeActionProvider": {
-    "codeActionKinds": ["quickfix", "refactor"]
-  },
-  "diagnosticProvider": {
-    "interFileDependencies": true,
-    "workspaceDiagnostics": true
-  }
-}
-```
+| Feature | Behavior |
+| --- | --- |
+| Document synchronization | Open and close events, incremental changes, and saves with the full text |
+| Diagnostics | The server sends `textDocument/publishDiagnostics`. Clients do not need to poll. |
+| Hover | On the first line of a file or a line with an export, Loctree can show importer and test counts. It returns `null` for other positions or when the snapshot has no data for that file. |
+| Code actions | Request `textDocument/codeAction` for a range. Available actions depend on the file and diagnostics. |
+| CodeLens | Set `initializationOptions.codeLens` to `true` to enable `textDocument/codeLens` and `codeLens/resolve`. |
 
-## Supported Methods
+Use a language-specific server for Go to Definition, Find References and
+type information. Loctree does not advertise definition or reference
+providers. Its execute-command list is empty.
 
-### Lifecycle
+## Initialization options
 
-| Method | Support | Notes |
-|--------|---------|-------|
-| `initialize` | ✅ | Returns capabilities |
-| `initialized` | ✅ | Loads snapshot, starts file watcher |
-| `shutdown` | ✅ | Cleanup |
-| `exit` | ✅ | Process termination |
-
-### Text Document
-
-| Method | Support | Notes |
-|--------|---------|-------|
-| `textDocument/didOpen` | ✅ | Triggers diagnostics |
-| `textDocument/didSave` | ✅ | Refreshes diagnostics |
-| `textDocument/didClose` | ✅ | Clears diagnostics |
-| `textDocument/hover` | ✅ | Import stats, consumers |
-| `textDocument/definition` | ✅ | Export location |
-| `textDocument/references` | ✅ | All import locations |
-| `textDocument/codeAction` | ✅ | Quick fixes |
-| `textDocument/publishDiagnostics` | ✅ | Dead/cycle/twin warnings |
-
-### Workspace
-
-| Method | Support | Notes |
-|--------|---------|-------|
-| `workspace/didChangeConfiguration` | ✅ | Settings updates |
-| `workspace/didChangeWatchedFiles` | ✅ | Snapshot refresh |
-
-## Diagnostic Types
-
-### Dead Export (`loctree:dead-export`)
-
-```json
-{
-  "range": { "start": {"line": 10, "character": 7}, "end": {"line": 10, "character": 20} },
-  "severity": 2,
-  "code": "dead-export",
-  "source": "loctree",
-  "message": "Export 'unusedFunction' has 0 imports",
-  "data": {
-    "symbol": "unusedFunction",
-    "confidence": "high"
-  }
-}
-```
-
-**Severity levels:**
-- `Warning (2)`: High confidence dead export
-- `Information (3)`: Low confidence (might be API)
-- `Hint (4)`: Test-only export
-
-### Circular Import (`loctree:cycle`)
-
-```json
-{
-  "range": { "start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 30} },
-  "severity": 2,
-  "code": "cycle",
-  "source": "loctree",
-  "message": "Circular import: a.ts → b.ts → c.ts → a.ts",
-  "relatedInformation": [
-    {
-      "location": { "uri": "file:///project/b.ts", "range": {...} },
-      "message": "imports c.ts"
-    }
-  ]
-}
-```
-
-### Twin Symbol (`loctree:twin`)
-
-```json
-{
-  "range": { "start": {"line": 5, "character": 7}, "end": {"line": 5, "character": 13} },
-  "severity": 3,
-  "code": "twin",
-  "source": "loctree",
-  "message": "Symbol 'Config' also exported from 3 other files",
-  "relatedInformation": [
-    {
-      "location": { "uri": "file:///project/other/config.ts", "range": {...} },
-      "message": "Also exported here"
-    }
-  ]
-}
-```
-
-## Code Actions
-
-### Quick Fixes (`quickfix`)
-
-| Action | Trigger | Effect |
-|--------|---------|--------|
-| Remove unused export | `dead-export` | Deletes `export` keyword |
-| Add to .loctignore | `dead-export` | Appends pattern |
-| Show in report | `dead-export` | Opens HTML report |
-| Go to next in cycle | `cycle` | Navigates to next file |
-
-### Refactors (`refactor`)
-
-| Action | Description |
-|--------|-------------|
-| Extract to barrel | Move export to index.ts |
-| Inline barrel export | Replace re-export with direct |
-| Consolidate twins | Show picker for all locations |
-
-## Custom Commands
-
-Executable via `workspace/executeCommand`:
-
-| Command | Parameters | Description |
-|---------|------------|-------------|
-| `loctree.refresh` | none | Re-run analysis |
-| `loctree.openReport` | none | Open HTML report |
-| `loctree.navigateToFile` | `path: string` | Open file in editor |
-
-## Initialization Options
+This example enables CodeLens, keeps high-confidence diagnostics and
+changes the severity of unused exports. Send it as part of the
+`initialize` request parameters.
 
 ```json
 {
   "initializationOptions": {
-    "workspaceRoot": "/path/to/project",
-    "snapshotPath": ".loctree/snapshot.json",
-    "autoRefresh": false
+    "codeLens": true,
+    "loctree": {
+      "diagnostics": {
+        "highConfidenceOnly": true,
+        "severity": { "dead-export": "hint" }
+      }
+    }
   }
 }
 ```
 
-## Error Codes
+By default CodeLens is off, `highConfidenceOnly` is on and each rule uses
+its own severity. Overrides accept `error`, `warning`, `information` (or
+`info`) and `hint`. To configure file watching, use
+`initializationOptions.loctree.watcher` with `enabled`, `debounceMs`,
+`includePatterns` or `excludePatterns`. Restart the server to apply changes.
 
-| Code | Message | Resolution |
-|------|---------|------------|
-| -32001 | Snapshot not found | Run `loct` first |
-| -32002 | Snapshot stale | Run `loct` to refresh |
-| -32003 | Parse error | Check file syntax |
+## Loctree requests
 
----
+Editors can use the following [custom requests](../../loctree-lsp/src/lib.rs)
+in addition to standard LSP methods.
 
-*𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI*
+| Task | Requests |
+| --- | --- |
+| Check or refresh the workspace | `loctree/status`, `loctree/workspaces`, `loctree/refresh` |
+| Inspect dependencies and changes | `loctree/impact`, `loctree/slice`, `loctree/diff`, `loctree/health` |
+| Search code | `loctree/find`, `loctree/follow`, `loctree/body`, `loctree/astQuery` |
+| Get context | `loctree/contextAtlas`, `loctree/symbolContext`, `loctree/contextPack`, `loctree/semantic`, `loctree/aicx` |
+
+See [server setup](../integrations/lsp-server.md) for startup options and editor guides.

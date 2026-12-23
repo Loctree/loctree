@@ -2,10 +2,8 @@
 
 ## `loct context --scope`
 
-`--scope` is the deterministic structural narrowing primitive for `loct context`.
-Use it when the operator already knows the region of the codebase to inspect.
-Use `--task` on top of `--scope` when prose intent should rank or highlight
-signals inside that region.
+Use `--scope` to limit `loct context` to a set of files. Add `--task` to
+rank results within that set by relevance to your question.
 
 | Selector  | Example                          | Meaning                                                                             |
 |-----------|----------------------------------|-------------------------------------------------------------------------------------|

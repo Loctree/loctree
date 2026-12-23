@@ -31,9 +31,8 @@ intentionally **not** a member of the Rust Cargo workspace.
   `LspServerSupportProvider`, but the tool window and custom requests no longer
   wait for a file-open event.
 - The platform handles Loctree's pushed diagnostics and advertised code actions.
-  Code lenses are opt-in. Hover, go-to-definition and references remain owned
-  by the IDE's native language providers; loctree-lsp does not advertise those
-  standard providers. Loctree's structural navigation uses the custom requests below.
+  Code lenses are opt-in. Loctree advertises hover for importer and test
+  counts. Use the IDE's language providers for definitions and references.
 - Loctree-specific tooling goes through a typed gateway
   (`LoctreeLspGateway`) issuing custom `loctree/*` requests:
   `health`, `find`, `body`, `impact`, `slice`, `contextAtlas`, `contextPack`,
