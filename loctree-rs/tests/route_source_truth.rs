@@ -222,3 +222,133 @@ fn conditional() {{
         ],
     );
 }
+
+fn loct_routes(
+    root: &std::path::Path,
+    cache: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    cargo_bin_cmd!("loct")
+        .current_dir(root)
+        .env("LOCT_CACHE_DIR", cache)
+        .env("LOCT_ALLOW_NON_GIT_ROOT", "1")
+        .env("LOCT_NO_GITIGNORE", "1")
+        .arg("routes")
+        .args(args)
+        .output()
+        .expect("run loct routes")
+}
+
+/// Every label `collect_unified_routes` can emit, across Rust, Python, Swift
+/// and Node analyzers.
+const ROUTE_FRAMEWORKS: [&str; 10] = [
+    "axum",
+    "fastapi",
+    "flask",
+    "hummingbird",
+    "loopback_http",
+    "niohttp1",
+    "nitro",
+    "node_http",
+    "stdlib_http",
+    "vapor",
+];
+
+#[test]
+fn unknown_route_framework_is_rejected_before_snapshot_acquisition() {
+    let root = TempDir::new().expect("fixture root");
+    let cache = TempDir::new().expect("private cache");
+    std::fs::write(root.path().join("lib.rs"), "pub fn no_routes() {}\n").expect("source");
+
+    let refused = loct_routes(root.path(), cache.path(), &["--framework", "nonexistent"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success(),
+        "an unknown --framework must fail; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("'nonexistent'") && stderr.contains("--framework"),
+        "the diagnostic must name the rejected value:\n{stderr}"
+    );
+    for label in ROUTE_FRAMEWORKS {
+        assert!(
+            stderr.contains(label),
+            "valid choice `{label}` missing from the diagnostic:\n{stderr}"
+        );
+    }
+    let cache_entries: Vec<_> = std::fs::read_dir(cache.path())
+        .expect("cache dir")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(
+        cache_entries.is_empty(),
+        "a parser rejection must not acquire a snapshot: {cache_entries:?}"
+    );
+
+    // Guard (same on both revisions): known labels match case-insensitively
+    // and an empty route set is still a success.
+    for label in ROUTE_FRAMEWORKS {
+        let mixed: String = label
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let output = loct_routes(root.path(), cache.path(), &["--framework", &mixed]);
+        assert!(
+            output.status.success(),
+            "known label `{mixed}` must succeed on an empty route set; stderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Text output past the shared soft budget ends with the omitted line count and
+/// advice that the command can actually follow: `routes` has no `--all`.
+#[test]
+fn oversized_routes_output_names_the_cut_without_all_advice() {
+    let root = TempDir::new().expect("fixture root");
+    let cache = TempDir::new().expect("private cache");
+    let mut source = String::from("from fastapi import FastAPI\napp = FastAPI()\n");
+    for i in 0..1200 {
+        source.push_str(&format!(
+            "@app.get(\"/users/{i}\")\ndef handler{i}(): pass\n"
+        ));
+    }
+    std::fs::write(root.path().join("api.py"), source).expect("fixture source");
+
+    let output = loct_routes(root.path(), cache.path(), &[]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tail = stdout.lines().last().expect("routes output");
+    assert!(
+        tail.starts_with("... (+")
+            && tail.contains("more lines cut by the 32768-byte output budget"),
+        "oversized output must end with the omitted line count: {tail}"
+    );
+    assert!(
+        tail.ends_with("narrow the query)") && !stdout.contains("--all"),
+        "the cutoff must not advise an unsupported --all flag: {tail}"
+    );
+
+    // Guard (same on both revisions): short output is printed whole.
+    let short_root = TempDir::new().expect("short fixture root");
+    std::fs::write(
+        short_root.path().join("api.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get(\"/one\")\ndef one(): pass\n",
+    )
+    .expect("short source");
+    let short = loct_routes(short_root.path(), cache.path(), &[]);
+    assert!(short.status.success());
+    let short_stdout = String::from_utf8_lossy(&short.stdout);
+    assert!(
+        short_stdout.contains("/one") && !short_stdout.contains("output budget"),
+        "short output must be unchanged:\n{short_stdout}"
+    );
+}

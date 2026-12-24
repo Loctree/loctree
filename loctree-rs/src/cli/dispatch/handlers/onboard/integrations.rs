@@ -433,8 +433,6 @@ fn materialize_canonical_skill(canon_dir: &Path) -> io::Result<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        // The CLI installer appends only embedded SKILL_FILES names to the selected local install root.
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         let matches = fs::read_to_string(&dest)
             .map(|existing| existing == *contents)
             .unwrap_or(false);
@@ -532,8 +530,6 @@ fn link_or_copy_skill(target: &Path, canon_dir: &Path) -> io::Result<&'static st
 
     #[cfg(unix)]
     {
-        // Both link endpoints are local CLI skill paths built from fixed agent and skill directory names.
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         if std::os::unix::fs::symlink(canon_dir, target).is_ok() {
             return Ok("symlink");
         }

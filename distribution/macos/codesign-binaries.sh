@@ -28,13 +28,21 @@ fi
 #     -f -s -` re-sign strips the linker-signed bit and fixes it permanently.
 developer_id="${MACOS_DEVELOPER_ID_APPLICATION:-}"
 
+keychain="${MACOS_KEYCHAIN_PATH:-}"
+if [[ -n "$keychain" && ( ! -f "$keychain" || -z "$developer_id" ) ]]; then
+  echo "Explicit signing requires a keychain file and a Developer ID" >&2
+  exit 1
+fi
+
 for bin in loct loctree loctree-mcp loctree-lsp aicx aicx-mcp; do
   target="$BIN_DIR/$bin"
   if [[ ! -f "$target" ]]; then
     echo "Skipping absent binary: $target"
     continue
   fi
-  if [[ -n "$developer_id" ]]; then
+  if [[ -n "$keychain" ]]; then
+    codesign --force --timestamp --options runtime --keychain "$keychain" --sign "$developer_id" "$target"
+  elif [[ -n "$developer_id" ]]; then
     codesign --force --timestamp --options runtime --sign "$developer_id" "$target"
   else
     codesign --force --sign - "$target"

@@ -1,6 +1,6 @@
 # Installation
 
-For Loctree 0.17.3, choose one of the prebuilt packages below. Each includes
+For Loctree 0.17.4, choose one of the prebuilt packages below. Each includes
 the CLI, the MCP server and the language server. You only need Rust if you
 [build from source](#building-from-source) or use Cargo.
 
@@ -9,7 +9,7 @@ the CLI, the MCP server and the language server. You only need Rust if you
 | Package | Platforms |
 | --- | --- |
 | [Signed bundle](#curl-install-recommended) | macOS on Apple silicon or Intel, Linux x86-64 |
-| [Windows release archive](https://github.com/Loctree/loctree-release/releases/tag/v0.17.3) | Windows x86-64 |
+| [Windows release archive](https://github.com/Loctree/loctree-release/releases/tag/v0.17.4) | Windows x86-64 |
 | [npm](#npm) | macOS on Apple silicon or Intel, Linux x86-64 with glibc, Windows x86-64 |
 | [Homebrew](#homebrew) | macOS on Apple silicon or Intel, Linux x86-64 with glibc |
 
@@ -19,15 +19,21 @@ the CLI, the MCP server and the language server. You only need Rust if you
 curl -fsSL https://loct.io/install.sh | bash
 ```
 
-The installer checks the SHA-256 checksum and GPG signature by default.
+The installer checks the SHA-256 checksum and the GPG signature.
+On a Mac without `gpg`, it checks the checksum and requires a valid Apple
+Developer ID signature from the Loctree team on every program instead.
+On Linux, install `gpg` first (for example `sudo apt-get install gnupg`).
+If a check fails, nothing is installed.
+
 It writes binaries to `~/.local/bin`. Add that directory to your `PATH`.
 Set `INSTALL_DIR` to choose another location or `LOCTREE_VERSION` to select
 a release in the environment where Bash runs the script.
 
-The [0.17.3 release](https://loctree.com/releases/0.17.3/manifest.json)
-includes `loct`, `loctree`, `loctree-mcp` and `loctree-lsp`. Full archives
-also include `aicx` and `aicx-mcp`. The `x86_64-unknown-linux-musl-core`
-archive contains only the four Loctree binaries.
+The [0.17.4 release](https://loctree.com/releases/0.17.4/manifest.json)
+includes `loct`, `loctree`, `loctree-mcp` and `loctree-lsp`. Archives for
+Apple silicon, Linux x86-64 with glibc and Windows also include `aicx` and
+`aicx-mcp` 0.17.6. The Intel Mac and `x86_64-unknown-linux-musl-core` archives
+contain only the four Loctree binaries.
 
 ## npm
 
@@ -121,7 +127,7 @@ With `loctree-mcp` on your `PATH`, add this entry to a client that uses
 }
 ```
 
-Run `tools/list` in your client to verify the connection. In 0.17.3 the
+Run `tools/list` in your client to verify the connection. In 0.17.4 the
 server exposes [12 tools](./integrations/mcp-server.md#tool-surface).
 
 ## LSP server setup

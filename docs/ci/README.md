@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install -g @loctree/loctree@0.17.3
+      - run: npm install -g @loctree/loctree@0.17.4
       - run: loct scan
       - run: loct findings --summary
       - run: loct lint --fail

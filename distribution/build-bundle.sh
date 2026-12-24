@@ -22,8 +22,24 @@ LOCTREE_RELEASE_BINARIES=(loct loctree loctree-mcp loctree-lsp)
 AICX_RELEASE_BINARIES=(aicx aicx-mcp)
 # Canonical AICX release coordinates used in release mode; --aicx-repo /
 # --aicx-version override them, --aicx-root bypasses the download entirely.
+# The version, commit and digests below form one pin: update them together.
 AICX_REPO_DEFAULT="Loctree/aicx"
-AICX_VERSION_DEFAULT="0.12.5"
+AICX_VERSION_DEFAULT="0.17.6"
+AICX_COMMIT_DEFAULT="5f6f6563214da04edec8f823970faddc4577a8d4"
+
+# Print the reviewed SHA-256 of a pinned AICX release asset. The checksum file
+# published beside an asset can change together with it.
+aicx_pinned_sha256() {
+  case "$1" in
+    aicx-v0.17.6-aarch64-apple-darwin-slim.zip)
+      printf '821f3d09a87eeb2488b934858450de3adc6fc11b490f23c211b098118662f067\n' ;;
+    aicx-v0.17.6-x86_64-linux-gnu-slim.tar.gz)
+      printf 'c441abc040c4d6e61f75f7d541fad9715357bdd7573921e696faa192d7d81ce6\n' ;;
+    aicx-v0.17.6-x86_64-pc-windows-msvc-slim.zip)
+      printf '6bd29dcdfb1cf8ef2a736d4000a0eb92b396f676a6518275b3023472a0cc1fcd\n' ;;
+    *) die "no pinned SHA-256 for AICX release asset: $1" ;;
+  esac
+}
 
 # Print the full CLI contract on --help or when no version argument is given.
 usage() {
@@ -34,9 +50,10 @@ Usage:
 Options:
   --aicx-root <path>       Developer override: build AICX from source instead
                            of the canonical GitHub release asset.
-  --aicx-version <version> AICX release version. Default: 0.12.5.
+  --aicx-version <version> AICX release version. Default: 0.17.6.
   --aicx-tag <tag>         AICX release tag. Default: v<aicx-version>.
   --aicx-repo <owner/repo> AICX GitHub repo. Default: Loctree/aicx.
+  --print-aicx-version     Print the pinned AICX version and exit.
   --loct-io-root <path>    Root containing scripts/sync_releases.py.
                            Defaults to LOCT_IO_ROOT or ../loct-io.
   --target <triple>        Build one target. Repeat to build multiple.
@@ -65,7 +82,10 @@ Options:
   -h, --help               Show this help.
 
 Default release mode downloads AICX from:
-  https://github.com/Loctree/aicx/releases/tag/v0.12.5
+  https://github.com/Loctree/aicx/releases/tag/v0.17.6
+and accepts only the asset digests and source commit pinned in this script.
+Another version, tag or repository is not pinned: the build checks it against
+its published checksum only and warns. Do not publish such a bundle.
 
 Developer override mode uses:
   make -C <aicx-root> release-binaries STAGING_DIR=<staging> TARGET=<triple>
@@ -77,9 +97,8 @@ Core bundles are explicitly Loctree-only. They are named with a -core suffix and
 write README.md/components.json metadata that marks AICX as an optional runtime
 dependency instead of silently omitting it.
 
---bundle-suffix exists for one case: x86_64-apple-darwin. AICX publishes no
-release asset for that triple, so the bundle can only ever be core -- but the
-shipped editor plugins hard-code the plain archive name
+--bundle-suffix exists for one case: x86_64-apple-darwin. Its bundle is
+core, but the shipped editor plugins hard-code the plain archive name
 loctree-<ver>-x86_64-apple-darwin.tar.gz (editors/vscode/scripts/
 fetch-release-lsp.js and editors/vscode/src/client.ts), and v0.13.1 published it
 under exactly that name. The suffix is a filename convention; the honesty it was
@@ -158,6 +177,8 @@ while [[ $# -gt 0 ]]; do
       LOCT_IO_ROOT="${2:-}"; shift 2 ;;
     --target)
       TARGETS+=("${2:-}"); shift 2 ;;
+    --print-aicx-version)
+      printf '%s\n' "$AICX_VERSION_DEFAULT"; exit 0 ;;
     --print-aicx-asset)
       PRINT_AICX_ASSET_TARGET="${2:-}"; shift 2 ;;
     --dist-dir)
@@ -191,6 +212,13 @@ done
 
 if [[ -z "$AICX_TAG" ]]; then
   AICX_TAG="v$AICX_VERSION"
+fi
+AICX_PINNED=0
+AICX_COMMIT=""
+if [[ "$AICX_REPO" == "$AICX_REPO_DEFAULT" && "$AICX_TAG" == "v$AICX_VERSION_DEFAULT" \
+  && "$AICX_VERSION" == "$AICX_VERSION_DEFAULT" ]]; then
+  AICX_PINNED=1
+  AICX_COMMIT="$AICX_COMMIT_DEFAULT"
 fi
 case "$CHANNEL" in
   stable|beta|nightly) ;;
@@ -411,7 +439,7 @@ download_aicx_asset() {
 write_aicx_release_metadata() {
   local output="$1"
   local asset="$2"
-  python3 - "$output" "$AICX_VERSION" "$AICX_REPO" "$AICX_TAG" "$asset" <<'PY'
+  python3 - "$output" "$AICX_VERSION" "$AICX_REPO" "$AICX_TAG" "$asset" "$AICX_COMMIT" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -421,10 +449,12 @@ version = sys.argv[2]
 repo = sys.argv[3]
 tag = sys.argv[4]
 asset = sys.argv[5]
+commit = sys.argv[6]
 data = {
     "source": repo,
     "version": version,
     "release_tag": tag,
+    **({"commit": commit} if commit else {}),
     "asset": asset,
     "components": [
         {"name": "aicx", "version": version, "source": repo, "release_tag": tag},
@@ -436,9 +466,27 @@ print(f"  metadata -> {output}")
 PY
 }
 
-# Download the AICX release asset, verify it against its published sha256 sidecar,
-# install aicx/aicx-mcp into the staging bin/, codesign them for macOS targets,
-# and write the provenance metadata. A checksum mismatch aborts the release.
+# Require the source commit recorded inside the AICX archive to match the pin.
+verify_aicx_commit() {
+  python3 - "$1" "$AICX_COMMIT" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+manifests = list(Path(sys.argv[1]).rglob("release-manifest.json"))
+if len(manifests) != 1:
+    sys.exit("error: expected one release-manifest.json in the AICX archive")
+commit = json.loads(manifests[0].read_text(encoding="utf-8")).get("commit")
+if commit != sys.argv[2]:
+    sys.exit(f"error: AICX archive was built from {commit}, expected {sys.argv[2]}")
+print(f"  AICX commit ok: {commit}")
+PY
+}
+
+# Download the AICX release asset, verify its digest, install aicx/aicx-mcp into
+# the staging bin/ and write the provenance metadata. A mismatch aborts the build.
+# Pinned macOS binaries already carry the release signature and notarization, so
+# they stay byte-identical; only an unpinned build is signed here.
 stage_aicx_from_release() {
   local target="$1"
   local staging="$2"
@@ -461,9 +509,18 @@ stage_aicx_from_release() {
   actual=$(sha256_file "$archive")
   [[ -n "$expected" ]] || die "empty AICX sha256 sidecar: $AICX_BASE_URL/$asset.sha256"
   [[ "$actual" == "$expected" ]] || die "AICX sha256 mismatch for $asset: expected $expected, got $actual"
+  if [[ "$AICX_PINNED" == "1" ]]; then
+    expected=$(aicx_pinned_sha256 "$asset")
+    [[ "$actual" == "$expected" ]] || die "AICX asset $asset differs from the pinned release: expected $expected, got $actual"
+  else
+    echo "  warning: AICX $AICX_REPO $AICX_TAG is not the pinned release; do not publish this bundle" >&2
+  fi
   echo "  AICX sha256 ok: $actual"
 
   extract_aicx_archive "$archive" "$extract_dir"
+  if [[ "$AICX_PINNED" == "1" ]]; then
+    verify_aicx_commit "$extract_dir"
+  fi
   mkdir -p "$staging/bin" "$staging/components"
   suffix=$(binary_suffix_for_target "$target")
   for bin in aicx aicx-mcp; do
@@ -479,7 +536,14 @@ stage_aicx_from_release() {
   done
   case "$target" in
     *apple-darwin)
-      if [[ "$codesign_mode" == "0" ]]; then
+      if [[ "$AICX_PINNED" == "1" ]]; then
+        if command -v codesign >/dev/null 2>&1; then
+          for bin in aicx aicx-mcp; do
+            codesign --verify --strict "$staging/bin/$bin" || die "invalid AICX code signature: $bin"
+          done
+        fi
+        echo "  AICX release signature kept"
+      elif [[ "$codesign_mode" == "0" ]]; then
         echo "  AICX codesign skipped (CODESIGN=0)"
       elif [[ -n "${MACOS_DEVELOPER_ID_APPLICATION:-}" ]]; then
         for bin in aicx aicx-mcp; do
@@ -518,8 +582,8 @@ if target.endswith("-musl"):
     )
 else:
     reason = (
-        f"AICX does not publish a release asset for {target}; this core bundle leaves "
-        "AICX memory features as an optional runtime dependency."
+        f"The {target} bundle contains Loctree only and leaves AICX memory "
+        "features as an optional runtime dependency."
     )
 data = {
     "source": repo,
@@ -575,7 +639,7 @@ write_bundle_readme() {
       printf "AICX is bundled from \`%s\` release \`%s\`.\n" "$AICX_REPO" "$AICX_TAG"
     else
       printf "\n## AICX / memory features\n\n"
-      printf "AICX is not bundled in this core artifact. This is intentional for musl targets because AICX does not publish a static musl release asset.\n\n"
+      printf "AICX is not bundled in this core artifact.\n\n"
       printf "Install \`aicx\` and \`aicx-mcp\` separately on \`PATH\` when AICX-backed memory features are required. The Loctree binaries in this bundle are usable without AICX.\n"
     fi
   } > "$output"
@@ -666,7 +730,10 @@ for target in "${TARGETS[@]}"; do
   rm -f "$tarball" "$tarball.sha256" "$tarball.sig" "$tarball_tmp"
   # Keep the archive operand relative. GNU tar treats `D:\...` as remote
   # `host:path` syntax on Git Bash even though it is a local Windows drive.
-  (cd "$target_work" && tar -czf "$bundle_name.tar.gz" "$bundle_name")
+  # COPYFILE_DISABLE stops macOS tar from adding `._*` metadata members.
+  (cd "$target_work" && COPYFILE_DISABLE=1 tar -czf "$bundle_name.tar.gz" "$bundle_name")
+  python3 "$SCRIPT_DIR/check_release_privacy.py" "$tarball_tmp" \
+    || die "privacy check refused $bundle_name"
   mv "$tarball_tmp" "$tarball"
   printf "%s  %s\n" "$(sha256_file "$tarball")" "$(basename "$tarball")" > "$tarball.sha256"
   echo "  tarball -> $tarball"

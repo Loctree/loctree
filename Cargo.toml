@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.3"
+version = "0.17.4"
 edition = "2024"
 rust-version = "1.93.0"
 license = "BUSL-1.1"
@@ -40,6 +40,6 @@ authors = ["LibraxisAI <support@loctree.com>"]
 "sha2" = "0.10"
 "rusqlite" = { "version" = "0.40.1", "default-features" = false, "features" = ["bundled"] }
 "schemars" = "1"
-loctree = { path = "loctree-rs", version = "0.17.3" }
-loctree-ast = { path = "loctree-ast", version = "0.17.3" }
-report-leptos = { path = "reports", version = "0.17.3" }
+loctree = { path = "loctree-rs", version = "0.17.4" }
+loctree-ast = { path = "loctree-ast", version = "0.17.4" }
+report-leptos = { path = "reports", version = "0.17.4" }

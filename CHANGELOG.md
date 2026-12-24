@@ -4,6 +4,32 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Dates refer to source versions. Package availability varies by channel.
 See the [release downloads](https://github.com/Loctree/loctree/releases).
 
+## [Unreleased]
+
+## [0.17.4] - 2026-12-24
+
+### Changed
+
+- Release archives for Apple silicon, Linux with glibc and Windows now include
+  AICX 0.17.6. The build accepts only the AICX files recorded for this release.
+- Release programs no longer contain the directory paths of the machine that
+  built them. Every archive is also checked for private text before publication.
+
+### Fixed
+
+- The installer works on a Mac without `gpg`. It checks the SHA-256 checksum
+  and the Apple Developer ID signature of every program. When `gpg` is
+  installed, the GPG signature is still required.
+- The installer supports Macs with an Intel processor.
+- On Linux without `gpg`, the installer names the package to install.
+- Refuse an initial scan when `--fail-stale` finds no snapshot.
+- Keep human `find -c` output to counts, scope and explicitly requested per-file counts.
+- Reject unknown `routes --framework` values and list accepted labels.
+- Suggest narrowing oversized output without recommending unsupported `--all` flags.
+- Include checkout SQLite files once in project cache cleanup estimates and freed bytes, excluding retained atlases.
+- Point multi-path CLI slice requests to MCP `slice(files=[...])`.
+- Exclude `.backup`, `.bak` and `.orig` files from production-source commit checks.
+
 ## [0.17.3] - 2026-12-22
 
 ### Fixed

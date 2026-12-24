@@ -16,7 +16,7 @@ npm, Homebrew and source builds. Each prebuilt package includes
 
 Check the installed version with `loctree-mcp --version`. The
 [crates.io package](https://crates.io/crates/loctree-mcp) is available
-at 0.15.2. Use a prebuilt package or build this checkout for 0.17.3.
+at 0.15.2. Use a prebuilt package or build this checkout for 0.17.4.
 
 ### Docker / Glama
 

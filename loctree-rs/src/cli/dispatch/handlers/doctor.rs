@@ -811,8 +811,6 @@ fn collect_dir_buckets(
         return Ok(());
     }
     let entries =
-        // Only the fixed projects and checkouts children of the local CLI cache root reach this listing.
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         fs::read_dir(dir).with_context(|| format!("read cache directory {}", dir.display()))?;
     for entry in entries {
         let entry = entry.with_context(|| format!("read cache entry under {}", dir.display()))?;
@@ -860,8 +858,6 @@ fn read_legacy_project_metadata(
 
     // Fall back to per-scan `<branch>@<commit>/snapshot.json` subdirs.
     if candidates.is_empty() {
-        // This directory comes from a directory entry under the local cache, not a request path.
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         let children = fs::read_dir(project_dir).with_context(|| {
             format!(
                 "read cache project {project_id} directory {}",

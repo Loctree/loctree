@@ -33,7 +33,7 @@ See [flags and parameters](references/flags.md) for additional options.
 
 ## Read the result
 
-Check `schema_version` before interpreting the JSON. Loctree 0.17.3 emits
+Check `schema_version` before interpreting the JSON. Loctree 0.17.4 emits
 `loctree.prism.v1.1`. Each entry in `axes` includes an axis name, a score
 from 0 to 3 and supporting evidence. The five scores add up to `total_score`.
 

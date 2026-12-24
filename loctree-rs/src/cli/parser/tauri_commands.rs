@@ -203,6 +203,28 @@ pub(super) fn parse_routes_command(args: &[String]) -> Result<Command, String> {
                 let value = args
                     .get(i + 1)
                     .ok_or_else(|| "--framework requires a value".to_string())?;
+                // Labels emitted by collect_unified_routes across Python, Rust, Swift and Node.
+                const FRAMEWORKS: &[&str] = &[
+                    "axum",
+                    "fastapi",
+                    "flask",
+                    "hummingbird",
+                    "loopback_http",
+                    "niohttp1",
+                    "nitro",
+                    "node_http",
+                    "stdlib_http",
+                    "vapor",
+                ];
+                if !FRAMEWORKS
+                    .iter()
+                    .any(|label| label.eq_ignore_ascii_case(value))
+                {
+                    return Err(format!(
+                        "Invalid value '{value}' for --framework. Expected one of: {}",
+                        FRAMEWORKS.join(", ")
+                    ));
+                }
                 opts.framework = Some(value.clone());
                 i += 2;
             }
