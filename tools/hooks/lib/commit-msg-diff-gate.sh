@@ -97,7 +97,7 @@ is_prod_source() {
     local p="$1"
     # Explicit non-product / non-source surfaces
     case "$p" in
-        *.md|*.txt|*.rst|*.lock|*.svg|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.pdf)
+        *.backup|*.bak|*.orig|*.md|*.txt|*.rst|*.lock|*.svg|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.pdf)
             return 1
             ;;
         LICENSE|LICENSE.*|COPYING|NOTICE|CHANGELOG*|CONTRIBUTING*|README*|Makefile|Cargo.toml|package.json|*.toml|*.yml|*.yaml|*.json|*.jsonc)

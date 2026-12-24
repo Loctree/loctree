@@ -41,7 +41,7 @@ jobs:
 
       - name: Install Loctree (prebuilt binary, no Rust toolchain)
         run: |
-          npm install -g @loctree/loctree@0.17.3
+          npm install -g @loctree/loctree@0.17.4
 
           # Verify installation
           loct --version || {

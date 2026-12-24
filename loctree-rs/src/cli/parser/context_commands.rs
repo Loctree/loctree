@@ -83,7 +83,7 @@ EXAMPLES:
                     opts.target = arg.clone();
                 } else {
                     return Err(format!(
-                        "Unexpected argument '{}'. slice takes one target path.",
+                        "Unexpected argument '{}'. slice takes one target path. For multiple paths, use MCP slice(files=[...]).",
                         arg
                     ));
                 }

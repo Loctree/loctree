@@ -49,11 +49,11 @@ release-binaries: setup-protoc
 		echo "STAGING_DIR is required. Usage: make release-binaries STAGING_DIR=/tmp/stage TARGET=$(TARGET)" >&2; \
 		exit 1; \
 	fi
-	$(CARGO_BUILD) --locked --release --target "$(BUILD_TARGET)" --bin loct --bin loctree --bin loctree-mcp --bin loctree-lsp
+	bash distribution/with-release-path-maps.sh "$(TARGET)" $(CARGO_BUILD) --locked --release --target "$(BUILD_TARGET)" --bin loct --bin loctree --bin loctree-mcp --bin loctree-lsp
 	@mkdir -p "$(STAGING_DIR)/bin" "$(STAGING_DIR)/components"
 	@for bin in $(RELEASE_BINARIES); do \
 		file="$$bin$(RELEASE_BINARY_SUFFIX)"; \
-		install -m 0755 "target/$(TARGET)/release/$$file" "$(STAGING_DIR)/bin/$$file"; \
+		install -m 0755 "$${CARGO_TARGET_DIR:-target}/$(TARGET)/release/$$file" "$(STAGING_DIR)/bin/$$file"; \
 		printf '  %s -> %s\n' "$$file" "$(STAGING_DIR)/bin/$$file"; \
 	done
 	@case "$(TARGET)" in \
@@ -73,7 +73,7 @@ release-binaries: setup-protoc
 
 release-bundles:
 	@if [ -z "$(VERSION)" ]; then \
-		echo "VERSION is required. Usage: make release-bundles VERSION=0.14.4 [AICX_VERSION=0.12.5] [BUNDLE_TARGET=aarch64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-pc-windows-msvc]" >&2; \
+		echo "VERSION is required. Usage: make release-bundles VERSION=0.17.4 [BUNDLE_TARGET=aarch64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-pc-windows-msvc]" >&2; \
 		exit 1; \
 	fi
 	@set --; \
@@ -454,7 +454,7 @@ help:
 	@printf '    $(HELP_C_GREEN)%-18s$(HELP_C_RESET) %s\n' 'install-all' '- Install loct, loctree, loctree-mcp & loctree-lsp'
 	@printf '    $(HELP_C_GREEN)%-18s$(HELP_C_RESET) %s\n' 'npm-install' '- Build + reinstall the global npm package from this checkout (alias: install-npm)'
 	@printf '%s\n' '  make release-bundles VERSION=X - Build combined Loctree+AICX release tarballs'
-	@printf '%s\n' '      Optional: AICX_VERSION=0.12.5 BUNDLE_TARGET=x86_64-unknown-linux-gnu'
+	@printf '%s\n' '      Optional: BUNDLE_TARGET=x86_64-unknown-linux-gnu'
 	@printf '%s\n' '      Windows: BUNDLE_TARGET=x86_64-pc-windows-msvc builds the full six-binary .tar.gz bundle'
 	@printf '%s\n' '      Musl: BUNDLE_TARGET=x86_64-unknown-linux-musl builds a -core tarball without bundled AICX'
 	@printf '    $(HELP_C_GREEN)%-18s$(HELP_C_RESET) %s\n' 'test' '- Run all tests'

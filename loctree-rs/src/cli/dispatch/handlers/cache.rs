@@ -1555,10 +1555,26 @@ fn handle_clean_project(
         );
         return DispatchResult::Exit(2);
     }
+    let relative_namespace = cache_base_dir().is_relative();
+    let mut checkout_files = RemovalFiles::default();
+    let retire_store = cache_exists
+        && !relative_namespace
+        && store_dir.is_dir()
+        && crate::snapshot::validate_cache_base_for_root(&proj_path).is_ok();
+    if retire_store {
+        checkout_files.measure(&store_dir, true);
+    }
     let task_keep = if all { 0 } else { TASK_ATLAS_KEEP_LAST };
     if !force {
         if cache_exists {
-            let size = dir_size(&cache_dir);
+            let size = if relative_namespace {
+                dir_size(&cache_dir)
+            } else {
+                if cache_dir.exists() {
+                    checkout_files.measure(&cache_dir, false);
+                }
+                checkout_files.reclaimable()
+            };
             eprintln!(
                 "Will remove cache for {} ({}).",
                 proj_path.display(),
@@ -1585,7 +1601,6 @@ fn handle_clean_project(
         // Relative overrides are their own namespace, possibly `.loctree`
         // beside authored config. Retire derived views, never the whole
         // namespace (which also owns independently leased object payloads).
-        let relative_namespace = cache_base_dir().is_relative();
         let summary = if relative_namespace {
             match remove_relative_cache_views(&cache_dir, &proj_path) {
                 Ok(summary) => summary,
@@ -1602,9 +1617,7 @@ fn handle_clean_project(
             let candidates = cache_dir
                 .exists()
                 .then(|| (cache_dir.clone(), dir_size(&cache_dir)));
-            if store_dir.is_dir()
-                && crate::snapshot::validate_cache_base_for_root(&proj_path).is_ok()
-            {
+            if retire_store {
                 if let Err(err) = ensure_inactive_bucket(&store_dir) {
                     eprintln!("Refusing to remove {}: {err}", store_dir.display());
                     return DispatchResult::Exit(1);
@@ -1621,7 +1634,7 @@ fn handle_clean_project(
                     return DispatchResult::Exit(1);
                 }
             }
-            remove_candidates(candidates.as_slice())
+            remove_candidates_with_files(candidates.as_slice(), checkout_files)
         };
         if summary.failed > 0 {
             return DispatchResult::Exit(1);
@@ -2577,7 +2590,55 @@ struct RemovalSummary {
     freed: DirSizeSample,
 }
 
+// A checkout, its views and retained objects can share hardlinks. Only the
+// last unlink frees bytes. Preview and successful retirement use the same tally.
+#[derive(Default)]
+struct RemovalFiles {
+    links: HashMap<FileIdentity, (u64, u64, u64)>,
+    truncated: bool,
+}
+
+impl RemovalFiles {
+    fn measure(&mut self, root: &Path, keep_atlas: bool) {
+        let atlas = root.join(super::context::atlas::CONTEXT_ATLAS_DIR);
+        self.truncated |= walk_bucket_files(root, |path, metadata| {
+            if !keep_atlas || !path.starts_with(&atlas) {
+                self.record(
+                    file_identity(path, metadata),
+                    metadata.len(),
+                    file_link_count(metadata),
+                );
+            }
+        });
+    }
+
+    fn record(&mut self, identity: FileIdentity, bytes: u64, links: u64) {
+        let record = self.links.entry(identity).or_insert((bytes, links, 0));
+        record.2 = record.2.saturating_add(1);
+    }
+
+    fn reclaimable(self) -> DirSizeSample {
+        let mut bytes = 0u64;
+        for (size, links, removed) in self.links.into_values() {
+            if removed >= links {
+                bytes = bytes.saturating_add(size);
+            }
+        }
+        DirSizeSample {
+            bytes,
+            truncated: self.truncated,
+        }
+    }
+}
+
 fn remove_candidates(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> RemovalSummary {
+    remove_candidates_with_files(candidates, RemovalFiles::default())
+}
+
+fn remove_candidates_with_files(
+    candidates: &[(PathBuf, DirSizeSample)],
+    mut removed_files: RemovalFiles,
+) -> RemovalSummary {
     let mut summary = RemovalSummary {
         removed: 0,
         failed: 0,
@@ -2587,9 +2648,6 @@ fn remove_candidates(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> Remo
         },
     };
 
-    // Unlinking a payload alias does not free its object (or another view).
-    // Count bytes only when this batch removed every known hardlink.
-    let mut removed_files: HashMap<FileIdentity, (u64, u64, u64)> = HashMap::new();
     for (path, size) in candidates {
         if path.is_dir()
             && let Err(err) = ensure_inactive_bucket(path)
@@ -2616,10 +2674,9 @@ fn remove_candidates(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> Remo
             eprintln!("Failed to remove {}: {}", path.display(), err);
         } else {
             summary.removed += 1;
-            summary.freed.truncated |= size.truncated || truncated;
+            removed_files.truncated |= size.truncated || truncated;
             for (identity, bytes, links) in files {
-                let record = removed_files.entry(identity).or_insert((bytes, links, 0));
-                record.2 = record.2.saturating_add(1);
+                removed_files.record(identity, bytes, links);
             }
             if let Some(name) = path.file_name() {
                 eprintln!(
@@ -2631,12 +2688,7 @@ fn remove_candidates(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> Remo
         }
     }
 
-    for (_, (bytes, links, removed)) in removed_files {
-        if removed >= links {
-            summary.freed.bytes = summary.freed.bytes.saturating_add(bytes);
-        }
-    }
-
+    summary.freed = removed_files.reclaimable();
     summary
 }
 

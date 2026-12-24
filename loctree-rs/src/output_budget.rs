@@ -94,7 +94,7 @@ pub fn cap_to(text: &str, soft: usize, hard: usize) -> String {
     let omitted = total_lines.saturating_sub(kept_lines);
     if omitted > 0 {
         kept.push_str(&format!(
-            "... (+{omitted} more lines cut by the {soft}-byte output budget; narrow the query or pass --all)\n"
+            "... (+{omitted} more lines cut by the {soft}-byte output budget; narrow the query)\n"
         ));
     }
     kept

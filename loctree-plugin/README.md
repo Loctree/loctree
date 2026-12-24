@@ -8,7 +8,7 @@ project. For a known file, try `loct slice PATH` and `loct impact PATH`.
 |---|---|
 | [Skills](skills/) | Ten workflows for exploring a project, reviewing findings and comparing task descriptions. Start with [loctree](skills/loctree/SKILL.md). |
 | [Agents](agents/) | A pre-edit briefing, a refactor plan or a structural review. |
-| [MCP](../docs/integrations/mcp-server.md) | Twelve tools served by `loctree-mcp` in Loctree 0.17.3. |
+| [MCP](../docs/integrations/mcp-server.md) | Twelve tools served by `loctree-mcp` in Loctree 0.17.4. |
 | [Claude Code hooks](hooks/hooks.json) | A session summary, search suggestions, read context and edit warnings. |
 | [Codex instructions](codex/AGENTS.md) | A guide to the same skills and agents, with MCP configuration and optional [Codex hooks](codex/hooks/README.md). |
 

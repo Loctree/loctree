@@ -4632,9 +4632,10 @@ pub(crate) fn acquire_snapshot_with_provenance(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // No snapshot - check if --no-scan forbids auto-scan
-                if opts.no_scan {
-                    let flag = if opts.no_scan_uses_stale {
+                if opts.no_scan || opts.fail_stale {
+                    let flag = if !opts.no_scan {
+                        "--fail-stale"
+                    } else if opts.no_scan_uses_stale {
                         "--no-rescan"
                     } else {
                         "--no-scan"

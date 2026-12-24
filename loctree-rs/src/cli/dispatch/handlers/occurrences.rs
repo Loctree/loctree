@@ -474,6 +474,10 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
         opts.paths_only,
     );
     apply_untracked_overlay(&mut literal_matches, overlay);
+    if opts.count_only && !global.json {
+        print_find_counts(&literal_matches, &literal_find_header(&literal_matches));
+        return DispatchResult::Exit(0);
+    }
 
     // SECONDARY (strictly separate): fuzzy name-similarity hints, labeled
     // `source: "fuzzy"`. Never merged into `literal_matches`.
@@ -771,6 +775,10 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
         opts.paths_only,
     );
     apply_untracked_overlay(&mut matches, overlay);
+    if opts.count_only && !global.json {
+        print_find_counts(&matches, &regex_find_header(pattern.trim(), &matches));
+        return DispatchResult::Exit(0);
+    }
 
     let zero_hit_ctx = ZeroHitCtx {
         project_root: Some(base.as_path()),
@@ -1006,11 +1014,6 @@ fn print_regex_find_human(pattern: &str, results: &OccurrenceResults, ctx: ZeroH
     print_file_rollup(results);
     print_page(results);
     print_role_summary(results);
-    if results.slim {
-        println!("  (match list suppressed — count_only/slim)");
-        print_suggested_next(results);
-        return;
-    }
     print_occurrence_rows(&results.occurrences, false);
     // Only on a non-empty hit set: the zero-hit suggestion pair is worded for
     // *literal* absence ("broaden from literal absence…"), which would be a
@@ -1528,6 +1531,15 @@ fn occurrences_header(results: &OccurrenceResults) -> String {
     )
 }
 
+fn print_find_counts(results: &OccurrenceResults, header: &str) {
+    println!("{header}");
+    if !results.coverage_line.is_empty() {
+        println!("  {}", results.coverage_line);
+    }
+    print_file_scope(results);
+    print_file_rollup(results);
+}
+
 fn literal_find_header(results: &OccurrenceResults) -> String {
     format!(
         "=== Literal Matches ({} in {} file(s)) [source: {}] ===",
@@ -1829,9 +1841,7 @@ fn print_literal_find_human(
         print_role_summary(literal);
         print_hit_shape(literal);
         print_file_context(literal);
-        if literal.slim {
-            println!("  (occurrence list suppressed — count_only/slim)");
-        } else if entity_grouped && print_grouped_summary(&literal.occurrences) {
+        if entity_grouped && print_grouped_summary(&literal.occurrences) {
             // Default `find` is entity-first; the
             // explicit `--literal` spelling keeps the flat per-hit contract.
             print_rows_with_scope_collapse(&literal.occurrences, true);

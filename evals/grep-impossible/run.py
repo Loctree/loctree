@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # Repo root (this file sits two levels down, in evals/grep-impossible/) and the
@@ -32,11 +33,18 @@ def loct_bin() -> str:
 LOCT = loct_bin()
 
 
-def loct(args: list[str], cwd: Path = REPO, timeout: int = 240) -> subprocess.CompletedProcess:
+def loct(
+    args: list[str],
+    cwd: Path = REPO,
+    timeout: int = 240,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     """Invoke the binary under test and return the completed process untouched.
 
     Never raises on a non-zero exit — questions read returncode and both streams
     themselves — and blanks LOCT_DEBUG so debug chatter cannot pollute stdout.
+    `env` overlays the process environment for one question (a private cache,
+    a non-git fixture root) without changing what later questions inherit.
     """
     return subprocess.run(
         [LOCT, *args],
@@ -45,17 +53,22 @@ def loct(args: list[str], cwd: Path = REPO, timeout: int = 240) -> subprocess.Co
         text=True,
         timeout=timeout,
         check=False,
-        env={**os.environ, "LOCT_DEBUG": ""},
+        env={**os.environ, **(env or {}), "LOCT_DEBUG": ""},
     )
 
 
-def loct_json(args: list[str], cwd: Path = REPO, timeout: int = 240):
+def loct_json(
+    args: list[str],
+    cwd: Path = REPO,
+    timeout: int = 240,
+    env: dict[str, str] | None = None,
+):
     """Run a `--json` command and parse stdout, or fail the question with the reason.
 
     Exit 1 counts as success because CI-mode surfaces use it for "findings
     present", not "command broken"; anything else is an engine failure.
     """
-    proc = loct([*args, "--json"], cwd=cwd, timeout=timeout)
+    proc = loct([*args, "--json"], cwd=cwd, timeout=timeout, env=env)
     if proc.returncode not in (0, 1):  # 1 = findings present in CI mode
         raise AssertionError(f"exit {proc.returncode}: {proc.stderr[:300]}")
     try:
@@ -344,6 +357,166 @@ def q_health_split_brain():
     asc = a.get("summary", {}).get("health_score") or a.get("health_score")
     # Both commands should use the same structural health inputs.
     assert fs == asc, f"split-brain scorer: findings={fs} vs agent.json={asc}"
+
+
+def _write_rust_module_path_crate(root: Path) -> None:
+    """Temporary crate: module-path consumers of fmt.rs, plus two non-consumers.
+
+    `other` and `notes` are declared from lib.rs so the namesake module and the
+    comment/string live in the same crate tree as the real path.
+    """
+    files = {
+        "Cargo.toml": (
+            '[package]\nname = "rust-module-path-impact"\n'
+            'version = "0.1.0"\nedition = "2021"\n'
+        ),
+        "src/lib.rs": (
+            "pub mod llm;\n"
+            "pub mod quality;\n"
+            "pub mod caller;\n"
+            "pub mod other;\n"
+            "pub mod notes;\n"
+            "pub use llm::{fmt};\n"
+        ),
+        "src/llm/mod.rs": "pub mod fmt;\npub mod stream;\n",
+        "src/llm/fmt.rs": "pub fn target_fn() -> i32 { 1 }\n",
+        "src/llm/stream.rs": (
+            "use super::fmt::target_fn;\npub fn sibling() -> i32 { target_fn() }\n"
+        ),
+        "src/quality.rs": "use crate::fmt;\npub fn via_reexport() -> i32 { fmt::target_fn() }\n",
+        "src/caller.rs": "pub fn inline_path() -> i32 { crate::fmt::target_fn() }\n",
+        "src/other/mod.rs": "pub mod fmt;\npub mod user;\n",
+        "src/other/fmt.rs": "pub fn unrelated() -> i32 { 0 }\n",
+        "src/other/user.rs": (
+            "use super::fmt::unrelated;\n"
+            "pub fn calls_unrelated() -> i32 { unrelated() }\n"
+        ),
+        "src/notes.rs": (
+            "// see crate::fmt::target_fn\n"
+            "pub fn mention() -> &'static str {\n"
+            '    "see crate::fmt::target_fn"\n'
+            "}\n"
+        ),
+    }
+    for rel, body in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+
+
+@question(
+    "impact-rust-module-paths",
+    "Which files consume src/llm/fmt.rs by resolving a module path, and which namesake or textual mention does not?",
+    "super::, a re-export, and an inline crate:: path are edges; the same module name elsewhere, and that path inside a comment or string, are not.",
+    gap=False,
+)
+def q_impact_rust_module_paths():
+    with (
+        tempfile.TemporaryDirectory(prefix="loct-impact-modpath-") as project_raw,
+        tempfile.TemporaryDirectory(prefix="loct-impact-modpath-cache-") as cache_raw,
+    ):
+        root = Path(project_raw)
+        _write_rust_module_path_crate(root)
+        env = {
+            "LOCT_ALLOW_NON_GIT_ROOT": "1",
+            "LOCT_CACHE_DIR": cache_raw,
+            "LOCT_OPEN_BROWSER": "0",
+        }
+        # A first impact --json prints the auto-scan banner on stdout, which is
+        # not JSON. Scan first so the assertion sees the consumer list.
+        scan = loct(["scan"], cwd=root, env=env)
+        assert scan.returncode == 0, f"scan failed: {scan.stderr[:300]}"
+        d = loct_json(["impact", "src/llm/fmt.rs"], cwd=root, env=env)
+        direct = [entry["file"] for entry in d["direct_consumers"]]
+        assert "src/llm/mod.rs" in direct, f"mod declaration missing: {direct}"
+        for absent in ("src/other/user.rs", "src/notes.rs"):
+            assert absent not in direct, f"{absent} is not a consumer of src/llm/fmt.rs: {direct}"
+        missing = [
+            path
+            for path in ("src/llm/stream.rs", "src/quality.rs", "src/caller.rs")
+            if path not in direct
+        ]
+        assert not missing, (
+            f"module-path consumers missing from direct_consumers: {missing}; got {direct}"
+        )
+
+
+def _write_rust_declared_submodule_crate(root: Path) -> None:
+    """Temporary crate: one #[path] submodule, reached by a path and by a glob.
+
+    `state.rs` has no `state/` directory. `watch.rs` imports the declared
+    module and `use super::*` in the child must see that name.
+    """
+    files = {
+        "Cargo.toml": (
+            '[package]\nname = "rust-declared-submodules"\n'
+            'version = "0.1.0"\nedition = "2021"\n'
+        ),
+        "src/lib.rs": "pub mod state;\npub mod via_path;\npub mod watch;\n",
+        "src/state.rs": (
+            '#[path = "audio_retention.rs"]\n'
+            "pub mod audio_retention;\n"
+            "pub struct Item;\n"
+        ),
+        "src/audio_retention.rs": (
+            "pub struct Lease;\n"
+            "impl Lease {\n"
+            "    pub fn acquire() {}\n"
+            "}\n"
+        ),
+        "src/via_path.rs": (
+            "pub fn go() {\n"
+            "    crate::state::audio_retention::Lease::acquire();\n"
+            "}\n"
+        ),
+        "src/watch.rs": (
+            "use crate::state::audio_retention;\n"
+            '#[path = "watch_child.rs"]\n'
+            "mod watch_child;\n"
+        ),
+        "src/watch_child.rs": (
+            "use super::*;\n"
+            "pub fn go() {\n"
+            "    audio_retention::Lease::acquire();\n"
+            "}\n"
+        ),
+    }
+    for rel, body in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+
+
+@question(
+    "impact-rust-declared-submodules",
+    "Which files consume a #[path]-declared submodule, one through that declaration and one through the parent's names?",
+    "a path attribute and a use super::* glob are declarations; a sibling file name is not.",
+    gap=False,
+)
+def q_impact_rust_declared_submodules():
+    with (
+        tempfile.TemporaryDirectory(prefix="loct-impact-declared-") as project_raw,
+        tempfile.TemporaryDirectory(prefix="loct-impact-declared-cache-") as cache_raw,
+    ):
+        root = Path(project_raw)
+        _write_rust_declared_submodule_crate(root)
+        env = {
+            "LOCT_ALLOW_NON_GIT_ROOT": "1",
+            "LOCT_CACHE_DIR": cache_raw,
+            "LOCT_OPEN_BROWSER": "0",
+        }
+        scan = loct(["scan"], cwd=root, env=env)
+        assert scan.returncode == 0, f"scan failed: {scan.stderr[:300]}"
+        d = loct_json(["impact", "src/audio_retention.rs"], cwd=root, env=env)
+        direct = [entry["file"] for entry in d["direct_consumers"]]
+        missing = [
+            path
+            for path in ("src/via_path.rs", "src/watch_child.rs")
+            if path not in direct
+        ]
+        assert not missing, (
+            f"declared-submodule consumers missing from direct_consumers: {missing}; got {direct}"
+        )
 
 
 def _provenance() -> str:

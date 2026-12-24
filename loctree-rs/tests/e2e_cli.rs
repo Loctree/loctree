@@ -919,6 +919,44 @@ mod slice_mode {
             .assert()
             .failure();
     }
+
+    /// The CLI slices one path; a second positional path exits 1 and points to
+    /// the batch spelling that exists, MCP `slice(files=[...])`.
+    #[test]
+    fn slice_with_two_paths_points_to_mcp_batch_slice() {
+        let temp = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(temp.path().join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            temp.path().join("src/b.ts"),
+            "import { a } from './a';\nexport const b = a;\n",
+        )
+        .unwrap();
+
+        let refused = loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["slice", "src/a.ts", "src/b.ts"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "stderr:\n{stderr}");
+        assert!(
+            stderr.contains("slice takes one target path")
+                && stderr.contains("MCP slice(files=[...])"),
+            "two paths must point to the MCP batch slice:\n{stderr}"
+        );
+
+        // Guard (same on both revisions): one path slices normally.
+        loct()
+            .current_dir(temp.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["slice", "src/a.ts"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("src/a.ts"));
+    }
 }
 
 // ============================================
@@ -3465,6 +3503,47 @@ mod auto_scan {
             "manifest contains no cards"
         );
     }
+
+    /// `--fail-stale` on an empty cache refuses instead of silently running
+    /// the initial scan; without the flag the same command scans normally.
+    #[test]
+    fn fail_stale_on_empty_cache_refuses_without_writing_a_snapshot() {
+        let repo = create_git_repo();
+        let cache = TempDir::new().unwrap();
+
+        let refused = loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["find", "--literal", "initial_marker", "--fail-stale"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success(),
+            "--fail-stale on an empty cache must exit nonzero; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("No snapshot found") && stderr.contains("--fail-stale"),
+            "diagnostic must name the missing snapshot and the flag:\n{stderr}"
+        );
+        assert!(
+            !cache_has_snapshot(cache.path()),
+            "a refused --fail-stale run must not write snapshot.db"
+        );
+
+        // Guard (same on both revisions): the flagless run still bootstraps.
+        loct()
+            .current_dir(repo.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .args(["find", "--literal", "initial_marker"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("initial_marker"));
+        assert!(
+            cache_has_snapshot(cache.path()),
+            "the initial scan must publish a usable snapshot"
+        );
+    }
 }
 
 // ============================================
@@ -5074,6 +5153,124 @@ mod management_commands {
             1,
             "size budget must keep one of the two 4-byte buckets"
         );
+    }
+
+    /// Bytes `cache clean --project` would free: the project view and the
+    /// checkout store (snapshot.db included), each inode once, retained
+    /// `context-atlas/` excluded.
+    #[cfg(unix)]
+    fn reclaimable_project_bytes(roots: &[&std::path::Path]) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fn walk(dir: &std::path::Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+            let mut bytes = 0;
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    if path.file_name().is_some_and(|n| n == "context-atlas") {
+                        continue;
+                    }
+                    bytes += walk(&path, seen);
+                } else if meta.is_file() && seen.insert((meta.dev(), meta.ino())) {
+                    bytes += meta.len();
+                }
+            }
+            bytes
+        }
+        let mut seen = std::collections::HashSet::new();
+        roots.iter().map(|root| walk(root, &mut seen)).sum()
+    }
+
+    /// Mirrors the cache handler's human size spelling.
+    #[cfg(unix)]
+    fn human_size(bytes: u64) -> String {
+        if bytes < 1024 {
+            format!("{bytes}B")
+        } else if bytes < 1024 * 1024 {
+            format!("{:.1}KB", bytes as f64 / 1024.0)
+        } else {
+            format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+        }
+    }
+
+    /// Project cleanup receipts (preview and freed) count the checkout's
+    /// snapshot.db, exclude the retained context atlas, and count a DB
+    /// hardlinked into the project view once.
+    #[cfg(unix)]
+    #[test]
+    fn cache_clean_project_receipts_count_snapshot_db_once_and_skip_atlas() {
+        let repo = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            "pub fn clean_probe() -> u8 { 1 }\n",
+        )
+        .unwrap();
+        let clean = |extra: &[&str]| {
+            loct()
+                .current_dir(repo.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .args(["cache", "clean", "--project", "."])
+                .args(extra)
+                .write_stdin("")
+                .output()
+                .unwrap()
+        };
+
+        // Second pass is a guard (same on both revisions): a DB hardlinked
+        // into the project view is counted once by both receipts.
+        for hardlinked in [false, true] {
+            loct()
+                .current_dir(repo.path())
+                .env("LOCT_CACHE_DIR", cache.path())
+                .arg("scan")
+                .assert()
+                .success();
+            let db = cache_snapshot_db(cache.path()).expect("snapshot.db after scan");
+            let db_bytes = std::fs::metadata(&db).unwrap().len();
+            let checkout = db.parent().unwrap().to_path_buf();
+            let atlas_keep = checkout.join("context-atlas").join("keep");
+            std::fs::create_dir_all(atlas_keep.parent().unwrap()).unwrap();
+            std::fs::write(&atlas_keep, vec![0u8; 10 * 1024 * 1024]).unwrap();
+            let views: Vec<PathBuf> = std::fs::read_dir(cache.path().join("projects"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            assert_eq!(views.len(), 1, "one project view: {views:?}");
+            let view = &views[0];
+            if hardlinked {
+                std::fs::hard_link(&db, view.join("snapshot-alias.db")).unwrap();
+            }
+            let expected = reclaimable_project_bytes(&[view, &checkout]);
+            assert!(expected >= db_bytes && expected < 2 * db_bytes);
+            let want = human_size(expected);
+
+            let preview = clean(&[]);
+            let stderr = String::from_utf8_lossy(&preview.stderr);
+            assert!(
+                stderr.contains(&format!("({want}).")),
+                "hardlinked={hardlinked}: preview must count snapshot.db ({db_bytes}B) once \
+                 and skip the atlas; want {want}:\n{stderr}"
+            );
+            assert!(view.exists() && db.exists(), "preview deletes nothing");
+
+            let forced = clean(&["--force"]);
+            let stdout = String::from_utf8_lossy(&forced.stdout);
+            assert!(
+                forced.status.success(),
+                "hardlinked={hardlinked}: forced clean failed:\nstdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&forced.stderr)
+            );
+            assert!(
+                stdout.contains(&format!("(freed {want})")),
+                "hardlinked={hardlinked}: freed receipt must match the preview ({want}):\n{stdout}"
+            );
+            assert!(!db.exists(), "the checkout snapshot.db is retired");
+            assert!(atlas_keep.is_file(), "the retained context atlas survives");
+        }
     }
 
     struct CheckoutDbFixture<'a> {
@@ -9470,6 +9667,90 @@ mod find_shaping_cli {
         );
         assert_eq!(json["files"], serde_json::json!([]));
         assert_eq!(json["total"], 0);
+    }
+
+    /// Human `find -c` is counts and coverage only: the header and the coverage
+    /// line, plus the `by file:` rollup when it is asked for. No fuzzy hints,
+    /// page, roles, file context, suppression notice or suggested next steps.
+    #[test]
+    fn find_count_only_prints_counts_and_coverage_only() {
+        let dir = shaping_fixture();
+        let cache = TempDir::new().unwrap();
+        let literal_header = "=== Literal Matches (4 in 3 file(s)) [source: literal] ===";
+        let rollup = [
+            "  by file:",
+            "        2  src/alpha.rs",
+            "        1  src/beta.rs",
+            "        1  docs/notes.md",
+        ];
+        let cases: [(&[&str], &str, bool); 7] = [
+            (&["find", "widget_probe", "-c"], literal_header, false),
+            (
+                &["find", "--literal", "widget_probe", "--count-only"],
+                literal_header,
+                false,
+            ),
+            (
+                &["find", "--regex", "widget_pr[o]be", "-c"],
+                "Regex matches of /widget_pr[o]be/ (4 in 3 file(s)) [source: regex]",
+                false,
+            ),
+            (
+                &["find", "--literal", "widget_prob", "-c"],
+                "=== Literal Matches (0 in 0 file(s)) [source: literal] ===",
+                false,
+            ),
+            (
+                &["find", "--regex", "zz_absent_[p]robe", "-c"],
+                "Regex matches of /zz_absent_[p]robe/ (0 in 0 file(s)) [source: regex]",
+                false,
+            ),
+            (
+                &["find", "--literal", "widget_probe", "-c", "--group-by-file"],
+                literal_header,
+                true,
+            ),
+            (
+                &["find", "--regex", "widget_probe", "-c", "--group-by-file"],
+                "Regex matches of /widget_probe/ (4 in 3 file(s)) [source: regex]",
+                true,
+            ),
+        ];
+        for (args, header, grouped) in cases {
+            let stdout = run_ok(&dir, &cache, args);
+            let lines: Vec<&str> = stdout.lines().collect();
+            let mut want = vec![header];
+            let coverage = lines.get(1).copied().unwrap_or_default();
+            assert!(
+                coverage.starts_with("  scanned "),
+                "`{}` second line must be coverage:\n{stdout}",
+                args.join(" ")
+            );
+            want.push(coverage);
+            if grouped {
+                want.extend(rollup);
+            }
+            assert_eq!(
+                lines,
+                want,
+                "`{}` must print counts and coverage only:\n{stdout}",
+                args.join(" ")
+            );
+        }
+
+        // Guard (same on both revisions): the --json envelope keeps its
+        // counters and slim flag; only the human renderer was narrowed.
+        let json = run_json(&dir, &cache, &["find", "widget_probe", "-c", "--json"]);
+        assert_eq!(json["query"], "widget_probe");
+        assert!(json["mode"].is_string());
+        assert_eq!(json["literal_matches"]["total"], 4);
+        assert_eq!(json["literal_matches"]["slim"], true);
+        assert_eq!(
+            json["literal_matches"]["occurrences"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
     }
 
     /// `-c` is `--count-only`, byte for byte, on both subcommands and shapes.

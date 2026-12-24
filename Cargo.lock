@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "loctree"
-version = "0.17.3"
+version = "0.17.4"
 dependencies = [
  "aicx",
  "anyhow",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "loctree-ast"
-version = "0.17.3"
+version = "0.17.4"
 dependencies = [
  "thiserror 2.0.21",
  "tree-sitter",
@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "loctree-lsp"
-version = "0.17.3"
+version = "0.17.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "loctree-mcp"
-version = "0.17.3"
+version = "0.17.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3344,7 +3344,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "report-leptos"
-version = "0.17.3"
+version = "0.17.4"
 dependencies = [
  "leptos",
  "pretty_assertions",

@@ -84,7 +84,7 @@ With `loctree-mcp` on PATH, add this entry to the existing Codex
 command = "loctree-mcp"
 ```
 
-Restart Codex and check `codex mcp list`. The 0.17.3 server advertises
+Restart Codex and check `codex mcp list`. The 0.17.4 server advertises
 12 tools through `tools/list`. Use the CLI equivalents when MCP is unavailable.
 Configure [loctree-lsp](../../docs/integrations/lsp-server.md) separately
 in an editor for language server features.
