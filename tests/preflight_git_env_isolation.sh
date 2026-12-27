@@ -7,6 +7,8 @@ CALLER="$TMP_ROOT/caller"
 FIXTURE_REPO="$TMP_ROOT/fixture"
 FAKE_BIN="$TMP_ROOT/bin"
 ENV_LOG="$TMP_ROOT/env.log"
+LOCTREE_PREFLIGHT_REAL_BASH="$(command -v bash)"
+export LOCTREE_PREFLIGHT_REAL_BASH
 
 cleanup() {
   rm -R "$TMP_ROOT"
@@ -49,6 +51,19 @@ printf '%s|%s|%s|node %s\n' \
 EOF
 chmod +x "$FAKE_BIN/node"
 
+cat > "$FAKE_BIN/bash" <<'EOF'
+#!/bin/sh
+if [ "${1-}" != "distribution/tests/installer_registry_test.sh" ]; then
+  exec "$LOCTREE_PREFLIGHT_REAL_BASH" "$@"
+fi
+printf '%s|%s|%s|bash %s\n' \
+  "${GIT_DIR-unset}" \
+  "${GIT_WORK_TREE-unset}" \
+  "${GIT_INDEX_FILE-unset}" \
+  "$*" >> "$ENV_LOG"
+EOF
+chmod +x "$FAKE_BIN/bash"
+
 cat > "$CALLER/target/release/loct" <<'EOF'
 #!/bin/sh
 printf '%s|%s|%s|loct %s\n' \
@@ -70,8 +85,8 @@ export GIT_NO_REPLACE_OBJECTS=1
 
 PATH="$FAKE_BIN:$PATH" "$ROOT_DIR/tools/preflight.sh" >/dev/null
 
-if [ "$(wc -l < "$ENV_LOG" | tr -d ' ')" -ne 7 ]; then
-  echo "expected five cargo calls, one node call, and one loct call" >&2
+if [ "$(wc -l < "$ENV_LOG" | tr -d ' ')" -ne 8 ]; then
+  echo "expected five cargo calls, one node call, one bash contract, and one loct call" >&2
   cat "$ENV_LOG" >&2
   exit 1
 fi
