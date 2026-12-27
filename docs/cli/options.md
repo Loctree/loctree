@@ -753,7 +753,7 @@ The warning kinds are `stale-sealed-overrides-fresh-plain`, `stale-overrides-fre
 | `--all`, `--global`, `-a` | Target all cache stores for cleanup. |
 | `--project DIR`, `-p DIR` | Limit cleanup to a project. |
 | `--older-than Nd` | Remove entries older than N days, for example `30d`. |
-| `--max-size SIZE` | Set a size budget such as `1GB`, `500MB` or a byte count. Cleanup starts with orphaned blobs, then oldest entries. Incomplete inventories or unavailable locks can prevent cleanup. |
+| `--max-size SIZE` | Set a size budget such as `1GB`, `500MB` or a byte count. Cleanup removes stores of older versions and unused shared data, then keeps the newest indexes that fit. If the limit is out of reach, for example because a store is busy, current indexes stay and the command exits with a nonzero code. |
 | `--force`, `-f` | Skip cleanup confirmation. |
 
 ### prune-old-artifacts
