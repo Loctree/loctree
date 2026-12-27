@@ -65,8 +65,13 @@ if grep -Eq '^  (push|pull_request|release):|self-hosted|secrets.NPM_TOKEN|cargo
   echo "npm publisher must remain manual, hosted, token-free and consume released binaries" >&2
   exit 1
 fi
-if [ -e "$ROOT_DIR/.github/workflows/release-bundles.yml" ]; then
-  echo "binary publication remains owned by the canonical suite" >&2
+bundles="$ROOT_DIR/.github/workflows/release-bundles.yml"
+if [ ! -f "$bundles" ] || ! grep -Fq 'contents: read' "$bundles"; then
+  echo "the release bundle workflow must exist with read-only access" >&2
+  exit 1
+fi
+if grep -Eq 'secrets\.|vars\.|self-hosted|: write|gh release|^  (push|pull_request|release|schedule):' "$bundles"; then
+  echo "release bundles must stay manual, unsigned and unpublished" >&2
   exit 1
 fi
 

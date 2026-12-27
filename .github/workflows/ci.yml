@@ -2,20 +2,26 @@ name: ci
 
 on:
   push:
-    branches: [ main, develop, feat/substrate-scaffold ]
+    branches: [ main, develop ]
   # Internal stacked pull requests need the same gate as long-lived branches.
   # The job-level guard below keeps fork code off this workflow entirely; it
   # predates the move to hosted runners and is kept as defence in depth.
-  pull_request: {}
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
 # The default GITHUB_TOKEN is read-only for every job here; a job that has to
 # write (release uploads) grants itself a narrower, explicit permission.
 permissions:
   contents: read
 
+# A newer push to a pull request cancels its older run. Other runs never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
