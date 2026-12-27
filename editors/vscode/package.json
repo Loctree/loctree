@@ -2,7 +2,7 @@
   "name": "loctree",
   "displayName": "Loctree",
   "description": "One-shot full repository context for AI agents: literal occurrences, symbol bodies, context packs, and blast-radius navigation powered by loctree",
-  "version": "0.17.6",
+  "version": "0.17.7",
   "publisher": "libraxis",
   "license": "MIT",
   "repository": {

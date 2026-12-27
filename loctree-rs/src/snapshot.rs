@@ -380,6 +380,7 @@ pub(crate) fn lock_file_bounded(
     let budget = lock_budget(role);
     let started = Instant::now();
     let mut pause = Duration::from_millis(2);
+    let mut reported_cleaner = false;
     loop {
         let acquired = if shared {
             FileExt::try_lock_shared(file)?
@@ -388,6 +389,16 @@ pub(crate) fn lock_file_bounded(
         };
         if acquired {
             return Ok(());
+        }
+        if !reported_cleaner
+            && fs::read_to_string(lock_path)
+                .is_ok_and(|owner| owner.lines().nth(1) == Some("cache clean"))
+        {
+            eprintln!(
+                "Cache cleaning is running. Waiting for lock {}.",
+                lock_path.display()
+            );
+            reported_cleaner = true;
         }
         let waited = started.elapsed();
         if waited >= budget {
@@ -557,7 +568,7 @@ fn persist_checkout_store(
     }
 }
 
-fn project_cache_lock_path(root: &Path) -> PathBuf {
+pub(crate) fn project_cache_lock_path(root: &Path) -> PathBuf {
     if cache_base_dir().is_relative() {
         return project_cache_dir(root)
             .join("locks")
@@ -628,10 +639,14 @@ impl std::error::Error for SnapshotCacheLockError {
 #[derive(Debug)]
 pub(crate) struct SnapshotCacheLock {
     file: File,
+    cleaning: bool,
 }
 
 impl Drop for SnapshotCacheLock {
     fn drop(&mut self) {
+        if self.cleaning {
+            let _ = self.file.set_len(0);
+        }
         let _ = FileExt::unlock(&self.file);
     }
 }
@@ -655,7 +670,10 @@ pub(crate) fn acquire_snapshot_cache_lock(root: &Path) -> io::Result<SnapshotCac
     let file = open_snapshot_cache_lock_file(&lock_path)?;
     lock_file_bounded(&file, &lock_path, false, LockRole::Writer)?;
     record_lock_owner(&file);
-    Ok(SnapshotCacheLock { file })
+    Ok(SnapshotCacheLock {
+        file,
+        cleaning: false,
+    })
 }
 
 /// Bounded shared lock for read-only loads. Opens an existing lock file only
@@ -666,7 +684,10 @@ fn acquire_snapshot_cache_read_lock(root: &Path) -> io::Result<Option<SnapshotCa
     match OpenOptions::new().read(true).open(&lock_path) {
         Ok(file) => {
             lock_file_bounded(&file, &lock_path, true, LockRole::Reader)?;
-            Ok(Some(SnapshotCacheLock { file }))
+            Ok(Some(SnapshotCacheLock {
+                file,
+                cleaning: false,
+            }))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -684,7 +705,7 @@ pub(crate) fn try_acquire_blobs_gc_lock_in(
     base: &Path,
     generation: &str,
 ) -> Result<SnapshotCacheLock, SnapshotCacheLockError> {
-    try_acquire_snapshot_cache_lock_at(&blobs_generation_lock_path_in(base, generation))
+    try_clean_lock(&blobs_generation_lock_path_in(base, generation))
 }
 
 /// Shared (reader/writer) lease on one seed-store generation. `Ok(None)`
@@ -710,21 +731,22 @@ fn try_acquire_snapshot_cache_lock_at(
     match FileExt::try_lock_exclusive(&file) {
         Ok(true) => {
             record_lock_owner(&file);
-            Ok(SnapshotCacheLock { file })
+            Ok(SnapshotCacheLock {
+                file,
+                cleaning: false,
+            })
         }
         Ok(false) => Err(SnapshotCacheLockError::Contended),
         Err(err) => Err(SnapshotCacheLockError::Io(err)),
     }
 }
 
-/// Non-blocking exclusive lock for a project root's cache bucket.
-///
-/// Cleanup paths use this so an active writer yields a clear fail-closed
-/// retry error instead of an indefinite wait.
-pub(crate) fn try_acquire_snapshot_cache_lock(
-    root: &Path,
-) -> Result<SnapshotCacheLock, SnapshotCacheLockError> {
-    try_acquire_snapshot_cache_lock_at(&project_cache_lock_path(root))
+/// Keep the first line compatible with PID-only readers.
+pub(crate) fn try_clean_lock(path: &Path) -> Result<SnapshotCacheLock, SnapshotCacheLockError> {
+    let mut lock = try_acquire_snapshot_cache_lock_at(path)?;
+    lock.cleaning = true;
+    let _ = (&lock.file).write_all(b"cache clean\n");
+    Ok(lock)
 }
 
 /// Non-blocking exclusive lock keyed by a validated global-cache bucket id

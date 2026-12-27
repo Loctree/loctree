@@ -4,6 +4,25 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Dates refer to source versions. Package availability varies by channel.
 See the [release downloads](https://github.com/Loctree/loctree/releases).
 
+## [0.17.7] - 2026-12-27
+
+### Fixed
+
+- In 0.17.5 and 0.17.6, `loct cache clean --max-size` could remove every current
+  index and leave the unused `snapshot.db` files of earlier versions in place.
+  Indexes removed this way are rebuilt by the next scan.
+- Cache cleaning removes retired `snapshot.db` files and their SQLite sidecars
+  before current indexes. With `--max-size`, it then keeps the newest current
+  indexes that fit. A single large or unreadable index no longer costs the rest.
+  If busy retired stores or preserved files put the limit out of reach, cleaning
+  keeps current indexes and explains when to retry or raise the limit. Both
+  preview and cleanup protect shared analysis rows still used by older stores.
+- Cleaning no longer locks every checkout while measuring the cache. It skips
+  busy or changed entries, reports incomplete cleanup with a nonzero exit code,
+  and checks for newly referenced analysis data before removing shared rows.
+  A process waiting on cleanup now identifies the reason for the wait.
+- Cleaning no longer follows symbolic links inside the cache to files elsewhere.
+
 ## [0.17.6] - 2026-12-27
 
 ### Fixed

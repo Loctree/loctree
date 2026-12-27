@@ -428,8 +428,8 @@ fn parse_css_file(
         // Capture the selector that owns THIS line before the block-exit reset
         // below clears it. A single-line rule (`.boot-head { z-index: 5; }`)
         // opens and closes on the same line, so by the time findings are
-        // emitted `brace_depth` is back at 0 and `current_selector` is empty -
-        // the empty-`selector` bug seen on `centrala` `app.css:46,48,49`.
+        // emitted `brace_depth` is back at 0 and `current_selector` is empty,
+        // which would leave the finding without a selector.
         let line_selector = current_selector.clone();
 
         // Reset selector when we exit all blocks

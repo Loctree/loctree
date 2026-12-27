@@ -373,13 +373,29 @@ fn checkout_file_set(root: &Path) -> Option<HashSet<String>> {
 /// reading `payload_json` overflow pages.
 #[derive(Debug, Default)]
 pub(crate) struct BlobEntriesIndex {
-    pub(crate) rows: Vec<(String, String)>,
+    /// `(rel_path, content_hash)` with the approximate size of the row. Sizes
+    /// differ by orders of magnitude, so counting rows would mislead a budget.
+    pub(crate) rows: Vec<((String, String), u64)>,
     pub(crate) db_bytes: u64,
 }
 
 impl BlobEntriesIndex {
     pub(crate) fn total_rows(&self) -> usize {
         self.rows.len()
+    }
+
+    fn share(&self, part: u64, weight: u64) -> u64 {
+        (self.db_bytes as u128 * part as u128 / weight.max(1) as u128) as u64
+    }
+
+    /// Approximate file size each referenced pair accounts for.
+    pub(crate) fn bytes_by_ref(&self) -> HashMap<&(String, String), u64> {
+        let weight = self.rows.iter().map(|(_, bytes)| bytes).sum();
+        let mut sizes = HashMap::new();
+        for (pair, bytes) in &self.rows {
+            *sizes.entry(pair).or_default() += self.share(*bytes, weight);
+        }
+        sizes
     }
 
     pub(crate) fn estimate_gc(
@@ -391,18 +407,21 @@ impl BlobEntriesIndex {
         if total == 0 {
             return (0, 0, if live_refs.is_empty() { dir_bytes } else { 0 });
         }
-        let referenced = self
-            .rows
-            .iter()
-            .filter(|pair| live_refs.contains(*pair))
-            .count();
+        let (mut referenced, mut live_weight, mut weight) = (0, 0, 0);
+        for (pair, bytes) in &self.rows {
+            weight += bytes;
+            if live_refs.contains(pair) {
+                referenced += 1;
+                live_weight += bytes;
+            }
+        }
         let orphaned = total.saturating_sub(referenced);
         let reclaim = if referenced == 0 {
             dir_bytes
         } else if orphaned == 0 {
             0
         } else {
-            ((self.db_bytes as u128 * orphaned as u128) / (total as u128)) as u64
+            self.share(weight - live_weight, weight)
         };
         (referenced, orphaned, reclaim)
     }
@@ -438,11 +457,17 @@ pub(crate) fn load_blob_entries_readonly(db_path: &Path) -> io::Result<Option<Bl
         return Ok(None);
     }
     let mut stmt = conn
-        .prepare("SELECT rel_path, content_hash FROM analyses")
+        // `octet_length` does not read the payload itself. The constant covers
+        // the hashes and the row headers in the table and its path index.
+        .prepare(
+            "SELECT rel_path, content_hash, octet_length(payload_json) \
+             + 2 * octet_length(seed_key) + 2 * octet_length(rel_path) + 160 FROM analyses",
+        )
         .map_err(sql_err)?;
     let rows_iter = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            let pair = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            Ok((pair, row.get::<_, i64>(2)?.max(1) as u64))
         })
         .map_err(sql_err)?;
     let mut rows = Vec::new();
