@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::aicx::redact::redact_secrets;
 use crate::aicx::{
     AicxClient, IntentAuthority, ScopeKeywords, SemanticReadiness, authority_for_intent,
-    is_aicx_available, score_intent, summarize_entry,
+    score_intent, summarize_entry,
 };
 use crate::analyzer::classify::{ArtifactClass, artifact_class};
 use crate::analyzer::env_truth::source_reads::collect_source_env_reads;
@@ -182,13 +182,7 @@ pub struct ContextOptions {
 
     /// Operator override for the AICX project bucket (`aicx -p <bucket>`).
     ///
-    /// the legacy resolver guesses the bucket
-    /// from the cwd folder name (`PathBuf::file_name()`), which is wrong
-    /// for monorepos, fixtures, worktrees, and any directory layout
-    /// where the folder name does not match the AICX bucket. When this
-    /// field is `Some(...)`, [`aicx_project_bucket`] returns the
-    /// operator-supplied bucket verbatim, bypassing the heuristic.
-    ///
+    /// Takes precedence over the remote identity and local folder name.
     /// Wire format: `loct context --aicx-project <bucket>`.
     pub aicx_project_override: Option<String>,
 
@@ -747,8 +741,7 @@ pub struct MemoryDiagnostic {
     /// True when the overlay actually ran (`with_aicx=true`, `no_aicx=false`,
     /// AICX client constructed). False when overlay was disabled / unavailable.
     pub engaged: bool,
-    /// AICX project bucket the overlay queried (the canonical project root's
-    /// directory name).
+    /// Resolved AICX project bucket used for this request.
     pub namespace: String,
     /// How the overlay seeded its keyword bag: `target_file`, `default_scope`,
     /// `task_keywords`, `fallback_branch_commit`, etc.
@@ -760,6 +753,7 @@ pub struct MemoryDiagnostic {
     pub candidates_returned: usize,
     /// Drawn from a closed enum so an agent can branch on the cause without
     /// regex-parsing free text. See [`MemorySkipReason`] for the catalog.
+    #[serde(flatten)]
     pub skip_reason: MemorySkipReason,
     /// Retrieval-layer readiness derived from AICX's [`OracleStatus`].
     /// Lets a context consumer distinguish a semantic-oracle answer from
@@ -771,16 +765,23 @@ pub struct MemoryDiagnostic {
     pub semantic_readiness: SemanticReadiness,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "skip_reason", rename_all = "snake_case")]
 pub enum MemorySkipReason {
+    ProjectNotFound {
+        message: String,
+    },
+    AmbiguousProject {
+        candidates: Vec<String>,
+        message: String,
+    },
     /// Overlay engaged and at least one entry returned.
     Ok,
     /// Caller passed `no_aicx=true`.
     DisabledByNoAicx,
     /// `with_aicx=false` and not in bare-context auto-overlay path.
     DisabledOptOut,
-    /// AICX binary unavailable on PATH / not configured.
+    /// No configured transport returned a valid AICX response.
     AicxUnreachable,
     /// AICX transport timed out (or the auto-overlay wall-clock budget ran
     /// dry) before the store could answer. Distinct from [`Self::NamespaceEmpty`]:
@@ -1153,16 +1154,14 @@ pub(crate) fn compose_context_pack_and_snapshot(
     scrub_context_pack(&mut pack);
     apply_scope_cache_marker(&mut pack);
 
-    // Spec: when --with-aicx is requested but the binary is missing, log the
-    // gap on stderr instead of silently returning an empty memory slice.
-    if effective_opts.with_aicx
-        && !effective_opts.no_aicx
-        && pack.memory.entries.is_empty()
-        && !is_aicx_available()
+    if pack
+        .memory
+        .diagnostic
+        .as_ref()
+        .is_some_and(|diagnostic| diagnostic.skip_reason == MemorySkipReason::AicxUnreachable)
     {
         eprintln!(
-            "[loct][context] --with-aicx requested but `aicx` binary unavailable; \
-             memory slice empty (install: cargo install aicx, or set LOCT_AICX_BINARY)"
+            "[loct][context] AICX memory unavailable. Check `aicx-mcp` or `aicx` and their output."
         );
     }
 
@@ -3440,7 +3439,27 @@ pub fn compose_memory_slice(
     // busy stores while no longer throwing away forensic context.
     let raw_limit = memory_raw_limit(hours, limit.unwrap_or(50));
 
-    let raw_intents = client.intents(hours, raw_limit);
+    let response = client.try_intents(hours, raw_limit);
+    let answered = response.is_some();
+    let (raw_intents, project_failure) = match response {
+        Some(Ok(rows)) => (rows, None),
+        Some(Err(issue)) => {
+            let message = issue.message(&namespace);
+            let reason = match issue {
+                crate::aicx::ProjectIssue::NotFound => {
+                    MemorySkipReason::ProjectNotFound { message }
+                }
+                crate::aicx::ProjectIssue::Ambiguous(candidates) => {
+                    MemorySkipReason::AmbiguousProject {
+                        candidates,
+                        message,
+                    }
+                }
+            };
+            (Vec::new(), Some(reason))
+        }
+        None => (Vec::new(), None),
+    };
     let candidates_considered = raw_intents.len();
 
     let mut scored: Vec<(u32, &crate::aicx::AicxIntent)> = raw_intents
@@ -3513,8 +3532,7 @@ pub fn compose_memory_slice(
         // agents see "loctree-derived heuristic, verify before acting" and
         // not "operator decision, follow it".
         //
-        // `oracle_status: None` means the wire predates the envelope (or
-        // came from an in-process path that does not expose it yet); we
+        // If the wire predates the oracle envelope, we
         // fall back to the kind-based label without demotion — preserves
         // legacy behaviour for the wire shapes that have not opted in to
         // the oracle contract.
@@ -3541,8 +3559,7 @@ pub fn compose_memory_slice(
             // top-level `oracle_status`, so we can stamp the retrieval
             // mode on the memory entry without a second round-trip.
             // `None` means the row came back from a wire that predates the
-            // oracle envelope (or the in-process library path, which does
-            // not expose it yet).
+            // oracle envelope.
             retrieval_mode: intent
                 .oracle_status
                 .as_ref()
@@ -3555,13 +3572,17 @@ pub fn compose_memory_slice(
     source_chunks.sort();
 
     let candidates_returned = entries.len();
-    let skip_reason = if candidates_returned > 0 {
+    let skip_reason = if let Some(reason) = project_failure {
+        reason
+    } else if candidates_returned > 0 {
         MemorySkipReason::Ok
-    } else if candidates_considered == 0 && client.transport_timed_out() {
+    } else if !answered && client.transport_timed_out() {
         // Zero candidates because the transport never answered (per-call
         // timeout or exhausted overlay budget) — not because the store is
         // empty. Surface the difference instead of a fake "namespace empty".
         MemorySkipReason::TimedOut
+    } else if !answered {
+        MemorySkipReason::AicxUnreachable
     } else if candidates_considered == 0 {
         MemorySkipReason::NamespaceEmpty
     } else {
@@ -3585,7 +3606,7 @@ pub fn compose_memory_slice(
         entries,
         source_chunks,
         diagnostic: Some(MemoryDiagnostic {
-            engaged: true,
+            engaged: skip_reason != MemorySkipReason::AicxUnreachable,
             namespace,
             seed_strategy,
             candidates_considered,
@@ -3706,12 +3727,9 @@ fn memory_raw_limit(hours: u64, limit: usize) -> usize {
 /// Resolution priority:
 /// 1. `opts.aicx_project_override` — operator-supplied via
 ///    `--aicx-project <bucket>`. Highest priority, no further checks.
-/// 2. Last-segment `file_name()` of the canonical snapshot root —
-///    legacy heuristic. Wrong for monorepos / fixtures / worktrees,
-///    but the right choice for top-level repos and the operator can
-///    always override with `--aicx-project`.
-/// 3. Hard-coded `"loctree"` when even `file_name()` fails — extreme
-///    edge case (path is `/` or empty).
+/// 2. Git owner/repository, including in linked worktrees.
+/// 3. Local folder when no remote names an owner and repository. An empty result disables
+///    live recall when no identity exists (for example a filesystem root).
 pub fn aicx_project_bucket(opts: &ContextOptions) -> String {
     if let Some(override_bucket) = opts.aicx_project_override.as_deref()
         && !override_bucket.trim().is_empty()
@@ -3720,11 +3738,27 @@ pub fn aicx_project_bucket(opts: &ContextOptions) -> String {
     }
     let root = context_snapshot_root(opts);
     let canonical = root.canonicalize().unwrap_or(root);
+    if let Ok(repo) = git2::Repository::discover(&canonical)
+        && let Ok(remotes) = repo.remotes()
+        && !remotes.is_empty()
+    {
+        let remote = if remotes.iter().flatten().any(|name| name == "origin") {
+            Some("origin")
+        } else {
+            remotes.iter().flatten().next()
+        };
+        if let Some(owner_repo) = remote
+            .and_then(|name| repo.find_remote(name).ok())
+            .and_then(|remote| remote.url().and_then(crate::snapshot::parse_owner_repo))
+        {
+            return owner_repo;
+        }
+    }
     canonical
         .file_name()
         .and_then(|name| name.to_str())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| "loctree".to_string())
+        .unwrap_or_default()
 }
 
 pub(crate) fn context_snapshot_root(opts: &ContextOptions) -> PathBuf {
@@ -4735,7 +4769,8 @@ fn build_context_aicx_client(opts: &ContextOptions) -> Option<AicxClient> {
         return None;
     }
     if opts.with_aicx {
-        return Some(AicxClient::new(aicx_project_bucket(opts)));
+        let bucket = aicx_project_bucket(opts);
+        return (!bucket.is_empty()).then(|| AicxClient::new(bucket));
     }
     None
 }
@@ -6046,11 +6081,24 @@ pub fn format_context_pack_markdown(pack: &ContextPack) -> String {
 ",
     );
     if pack.memory.entries.is_empty() && pack.memory.source_chunks.is_empty() {
-        md.push_str(
-            "_Empty_
-
-",
-        );
+        let message = match pack.memory.diagnostic.as_ref().map(|d| &d.skip_reason) {
+            Some(
+                MemorySkipReason::ProjectNotFound { message }
+                | MemorySkipReason::AmbiguousProject { message, .. },
+            ) => message.as_str(),
+            Some(MemorySkipReason::AicxUnreachable) => {
+                "AICX memory unavailable. No valid response."
+            }
+            Some(MemorySkipReason::TimedOut) => "AICX memory request timed out.",
+            Some(MemorySkipReason::NamespaceEmpty) => {
+                "AICX returned no entries for this namespace and time window."
+            }
+            Some(MemorySkipReason::NoTokenOverlap) => {
+                "AICX returned entries, but none matched this scope."
+            }
+            _ => "Empty",
+        };
+        md.push_str(&format!("_{message}_\n\n"));
     } else {
         if !pack.memory.entries.is_empty() {
             md.push_str(

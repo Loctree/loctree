@@ -82,8 +82,9 @@ pub struct PillInput<'a> {
     pub bare_orientation: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AicxRenderStatus {
+    ProjectError(String),
     /// AICX was engaged and produced rows.
     EnabledWithRows,
     /// AICX was engaged but the binary was unavailable.
@@ -507,10 +508,11 @@ fn collect_stale(input: &PillInput<'_>) -> Vec<String> {
     // answered: nothing there), "unavailable" (no transport) and
     // "skipped (timeout)" (store never got to answer) demand different
     // operator reactions and must not be blurred into one sentence.
-    match input.aicx_status {
+    match &input.aicx_status {
+        AicxRenderStatus::ProjectError(message) => out.push(message.clone()),
         AicxRenderStatus::Unavailable => {
             out.push(
-                "AICX overlay unavailable: no transport reachable (see Memory section for setup hints). (StaleOrUnknown)"
+                "AICX overlay unavailable: no transport reachable or no valid response (see Memory section). (StaleOrUnknown)"
                     .to_string(),
             );
         }
@@ -522,7 +524,7 @@ fn collect_stale(input: &PillInput<'_>) -> Vec<String> {
         }
         AicxRenderStatus::SkippedTimeout => {
             out.push(
-                "AICX overlay skipped (timeout): store did not answer within the session-start budget; use `--with-aicx` for patient recall. (StaleOrUnknown)"
+                "AICX overlay skipped (timeout): the request exceeded its time limit. (StaleOrUnknown)"
                     .to_string(),
             );
         }
@@ -978,7 +980,8 @@ fn render_memory(input: &PillInput<'_>) -> Section {
         return enforce_section_cap(buf, Budget::MEMORY_CAP);
     }
 
-    match input.aicx_status {
+    match &input.aicx_status {
+        AicxRenderStatus::ProjectError(message) => buf.push_str(&format!("{message}\n\n")),
         AicxRenderStatus::Disabled => {
             buf.push_str(
                 "_AICX overlay disabled by `--no-aicx`; memory overlay intentionally omitted._ (RepoVerified)\n\n",
@@ -986,7 +989,7 @@ fn render_memory(input: &PillInput<'_>) -> Section {
         }
         AicxRenderStatus::Unavailable => {
             buf.push_str(
-                "_AICX unavailable (no transport reachable: install `aicx` CLI or run `aicx-mcp` server, or set `LOCT_AICX_BINARY` / `AICX_MCP_BINARY` overrides). Memory overlay is empty by design until a transport responds; treat any prior memory claims for this scope as unverified continuity hints, not task-scoped truth._ (StaleOrUnknown)\n\n",
+                "_AICX unavailable. Memory could not be read. Check that `aicx-mcp` or `aicx` is installed and returns a valid response. Check `AICX_MCP_BINARY` and `LOCT_AICX_BINARY` if set._ (StaleOrUnknown)\n\n",
             );
         }
         AicxRenderStatus::EnabledNoRows => {
@@ -996,7 +999,7 @@ fn render_memory(input: &PillInput<'_>) -> Section {
         }
         AicxRenderStatus::SkippedTimeout => {
             buf.push_str(
-                "_AICX overlay skipped (timeout): the store did not answer within the session-start budget. No data, not an empty store — rerun with `loct context --with-aicx` (patient) or raise `LOCT_CONTEXT_AICX_BUDGET_MS`._ (StaleOrUnknown)\n\n",
+                "_AICX overlay skipped (timeout): memory could not be read in time. For `--with-aicx`, check `LOCT_AICX_TIMEOUT_SECS` or the CLI override `LOCT_AICX_TIMEOUT_MS`. The legacy `LOCT_CONTEXT_AICX_BUDGET_MS` setting does not control live recall._ (StaleOrUnknown)\n\n",
             );
         }
         AicxRenderStatus::OverlayCache => {

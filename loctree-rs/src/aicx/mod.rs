@@ -1,10 +1,9 @@
 //! Read-only consumer wrapper around the external `aicx` memory surfaces.
 //!
 //! Loctree never panics or fails when AICX is missing. By default the wrapper
-//! tries the in-process AICX library first when compiled with
-//! `aicx-inprocess`, then falls back to `aicx-mcp --transport stdio`, then the
-//! installed `aicx` CLI. `LOCT_AICX_MODE=inprocess|cli|mcp|auto` can force the
-//! transport.
+//! tries `aicx-mcp --transport stdio` first, then the installed `aicx` CLI.
+//! Set `LOCT_AICX_MODE=mcp|cli` to force a transport. Legacy `inprocess`
+//! settings are equivalent to `auto`.
 //!
 //! Cache: each [`AicxClient`] holds its own per-instance cache, keyed by the
 //! call signature (window/filters/query). The cache is shared across all
@@ -28,8 +27,6 @@ use crate::test_env as env;
 #[cfg(not(test))]
 use std::env;
 
-#[cfg(feature = "aicx-inprocess")]
-mod inprocess;
 mod intent_source;
 pub mod intents;
 mod mcp;
@@ -300,13 +297,6 @@ fn truncate_summary(raw: &str) -> String {
 /// healthy even when this returns `false`; callers that need real data should
 /// construct [`AicxClient`] and let it try MCP first.
 pub fn is_aicx_available() -> bool {
-    #[cfg(feature = "aicx-inprocess")]
-    {
-        let mode = AicxMode::from_env();
-        if mode.may_try_inprocess() && inprocess::AicxInProcessClient::from_env().is_ok() {
-            return true;
-        }
-    }
     shell::is_aicx_available()
 }
 
@@ -512,64 +502,129 @@ pub enum SearchProjection {
     MetadataOnly,
 }
 
+/// A producer rejection is a definitive answer for this project. It must
+/// neither trip a transport breaker nor be retried against another transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectIssue {
+    NotFound,
+    Ambiguous(Vec<String>),
+}
+
+impl ProjectIssue {
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let data = value
+            .pointer("/error/data")
+            .or_else(|| value.get("data"))
+            .unwrap_or(value);
+        match data
+            .get("error_kind")
+            .or_else(|| data.get("error"))?
+            .as_str()?
+        {
+            "project_not_found" => Some(Self::NotFound),
+            "ambiguous_project" => {
+                let candidates =
+                    serde_json::from_value::<Vec<String>>(data.get("candidates")?.clone()).ok()?;
+                Self::ambiguous(candidates)
+            }
+            _ => None,
+        }
+    }
+
+    fn ambiguous(candidates: Vec<String>) -> Option<Self> {
+        (!candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|c| !c.trim().is_empty() && !c.contains(char::is_control)))
+        .then_some(Self::Ambiguous(candidates))
+    }
+
+    pub(crate) fn message(&self, project: &str) -> String {
+        match self {
+            Self::NotFound => {
+                format!("AICX does not know project `{project}`. Check --aicx-project owner/repo.")
+            }
+            Self::Ambiguous(candidates) => format!(
+                "AICX project `{project}` is ambiguous. Candidates: {}. Choose one with --aicx-project owner/repo.",
+                candidates.join(", ")
+            ),
+        }
+    }
+
+    fn search(self, project: &str) -> AicxSearchOutcome {
+        let message = self.message(project);
+        let requested_project = project.to_owned();
+        match self {
+            Self::NotFound => AicxSearchOutcome::ProjectNotFound {
+                requested_project,
+                message,
+            },
+            Self::Ambiguous(candidates) => AicxSearchOutcome::AmbiguousProject {
+                requested_project,
+                candidates,
+                message,
+            },
+        }
+    }
+}
+
 impl AicxSearchOutcome {
     /// Shared CLI/MCP envelope parser; empty items never erase metadata.
     pub fn from_json(value: serde_json::Value, transport: &str) -> Self {
+        Self::for_project(value, transport, "")
+    }
+
+    fn for_project(value: serde_json::Value, transport: &str, project: &str) -> Self {
         let error = value
-            .get("error")
-            .and_then(|e| e.get("data"))
-            .or_else(|| value.get("data").filter(|d| d.get("error_kind").is_some()))
+            .pointer("/error/data")
+            .or_else(|| value.get("data"))
             .unwrap_or(&value);
-        if let Some(kind) = error.get("error_kind").and_then(|v| v.as_str()) {
-            #[derive(Deserialize)]
-            struct Failure {
-                message: String,
-                requested_project: Option<String>,
-                candidates: Option<Vec<String>>,
-                cause: Option<String>,
-            }
-            if let Ok(failure) = serde_json::from_value::<Failure>(error.clone()) {
-                if failure.message.trim().is_empty() {
-                    return Self::Unavailable {
-                        reason: "empty domain error message".into(),
-                    };
-                }
-                match (
-                    kind,
-                    failure.requested_project,
-                    failure.candidates,
-                    failure.cause,
-                ) {
-                    ("ambiguous_project", Some(requested_project), Some(candidates), _)
-                        if !candidates.is_empty()
-                            && candidates.iter().all(|c| !c.trim().is_empty()) =>
-                    {
-                        return Self::AmbiguousProject {
-                            requested_project,
-                            candidates,
-                            message: failure.message,
-                        };
-                    }
-                    ("project_not_found", Some(requested_project), _, _) => {
-                        return Self::ProjectNotFound {
-                            requested_project,
-                            message: failure.message,
-                        };
-                    }
-                    ("semantic_search_unavailable", _, _, Some(cause))
-                        if !cause.trim().is_empty() =>
-                    {
-                        return Self::SemanticSearchUnavailable {
-                            cause,
-                            message: failure.message,
-                        };
-                    }
-                    _ => {}
-                }
+        if let Some(issue) = ProjectIssue::from_json(&value) {
+            let requested = error
+                .get("requested_project")
+                .and_then(|v| v.as_str())
+                .or_else(|| error.get("filter").and_then(|v| v.as_str()))
+                .unwrap_or(project);
+            return issue.search(requested);
+        }
+        if let Some(kind) = error
+            .get("error_kind")
+            .or_else(|| error.get("error"))
+            .and_then(|v| v.as_str())
+        {
+            if kind == "semantic_search_unavailable"
+                && let Some(cause) = error
+                    .get("cause")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                && let Some(message) = error
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            {
+                return Self::SemanticSearchUnavailable {
+                    cause: cause.into(),
+                    message: message.into(),
+                };
             }
             return Self::Unavailable {
                 reason: "unrecognized or malformed AICX domain error".into(),
             };
+        }
+        if transport == "cli"
+            && !project.is_empty()
+            && value.get("results").and_then(|v| v.as_u64()) == Some(0)
+            && value
+                .get("items")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty)
+            && value
+                .pointer("/coverage/total_sessions")
+                .or_else(|| value.get("total_sessions"))
+                .and_then(|v| v.as_u64())
+                == Some(0)
+        {
+            return ProjectIssue::NotFound.search(project);
         }
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -881,7 +936,7 @@ impl SemanticReadiness {
 
 /// Project scope passed to [`AicxClient`] at construction.
 ///
-/// AICX's library/MCP/CLI contract distinguishes three retrieval scopes:
+/// AICX's MCP/CLI contract distinguishes three retrieval scopes:
 /// search and index in a single project, search across an explicit list
 /// of projects, or search the whole canonical store. Loctree threads this
 /// distinction through the wrapper so callers can use AICX as a real
@@ -1000,6 +1055,7 @@ impl ProjectScope {
 type SearchCacheKey = (String, String, u64, usize);
 
 /// Cache key for the per-client intents cache. `(scope_key, hours, limit)`.
+type IntentReply = Result<Vec<AicxIntent>, ProjectIssue>;
 type IntentsCacheKey = (String, u64, usize);
 
 /// Cache key for the per-client steer cache. `(scope_key, filters)`.
@@ -1032,8 +1088,6 @@ type SteerCacheKey = (String, SteerFilters);
 pub struct AicxClient {
     scope: ProjectScope,
     mode: AicxMode,
-    #[cfg(feature = "aicx-inprocess")]
-    inprocess: Option<inprocess::AicxInProcessClient>,
     mcp: Option<mcp::AicxMcpClient>,
     /// `true` when the cfg(test) kill switch refused to set up an
     /// AICX transport (see [`test_mode_blocks_spawn`]). Forces
@@ -1059,7 +1113,7 @@ pub struct AicxClient {
     /// Cache key includes the scope cache projection so a client that
     /// flips between projects (uncommon, but possible through
     /// [`AicxClient::with_scope`]) does not collide rows.
-    intents_cache: Mutex<HashMap<IntentsCacheKey, Vec<AicxIntent>>>,
+    intents_cache: Mutex<HashMap<IntentsCacheKey, IntentReply>>,
     steer_cache: Mutex<HashMap<SteerCacheKey, Vec<AicxSteerResult>>>,
     search_cache: Mutex<HashMap<SearchCacheKey, Vec<AicxSearchResult>>>,
 }
@@ -1137,7 +1191,6 @@ impl FailureBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AicxMode {
     Auto,
-    InProcess,
     Cli,
     Mcp,
 }
@@ -1149,10 +1202,9 @@ impl AicxMode {
             .map(|raw| raw.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("inprocess") => Self::InProcess,
             Some("cli") => Self::Cli,
             Some("mcp") => Self::Mcp,
-            Some("auto") | None | Some("") => Self::Auto,
+            Some("auto" | "inprocess" | "") | None => Self::Auto,
             Some(other) => {
                 shell::debug_log(format!("unknown {AICX_MODE_ENV}={other:?}; using auto"));
                 Self::Auto
@@ -1160,16 +1212,12 @@ impl AicxMode {
         }
     }
 
-    fn may_try_inprocess(self) -> bool {
-        matches!(self, Self::Auto | Self::InProcess)
-    }
-
     fn may_try_mcp(self) -> bool {
-        matches!(self, Self::Auto | Self::InProcess | Self::Mcp)
+        matches!(self, Self::Auto | Self::Mcp)
     }
 
     fn may_fallback_to_cli(self) -> bool {
-        matches!(self, Self::Auto | Self::InProcess)
+        self == Self::Auto
     }
 }
 
@@ -1237,31 +1285,7 @@ impl AicxClient {
         let mut connect_timed_out = false;
 
         let mode = AicxMode::from_env();
-        #[cfg(feature = "aicx-inprocess")]
-        let inprocess = if mode.may_try_inprocess() && !test_blocked {
-            match inprocess::AicxInProcessClient::from_env() {
-                Ok(client) => Some(client),
-                Err(error) => {
-                    shell::debug_log(format!(
-                        "in-process AICX unavailable; falling back to transports: {error}"
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(not(feature = "aicx-inprocess"))]
-        if mode == AicxMode::InProcess {
-            shell::debug_log(
-                "LOCT_AICX_MODE=inprocess requested but loctree was built without aicx-inprocess; falling back to transports",
-            );
-        }
-        #[cfg(feature = "aicx-inprocess")]
-        let should_eager_connect_mcp = mode == AicxMode::Mcp || inprocess.is_none();
-        #[cfg(not(feature = "aicx-inprocess"))]
-        let should_eager_connect_mcp = true;
-        let mcp = if mode.may_try_mcp() && !test_blocked && should_eager_connect_mcp {
+        let mcp = if mode.may_try_mcp() && !test_blocked {
             let connect_cap = overlay_deadline.map(|d| d.saturating_duration_since(Instant::now()));
             match mcp::AicxMcpClient::connect_and_check(connect_cap) {
                 Ok(client) => Some(client),
@@ -1284,8 +1308,6 @@ impl AicxClient {
         Self {
             scope,
             mode,
-            #[cfg(feature = "aicx-inprocess")]
-            inprocess,
             mcp,
             test_blocked,
             // Three failures within 60 seconds trip the breaker. Generous
@@ -1368,50 +1390,48 @@ impl AicxClient {
     /// projects; if MCP is not configured the call returns an empty
     /// slice rather than guessing.
     pub fn intents(&self, window_hours: u64, limit: usize) -> Vec<AicxIntent> {
+        self.try_intents(window_hours, limit)
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+
+    /// Only a successful transport response can establish an empty namespace.
+    pub(crate) fn try_intents(&self, window_hours: u64, limit: usize) -> Option<IntentReply> {
         let key = (self.scope.cache_key(), window_hours, limit);
         if let Some(cached) = cache_get(&self.intents_cache, &key) {
-            return cached;
+            return Some(cached);
         }
 
-        let parsed = match self.inprocess_intents(window_hours, limit) {
+        let parsed = match self.mcp_intents(window_hours, limit) {
             Some(parsed) => parsed,
-            None => match self.mcp_intents(window_hours, limit) {
-                Some(parsed) => parsed,
-                None => {
-                    let primary = self.scope.primary();
-                    if primary.is_empty() {
-                        // ProjectScope::All — `aicx intents` CLI cannot serve
-                        // "all projects" without a bucket name, and we refuse
-                        // to fabricate one. Operator should configure MCP for
-                        // the all-projects intents path.
-                        shell::debug_log(
-                            "intents: ProjectScope::All has no CLI shape; configure in-process AICX or aicx-mcp \
-                         (LOCT_AICX_MODE=auto|inprocess|mcp) for cross-project intents",
-                        );
-                        return Vec::new();
-                    }
-                    let limit_str = limit.to_string();
-                    let hours_str = window_hours.to_string();
-                    let args = [
-                        "intents", "-p", primary, "-H", &hours_str, "--limit", &limit_str,
-                        "--emit", "json",
-                    ];
-                    let stdout = match self.cli_fallback(&args) {
-                        Some(s) => s,
-                        None => {
-                            // do NOT cache failures.
-                            // A transient AICX failure returning None must not
-                            // poison the cache with `Vec::new()` for the
-                            // lifetime of the client. Next call retries.
-                            return Vec::new();
-                        }
-                    };
-                    shell::parse_intents(&stdout)
+            None if self.mode == AicxMode::Mcp => return None,
+            None => {
+                let primary = self.scope.primary();
+                if primary.is_empty() {
+                    // ProjectScope::All — `aicx intents` CLI cannot serve
+                    // "all projects" without a bucket name, and we refuse
+                    // to fabricate one. Operator should configure MCP for
+                    // the all-projects intents path.
+                    shell::debug_log(
+                        "intents: ProjectScope::All has no CLI shape; configure aicx-mcp \
+                         (LOCT_AICX_MODE=auto|mcp) for cross-project intents",
+                    );
+                    return None;
                 }
-            },
+                let limit_str = limit.to_string();
+                let hours_str = window_hours.to_string();
+                let args = [
+                    "intents", "-p", primary, "-H", &hours_str, "--limit", &limit_str, "--emit",
+                    "json",
+                ];
+                match self.cli_fallback(&args)? {
+                    Ok(stdout) => Ok(shell::try_parse_intents(&stdout)?),
+                    Err(issue) => Err(issue),
+                }
+            }
         };
         cache_put(&self.intents_cache, key, parsed.clone());
-        parsed
+        Some(parsed)
     }
 
     /// Steer-filter chunks by frontmatter metadata.
@@ -1536,7 +1556,7 @@ impl AicxClient {
         let parsed = match self.mcp_search(query, hours, limit) {
             Some(parsed) => parsed,
             None => {
-                let stdout = match self.cli_fallback(&args) {
+                let stdout = match self.cli_fallback(&args).and_then(Result::ok) {
                     Some(s) => s,
                     None => {
                         // do NOT cache failures.
@@ -1550,8 +1570,8 @@ impl AicxClient {
         parsed
     }
 
-    /// One bounded search attempt. No retry across transports: MemoryLink's
-    /// invocation cap counts actual producer calls, including failures.
+    /// One logical search. Auto mode retries an unavailable MCP search
+    /// through the CLI within the remaining budget. Project errors are final.
     pub fn search_outcome(
         &self,
         project: &str,
@@ -1579,7 +1599,22 @@ impl AicxClient {
             };
         }
         let outcome = if let Some(client) = &self.mcp {
-            client.search_outcome(project, query, cap)
+            match client.search_outcome(project, query, cap) {
+                // A connected server can still reject the call. The CLI may
+                // answer within whatever is left of the time budget.
+                AicxSearchOutcome::Unavailable { reason } if self.mode.may_fallback_to_cli() => {
+                    match self.transport_cap() {
+                        Ok(cap) => {
+                            shell::debug_log(format!(
+                                "MCP search unavailable; falling back to AICX CLI: {reason}"
+                            ));
+                            shell::search_outcome(project, query, cap)
+                        }
+                        Err(()) => AicxSearchOutcome::Unavailable { reason },
+                    }
+                }
+                outcome => outcome,
+            }
         } else if self.mode == AicxMode::Mcp {
             if self.transport_timed_out() {
                 AicxSearchOutcome::TimedOut {
@@ -1591,8 +1626,6 @@ impl AicxClient {
                 }
             }
         } else {
-            // The optional in-process adapter exposes legacy rows only;
-            // select CLI for the envelope contract rather than lose metadata.
             shell::search_outcome(project, query, cap)
         };
         if matches!(outcome, AicxSearchOutcome::TimedOut { .. }) {
@@ -1601,7 +1634,7 @@ impl AicxClient {
         outcome
     }
 
-    fn cli_fallback(&self, args: &[&str]) -> Option<String> {
+    fn cli_fallback(&self, args: &[&str]) -> Option<Result<String, ProjectIssue>> {
         // Overlay wall-clock budget exhausted — skip the spawn entirely.
         // Checked FIRST (latching spawns nothing) so the exhausted path
         // always reports as a timeout, even under the cfg(test) kill
@@ -1632,8 +1665,9 @@ impl AicxClient {
             match shell::run_aicx_outcome(args, timeout_cap) {
                 Ok(out) => {
                     self.cli_budget.clear();
-                    Some(out)
+                    Some(Ok(out))
                 }
+                Err(shell::AicxRunFailure::Project(issue)) => Some(Err(issue)),
                 Err(failure) => {
                     if failure == shell::AicxRunFailure::Timeout {
                         self.note_timeout();
@@ -1656,7 +1690,7 @@ impl AicxClient {
         }
     }
 
-    fn mcp_intents(&self, window_hours: u64, limit: usize) -> Option<Vec<AicxIntent>> {
+    fn mcp_intents(&self, window_hours: u64, limit: usize) -> Option<IntentReply> {
         // Intents MCP tool takes a single optional project. Empty = null
         // (= all projects). Multi-project: pick the primary; the AICX
         // surface does not yet model multi-project intents.
@@ -1666,62 +1700,20 @@ impl AicxClient {
         } else {
             Some(primary)
         };
+        // A hard MCP failure defaults to None, distinct from Some(empty rows).
         self.try_mcp(|timeout_cap| {
-            self.mcp.as_ref().expect("checked in try_mcp").intents(
+            match self.mcp.as_ref().expect("checked in try_mcp").intents(
                 project_arg,
                 window_hours,
                 limit,
                 timeout_cap,
-            )
+            ) {
+                Ok(rows) => Ok(Some(Ok(rows))),
+                Err(mcp::AicxMcpError::Project(issue)) => Ok(Some(Err(issue))),
+                Err(error) => Err(error),
+            }
         })
-    }
-
-    fn inprocess_intents(&self, window_hours: u64, limit: usize) -> Option<Vec<AicxIntent>> {
-        // Overlay wall-clock budget exhausted — skip the in-process work
-        // before it starts and latch the timeout flag. Once inside the
-        // library call we cannot preempt safely, so the deadline is checked
-        // at the same gate as the external transports.
-        match self.transport_cap() {
-            Ok(_) => {}
-            Err(()) => {
-                self.note_timeout();
-                shell::debug_log("overlay budget exhausted; skipping in-process AICX call");
-                return Some(Vec::new());
-            }
-        }
-
-        if !self.mode.may_try_inprocess() {
-            return None;
-        }
-
-        #[cfg(feature = "aicx-inprocess")]
-        {
-            let Some(client) = &self.inprocess else {
-                return None;
-            };
-            let cap = self
-                .overlay_deadline
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            match client.intents(&self.scope, window_hours, limit, cap) {
-                Ok(rows) => Some(rows),
-                Err(inprocess::AicxInProcessError::TimedOut) => {
-                    self.note_timeout();
-                    shell::debug_log("in-process AICX call timed out; returning empty result");
-                    Some(Vec::new())
-                }
-                Err(inprocess::AicxInProcessError::Other(error)) => {
-                    shell::debug_log(format!(
-                        "in-process AICX intents unavailable on hot path; returning empty result without subprocess fallback: {error}"
-                    ));
-                    Some(Vec::new())
-                }
-            }
-        }
-        #[cfg(not(feature = "aicx-inprocess"))]
-        {
-            let _ = (window_hours, limit);
-            None
-        }
+        .flatten()
     }
 
     fn mcp_steer(&self, filters: &SteerFilters) -> Option<Vec<AicxSteerResult>> {
@@ -2056,54 +2048,9 @@ mod tests {
             clear_aicx_env();
         }
 
-        assert_eq!(mode, AicxMode::InProcess);
-        assert!(mode.may_try_inprocess());
+        assert_eq!(mode, AicxMode::Auto);
         assert!(mode.may_try_mcp());
         assert!(mode.may_fallback_to_cli());
-    }
-
-    #[cfg(feature = "aicx-inprocess")]
-    #[test]
-    #[serial_test::serial(aicx_env)]
-    fn auto_mode_prefers_inprocess_without_eager_mcp_spawn() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mcp_script = dir.path().join("aicx-mcp-mock.sh");
-        let cli_script = dir.path().join("aicx-mock.sh");
-        let log = dir.path().join("spawn.log");
-        write_script(
-            &mcp_script,
-            &format!("#!/bin/sh\nprintf 'mcp\n' >> '{}'\nexit 1\n", log.display()),
-        );
-        write_script(
-            &cli_script,
-            &format!("#!/bin/sh\nprintf 'cli\n' >> '{}'\nexit 1\n", log.display()),
-        );
-        let aicx_home = dir.path().join("aicx-home");
-        std::fs::create_dir_all(aicx_home.join("store")).expect("aicx store dir");
-
-        {
-            clear_aicx_env();
-            enable_aicx_for_test();
-            crate::test_env::set_var("AICX_HOME", &aicx_home);
-            crate::test_env::set_var(AICX_MODE_ENV, "auto");
-            crate::test_env::set_var(AICX_MCP_BINARY_ENV, &mcp_script);
-            crate::test_env::set_var(AICX_BINARY_ENV, &cli_script);
-        }
-
-        let client = AicxClient::new("Loctree/loctree");
-        let rows = client.intents(168, 100);
-
-        {
-            clear_aicx_env();
-            crate::test_env::remove_var("AICX_HOME");
-        }
-
-        assert!(rows.is_empty());
-        assert!(!client.transport_timed_out());
-        assert!(
-            !log.exists(),
-            "in-process warm path must not spawn aicx or aicx-mcp"
-        );
     }
 
     #[test]
@@ -2460,7 +2407,6 @@ exit 0
     }
 
     #[cfg(unix)]
-    #[cfg(not(feature = "aicx-inprocess"))]
     #[test]
     #[serial_test::serial(aicx_env)]
     fn auto_mode_falls_back_to_cli_when_mcp_unreachable() {

@@ -268,7 +268,7 @@ OPTIONS:
                        `.loctree/context-atlas` (preserves non-Loctree files)
     --changed          Limit to files changed in the current git worktree
     --task <TEXT>      Semantic task hint; ranks within --scope when scope is present
-    --with-aicx        Request AICX memory overlay (default; kept for scripts)
+    --with-aicx        Query live AICX memory instead of the cached overlay
     --no-aicx          Disable the default AICX memory overlay
     --project <PATH>   Project root for identity and snapshot scope
     --aicx-project <ID> Override AICX project identity used by the memory overlay

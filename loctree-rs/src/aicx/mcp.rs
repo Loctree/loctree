@@ -56,6 +56,7 @@ pub(super) enum AicxMcpError {
     Service(String),
     Tool(String),
     Parse(String),
+    Project(super::ProjectIssue),
     Poisoned,
 }
 
@@ -69,6 +70,7 @@ impl std::fmt::Display for AicxMcpError {
             Self::Service(error) => write!(f, "service error: {error}"),
             Self::Tool(error) => write!(f, "tool error: {error}"),
             Self::Parse(error) => write!(f, "parse error: {error}"),
+            Self::Project(_) => f.write_str("AICX rejected the project filter"),
             Self::Poisoned => write!(f, "MCP service mutex poisoned"),
         }
     }
@@ -159,7 +161,8 @@ impl AicxMcpClient {
             ]),
             timeout_cap,
         )?;
-        Ok(shell::parse_intents(&text))
+        shell::try_parse_intents(&text)
+            .ok_or_else(|| AicxMcpError::Parse("invalid intents response".into()))
     }
 
     /// Search AICX with `projects` carrying the wrapper's scope.
@@ -236,7 +239,7 @@ impl AicxMcpClient {
             }
             Ok(Err(rmcp::service::ServiceError::McpError(error))) => error
                 .data
-                .map(|data| AicxSearchOutcome::from_json(data, "mcp"))
+                .map(|data| AicxSearchOutcome::for_project(data, "mcp", project))
                 .unwrap_or_else(|| AicxSearchOutcome::Unavailable {
                     reason: "MCP error without typed data".into(),
                 }),
@@ -252,7 +255,7 @@ impl AicxMcpClient {
                     Err(_) => None,
                 };
                 let outcome = value
-                    .map(|v| AicxSearchOutcome::from_json(v, "mcp"))
+                    .map(|v| AicxSearchOutcome::for_project(v, "mcp", project))
                     .unwrap_or_else(|| AicxSearchOutcome::Unavailable {
                         reason: "invalid MCP search envelope".into(),
                     });
@@ -304,6 +307,12 @@ impl AicxMcpClient {
         });
         let tool_result = match result {
             Ok(Ok(result)) => result,
+            Ok(Err(rmcp::service::ServiceError::McpError(error))) => {
+                if let Some(issue) = error.data.as_ref().and_then(super::ProjectIssue::from_json) {
+                    return Err(AicxMcpError::Project(issue));
+                }
+                return Err(AicxMcpError::Service(error.message.to_string()));
+            }
             Ok(Err(error)) => return Err(AicxMcpError::Service(error.to_string())),
             Err(_) => return Err(AicxMcpError::Timeout(name)),
         };

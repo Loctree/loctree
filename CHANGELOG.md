@@ -4,7 +4,27 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Dates refer to source versions. Package availability varies by channel.
 See the [release downloads](https://github.com/Loctree/loctree/releases).
 
-## [Unreleased]
+## [0.17.6] - 2026-12-27
+
+### Fixed
+
+- `loct context --with-aicx`, the MCP `context` tool with `with_aicx` and the
+  language server now find matching AICX entries even when you start them
+  outside the repository. They use the Git remote to identify the project
+  and fall back to the folder name when the remote has no owner.
+- You can now tell whether AICX found no entries, could not identify the
+  project, found several matching projects or was unavailable.
+
+### Changed
+
+- Loctree queries AICX through MCP first, then the CLI.
+  `LOCT_AICX_MODE=inprocess` now works like `auto`.
+- Since 0.17.0, `loct lint` no longer accepts `--deep`, `--ts`, `--react` or
+  `--memory`. Use oxlint and Clippy for general linting.
+
+### Removed
+
+- The `aicx-inprocess` Cargo feature and the dependency on the `aicx` crate.
 
 ## [0.17.5] - 2026-12-27
 

@@ -480,7 +480,11 @@ fn pill_aicx_status(opts: &ContextOptions, pack: &ContextPack) -> pill::AicxRend
     // could also disagree with what the composer actually saw).
     if let Some(diagnostic) = &pack.memory.diagnostic {
         use crate::pack::MemorySkipReason;
-        return match diagnostic.skip_reason {
+        return match &diagnostic.skip_reason {
+            MemorySkipReason::ProjectNotFound { message }
+            | MemorySkipReason::AmbiguousProject { message, .. } => {
+                pill::AicxRenderStatus::ProjectError(message.clone())
+            }
             MemorySkipReason::Ok => pill::AicxRenderStatus::EnabledWithRows,
             MemorySkipReason::DisabledByNoAicx => pill::AicxRenderStatus::Disabled,
             // The overlay was wanted here (context_aicx_enabled passed), yet
