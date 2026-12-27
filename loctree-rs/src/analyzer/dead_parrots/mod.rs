@@ -1616,7 +1616,7 @@ pub fn cross_check_dead_exports(
                 Ok(meta) if meta.len() <= CROSS_CHECK_MAX_FILE_BYTES => {}
                 _ => continue,
             }
-            let Ok(content) = std::fs::read_to_string(&full) else {
+            let Ok(content) = crate::fs_utils::read_source_file(&full) else {
                 continue;
             };
             let spawn = scan_command_new_spawns(&content);

@@ -306,7 +306,8 @@ fn manifest_path(path: &Path) -> PathBuf {
 
 fn read_manifest(path: &Path) -> Result<toml::Value, String> {
     let raw = fs::read_to_string(path).map_err(|err| format!("{}: {}", path.display(), err))?;
-    toml::from_str::<toml::Value>(&raw).map_err(|err| format!("{}: {}", path.display(), err))
+    crate::config::parse_toml::<toml::Value>(&raw)
+        .map_err(|err| format!("{}: {}", path.display(), err))
 }
 
 fn resolve_member_pattern(root: &Path, pattern: &str) -> Vec<PathBuf> {

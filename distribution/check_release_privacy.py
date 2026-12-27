@@ -7,8 +7,8 @@ Usage:
 
 The second form requires the complete set of release archives and is the check
 to run on the final signed files. Archives are read in memory: nothing is
-extracted or executed. A refusal names the member and the kind of match, never
-the matched text, because build logs can be public.
+extracted or executed. A refusal names the member, the rule and the length of
+the text run, never the matched text, because build logs can be public.
 """
 
 import argparse
@@ -30,6 +30,8 @@ TARGETS = {
     "x86_64-unknown-linux-musl-core": LOCTREE,
     "x86_64-pc-windows-msvc": LOCTREE | AICX,
 }
+# The private daily build ships this one archive. It is not part of a release.
+PRIVATE_TARGETS = {"aarch64-apple-darwin-core": LOCTREE}
 
 # SHA-256 of case-folded names and repository slugs. The digests keep the words
 # out of this file; they are identifiers, not a way to protect a secret.
@@ -138,9 +140,13 @@ UUID = re.compile(
     r"\b[a-f0-9]{8}-([a-f0-9]{4})-[47][a-f0-9]{3}-[89ab][a-f0-9]{3}-([a-f0-9]{12})\b"
 )
 WORK_LABEL = re.compile(
-    r"\b(?:cut|lane|band|sprint) \d+\b|\bw\d+-[tr]?\d+\b|\bthr[o]ne\b"
+    r"\b(?:cut|lane|band|sprint) \d+\b|\bthr[o]ne\b"
     r"|\bembarg[o]\b|\b(?:operator|f[o]under) decision\b"
 )
+# Four characters are enough for this label, so machine code and signatures can
+# contain it by chance. In binary data it counts only inside a longer text run.
+SHORT_LABEL = re.compile(r"\bw\d+-[tr]?\d+\b")
+SHORT_LABEL_MIN_RUN = 12
 WORDS = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
 ASCII_TEXT = re.compile(rb"[\t -~]{4,}")
 UTF16_TEXT = re.compile(rb"(?:[ -~]\x00){4,}")
@@ -186,8 +192,8 @@ def private_name(words):
     return False
 
 
-def reason(line):
-    """Return the kind of private content in one line, or None."""
+def reason(line, short_labels=True):
+    """Return the rule that one line breaks, or None."""
     value = normalize(line)
     if any(match[1] != "user" for match in HOME.finditer(value)):
         return "home directory"
@@ -195,8 +201,12 @@ def reason(line):
         return "build volume"
     if any(match[0] != "100.64.0.1" for match in HOST.finditer(value)):
         return "private host"
-    if WORK_LABEL.search(value) or RUN_ID.search(value):
+    if WORK_LABEL.search(value):
         return "internal work label"
+    if short_labels and SHORT_LABEL.search(value):
+        return "internal work label, short form"
+    if RUN_ID.search(value):
+        return "internal work label, run identifier"
     # Synthetic UUIDs use a zero second group or a low-entropy tail.
     if any(m[1] != "0000" and len(set(m[2])) > 6 for m in UUID.finditer(value)):
         return "session identifier"
@@ -225,25 +235,30 @@ def check_member(name, data, seen):
     program = Path(name).name.removesuffix(".exe")
     literals = PUBLIC_LITERALS + (AICX_LITERALS if program in AICX else ())
     signed = program in LOCTREE | AICX and data.startswith(b"\xcf\xfa\xed\xfe")
+    binary = b"\0" in data
     found = reason(name)
     if found:
-        raise PrivacyError(found)
+        raise PrivacyError(f"{found} (member name)")
     for line in lines(data):
+        size = len(line)
+        short_labels = not binary or size >= SHORT_LABEL_MIN_RUN
         if signed and digest(line) in APPLE_SUBJECTS:
             continue
         for literal in literals:
             line = line.replace(literal, " ")
-        # The suite binaries share most of their text.
-        if line in seen:
+        # The suite binaries share most of their text. A run accepted without the
+        # short label rule must not hide the same text in another member.
+        if (line, short_labels) in seen:
             continue
-        found = reason(line)
+        found = reason(line, short_labels)
         if found:
-            raise PrivacyError(found)
-        seen.add(line)
+            raise PrivacyError(f"{found} (text run of {size} characters)")
+        seen.add((line, short_labels))
 
 
 def check_archive(path, seen):
-    target = next((t for t in TARGETS if path.name.endswith(f"-{t}.tar.gz")), None)
+    targets = TARGETS | PRIVATE_TARGETS
+    target = next((t for t in targets if path.name.endswith(f"-{t}.tar.gz")), None)
     if target is None:
         raise PrivacyError("unknown release target")
     programs = set()
@@ -265,7 +280,7 @@ def check_archive(path, seen):
                 raise PrivacyError(f"{label}: {error}") from None
             if base.parent.name == "bin" and data:
                 programs.add(base.name.removesuffix(".exe"))
-    if programs != TARGETS[target]:
+    if programs != targets[target]:
         raise PrivacyError("unexpected set of programs")
 
 

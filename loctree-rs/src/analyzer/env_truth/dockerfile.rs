@@ -16,7 +16,7 @@ use super::types::{EnvSource, EnvSourceKind, ValuePresence};
 /// Parse a Dockerfile and return every `(name, EnvSource)` pair found in
 /// `ENV` directives.
 pub fn parse_dockerfile(path: &Path, root: &Path, base_rank: u8) -> Vec<(String, EnvSource)> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::fs_utils::read_source_file(path) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };

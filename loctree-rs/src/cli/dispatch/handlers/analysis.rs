@@ -2106,13 +2106,13 @@ pub fn handle_routes_command(opts: &RoutesOptions, global: &GlobalOptions) -> Di
     let read_disk = |rel: &str| -> Option<String> {
         let raw = PathBuf::from(rel);
         if raw.is_absolute() && raw.exists() {
-            return std::fs::read_to_string(raw).ok();
+            return crate::fs_utils::read_source_file(raw).ok();
         }
         disk_roots
             .iter()
             .map(|r| r.join(rel))
             .find(|p| p.exists())
-            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|p| crate::fs_utils::read_source_file(p).ok())
     };
 
     let (all_routes, drifts) = collect_unified_routes(&snapshot.files, &read_disk);

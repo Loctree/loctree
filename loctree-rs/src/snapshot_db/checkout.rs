@@ -1,4 +1,4 @@
-//! Sealed per-checkout snapshot store: `<cache>/checkouts/<checkout_id>/snapshot.db`.
+//! Sealed per-checkout snapshot store: `<cache>/checkouts/<checkout_id>/snapshot-v15.db`.
 //!
 //! - One writer per checkout. The caller (`Snapshot::save`) already holds the
 //!   bounded project lock; SQLite's `BEGIN IMMEDIATE` plus a bounded
@@ -33,10 +33,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Directory under the cache base that holds one bucket per checkout.
 pub const CHECKOUTS_DIR: &str = "checkouts";
 
-/// Marker written next to `snapshot.db` when a save could not refresh the
+/// Marker written next to `snapshot-v15.db` when a save could not refresh the
 /// database. Readers treat a marked store as absent so they never prefer an
 /// older SQLite generation over a newer legacy JSON publication.
-pub(crate) const INVALID_MARKER: &str = "snapshot.db.invalid";
+pub(crate) const INVALID_MARKER: &str = "snapshot-v15.db.invalid";
 
 /// Per-checkout bucket directory: `<cache>/checkouts/<checkout_id>/`.
 ///
@@ -82,7 +82,7 @@ pub struct StoreStatus {
 /// must synchronize on the same inode even if the bucket is recreated.
 /// This is independent of the writer lock so WAL readers never block saves.
 fn lease_file(dir: &Path) -> io::Result<fs::File> {
-    let path = dir.with_extension("lease");
+    let path = dir.with_extension("v15.lease");
     fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -102,7 +102,7 @@ pub(crate) fn try_checkout_retirement(dir: &Path) -> io::Result<fs::File> {
     Ok(lease)
 }
 
-/// Outcome of inspecting a per-checkout `snapshot.db` for diagnostics.
+/// Outcome of inspecting a per-checkout `snapshot-v15.db` for diagnostics.
 /// Unlike [`CheckoutStore::open_read_only_at`], this reports schema-0,
 /// newer-schema, or uncommitted databases as [`StoreInspection::Corrupt`]
 /// rather than treating them as absent.
@@ -112,7 +112,7 @@ pub(crate) enum StoreInspection {
     Corrupt(String),
 }
 
-/// Read-only handle on one checkout's `snapshot.db`.
+/// Read-only handle on one checkout's `snapshot-v15.db`.
 pub struct CheckoutStore {
     conn: Connection,
     // Fields drop in declaration order. Close SQLite before releasing GC.
@@ -138,7 +138,7 @@ impl CheckoutStore {
         Self::open_read_only_at(&checkout_db_path(root))
     }
 
-    /// Inspect a checkout `snapshot.db` path without hiding corrupt,
+    /// Inspect a checkout `snapshot-v15.db` path without hiding corrupt,
     /// schema-0, newer-schema, or uncommitted stores behind `Absent`.
     pub(crate) fn inspect_at(db_path: &Path) -> StoreInspection {
         let Ok((conn, lease)) = open_reader_connection(db_path) else {
@@ -865,7 +865,7 @@ pub(crate) fn write_snapshot(
     Ok(generation)
 }
 
-/// Refuse to proceed when `root`'s `snapshot.db` exists, is not hidden by an
+/// Refuse to proceed when `root`'s `snapshot-v15.db` exists, is not hidden by an
 /// invalid marker, and was written by a newer loctree (schema `user_version`
 /// above this build). DB-first loads call this after [`CheckoutStore::
 /// open_read_only`] reports "absent", so a newer store is an explicit error
@@ -952,7 +952,7 @@ pub(crate) fn rebind_git_context(root: &Path, metadata: &SnapshotMetadata) -> io
 }
 
 /// Hide an existing store from readers after a save could not refresh it.
-/// Writes a marker file instead of unlinking `snapshot.db`/`-wal`/`-shm`:
+/// Writes a marker file instead of unlinking `snapshot-v15.db`/`-wal`/`-shm`:
 /// unlinking a live WAL database under concurrent readers is unsafe.
 pub(crate) fn invalidate(root: &Path) -> io::Result<()> {
     let dir = checkout_dir(root);
@@ -969,7 +969,7 @@ fn open_reader_connection(db_path: &Path) -> io::Result<(Connection, fs::File)> 
     let dir = db_path
         .parent()
         .ok_or_else(|| io::Error::other("missing checkout bucket"))?;
-    let path = dir.with_extension("lease");
+    let path = dir.with_extension("v15.lease");
     // Lease path derives from the internal checkout bucket of the cache, not from input.
     // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
     let lease = match fs::File::open(&path) {
@@ -1401,12 +1401,12 @@ fn inspect_via_conn(
     };
     if version == 0 {
         return StoreInspection::Corrupt(
-            "snapshot.db has uninitialized schema (user_version=0)".to_string(),
+            "snapshot-v15.db has uninitialized schema (user_version=0)".to_string(),
         );
     }
     if version > schema::CHECKOUT_SCHEMA_VERSION {
         return StoreInspection::Corrupt(format!(
-            "snapshot.db schema v{version} is newer than supported v{}",
+            "snapshot-v15.db schema v{version} is newer than supported v{}",
             schema::CHECKOUT_SCHEMA_VERSION
         ));
     }
@@ -1421,7 +1421,9 @@ fn inspect_via_conn(
     {
         Ok(Some(raw)) => raw,
         Ok(None) => {
-            return StoreInspection::Corrupt("snapshot.db has no committed generation".to_string());
+            return StoreInspection::Corrupt(
+                "snapshot-v15.db has no committed generation".to_string(),
+            );
         }
         Err(err) => {
             return StoreInspection::Corrupt(format!("generation check failed: {err}"));
@@ -1441,7 +1443,7 @@ fn inspect_via_conn(
     }
 }
 
-/// Blob-seed keys referenced by a checkout's `snapshot.db`.
+/// Blob-seed keys referenced by a checkout's `snapshot-v15.db`.
 #[derive(Debug, Default)]
 pub(crate) struct CheckoutBlobRefs {
     pub(crate) analysis_generation: Option<String>,
@@ -1449,7 +1451,7 @@ pub(crate) struct CheckoutBlobRefs {
 }
 
 /// Read `(rel_path, content_hash)` pairs and `analysis_generation` from a
-/// checkout `snapshot.db` strictly read-only (no `.lease` or `-shm` creation).
+/// checkout `snapshot-v15.db` strictly read-only (no `.lease` or `-shm` creation).
 pub(crate) fn read_blob_refs_readonly_at(db_path: &Path) -> io::Result<Option<CheckoutBlobRefs>> {
     if db_path.with_file_name(INVALID_MARKER).exists() {
         return Ok(None);
@@ -1887,7 +1889,7 @@ mod tests {
     #[ignore = "manual benchmark profiling on LOCT_BENCH_DB"]
     fn profile_hydrate_from_env() {
         let db_path =
-            std::env::var("LOCT_BENCH_DB").expect("set LOCT_BENCH_DB=/path/to/snapshot.db");
+            std::env::var("LOCT_BENCH_DB").expect("set LOCT_BENCH_DB=/path/to/snapshot-v15.db");
         let db_path = PathBuf::from(db_path);
         let t_total = std::time::Instant::now();
         let store = CheckoutStore::open_read_only_at(&db_path)

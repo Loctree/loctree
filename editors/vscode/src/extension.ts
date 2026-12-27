@@ -37,8 +37,8 @@ let lspRuntimeState: LspRuntimeState = {
 const gateway = new LoctreeGateway(() => client, () => lspRuntimeState);
 
 const INITIALIZE_COMMAND = 'loctree.initialize';
-// DB-first (0.16): the authoritative publication is `checkouts/<id>/snapshot.db`.
-const SNAPSHOT_DB_FILE = 'snapshot.db';
+// DB-first (0.16): the authoritative publication is `checkouts/<id>/snapshot-v15.db`.
+const SNAPSHOT_DB_FILE = 'snapshot-v15.db';
 
 // `loctree/refresh` is a fire-and-forget notification with no completion
 // signal, so give the server a moment to reload the snapshot before we

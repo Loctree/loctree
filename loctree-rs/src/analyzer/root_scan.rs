@@ -518,11 +518,11 @@ fn scan_single_root(
         None
     };
 
-    let ts_resolver = TsPathResolver::from_tsconfig(&root_canon);
+    let root_resolver = TsPathResolver::from_tsconfig(&root_canon);
     let py_roots: Vec<PathBuf> = build_py_roots(&root_canon, &cfg.parsed.py_roots);
 
     // Extract resolver config for caching in snapshot
-    let extracted_ts_config = ts_resolver.as_ref().map(|r| r.extract_config());
+    let extracted_ts_config = root_resolver.as_ref().map(|r| r.extract_config());
     let py_roots_strings: Vec<String> = py_roots
         .iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -538,6 +538,7 @@ fn scan_single_root(
         &mut visited,
         &mut files,
     )?;
+    files.retain(|path| !crate::fs_utils::is_private_source(path));
 
     if let (Some(focus), Some(exclude)) = (cfg.focus_set, cfg.exclude_set) {
         let mut overlapping = Vec::new();
@@ -577,18 +578,57 @@ fn scan_single_root(
     let mut cached_hits = 0usize;
     let mut fresh_scans = 0usize;
 
-    let analyze_ctx = AnalyzeContext {
-        root_canon: &root_canon,
-        extensions: options.extensions.as_ref(),
-        ts_resolver: ts_resolver.as_ref(),
-        py_roots: &py_roots,
-        py_stdlib: cfg.py_stdlib,
-        symbol: options.symbol.as_deref(),
-        custom_command_macros: cfg.custom_command_macros,
-        command_cfg: &cfg.command_detection,
+    // One resolver and specifier cache per package, even when two siblings
+    // use the same alias. Discover from source parents so extension-filtered
+    // scans need not index the config itself.
+    let uses_tsconfig = |file: &Path| {
+        matches!(
+            file.extension().and_then(|e| e.to_str()),
+            Some(
+                "js" | "jsx"
+                    | "ts"
+                    | "tsx"
+                    | "mjs"
+                    | "cjs"
+                    | "mts"
+                    | "cts"
+                    | "vue"
+                    | "svelte"
+                    | "astro"
+            )
+        )
     };
+    let mut scoped = HashMap::new();
+    let mut checked = HashSet::new();
+    for file in files.iter().filter(|file| uses_tsconfig(file)) {
+        for dir in file.ancestors().skip(1) {
+            if dir == root_canon || !dir.starts_with(&root_canon) || !checked.insert(dir) {
+                break;
+            }
+            let config = dir.join("tsconfig.json");
+            if config.is_file()
+                && !config.is_symlink()
+                && let Some(resolver) = TsPathResolver::from_config_path(&root_canon, &config)
+            {
+                scoped.insert(dir.to_path_buf(), resolver);
+            }
+        }
+    }
 
     for file in files {
+        let nested = file.ancestors().skip(1).find_map(|dir| scoped.get(dir));
+        let ts_resolver = nested.or(root_resolver.as_ref());
+        let analyze_ctx = AnalyzeContext {
+            root_canon: &root_canon,
+            extensions: options.extensions.as_ref(),
+            ts_resolver,
+            py_roots: &py_roots,
+            py_stdlib: cfg.py_stdlib,
+            symbol: options.symbol.as_deref(),
+            custom_command_macros: cfg.custom_command_macros,
+            command_cfg: &cfg.command_detection,
+        };
+
         // Stat metadata rejects obvious misses cheaply. Whole-second mtime
         // and size cannot prove equality: editors can replace same-size source
         // multiple times inside one second (or preserve an older timestamp).
@@ -650,6 +690,24 @@ fn scan_single_root(
                 Err(e) => return Err(e),
             }
         };
+        // A cached source hash cannot certify the config that resolved a
+        // bare import. Rebind it when rebuilding edges under a nested config.
+        if reusable.is_some()
+            && let Some(resolver) = nested
+            && uses_tsconfig(&file)
+        {
+            for import in &mut analysis.imports {
+                if !import.source.starts_with('.') {
+                    import.resolved_path =
+                        resolver.resolve(&import.source, options.extensions.as_ref());
+                }
+            }
+            for export in &mut analysis.reexports {
+                if !export.source.starts_with('.') {
+                    export.resolved = resolver.resolve(&export.source, options.extensions.as_ref());
+                }
+            }
+        }
         if let Some(cache) = raw_cache {
             cache
                 .lock()
@@ -717,9 +775,7 @@ fn scan_single_root(
                     ext.as_str(),
                     "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "svelte" | "vue" | "astro"
                 ) {
-                    ts_resolver
-                        .as_ref()
-                        .and_then(|r| r.resolve(spec, options.extensions.as_ref()))
+                    ts_resolver.and_then(|r| r.resolve(spec, options.extensions.as_ref()))
                 } else if ext == "rs" {
                     // this match had no "rs" arm, so Rust `pub use
                     // crate::a::Foo;` reexports (`re.resolved` is already
@@ -840,7 +896,6 @@ fn scan_single_root(
                             )
                         } else {
                             ts_resolver
-                                .as_ref()
                                 .and_then(|r| r.resolve(&imp.source, options.extensions.as_ref()))
                         }
                     }

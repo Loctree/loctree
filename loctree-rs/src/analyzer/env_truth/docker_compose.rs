@@ -21,7 +21,7 @@ static COMPOSE_INTERP_RE: Lazy<Regex> =
 /// Extract host-env `${VAR}` / `${VAR:-default}` interpolation reads from
 /// a docker-compose YAML file.
 pub fn parse_compose_host_reads(path: &Path, root: &Path) -> Vec<(String, EnvReadSite)> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = crate::fs_utils::read_source_file(path) else {
         return Vec::new();
     };
     let rel = relativize(path, root);
@@ -64,7 +64,7 @@ pub fn parse_compose_file(
     root: &Path,
     base_rank: u8,
 ) -> (Vec<(String, EnvSource)>, Vec<std::path::PathBuf>) {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::fs_utils::read_source_file(path) {
         Ok(r) => r,
         Err(_) => return (Vec::new(), Vec::new()),
     };

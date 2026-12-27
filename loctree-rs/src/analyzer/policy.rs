@@ -242,14 +242,14 @@ pub fn load_policy(path: &Path) -> Result<PolicyConfig, String> {
 /// Parse and validate policy TOML content.
 pub fn parse_policy_toml(content: &str) -> Result<PolicyConfig, String> {
     let config: PolicyConfig =
-        toml::from_str(content).map_err(|err| format!("TOML parse error: {err}"))?;
+        crate::config::parse_toml(content).map_err(|err| format!("TOML parse error: {err}"))?;
     validate_policy(&config)?;
     Ok(config)
 }
 
 fn validate_policy(config: &PolicyConfig) -> Result<(), String> {
     for (idx, rule) in config.forbid_import.iter().enumerate() {
-        let label = rule_label(rule.id.as_deref(), "forbid_import", idx);
+        let label = rule_label(None, "forbid_import", idx);
         compile_path_glob(&rule.from_glob, &format!("{label}.from_glob"))?;
         compile_path_glob(&rule.to_glob, &format!("{label}.to_glob"))?;
     }
@@ -259,7 +259,7 @@ fn validate_policy(config: &PolicyConfig) -> Result<(), String> {
         .chain(config.forbid_call.iter())
         .enumerate()
     {
-        let label = rule_label(rule.id.as_deref(), "forbid_reach", idx);
+        let label = rule_label(None, "forbid_reach", idx);
         if let Some(glob) = rule.from_glob.as_deref() {
             compile_path_glob(glob, &format!("{label}.from_glob"))?;
         }
@@ -272,7 +272,7 @@ fn validate_policy(config: &PolicyConfig) -> Result<(), String> {
         compile_symbol_glob(&rule.target_symbol, &format!("{label}.target_symbol"))?;
     }
     for (idx, rule) in config.max_fan_in.iter().enumerate() {
-        let label = rule_label(rule.id.as_deref(), "max_fan_in", idx);
+        let label = rule_label(None, "max_fan_in", idx);
         compile_path_glob(&rule.glob, &format!("{label}.glob"))?;
     }
     Ok(())
@@ -354,7 +354,7 @@ fn compile_path_glob(pattern: &str, field: &str) -> Result<GlobMatcher, String> 
         .literal_separator(true)
         .build()
         .map(|g| g.compile_matcher())
-        .map_err(|err| format!("invalid glob in {field} ('{pattern}'): {err}"))
+        .map_err(|_| format!("invalid glob in {field}"))
 }
 
 fn compile_symbol_glob(pattern: &str, field: &str) -> Result<GlobMatcher, String> {
@@ -366,7 +366,7 @@ fn compile_symbol_glob(pattern: &str, field: &str) -> Result<GlobMatcher, String
         .literal_separator(false)
         .build()
         .map(|g| g.compile_matcher())
-        .map_err(|err| format!("invalid symbol pattern in {field} ('{pattern}'): {err}"))
+        .map_err(|_| format!("invalid symbol pattern in {field}"))
 }
 
 fn evaluate_forbid_import(

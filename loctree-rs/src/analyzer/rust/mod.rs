@@ -1531,11 +1531,14 @@ pub(crate) fn analyze_rust_file(
         String::new()
     };
     for caps in regex_tauri_command_fn().captures_iter(&tauri_scan) {
-        let attr_raw = caps
+        // The scan text has blank string bodies but the same byte offsets as
+        // `content`. Values such as `rename = "..."` exist only in `content`.
+        let attr_source = caps
             .get(1)
-            .map(|m| &tauri_scan[m.range()])
-            .unwrap_or("")
-            .trim();
+            .and_then(|m| content.get(m.range()))
+            .map(strip_comments)
+            .unwrap_or_default();
+        let attr_raw = attr_source.trim();
         let name_match = caps.get(2);
         let params = caps
             .name("params")

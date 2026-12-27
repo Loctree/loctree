@@ -427,7 +427,16 @@ pub fn run_tree(root_list: &[PathBuf], parsed: &crate::args::ParsedArgs) -> io::
                 .copied()
                 .filter(|entry| !entry.is_dir)
             {
-                println!("{}", entry.relative_path);
+                let path = if root_list.len() > 1 {
+                    root_path.join(&entry.relative_path).display().to_string()
+                } else {
+                    entry.relative_path.clone()
+                };
+                match options.output {
+                    OutputMode::Json => json_results.push(json!(path)),
+                    OutputMode::Jsonl => println!("{}", json!(path)),
+                    _ => println!("{path}"),
+                }
             }
             continue;
         }
@@ -518,15 +527,18 @@ pub fn run_tree(root_list: &[PathBuf], parsed: &crate::args::ParsedArgs) -> io::
             continue;
         }
 
+        let root_name = if root_list.len() > 1 {
+            root_path.display().to_string()
+        } else {
+            root_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root_path.display().to_string())
+        };
         if root_options.summary_only && matches!(root_options.output, OutputMode::Human) {
             if idx > 0 {
                 println!();
             }
-
-            let root_name = root_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root_path.display().to_string());
 
             println!("{}/", root_name);
             if sorted_large.is_empty() {
@@ -564,10 +576,6 @@ pub fn run_tree(root_list: &[PathBuf], parsed: &crate::args::ParsedArgs) -> io::
             .map(|entry| entry.label.len())
             .max()
             .unwrap_or(0);
-        let root_name = root_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root_path.display().to_string());
 
         let color_enabled = matches!(root_options.color, ColorMode::Always)
             || (matches!(root_options.color, ColorMode::Auto) && std::io::stdout().is_terminal());
@@ -610,7 +618,7 @@ pub fn run_tree(root_list: &[PathBuf], parsed: &crate::args::ParsedArgs) -> io::
     }
 
     if matches!(options.output, OutputMode::Json) {
-        if json_results.len() == 1 {
+        if !parsed.tree_files_only && json_results.len() == 1 {
             match serde_json::to_string_pretty(&json_results[0]) {
                 Ok(out) => println!("{}", out),
                 Err(err) => eprintln!("[loctree][warn] failed to serialize JSON: {}", err),

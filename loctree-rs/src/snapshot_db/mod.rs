@@ -3,7 +3,7 @@
 //! Layout under the cache base (`LOCT_CACHE_DIR` or the platform cache):
 //!
 //! ```text
-//! checkouts/<checkout_id>/snapshot.db sealed, one writer, WAL readers
+//! checkouts/<checkout_id>/snapshot-v15.db sealed, one writer, WAL readers
 //! blobs/<ANALYSIS_GENERATION>/analyses.db shared content-addressed seeds
 //! projects/<project_id>/...                  0.15.x JSON layout (read fallback)
 //! ```
@@ -19,7 +19,7 @@
 //! The proc-macro expansion cache
 //! (`analyzer/rust/expand.rs`) lives at
 //! `checkout_dir(root).join("proc_macro_cache")`, inside the per-checkout
-//! bucket next to `snapshot.db`. [`checkout_dir`] returns this bucket.
+//! bucket next to `snapshot-v15.db`. [`checkout_dir`] returns this bucket.
 
 pub mod blobs;
 mod checkout;
@@ -32,5 +32,7 @@ pub(crate) use checkout::{
     write_snapshot,
 };
 
+/// Private-source-aware stores must not open the unversioned database:
+/// older CLI and embedded readers would otherwise overwrite this generation.
 /// File name of the per-checkout store inside [`checkout_dir`].
-pub const SNAPSHOT_DB_FILE: &str = "snapshot.db";
+pub const SNAPSHOT_DB_FILE: &str = "snapshot-v15.db";

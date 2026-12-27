@@ -606,7 +606,7 @@ fn inspect_mcp_file(path: &Path, format: McpConfigFormat) -> (McpInspectState, O
             }
         }
         McpConfigFormat::TomlMcpServers => {
-            let Ok(table) = toml::from_str::<toml::Table>(&raw) else {
+            let Ok(table) = crate::config::parse_toml::<toml::Table>(&raw) else {
                 return (McpInspectState::InvalidFormat, None);
             };
             let Some(servers_val) = table.get("mcp_servers") else {
@@ -806,7 +806,7 @@ fn install_toml_mcp(client: &str, path: &Path) -> McpTargetOutcome {
     let mut table = if existing_raw.trim().is_empty() {
         toml::Table::new()
     } else {
-        match toml::from_str::<toml::Table>(&existing_raw) {
+        match crate::config::parse_toml::<toml::Table>(&existing_raw) {
             Ok(tbl) => tbl,
             Err(err) => {
                 return McpTargetOutcome {
@@ -853,7 +853,7 @@ fn install_toml_mcp(client: &str, path: &Path) -> McpTargetOutcome {
         format!("{existing_raw}\n\n{block}")
     };
 
-    let final_toml = if toml::from_str::<toml::Table>(&candidate).is_ok() {
+    let final_toml = if crate::config::parse_toml::<toml::Table>(&candidate).is_ok() {
         candidate
     } else {
         let entry = toml::Value::Table(toml::Table::from_iter([

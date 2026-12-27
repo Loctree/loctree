@@ -713,7 +713,7 @@ fn is_astro_page_path(rel: &str) -> bool {
 /// Disk probe for entry markers the per-language analyzers may not record:
 /// shebang executables and Swift `@main`. Reads at most the file head.
 pub fn probe_entrypoint_marker(full_path: &std::path::Path, rel_path: &str) -> bool {
-    let Ok(content) = std::fs::read_to_string(full_path) else {
+    let Ok(content) = crate::fs_utils::read_source_file(full_path) else {
         return false;
     };
     if content.starts_with("#!") {
@@ -840,7 +840,7 @@ pub fn probe_framework_dispatched_declaration(
     let Some(line_no) = line.filter(|n| *n > 0) else {
         return false;
     };
-    let Ok(content) = std::fs::read_to_string(full_path) else {
+    let Ok(content) = crate::fs_utils::read_source_file(full_path) else {
         return false;
     };
     let Some(decl) = content.lines().nth(line_no - 1) else {

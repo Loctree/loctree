@@ -106,7 +106,10 @@ impl Fixture {
                 let path = entry.expect("cache entry").path();
                 if path.is_dir() {
                     directories.push(path);
-                } else if path.file_name().is_some_and(|name| name == "snapshot.db") {
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name == loctree::snapshot_db::SNAPSHOT_DB_FILE)
+                {
                     databases.push(path);
                 }
             }

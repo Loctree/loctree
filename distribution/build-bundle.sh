@@ -420,8 +420,27 @@ extract_aicx_archive() {
   case "$archive" in
     *.tar.gz) tar -xzf "$archive" -C "$output" ;;
     *.zip)
-      command -v unzip >/dev/null 2>&1 || die "unzip is required to extract $archive"
-      unzip -q "$archive" -d "$output" ;;
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$archive" -d "$output"
+      elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -e "$archive" "$output"
+      elif command -v pwsh >/dev/null 2>&1 || command -v powershell >/dev/null 2>&1; then
+        local ps_cmd="powershell"
+        local archive_ps="$archive"
+        local output_ps="$output"
+        if command -v pwsh >/dev/null 2>&1; then
+          ps_cmd="pwsh"
+        fi
+        if command -v cygpath >/dev/null 2>&1; then
+          archive_ps=$(cygpath -w "$archive")
+          output_ps=$(cygpath -w "$output")
+        fi
+        LOCTREE_ZIP_ARCHIVE="$archive_ps" LOCTREE_ZIP_OUTPUT="$output_ps" "$ps_cmd" \
+          -NoLogo -NoProfile -NonInteractive -Command \
+          'Expand-Archive -LiteralPath $env:LOCTREE_ZIP_ARCHIVE -DestinationPath $env:LOCTREE_ZIP_OUTPUT -Force'
+      else
+        die "unzip (or python3/powershell) is required to extract $archive"
+      fi ;;
     *) die "unsupported AICX release archive: $archive" ;;
   esac
 }
@@ -673,6 +692,15 @@ for target in "${TARGETS[@]}"; do
     codesign_mode=1
   fi
 
+  gpg_sign_args=()
+  if [[ -n "$GPG_KEY_ID" ]]; then
+    gpg_sign_args=(--batch --yes)
+    if [[ -n "${LOCTREE_GPG_PASSPHRASE_FILE:-}" ]]; then
+      gpg_sign_args+=(--pinentry-mode loopback --passphrase-file "$LOCTREE_GPG_PASSPHRASE_FILE")
+    fi
+    gpg_sign_args+=(--local-user "$GPG_KEY_ID" --detach-sign --output "$tarball.sig" "$tarball")
+  fi
+
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "  [dry-run] make -C $SUITE_ROOT release-binaries STAGING_DIR=$staging TARGET=$target CODESIGN=$codesign_mode"
     if [[ "$bundle_flavor" == "core" ]]; then
@@ -691,7 +719,7 @@ for target in "${TARGETS[@]}"; do
     fi
     echo "  [dry-run] tar -czf $tarball -C $target_work $bundle_name"
     if [[ -n "$GPG_KEY_ID" ]]; then
-      echo "  [dry-run] gpg --batch --yes --local-user $GPG_KEY_ID --detach-sign --output $tarball.sig $tarball"
+      echo "  [dry-run] gpg ${gpg_sign_args[*]}"
     fi
     if [[ "$SYNC" == "1" ]]; then
       echo "  [dry-run] python3 $LOCT_IO_ROOT/scripts/sync_releases.py --version $VERSION --target $target --tarball $tarball --components-json $components_json"
@@ -741,7 +769,7 @@ for target in "${TARGETS[@]}"; do
 
   signature_args=()
   if [[ -n "$GPG_KEY_ID" ]]; then
-    gpg --batch --yes --local-user "$GPG_KEY_ID" --detach-sign --output "$tarball.sig" "$tarball"
+    gpg "${gpg_sign_args[@]}"
     signature_args+=(--signature-file "$tarball.sig")
     echo "  sig     -> $tarball.sig"
   fi

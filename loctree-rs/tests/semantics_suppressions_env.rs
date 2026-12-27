@@ -24,6 +24,9 @@ use loctree::types::ExportSymbol;
 fn loct(root: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("loct").expect("loct binary");
     cmd.current_dir(root)
+        .env("HOME", cache)
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
         .env("LOCT_CACHE_DIR", cache)
         .env("LOCT_OPEN_BROWSER", "0")
         .env("NO_COLOR", "1")
@@ -1296,7 +1299,7 @@ fn findings_summary_upgrades_and_persists_stale_analysis_generation() {
     let db_path = fs::read_dir(cache.path().join("checkouts"))
         .unwrap()
         .flatten()
-        .map(|e| e.path().join("snapshot.db"))
+        .map(|e| e.path().join(loctree::snapshot_db::SNAPSHOT_DB_FILE))
         .find(|p| p.is_file())
         .expect("checkout snapshot.db");
     {

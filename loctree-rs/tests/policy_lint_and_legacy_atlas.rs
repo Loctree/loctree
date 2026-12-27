@@ -37,6 +37,9 @@ fn git_fixture(files: &[(&str, &str)]) -> (TempDir, TempDir) {
 fn loct(cwd: &Path, cache: &Path) -> assert_cmd::Command {
     let mut cmd = cargo_bin_cmd!("loct");
     cmd.current_dir(cwd)
+        .env("HOME", cache)
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
         .env("LOCT_CACHE_DIR", cache)
         .env("LOCT_NO_GITIGNORE", "1")
         .env("LOCT_OPEN_BROWSER", "0");

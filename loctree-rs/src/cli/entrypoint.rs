@@ -166,6 +166,20 @@ fn run_inner(opts: &EntryOptions) -> std::io::Result<()> {
     let mut root_list: Vec<PathBuf> = Vec::new();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     for root in parsed.root_list.iter() {
+        // Preserve the spelling of an explicitly requested directory link.
+        // The tree walker canonicalizes its traversal boundary separately.
+        if matches!(parsed.mode, Mode::Tree) && root.is_symlink() {
+            let target = root.metadata().map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("Cannot resolve tree root '{}': {error}", root.display()),
+                )
+            })?;
+            if target.is_dir() {
+                root_list.push(cwd.join(root));
+                continue;
+            }
+        }
         if !root.is_dir() {
             let raw = if root.as_os_str().is_empty() {
                 "<empty>".to_string()
@@ -845,6 +859,11 @@ fn run_search(
         },
     )?;
 
+    if snapshot.files.is_empty() {
+        return Err(std::io::Error::other(
+            "0 indexed files. Check the project root and ignore rules, then run loct scan --fresh.",
+        ));
+    }
     let mut search_files =
         analyzer::occurrences::search_files(&snapshot.files, parsed.search_exclude_tests);
     if let Some(file_filter) = parsed.search_file.as_deref() {
@@ -858,6 +877,26 @@ fn run_search(
             .retain(|file| allowed.contains(file.path.as_str()));
     }
     let analyses = search_files.as_ref();
+    let mut universe = IndexedUniverse::from_analyses(analyses, None);
+    if let Some(root) = root_list.first() {
+        let indexed = snapshot
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        crate::text_universe::symbol_coverage(root, &indexed).apply_to(&mut universe, |path| {
+            (!parsed.search_exclude_tests || !analyzer::occurrences::is_search_test_path(path))
+                && parsed
+                    .search_file
+                    .as_deref()
+                    .is_none_or(|file| analyzer::occurrences::path_matches_scope(path, file))
+        });
+    }
+    let scoped_search = |query: &str| {
+        let mut results = do_search(query, analyses, None);
+        results.universe = universe.clone();
+        results
+    };
     let memory = parsed.search_with_aicx.then(|| {
         let query = parsed
             .search_query
@@ -903,7 +942,7 @@ fn run_search(
                 )
             })?;
 
-            let mut results = do_search(query, analyses, root_list.first().map(|p| p.as_path()));
+            let mut results = scoped_search(query);
             let total = result_count(&results, symbol_only, dead_only, semantic_only);
             if let Some(limit) = parsed.search_limit {
                 let mut remaining = limit;
@@ -1025,7 +1064,7 @@ fn run_search(
             let mut results: Vec<(String, SearchResults)> = Vec::new();
             let mut per_query_files: Vec<(String, HashSet<String>)> = Vec::new();
             for q in &parsed.search_queries {
-                let r = do_search(q, analyses, root_list.first().map(|p| p.as_path()));
+                let r = scoped_search(q);
                 per_query_files.push((
                     q.clone(),
                     file_set_for_search_results(&r, symbol_only, dead_only, semantic_only),
@@ -1100,14 +1139,7 @@ fn run_search(
                             page["returned"], page["total"], limit
                         );
                     }
-                    println!(
-                        "{}",
-                        IndexedUniverse::from_analyses(
-                            analyses,
-                            root_list.first().map(|p| p.as_path())
-                        )
-                        .summary_line()
-                    );
+                    println!("{}", universe.summary_line());
                     println!(
                         "accounting: total={total}, emitted={returned}, offset=0, truncated={}, has_more={}",
                         returned < total,
@@ -1125,10 +1157,7 @@ fn run_search(
                     if let Some(page) = page {
                         out["page"] = page;
                     }
-                    out["universe"] = json!(IndexedUniverse::from_analyses(
-                        analyses,
-                        root_list.first().map(|p| p.as_path())
-                    ));
+                    out["universe"] = json!(universe);
                     attach_accounting(&mut out, total, returned, parsed.search_limit);
                     println!(
                         "{}",
@@ -1144,7 +1173,7 @@ fn run_search(
                             "queries": parsed.search_queries,
                             "cross_files": cross_files.iter().map(|(file, qs)| json!({"file": file, "matched_queries": qs})).collect::<Vec<_>>(),
                             "page": page,
-                            "universe": IndexedUniverse::from_analyses(analyses, root_list.first().map(|p| p.as_path())),
+                            "universe": universe,
                             "total": total,
                             "emitted": returned,
                             "offset": 0,
@@ -1177,7 +1206,7 @@ fn run_search(
             let mut per_term_files: Vec<(String, HashSet<String>)> = Vec::new();
 
             for term in &parsed.search_queries {
-                let r = do_search(term, analyses, root_list.first().map(|p| p.as_path()));
+                let r = scoped_search(term);
                 per_term_files.push((
                     term.clone(),
                     file_set_for_search_results(&r, symbol_only, dead_only, semantic_only),
@@ -1240,14 +1269,7 @@ fn run_search(
                             page["returned"], page["total"], limit
                         );
                     }
-                    println!(
-                        "{}",
-                        IndexedUniverse::from_analyses(
-                            analyses,
-                            root_list.first().map(|p| p.as_path())
-                        )
-                        .summary_line()
-                    );
+                    println!("{}", universe.summary_line());
                     println!(
                         "accounting: total={total}, emitted={returned}, offset=0, truncated={}, has_more={}",
                         returned < total,
@@ -1265,10 +1287,7 @@ fn run_search(
                     if let Some(page) = page {
                         out["page"] = page;
                     }
-                    out["universe"] = json!(IndexedUniverse::from_analyses(
-                        analyses,
-                        root_list.first().map(|p| p.as_path())
-                    ));
+                    out["universe"] = json!(universe);
                     attach_accounting(&mut out, total, returned, parsed.search_limit);
                     println!(
                         "{}",
@@ -1284,7 +1303,7 @@ fn run_search(
                             "terms": parsed.search_queries,
                             "intersection_files": intersect_files,
                             "page": page,
-                            "universe": IndexedUniverse::from_analyses(analyses, root_list.first().map(|p| p.as_path())),
+                            "universe": universe,
                             "total": total,
                             "emitted": returned,
                             "offset": 0,

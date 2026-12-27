@@ -132,8 +132,7 @@ pub fn handle_occurrences_command(
         return DispatchResult::Exit(1);
     }
 
-    let query_global = query_global_options(global);
-    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, &query_global) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, global) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[loct][error] {}", e);
@@ -143,6 +142,13 @@ pub fn handle_occurrences_command(
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
+    if contents.is_empty() {
+        eprintln!(
+            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
+            snapshot.files.len()
+        );
+        return DispatchResult::Exit(1);
+    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -255,8 +261,7 @@ fn handle_occurrences_regex(
         }
     };
 
-    let query_global = query_global_options(global);
-    let snapshot = match load_or_create_query_snapshot_for_roots(roots, &query_global) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(roots, global) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[loct][error] {}", e);
@@ -266,6 +271,13 @@ fn handle_occurrences_regex(
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
+    if contents.is_empty() {
+        eprintln!(
+            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
+            snapshot.files.len()
+        );
+        return DispatchResult::Exit(1);
+    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -384,8 +396,7 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
     let display_query = patterns.join("|");
 
     let roots = opts.scan_roots();
-    let query_global = query_global_options(global);
-    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, &query_global) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, global) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[loct][error] {}", e);
@@ -395,6 +406,13 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
+    if contents.is_empty() {
+        eprintln!(
+            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
+            snapshot.files.len()
+        );
+        return DispatchResult::Exit(1);
+    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -672,8 +690,7 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
     };
 
     let roots = opts.scan_roots();
-    let query_global = query_global_options(global);
-    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, &query_global) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, global) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[loct][error] {}", e);
@@ -683,6 +700,13 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
+    if contents.is_empty() {
+        eprintln!(
+            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
+            snapshot.files.len()
+        );
+        return DispatchResult::Exit(1);
+    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -1218,14 +1242,6 @@ fn query_has_regex_metachars(query: &str) -> bool {
     })
 }
 
-fn query_global_options(global: &GlobalOptions) -> GlobalOptions {
-    let mut scoped = global.clone();
-    if !scoped.verbose {
-        scoped.quiet = true;
-    }
-    scoped
-}
-
 /// Resolve the query for `find --literal` from a bare positional query,
 /// `--symbol`, or the legacy `query` field. Literal mode takes exactly one.
 fn literal_find_ident(opts: &FindOptions) -> Option<String> {
@@ -1274,7 +1290,11 @@ fn read_snapshot_contents(snapshot: &Snapshot, base: &Path) -> Vec<(String, Stri
             .map(|root| resolve_path(root, &file.path))
             .filter(|path| path.exists())
             .unwrap_or_else(|| resolve_path(base, &file.path));
-        if let Ok(text) = std::fs::read_to_string(&resolved) {
+        if let Ok(text) = crate::fs_utils::read_to_string_within_any(
+            &[snapshot_root.as_deref().unwrap_or(base), base],
+            &resolved,
+        ) && !text.contains('\0')
+        {
             contents.push((file.path.clone(), text));
         }
     }
@@ -1282,6 +1302,7 @@ fn read_snapshot_contents(snapshot: &Snapshot, base: &Path) -> Vec<(String, Stri
 }
 
 struct UntrackedOverlay {
+    tracked: crate::text_universe::TrackedCoverage,
     count: usize,
     included: bool,
     scanned: usize,
@@ -1340,6 +1361,12 @@ fn declare_find_snapshot_universe(
 }
 
 fn apply_untracked_overlay(results: &mut OccurrenceResults, overlay: UntrackedOverlay) {
+    let file_scope = results.file_scope.clone();
+    let scope = file_scope
+        .as_ref()
+        .map(FileScopeResolution::scan_scope)
+        .unwrap_or_default();
+    overlay.tracked.apply(results, scope);
     if overlay.known {
         results.declare_untracked_overlay(
             overlay.count,
@@ -1396,21 +1423,16 @@ fn read_literal_contents(
     // ...) are part of the literal universe even though no analyzer indexes
     // them: `find --literal`, `occurrences` and `find --regex` all read through
     // this seam, so one append keeps their file sets identical.
-    let snapshot_paths: HashSet<String> = snapshot
-        .files
+    let snapshot_paths = contents
         .iter()
-        .map(|file| {
-            file.path
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string()
-        })
+        .map(|(path, _)| path.replace('\\', "/").trim_start_matches("./").to_owned())
         .collect();
-    let text_files: Vec<(String, String)> =
-        crate::text_universe::read_text_universe(text_root, &snapshot_paths)
-            .into_iter()
-            .filter(|(rel, _)| in_subdir(rel))
-            .collect();
+    let supplement = crate::text_universe::read_text_supplement(text_root, &snapshot_paths);
+    let text_files: Vec<(String, String)> = supplement
+        .contents
+        .into_iter()
+        .filter(|(rel, _)| in_subdir(rel))
+        .collect();
     let text_universe_paths: HashSet<String> =
         text_files.iter().map(|(rel, _)| rel.clone()).collect();
     contents.extend(text_files);
@@ -1418,6 +1440,7 @@ fn read_literal_contents(
         return (
             contents,
             UntrackedOverlay {
+                tracked: supplement.coverage,
                 count: 0,
                 included: include_untracked,
                 scanned: 0,
@@ -1452,7 +1475,7 @@ fn read_literal_contents(
     if include_untracked {
         for path in &extra {
             let resolved = resolve_path(text_root, path);
-            if let Ok(text) = std::fs::read_to_string(&resolved) {
+            if let Ok(text) = crate::fs_utils::read_source_file(&resolved) {
                 contents.push((path.clone(), text));
                 scanned += 1;
             }
@@ -1461,6 +1484,7 @@ fn read_literal_contents(
     (
         contents,
         UntrackedOverlay {
+            tracked: supplement.coverage,
             count,
             included: include_untracked,
             scanned,
@@ -2300,11 +2324,11 @@ mod tests {
 
         let snapshot = super::load_or_create_query_snapshot_for_roots(
             std::slice::from_ref(&root.to_path_buf()),
-            &super::query_global_options(&super::GlobalOptions {
+            &super::GlobalOptions {
                 quiet: true,
                 force_non_git: false,
                 ..Default::default()
-            }),
+            },
         )
         .expect("scan fixture with tracked layout.kdl");
         assert!(
@@ -2381,11 +2405,11 @@ mod tests {
 
         let snapshot = super::load_or_create_query_snapshot_for_roots(
             std::slice::from_ref(&root.to_path_buf()),
-            &super::query_global_options(&super::GlobalOptions {
+            &super::GlobalOptions {
                 quiet: true,
                 force_non_git: false,
                 ..Default::default()
-            }),
+            },
         )
         .expect("scan seed");
         let indexed = snapshot.files.len();

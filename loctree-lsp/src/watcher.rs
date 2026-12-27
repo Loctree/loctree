@@ -667,7 +667,7 @@ fn calm_relevant(
 fn store_file(name: &str) -> bool {
     matches!(
         name,
-        loctree::snapshot_db::SNAPSHOT_DB_FILE | "snapshot.db-wal"
+        loctree::snapshot_db::SNAPSHOT_DB_FILE | "snapshot-v15.db-wal"
     )
 }
 
@@ -1047,12 +1047,12 @@ mod tests {
         let inputs = WatcherInputs::new(&root);
         let cfg = WatcherConfig::default();
         let dir = loctree::snapshot_db::checkout_dir(&root);
-        for name in ["snapshot.db", "snapshot.db-wal"] {
+        for name in ["snapshot-v15.db", "snapshot-v15.db-wal"] {
             assert!(inputs.relevant(&dir.join(name), false, &cfg));
             assert!(!inputs.relevant(&dir.join("nested").join(name), false, &cfg));
             assert!(!inputs.relevant(&root.join(name), true, &cfg));
         }
-        assert!(!inputs.relevant(&dir.join("snapshot.db-shm"), true, &cfg));
+        assert!(!inputs.relevant(&dir.join("snapshot-v15.db-shm"), true, &cfg));
     }
 
     #[test]
@@ -1076,7 +1076,7 @@ mod tests {
             EventKind::Modify(ModifyKind::Data(DataChange::Content)),
             EventKind::Remove(RemoveKind::File),
         ] {
-            for name in ["snapshot.db", "snapshot.db-wal"] {
+            for name in ["snapshot-v15.db", "snapshot-v15.db-wal"] {
                 let event = Event::new(kind)
                     .add_path(dir.join("ignored.tmp"))
                     .add_path(dir.join(name));
@@ -1102,11 +1102,11 @@ mod tests {
         ));
         assert!(should_trigger_rescan(&PathBuf::from(".git/HEAD"), &cfg));
         assert!(should_trigger_rescan(
-            &PathBuf::from("checkouts/snapshot.db"),
+            &PathBuf::from("checkouts/snapshot-v15.db"),
             &cfg
         ));
         assert!(should_trigger_rescan(
-            &PathBuf::from("checkouts/snapshot.db-wal"),
+            &PathBuf::from("checkouts/snapshot-v15.db-wal"),
             &cfg
         ));
         assert!(!should_trigger_rescan(

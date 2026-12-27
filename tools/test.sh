@@ -11,4 +11,9 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 loctree_clear_local_git_env
 
 cd "$REPO_ROOT"
-cargo test --workspace
+(
+  # Keep the installed toolchain, but isolate test processes from user
+  # configuration and AICX. Transport tests supply their own producers.
+  . "$SCRIPT_DIR/lib/test-home.sh"
+  cargo test --workspace
+)

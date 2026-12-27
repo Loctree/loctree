@@ -1631,7 +1631,7 @@ fn render_core_card(pack: &ContextPack, source: &IntentCardSource) -> CardBody {
     // contextPack "core" page serves this card — executable guidance must
     // survive the dense render.
     let mut listed_commands: BTreeSet<&str> = BTreeSet::new();
-    for command in pack.action.next_safe_commands.iter().take(3) {
+    for command in pack.action.next_safe_commands.iter().take(5) {
         if !listed_commands.insert(command.as_str()) {
             continue;
         }
@@ -1646,7 +1646,7 @@ fn render_core_card(pack: &ContextPack, source: &IntentCardSource) -> CardBody {
         }
     }
     for suggested in &pack.action.power_path {
-        if listed_commands.len() >= 3 {
+        if listed_commands.len() >= 5 {
             break;
         }
         if listed_commands.insert(suggested.command.as_str()) {

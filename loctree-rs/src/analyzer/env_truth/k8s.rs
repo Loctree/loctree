@@ -27,7 +27,7 @@ pub fn parse_k8s_yaml(
     root: &Path,
     table: &BTreeMap<EnvSourceKind, u8>,
 ) -> Vec<(String, EnvSource)> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::fs_utils::read_source_file(path) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
@@ -39,7 +39,8 @@ pub fn parse_k8s_yaml(
     for doc in serde_yaml::Deserializer::from_str(&raw) {
         let value: Value = match Value::deserialize(doc) {
             Ok(v) => v,
-            Err(_) => continue,
+            // A malformed stream can yield the same error indefinitely.
+            Err(_) => break,
         };
         let kind_str = value
             .get("kind")

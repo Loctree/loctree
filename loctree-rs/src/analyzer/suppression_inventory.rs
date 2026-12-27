@@ -424,7 +424,7 @@ fn scan_repo_inner(
             continue;
         }
 
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = crate::fs_utils::read_to_string_within(&canonical_root, path) else {
             continue;
         };
 
@@ -1283,7 +1283,7 @@ fn scan_nosemgrep_line(
 /// suffix appended so `loctree-rs/tests/` matches everything inside.
 pub fn load_semgrepignore(root: &Path) -> Vec<String> {
     let path = root.join(".semgrepignore");
-    let Ok(content) = std::fs::read_to_string(&path) else {
+    let Ok(content) = crate::fs_utils::read_to_string_within(root, &path) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1420,7 +1420,7 @@ pub fn enrich_with_impact_and_gems(
             continue;
         }
         let lines = file_lines_cache.entry(m.file.clone()).or_insert_with(|| {
-            std::fs::read_to_string(root.join(&m.file))
+            crate::fs_utils::read_to_string_within(root, &root.join(&m.file))
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default()
         });
@@ -1489,7 +1489,7 @@ pub fn enrich_with_impact_and_gems(
         if !is_doc && !is_code {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = crate::fs_utils::read_to_string_within(root, path) else {
             continue;
         };
         let file_is_test = is_test_file(&rel);

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -224,8 +223,8 @@ impl ScopesConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let body = fs::read_to_string(path)?;
-        Ok(toml::from_str(&body)?)
+        let body = crate::fs_utils::read_source_file(path)?;
+        Ok(crate::config::parse_toml(&body)?)
     }
 
     pub fn available_names(&self) -> Vec<String> {

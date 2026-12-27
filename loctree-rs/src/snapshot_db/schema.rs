@@ -138,7 +138,7 @@ pub(crate) fn ensure_checkout_schema(conn: &Connection) -> io::Result<()> {
         conn,
         CHECKOUT_SCHEMA_VERSION,
         CHECKOUT_SCHEMA_V1,
-        "snapshot.db",
+        super::SNAPSHOT_DB_FILE,
     )
 }
 

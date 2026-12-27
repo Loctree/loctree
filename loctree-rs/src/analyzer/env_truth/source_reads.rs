@@ -276,7 +276,7 @@ pub(crate) fn collect_source_env_reads(
         let Some(path) = safe_project_path(project_root, &file.path) else {
             continue;
         };
-        let Ok(source) = std::fs::read_to_string(path) else {
+        let Ok(source) = crate::fs_utils::read_source_file(path) else {
             continue;
         };
         inventory.files_scanned += 1;
@@ -303,7 +303,7 @@ pub(crate) fn collect_source_env_reads_for_file(
     let Some(path) = safe_project_path(project_root, rel_path) else {
         return Vec::new();
     };
-    let Ok(source) = std::fs::read_to_string(path) else {
+    let Ok(source) = crate::fs_utils::read_source_file(path) else {
         return Vec::new();
     };
     let mut reads = Vec::new();

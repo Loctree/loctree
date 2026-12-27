@@ -14,7 +14,7 @@ use super::io_helpers::{hash_value, mtime_info, relativize};
 use super::types::{EnvSource, EnvSourceKind, ValuePresence};
 
 pub fn parse_package_json(path: &Path, root: &Path, base_rank: u8) -> Vec<(String, EnvSource)> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::fs_utils::read_source_file(path) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };

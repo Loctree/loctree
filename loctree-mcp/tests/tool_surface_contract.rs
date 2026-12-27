@@ -132,7 +132,7 @@ fn inherited_macro_opt_in_does_not_enable_mcp_scans() {
         "tools/call",
         json!({
             "name": "find",
-            "arguments": {"name": "needle_literal_marker", "mode": "literal", "rescan": true}
+            "arguments": {"name": "needle_literal_marker", "mode": "literal", "rescan": true, "full": true}
         }),
     );
     let text = result["result"]["content"][0]["text"].as_str().unwrap();
@@ -149,7 +149,11 @@ fn inherited_macro_opt_in_does_not_enable_mcp_scans() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
-    assert!(buckets.iter().any(|p| p.join("snapshot.db").exists()));
+    assert!(
+        buckets
+            .iter()
+            .any(|p| p.join(loctree::snapshot_db::SNAPSHOT_DB_FILE).exists())
+    );
     assert!(buckets.iter().all(|p| !p.join("proc_macro_cache").exists()));
 }
 
@@ -251,6 +255,7 @@ fn find_literal_roundtrips_through_stdio_server() {
                 "force_no_git": true,
                 "name": "needle_literal_marker",
                 "mode": "literal",
+                "full": true,
                 "group_by_file": true
             }
         }),
@@ -295,6 +300,7 @@ fn find_regex_and_body_roundtrip_through_stdio_server() {
                 "project": project.path().to_string_lossy(),
                 "force_no_git": true,
                 "name": "needle_[a-z]+_marker",
+                "full": true,
                 "mode": "regex"
             }
         }),
@@ -1218,7 +1224,10 @@ fn http_sessions_share_snapshot_cache_without_reloading_from_disk() {
                     "arguments": {
                         "project": project.path().display().to_string(),
                         "force_no_git": true,
-                        "name": "marker"
+                        "name": "marker",
+                        // The default broad search is a preview without
+                        // `definitions`; cache sharing is judged on detail.
+                        "full": true
                     }
                 }
             }),

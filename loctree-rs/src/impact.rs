@@ -1384,14 +1384,14 @@ impl<'a> DeepGraph<'a> {
             for root in roots {
                 let candidate = Path::new(root).join(file);
                 if candidate.is_file()
-                    && let Ok(src) = std::fs::read_to_string(&candidate)
+                    && let Ok(src) = crate::fs_utils::read_source_file(&candidate)
                 {
                     found = Some(src);
                     break;
                 }
             }
             if found.is_none() && Path::new(file).is_file() {
-                found = std::fs::read_to_string(file).ok();
+                found = crate::fs_utils::read_source_file(file).ok();
             }
             found
                 .map(|src| crate::semantic::rust::collect_rust_test_line_ranges(&src))

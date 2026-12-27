@@ -1014,7 +1014,7 @@ fn extract_body(
 /// its own checkout, where a coincidentally named `src/lib.rs` would otherwise
 /// return valid-looking source from the wrong repository.
 pub(crate) fn read_source(snapshot: &Snapshot, file: &str) -> Option<String> {
-    std::fs::read_to_string(source_path(snapshot, file)?).ok()
+    crate::fs_utils::read_source_file(source_path(snapshot, file)?).ok()
 }
 
 fn source_path(snapshot: &Snapshot, file: &str) -> Option<std::path::PathBuf> {
@@ -1025,6 +1025,9 @@ fn source_path(snapshot: &Snapshot, file: &str) -> Option<std::path::PathBuf> {
 /// can be searched first without cloning the snapshot to carry it.
 fn source_path_in(roots: &[String], file: &str) -> Option<std::path::PathBuf> {
     let path = std::path::Path::new(file);
+    if crate::fs_utils::is_private_source(path) {
+        return None;
+    }
     if path.is_absolute() {
         return path.canonicalize().ok();
     }
@@ -1176,7 +1179,7 @@ fn query_symbol_body_impl(
         let Some(path) = source_path_in(&roots, &candidate.file) else {
             continue;
         };
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Ok(content) = crate::fs_utils::read_source_file(&path) else {
             continue;
         };
         let root = roots

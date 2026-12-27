@@ -140,7 +140,8 @@ fn local_inputs(
     deadline: Instant,
 ) -> io::Result<std::collections::BTreeSet<PathBuf>> {
     let parse = |path: &Path| -> io::Result<toml::Value> {
-        toml::from_str(&fs::read_to_string(path)?).map_err(io::Error::other)
+        crate::config::parse_toml(&fs::read_to_string(path)?)
+            .map_err(|err| io::Error::other(format!("{}: {err}", path.display())))
     };
     let workspace_manifest = root.join("Cargo.toml");
     let workspace = parse(&workspace_manifest)?;
@@ -480,7 +481,7 @@ fn crate_is_expansion_worthy(manifest: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(manifest) else {
         return false;
     };
-    let Ok(value) = toml::from_str::<toml::Value>(&raw) else {
+    let Ok(value) = crate::config::parse_toml::<toml::Value>(&raw) else {
         return false;
     };
     crate::analyzer::cargo_manifest::dependency_tables(&value).any(|table| {

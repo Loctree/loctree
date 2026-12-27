@@ -1,7 +1,5 @@
 # Loctree for VS Code
 
-[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/libraxis.loctree?label=VS%20Code%20Marketplace&color=c99a3b)](https://marketplace.visualstudio.com/items?itemName=libraxis.loctree)
-[![Open VSX](https://img.shields.io/open-vsx/v/libraxis/loctree?label=Open%20VSX&color=3d7a72)](https://open-vsx.org/extension/libraxis/loctree)
 ![License](https://img.shields.io/badge/license-MIT%20wrapper%20%C2%B7%20BUSL--1.1%20engine-b86a5c)
 
 One-shot full repository context for AI agents, powered by

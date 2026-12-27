@@ -34,7 +34,7 @@ pub const REPO_ATLAS_PROTOCOL: &str = "loctree.repo-atlas.v1";
 pub const INVENTORY_RATIO_THRESHOLD: f64 = 0.95;
 
 const ARTIFACT_NAMES: &[&str] = &[
-    crate::snapshot_db::SNAPSHOT_DB_FILE,
+    "snapshot.db", // Stable artifact key, independent of the on-disk generation.
     "snapshot.json",
     "agent.json",
     "findings.json",
@@ -95,7 +95,7 @@ impl SnapshotPaths {
 fn artifact_status(dir: &Path, db: &Path) -> BTreeMap<String, ArtifactPresence> {
     let mut out = BTreeMap::new();
     for name in ARTIFACT_NAMES {
-        let path = if *name == crate::snapshot_db::SNAPSHOT_DB_FILE {
+        let path = if *name == "snapshot.db" {
             db.to_owned()
         } else {
             dir.join(name)

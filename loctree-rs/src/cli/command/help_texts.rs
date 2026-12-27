@@ -1939,7 +1939,7 @@ OPTIONS:
     --json                       Emit JSON manifest (default is Markdown)
     --md, --markdown             Emit Markdown explicitly (default)
     --all                        Full per-declaration dump (default: Top-problems view)
-    --hashes, --show-hashes      Show sha256 value hashes (hidden by default)
+    --hashes, --show-hashes      Legacy flag. Value hashes are always withheld.
     --name <NAME>                Deep-dive on a single env var
     --no-orphans                 Suppress orphan code references
     --include-orphans            Include orphan code references (default)
