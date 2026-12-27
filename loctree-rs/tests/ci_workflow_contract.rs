@@ -281,7 +281,12 @@ fn every_pull_request_workflow_skips_drafts_and_cancels_superseded_runs() {
     }
     let mut offenders = Vec::new();
     for (name, workflow) in all_workflows() {
-        if triggers(&workflow).get("pull_request").is_none() {
+        let Some(pull_request) = triggers(&workflow).get("pull_request") else {
+            continue;
+        };
+        // A workflow that ignores later pushes never has an older run to cancel.
+        let types = strings(&pull_request["types"]);
+        if !types.is_empty() && !types.contains("synchronize") {
             continue;
         }
         let cancels = workflow["concurrency"]["cancel-in-progress"].as_str() == Some(CANCEL);

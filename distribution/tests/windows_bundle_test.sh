@@ -17,6 +17,13 @@ fi
 
 mkdir -p "$TMP_ROOT/bin" "$TMP_ROOT/release-payload"
 
+# The public staging tree omits the repository-owned Makefile. Run the
+# builder against the same isolated make fixture in either checkout.
+mkdir -p "$TMP_ROOT/distribution"
+touch "$TMP_ROOT/Makefile"
+cp "$ROOT_DIR/distribution/build-bundle.sh" "$ROOT_DIR/distribution/check_release_privacy.py" "$TMP_ROOT/distribution/"
+builder="$TMP_ROOT/distribution/build-bundle.sh"
+
 cat > "$TMP_ROOT/bin/make" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -112,7 +119,7 @@ SH
 chmod +x "$TMP_ROOT/bin/tar"
 
 asset() {
-  bash "$ROOT_DIR/distribution/build-bundle.sh" 0.14.4 \
+  bash "$builder" 0.14.4 \
     --aicx-version 0.12.5 \
     --no-sync \
     --dry-run \
@@ -145,7 +152,7 @@ FAKE_RELEASE_DIR="$TMP_ROOT/release-payload" \
 FAKE_ARCHIVE_SHA="$archive_sha" \
 REAL_TAR="$real_tar" \
 LOCTREE_GPG_KEY_ID="" \
-PATH="$TMP_ROOT/bin:$PATH" bash "$ROOT_DIR/distribution/build-bundle.sh" 0.14.4 \
+PATH="$TMP_ROOT/bin:$PATH" bash "$builder" 0.14.4 \
   --aicx-version 0.12.5 \
   --target x86_64-pc-windows-msvc \
   --bundle-flavor full \
@@ -176,7 +183,7 @@ FAKE_RELEASE_DIR="$TMP_ROOT/release-payload" \
 FAKE_ARCHIVE_SHA="$archive_sha" \
 REAL_TAR="$real_tar" \
 LOCTREE_GPG_KEY_ID="" \
-PATH="$no_unzip_path" bash "$ROOT_DIR/distribution/build-bundle.sh" 0.14.4 \
+PATH="$no_unzip_path" bash "$builder" 0.14.4 \
   --aicx-version 0.12.5 \
   --target x86_64-pc-windows-msvc \
   --bundle-flavor full \
