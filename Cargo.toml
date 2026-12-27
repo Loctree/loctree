@@ -9,14 +9,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.5"
+version = "0.17.6"
 edition = "2024"
 rust-version = "1.93.0"
 license = "BUSL-1.1"
 authors = ["LibraxisAI <support@loctree.com>"]
 
 [workspace.dependencies]
-"aicx" = { "version" = "0.10.0", "default-features" = false, "features" = ["loctree-consumer"] }
 "tokio" = { "version" = "1.52", "features" = ["full"] }
 "serde" = { "version" = "1.0", "features" = ["derive"] }
 "serde_json" = "1.0"
@@ -40,6 +39,6 @@ authors = ["LibraxisAI <support@loctree.com>"]
 "sha2" = "0.10"
 "rusqlite" = { "version" = "0.40.1", "default-features" = false, "features" = ["bundled"] }
 "schemars" = "1"
-loctree = { path = "loctree-rs", version = "0.17.5" }
-loctree-ast = { path = "loctree-ast", version = "0.17.5" }
-report-leptos = { path = "reports", version = "0.17.5" }
+loctree = { path = "loctree-rs", version = "0.17.6" }
+loctree-ast = { path = "loctree-ast", version = "0.17.6" }
+report-leptos = { path = "reports", version = "0.17.6" }

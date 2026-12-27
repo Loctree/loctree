@@ -1,17 +1,17 @@
 name: Publish crates.io from signed release
 
-# Publishes the four public crates from a GPG-signed release tag, using
+# Publishes the five public crates from a GPG-signed release tag, using
 # crates.io Trusted Publishing (OIDC) — no long-lived registry token is
 # stored in this repository's secrets.
 #
 # ONE-TIME SETUP — required before the first run, for EACH
-# of the four crates (report-leptos, loctree-ast, loctree, loctree-mcp):
+# of the five crates (report-leptos, loctree-ast, loctree, loctree-mcp, loctree-lsp):
 #   crates.io → crate → Settings → Trusted Publishing → Add GitHub config:
 #     Repository owner:  Loctree
 #     Repository name:   loctree
 #     Workflow filename: publish-crates.yml
 #     Environment:       crates-publish
-# Without that config the OIDC token exchange fails and nothing is published.
+# A missing configuration stops publication at that crate.
 
 on:
   workflow_dispatch:
@@ -30,6 +30,7 @@ concurrency:
 
 jobs:
   publish-crates:
+    if: github.repository == 'Loctree/loctree'
     runs-on: ubuntu-latest
     environment: crates-publish
     permissions:
@@ -91,7 +92,8 @@ jobs:
 
       # Dependency order (verified against the workspace manifests):
       #   report-leptos and loctree-ast have no internal deps,
-      #   loctree depends on both, loctree-mcp depends on loctree.
+      #   loctree depends on both, loctree-mcp depends on loctree,
+      #   loctree-lsp depends on loctree and loctree-ast.
       # A fresh 30-minute OIDC token is minted immediately before each
       # publish so slow verification builds cannot outlive the credential.
       # Each publish is idempotent: a version already on crates.io is
@@ -164,3 +166,20 @@ jobs:
           }
       - name: Wait for crates.io index (loctree-mcp)
         run: ../release-control/scripts/wait-for-crates-io-version.sh loctree-mcp "$RELEASE_VERSION"
+
+      - name: Mint trusted-publishing token (loctree-lsp)
+        id: auth-loctree-lsp
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish loctree-lsp
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-loctree-lsp.outputs.token }}
+        run: |
+          cargo publish -p loctree-lsp --locked 2>&1 || {
+            if (cd "$RUNNER_TEMP" && cargo info --registry crates-io "loctree-lsp@$RELEASE_VERSION" >/dev/null 2>&1); then
+              echo "loctree-lsp already at $RELEASE_VERSION, continuing"
+            else
+              exit 1
+            fi
+          }
+      - name: Wait for crates.io index (loctree-lsp)
+        run: ../release-control/scripts/wait-for-crates-io-version.sh loctree-lsp "$RELEASE_VERSION"

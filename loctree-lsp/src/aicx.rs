@@ -255,14 +255,6 @@ pub fn compute(
     params: &AicxParams,
     workspace_root: Option<&std::path::Path>,
 ) -> AicxResponse {
-    if !is_aicx_available() {
-        let opts = options_for_request(params);
-        let namespace = aicx_project_bucket(&opts);
-        let mut response = unavailable_response(namespace, params.scope.clone());
-        response.symbol_id = params.symbol_id.clone();
-        return response;
-    }
-
     let mut opts = options_for_request(params);
     if opts.project.is_none()
         && let Some(root) = workspace_root
@@ -270,6 +262,11 @@ pub fn compute(
         opts.project = Some(root.to_path_buf());
     }
     let namespace = aicx_project_bucket(&opts);
+    if namespace.is_empty() || !is_aicx_available() {
+        let mut response = unavailable_response(namespace, params.scope.clone());
+        response.symbol_id = params.symbol_id.clone();
+        return response;
+    }
 
     let structural = compose_structural_slice(&opts, snapshot);
     let runtime = compose_runtime_slice(&opts, snapshot);
@@ -287,17 +284,20 @@ pub fn compute(
     let memory = compose_memory_slice(&opts, &structural, &runtime, Some(&client));
 
     let (entries, source_chunks) = filter_and_project(&memory.entries, &params.kinds);
-    let skip_reason = memory.diagnostic.as_ref().map(|d| {
-        // Project the typed enum back to a free-form string so the
-        // wire shape stays JSON-friendly without leaking the internal
-        // enum name verbatim. The composer already classifies the
-        // skip reason; we just expose it as a label.
-        format!("{:?}", d.skip_reason).to_lowercase()
-    });
+    let (skip_reason, hint) = match memory.diagnostic.map(|d| d.skip_reason) {
+        Some(loctree::pack::MemorySkipReason::ProjectNotFound { message }) => {
+            (Some("project_not_found".into()), Some(message))
+        }
+        Some(loctree::pack::MemorySkipReason::AmbiguousProject { message, .. }) => {
+            (Some("ambiguous_project".into()), Some(message))
+        }
+        Some(reason) => (Some(format!("{reason:?}").to_lowercase()), None),
+        None => (None, None),
+    };
 
     AicxResponse {
         status: "ok".to_string(),
-        hint: None,
+        hint,
         namespace,
         scope: params.scope.clone(),
         symbol_id: params.symbol_id.clone(),

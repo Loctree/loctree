@@ -199,8 +199,9 @@ pub(super) fn debug_log(msg: impl AsRef<str>) {
 /// report "overlay skipped (timeout)" instead of presenting a timed-out
 /// store as an empty one — the two demand different operator reactions
 /// (raise `LOCT_AICX_TIMEOUT_SECS` vs. nothing to recall).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AicxRunFailure {
+    Project(super::ProjectIssue),
     /// The invocation budget expired in the queue or while running the child.
     Timeout,
     /// The configured executable could not be found.
@@ -363,11 +364,33 @@ fn run_aicx_captured(
     let stderr_buf = receive(&rx_err, "stderr")?;
 
     // Do not echo private producer diagnostics into debug logs.
-    let _ = stderr_buf;
+    if !exit_status.success()
+        && let Some(issue) = project_issue(&String::from_utf8_lossy(&stderr_buf))
+    {
+        return Err(AicxRunFailure::Project(issue));
+    }
     Ok(CapturedOutput {
         success: exit_status.success(),
         stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
     })
+}
+
+/// Only retain the recognized diagnostic and its candidate list. Other
+/// stderr may include private producer details.
+fn project_issue(stderr: &str) -> Option<super::ProjectIssue> {
+    let mut lines = stderr.lines();
+    let first = lines.next()?.strip_prefix("Error: ")?;
+    if first.starts_with("no project matches filter(s):") {
+        return Some(super::ProjectIssue::NotFound);
+    }
+    if first.starts_with("project filter ") && first.ends_with(" is ambiguous; candidates:") {
+        return super::ProjectIssue::ambiguous(
+            lines
+                .map_while(|line| line.trim().strip_prefix("- ").map(str::to_owned))
+                .collect(),
+        );
+    }
+    None
 }
 
 pub(super) fn search_outcome(
@@ -395,6 +418,7 @@ pub(super) fn search_outcome(
         cap,
     ) {
         Ok(output) => output,
+        Err(AicxRunFailure::Project(issue)) => return issue.search(project),
         Err(AicxRunFailure::Timeout) => return AicxSearchOutcome::TimedOut { timeout },
         Err(AicxRunFailure::Missing) => {
             return AicxSearchOutcome::Unavailable {
@@ -415,7 +439,7 @@ pub(super) fn search_outcome(
             };
         }
     };
-    let outcome = AicxSearchOutcome::from_json(value, "cli");
+    let outcome = AicxSearchOutcome::for_project(value, "cli", project);
     if !output.success && matches!(outcome, AicxSearchOutcome::Success { .. }) {
         AicxSearchOutcome::Unavailable {
             reason: "AICX CLI exited unsuccessfully".into(),
@@ -449,7 +473,6 @@ struct IntentEnvelope {
     /// parser tolerant.
     #[serde(default)]
     oracle_status: Option<OracleStatus>,
-    #[serde(default)]
     items: Vec<IntentWire>,
 }
 
@@ -460,10 +483,10 @@ struct IntentEnvelope {
 /// `oracle_status` onto every row so downstream callers (the memory-slice
 /// composer in `pack.rs` / `cli/dispatch/handlers/context/mod.rs`) can surface
 /// `retrieval_mode` without having to re-parse the envelope shape.
-pub(super) fn parse_intents(stdout: &str) -> Vec<AicxIntent> {
+pub(super) fn try_parse_intents(stdout: &str) -> Option<Vec<AicxIntent>> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return None;
     }
     let (wire, oracle_status): (Vec<IntentWire>, Option<OracleStatus>) =
         match serde_json::from_str::<Vec<IntentWire>>(trimmed) {
@@ -475,24 +498,31 @@ pub(super) fn parse_intents(stdout: &str) -> Vec<AicxIntent> {
                         "intents JSON parse error: array={}; envelope={}",
                         array_err, envelope_err
                     ));
-                    return Vec::new();
+                    return None;
                 }
             },
         };
-    wire.into_iter()
-        .map(|w| AicxIntent {
-            kind: w.kind,
-            text: w.summary,
-            agent: w.agent,
-            date: w.date,
-            timestamp: w.timestamp,
-            session_id: w.session_id,
-            project: w.project,
-            source_chunk_path: w.source_chunk,
-            frame_kind: w.frame_kind,
-            oracle_status: oracle_status.clone(),
-        })
-        .collect()
+    Some(
+        wire.into_iter()
+            .map(|w| AicxIntent {
+                kind: w.kind,
+                text: w.summary,
+                agent: w.agent,
+                date: w.date,
+                timestamp: w.timestamp,
+                session_id: w.session_id,
+                project: w.project,
+                source_chunk_path: w.source_chunk,
+                frame_kind: w.frame_kind,
+                oracle_status: oracle_status.clone(),
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+fn parse_intents(stdout: &str) -> Vec<AicxIntent> {
+    try_parse_intents(stdout).unwrap_or_default()
 }
 
 // ---- search -----------------------------------------------------------------

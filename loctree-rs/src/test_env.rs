@@ -28,11 +28,6 @@ pub(crate) fn remove_var<K: AsRef<OsStr>>(key: K) {
     });
 }
 
-#[cfg(feature = "aicx-inprocess")]
-pub(crate) fn injected_value(key: &str) -> Option<OsString> {
-    OVERRIDES.with(|values| values.borrow().get(OsStr::new(key)).cloned().flatten())
-}
-
 pub(crate) fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
     OVERRIDES.with(|values| match values.borrow().get(key.as_ref()) {
         Some(value) => value.clone(),
@@ -60,16 +55,6 @@ pub(crate) fn apply(command: &mut std::process::Command) {
             }
         }
     });
-}
-
-/// Capture injection when an operation deliberately moves to a worker thread.
-#[cfg(feature = "aicx-inprocess")]
-pub(crate) fn inherit<F: FnOnce() -> T, T>(operation: F) -> impl FnOnce() -> T {
-    let captured = OVERRIDES.with(|values| values.borrow().clone());
-    move || {
-        OVERRIDES.with(|values| *values.borrow_mut() = captured);
-        operation()
-    }
 }
 
 #[test]
@@ -118,19 +103,4 @@ fn child_configuration_is_explicit_and_preserves_parent_environment() {
         .args(["-c", "test -z \"${LOCT_TEST_CHILD_ENV+x}\""]);
     apply(&mut command);
     assert!(command.status().expect("child process").success());
-}
-
-#[cfg(feature = "aicx-inprocess")]
-#[test]
-fn spawned_operation_keeps_its_captured_configuration() {
-    const KEY: &str = "LOCT_TEST_CAPTURED_ENV";
-    let before = std::env::var_os(KEY);
-    set_var(KEY, "captured");
-    let operation = inherit(|| var(KEY));
-    set_var(KEY, "later-parent-setting");
-    let observed = std::thread::spawn(operation).join().expect("worker");
-    assert_eq!(observed.as_deref(), Ok("captured"));
-    assert_eq!(var(KEY).as_deref(), Ok("later-parent-setting"));
-    assert_eq!(std::env::var_os(KEY), before);
-    remove_var(KEY);
 }
