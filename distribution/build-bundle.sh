@@ -24,19 +24,19 @@ AICX_RELEASE_BINARIES=(aicx aicx-mcp)
 # --aicx-version override them, --aicx-root bypasses the download entirely.
 # The version, commit and digests below form one pin: update them together.
 AICX_REPO_DEFAULT="Loctree/aicx"
-AICX_VERSION_DEFAULT="0.17.6"
-AICX_COMMIT_DEFAULT="5f6f6563214da04edec8f823970faddc4577a8d4"
+AICX_VERSION_DEFAULT="0.17.7"
+AICX_COMMIT_DEFAULT="a65d715174c111f96e2515d7df73c577cc7931dc"
 
 # Print the reviewed SHA-256 of a pinned AICX release asset. The checksum file
 # published beside an asset can change together with it.
 aicx_pinned_sha256() {
   case "$1" in
-    aicx-v0.17.6-aarch64-apple-darwin-slim.zip)
-      printf '821f3d09a87eeb2488b934858450de3adc6fc11b490f23c211b098118662f067\n' ;;
-    aicx-v0.17.6-x86_64-linux-gnu-slim.tar.gz)
-      printf 'c441abc040c4d6e61f75f7d541fad9715357bdd7573921e696faa192d7d81ce6\n' ;;
-    aicx-v0.17.6-x86_64-pc-windows-msvc-slim.zip)
-      printf '6bd29dcdfb1cf8ef2a736d4000a0eb92b396f676a6518275b3023472a0cc1fcd\n' ;;
+    aicx-v0.17.7-aarch64-apple-darwin-slim.zip)
+      printf '25d0033a2180eec2871beaecfa78e0c6f851274d85b27b8d0a97a7108a37a8d6\n' ;;
+    aicx-v0.17.7-x86_64-linux-gnu-slim.tar.gz)
+      printf '775789bd301343148635190f951a3d018fbf476ba9be1feb6c7cbb246260d631\n' ;;
+    aicx-v0.17.7-x86_64-pc-windows-msvc-slim.zip)
+      printf 'acaa96b97c3ab71c381430fcccd2d51141a0655281ce0b8b510d5dbd31fef864\n' ;;
     *) die "no pinned SHA-256 for AICX release asset: $1" ;;
   esac
 }
@@ -50,7 +50,7 @@ Usage:
 Options:
   --aicx-root <path>       Developer override: build AICX from source instead
                            of the canonical GitHub release asset.
-  --aicx-version <version> AICX release version. Default: 0.17.6.
+  --aicx-version <version> AICX release version. Default: 0.17.7.
   --aicx-tag <tag>         AICX release tag. Default: v<aicx-version>.
   --aicx-repo <owner/repo> AICX GitHub repo. Default: Loctree/aicx.
   --print-aicx-version     Print the pinned AICX version and exit.
@@ -82,7 +82,7 @@ Options:
   -h, --help               Show this help.
 
 Default release mode downloads AICX from:
-  https://github.com/Loctree/aicx/releases/tag/v0.17.6
+  https://github.com/Loctree/aicx/releases/tag/v0.17.7
 and accepts only the asset digests and source commit pinned in this script.
 Another version, tag or repository is not pinned: the build checks it against
 its published checksum only and warns. Do not publish such a bundle.

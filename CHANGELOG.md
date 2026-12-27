@@ -6,7 +6,7 @@ See the [release downloads](https://github.com/Loctree/loctree/releases).
 
 ## [Unreleased]
 
-## [0.17.5] - 2026-12-25
+## [0.17.5] - 2026-12-27
 
 ### Added
 
@@ -17,6 +17,8 @@ See the [release downloads](https://github.com/Loctree/loctree/releases).
 
 ### Changed
 
+- Release archives for Apple silicon, Linux with glibc and Windows include
+  AICX 0.17.7.
 - Loctree and older tools such as AICX 0.17.7 can share the same cache
   directory. Loctree builds its own index once and leaves the older database
   in place. Switching between tools no longer forces a full scan.
