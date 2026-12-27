@@ -236,19 +236,6 @@ pub fn print_find_memory(memory: Option<&FindMemory>) {
 
 /// Render only the resolver's admitted payload. The resolver owns acceptance,
 /// provenance, projection and distinct impact claims; presentation never upgrades them.
-#[cfg(test)]
-mod symbol_token_tests {
-    use super::symbol_token_from_context;
-
-    #[test]
-    fn punctuation_is_not_a_symbol_name() {
-        assert_eq!(symbol_token_from_context("fn foo() {"), Some("foo"));
-        assert_eq!(symbol_token_from_context(";"), None);
-        assert_eq!(symbol_token_from_context("{"), None);
-        assert_eq!(symbol_token_from_context("let value = 1;"), Some("value"));
-    }
-}
-
 pub fn print_aicx_memory(memory: &crate::aicx::memory_link::AicxMemoryPayload) {
     println!("\nAICX Memory & Decisions:");
     match serde_json::to_string_pretty(memory) {
@@ -1194,5 +1181,18 @@ fn print_search_jsonl(
             "{}",
             json!({"type": "dead_status", "data": results.dead_status})
         );
+    }
+}
+
+#[cfg(test)]
+mod symbol_token_tests {
+    use super::symbol_token_from_context;
+
+    #[test]
+    fn punctuation_is_not_a_symbol_name() {
+        assert_eq!(symbol_token_from_context("fn foo() {"), Some("foo"));
+        assert_eq!(symbol_token_from_context(";"), None);
+        assert_eq!(symbol_token_from_context("{"), None);
+        assert_eq!(symbol_token_from_context("let value = 1;"), Some("value"));
     }
 }
