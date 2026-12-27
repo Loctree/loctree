@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       source_commit:
-        description: "Full 40-hex commit in this repository"
+        description: "Full 40-hex commit of the tag or branch this run starts from"
         required: true
         type: string
       candidate:
@@ -37,7 +37,7 @@ jobs:
         # actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -56,7 +56,7 @@ jobs:
           fi
           if [[ ! "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ \
             || "$(git rev-parse HEAD)" != "$SOURCE_COMMIT" ]]; then
-            echo "source_commit must be the full commit checked out" >&2
+            echo "source_commit must be the full commit this run started from" >&2
             exit 1
           fi
           if [[ "$CANDIDATE" != true ]]; then
@@ -94,15 +94,8 @@ jobs:
           fi
 
       - name: Test release bundle contracts
-        env:
-          WORKFLOW_COMMIT: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
-          # Test the running workflow even when the source tag lacks this file.
-          # Only the verification job writes it. Builds use separate checkouts.
-          workflow=.github/workflows/release-bundles.yml
-          mkdir -p .github/workflows
-          git show "$WORKFLOW_COMMIT:$workflow" > "$workflow"
           node distribution/tests/npm_wrapper_test.js
           bash distribution/tests/windows_bundle_test.sh
 
@@ -171,7 +164,7 @@ jobs:
         # actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -185,12 +178,12 @@ jobs:
           # Require a clean checkout before replacing the privacy gate.
           test -z "$(git status --porcelain)"
 
-      # The tag is immutable, so a correction to the privacy gate comes from the
-      # commit that runs this workflow.
+      # A tag is immutable, so a later correction to the privacy gate comes from
+      # the default branch. A candidate is checked with its own copy.
       - name: Load the current release privacy gate
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ inputs.candidate && github.sha || github.event.repository.default_branch }}
           path: release-gate
           sparse-checkout: distribution/check_release_privacy.py
           sparse-checkout-cone-mode: false
