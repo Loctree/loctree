@@ -1,6 +1,6 @@
 # Installation
 
-For Loctree 0.17.5, choose one of the prebuilt packages below. Each includes
+For Loctree 0.17.6, choose one of the prebuilt packages below. Each includes
 the CLI, the MCP server and the language server. You only need Rust if you
 [build from source](#building-from-source) or use Cargo.
 
@@ -9,7 +9,7 @@ the CLI, the MCP server and the language server. You only need Rust if you
 | Package | Platforms |
 | --- | --- |
 | [Signed bundle](#curl-install-recommended) | macOS on Apple silicon or Intel, Linux x86-64 |
-| [Windows release archive](https://github.com/Loctree/loctree-release/releases/tag/v0.17.5) | Windows x86-64 |
+| [Windows release archive](https://github.com/Loctree/loctree-release/releases/tag/v0.17.6) | Windows x86-64 |
 | [npm](#npm) | macOS on Apple silicon or Intel, Linux x86-64 with glibc, Windows x86-64 |
 | [Homebrew](#homebrew) | macOS on Apple silicon or Intel, Linux x86-64 with glibc |
 
@@ -29,7 +29,7 @@ It writes binaries to `~/.local/bin`. Add that directory to your `PATH`.
 Set `INSTALL_DIR` to choose another location or `LOCTREE_VERSION` to select
 a release in the environment where Bash runs the script.
 
-The [0.17.5 release](https://loctree.com/releases/0.17.5/manifest.json)
+The [0.17.6 release](https://loctree.com/releases/0.17.6/manifest.json)
 includes `loct`, `loctree`, `loctree-mcp` and `loctree-lsp`. Archives for
 Apple silicon, Linux x86-64 with glibc and Windows also include `aicx` and
 `aicx-mcp` 0.17.7. The Intel Mac and `x86_64-unknown-linux-musl-core` archives
@@ -127,7 +127,7 @@ With `loctree-mcp` on your `PATH`, add this entry to a client that uses
 }
 ```
 
-Run `tools/list` in your client to verify the connection. In 0.17.5 the
+Run `tools/list` in your client to verify the connection. In 0.17.6 the
 server exposes [12 tools](./integrations/mcp-server.md#tool-surface).
 
 ## LSP server setup

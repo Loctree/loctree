@@ -73,7 +73,7 @@ release-binaries: setup-protoc
 
 release-bundles:
 	@if [ -z "$(VERSION)" ]; then \
-		echo "VERSION is required. Usage: make release-bundles VERSION=0.17.5 [BUNDLE_TARGET=aarch64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-pc-windows-msvc]" >&2; \
+		echo "VERSION is required. Usage: make release-bundles VERSION=0.17.6 [BUNDLE_TARGET=aarch64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-pc-windows-msvc]" >&2; \
 		exit 1; \
 	fi
 	@set --; \
