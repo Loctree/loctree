@@ -2,15 +2,14 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::{fs, io};
 
 use crate::cli::command::{CacheAction, CacheOptions};
 use crate::snapshot::{
-    Snapshot, SnapshotCacheLock, SnapshotCacheLockError, SnapshotMetadata, cache_base_dir,
-    project_cache_dir, reclaim_dead_lock_metadata, try_acquire_snapshot_cache_lock,
-    try_acquire_snapshot_cache_lock_for_bucket_id,
+    Snapshot, SnapshotCacheLock, SnapshotMetadata, cache_base_dir, project_cache_dir,
+    reclaim_dead_lock_metadata, try_clean_lock,
 };
 use crate::snapshot_db::blobs::{
     ANALYSES_DB_FILE, BLOBS_DIR, BlobEntriesIndex, gc_orphan_rows, generation_segment,
@@ -569,12 +568,7 @@ fn handle_clean(
         return handle_clean_project(proj, &projects_dir, all, force);
     }
 
-    if max_age_secs.is_none() && size_budget.is_none() {
-        // Unconditional `--all` clean (parser guarantees `all == true` here).
-        return handle_clean_all(&base, force);
-    }
-
-    // Filtered prune (`--older-than` and/or `--max-size`, with or without `--all`).
+    // Without filters the parser requires --all.
     handle_prune_filtered(&base, max_age_secs, size_budget, force)
 }
 
@@ -583,7 +577,14 @@ fn enumerate_store_sub_entries(
     sub: &str,
 ) -> Result<Vec<std::fs::DirEntry>, (String, usize)> {
     let dir = base.join(sub);
-    if !dir.exists() {
+    if dir.is_symlink() {
+        eprintln!(
+            "Cannot safely enumerate cache buckets through {}.",
+            dir.display()
+        );
+        return Err((sub.to_string(), 1));
+    }
+    if matches!(dir.try_exists(), Ok(false)) {
         return Ok(Vec::new());
     }
     let enumeration = match crate::fs_utils::read_dir_within(base, &dir) {
@@ -597,7 +598,9 @@ fn enumerate_store_sub_entries(
             return Err((sub.to_string(), 1));
         }
     };
-    enumeration.into_complete().map_err(|errors| {
+    enumeration.into_complete().and_then(|entries| {
+        if entries.iter().any(|e| e.path().is_symlink() || e.file_name().to_str().is_none()) {Err(1)} else {Ok(entries)}
+    }).map_err(|errors| {
         eprintln!(
             "Cannot safely enumerate cache buckets: encountered {} filesystem/metadata error(s). No cache entries were removed.",
             errors
@@ -606,171 +609,24 @@ fn enumerate_store_sub_entries(
     })
 }
 
-fn try_lock_bucket_ids(
-    ids: &BTreeSet<String>,
-) -> Result<Vec<SnapshotCacheLock>, (String, SnapshotCacheLockError)> {
-    let mut locks = Vec::with_capacity(ids.len());
-    for bucket_id in ids {
-        match try_acquire_snapshot_cache_lock_for_bucket_id(bucket_id) {
-            Ok(lock) => locks.push(lock),
-            Err(err) => return Err((bucket_id.clone(), err)),
-        }
-    }
-    Ok(locks)
-}
-
-fn handle_clean_all(base: &Path, force: bool) -> DispatchResult {
-    let Ok(project_entries) = enumerate_store_sub_entries(base, "projects") else {
-        return DispatchResult::Exit(2);
-    };
-    let Ok(checkout_entries) = enumerate_store_sub_entries(base, CHECKOUTS_DIR) else {
-        return DispatchResult::Exit(2);
-    };
-    let Ok(blob_entries) = enumerate_store_sub_entries(base, BLOBS_DIR) else {
-        return DispatchResult::Exit(2);
-    };
-
-    if project_entries.is_empty() && checkout_entries.is_empty() && blob_entries.is_empty() {
-        if force {
-            return clean_orphans_only(base, true);
-        }
-        println!("Nothing to clean.");
-        return DispatchResult::Exit(0);
-    }
-
-    let mut all_ids = BTreeSet::new();
-    for entry in project_entries.iter().chain(checkout_entries.iter()) {
-        all_ids.insert(entry.file_name().to_string_lossy().into_owned());
-    }
-
-    let _bucket_locks = match if force {
-        try_lock_bucket_ids(&all_ids)
-    } else {
-        Ok(Vec::new())
-    } {
-        Ok(locks) => locks,
-        Err((bucket_id, err)) => {
-            eprintln!(
-                "Cannot safely clean cache: failed to lock bucket '{}': {}. No cache entries were removed.",
-                bucket_id, err
-            );
-            return DispatchResult::Exit(2);
-        }
-    };
-
-    let mut to_remove_projects: Vec<(PathBuf, DirSizeSample)> = Vec::new();
-    let mut seen = HashSet::new();
-    for entry in &project_entries {
-        let path = entry.path();
-        to_remove_projects.push((path.clone(), dir_size_shared(&path, &mut seen)));
-    }
-    for (path, _) in &to_remove_projects {
-        if let Err(err) = ensure_inactive_bucket(path) {
-            eprintln!("Cannot safely clean cache: {err}. No cache entries were removed.");
-            return DispatchResult::Exit(2);
-        }
-    }
-    for entry in &checkout_entries {
-        let path = entry.path();
-        if let Err(err) = ensure_inactive_bucket(&path) {
-            eprintln!("Cannot safely clean cache: {err}. No cache entries were removed.");
-            return DispatchResult::Exit(2);
-        }
-    }
-
-    let projects_total = summarize_sizes(&to_remove_projects);
-    let mut checkouts_reclaim = DirSizeSample {
-        bytes: 0,
-        truncated: false,
-    };
-    let mut preserved_atlas_bytes: u64 = 0;
-    for entry in &checkout_entries {
-        let path = entry.path();
-        let total = dir_size(&path);
-        let reclaim = checkout_removal_size(&path);
-        checkouts_reclaim.bytes = checkouts_reclaim.bytes.saturating_add(reclaim.bytes);
-        checkouts_reclaim.truncated |= total.truncated || reclaim.truncated;
-        preserved_atlas_bytes =
-            preserved_atlas_bytes.saturating_add(total.bytes.saturating_sub(reclaim.bytes));
-    }
-    let mut blobs_total = DirSizeSample {
-        bytes: 0,
-        truncated: false,
-    };
-    for entry in &blob_entries {
-        let s = dir_size(&entry.path());
-        blobs_total.bytes = blobs_total.bytes.saturating_add(s.bytes);
-        blobs_total.truncated |= s.truncated;
-    }
-
-    if !force {
-        let grand_reclaim = projects_total
-            .bytes
-            .saturating_add(checkouts_reclaim.bytes)
-            .saturating_add(blobs_total.bytes);
-        eprintln!(
-            "Will remove {} project(s) ({}), {} checkout(s) ({}), {} blob store(s) ({}) — total reclaimable {}.",
-            to_remove_projects.len(),
-            format_size_sample(projects_total),
-            checkout_entries.len(),
-            format_size_sample(checkouts_reclaim),
-            blob_entries.len(),
-            format_size_sample(blobs_total),
-            format_size(grand_reclaim),
-        );
-        if preserved_atlas_bytes > 0 {
-            eprintln!(
-                "  note: {} of context-atlas data under checkouts/ will be preserved.",
-                format_size(preserved_atlas_bytes)
-            );
-        }
-        eprintln!("Use --force to skip this confirmation.");
-        return DispatchResult::Exit(1);
-    }
-
-    let mut summary = remove_candidates(&to_remove_projects);
-    let held_ids: HashSet<String> = all_ids.into_iter().collect();
-    let stores = sweep_sqlite_stores(base, true, &held_ids);
-    summary.freed.bytes = summary.freed.bytes.saturating_add(stores.bytes);
-    report_store_sweep(&stores);
-    let mut sweep_failed = stores.failed > 0;
-    if summary.removed > 0 || !checkout_entries.is_empty() || !blob_entries.is_empty() {
-        match sweep_removed_objects(base) {
-            Ok(bytes) => summary.freed.bytes = summary.freed.bytes.saturating_add(bytes),
-            Err(err) => {
-                eprintln!("Shared snapshot cleanup failed after removing views: {err}");
-                sweep_failed = true;
-            }
-        }
-    }
-
-    println!(
-        "Cleaned {} project(s), {} checkout/blob store(s), freed {}.",
-        summary.removed,
-        stores.removed,
-        format_size_sample(summary.freed)
-    );
-
-    if summary.failed == 0 && !sweep_failed {
-        DispatchResult::Exit(0)
-    } else {
-        if summary.failed > 0 {
-            eprintln!("Failed to remove {} project(s).", summary.failed);
-        }
-        DispatchResult::Exit(1)
-    }
-}
-
 fn owns_lock(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
         n.ends_with(".v15.lock") || n == format!("blobs-{}.lock", generation_segment())
     })
 }
 
-fn checkout_removal_size(path: &Path) -> DirSizeSample {
-    let mut removal = RemovalFiles::default();
-    removal.measure(path, true);
-    removal.reclaimable()
+// A writer can update an existing view without changing directory mtime.
+fn project_revision(dir: &Path) -> io::Result<SystemTime> {
+    let mut latest = dir.symlink_metadata()?.modified()?;
+    let mut incomplete = false;
+    let truncated = walk_bucket_files(dir, |_, m| match m.modified() {
+        Ok(time) => latest = latest.max(time),
+        Err(_) => incomplete = true,
+    });
+    if truncated || incomplete {
+        return Err(io::Error::other("incomplete project inventory"));
+    }
+    Ok(latest)
 }
 
 fn entry_effective_mtime(dir: &Path, inner_file: Option<&str>) -> std::io::Result<SystemTime> {
@@ -791,149 +647,132 @@ enum PruneBucketKind {
 
 struct MeasuredBucketEntry {
     kind: PruneBucketKind,
+    files: StoreFiles,
+
     id: String,
     path: PathBuf,
     mtime: SystemTime,
-    total_bytes: u64,
     reclaimable_bytes: u64,
 }
 
 struct MeasuredBlobStore {
     gen_id: String,
     path: PathBuf,
-    mtime: SystemTime,
+    files: StoreFiles,
     total_bytes: u64,
-    index: Option<BlobEntriesIndex>,
+    index: BlobEntriesIndex,
     // Current GC state:
     remove_whole_dir: bool,
     orphan_rows: usize,
     reclaimable_bytes: u64,
-    surviving_bytes: u64,
 }
 
 type BlobKeySet = HashSet<(String, String)>;
-type CheckoutRefsMap = HashMap<String, (String, BlobKeySet)>;
+// Current and retired databases in one bucket can pin different rows.
+type StoreRefs = io::Result<(String, BlobKeySet)>;
+type CheckoutRefsMap = HashMap<(usize, &'static str), StoreRefs>;
 type LiveRefsByGen = HashMap<String, BlobKeySet>;
 
 impl MeasuredBlobStore {
-    fn recompute_for_refs(
-        &mut self,
-        live_refs_by_gen: &LiveRefsByGen,
-        any_surviving_checkouts: bool,
-        current_gen: &str,
-    ) {
-        let gen_refs = live_refs_by_gen.get(&self.gen_id);
-        match &self.index {
-            Some(index) => {
-                let empty = HashSet::new();
-                let refs = gen_refs.unwrap_or(&empty);
-                let (referenced, orphaned, est_reclaim) = index.estimate_gc(refs, self.total_bytes);
-                if referenced == 0 {
-                    // Nothing in this blob DB is referenced by any surviving checkout.
-                    self.remove_whole_dir = true;
-                    self.orphan_rows = index.total_rows();
-                    self.reclaimable_bytes = self.total_bytes;
-                    self.surviving_bytes = 0;
-                } else {
-                    self.remove_whole_dir = false;
-                    self.orphan_rows = orphaned;
-                    self.reclaimable_bytes = est_reclaim.min(self.total_bytes);
-                    self.surviving_bytes = self.total_bytes.saturating_sub(self.reclaimable_bytes);
-                }
-            }
-            None => {
-                // Non-SQLite or uninitialized blob directory: orphaned unless a surviving
-                // checkout targets this generation (or it's current with surviving checkouts).
-                let is_referenced = gen_refs.is_some_and(|s| !s.is_empty())
-                    || (any_surviving_checkouts && self.gen_id == current_gen);
-                if !is_referenced {
-                    self.remove_whole_dir = true;
-                    self.orphan_rows = 0;
-                    self.reclaimable_bytes = self.total_bytes;
-                    self.surviving_bytes = 0;
-                } else {
-                    self.remove_whole_dir = false;
-                    self.orphan_rows = 0;
-                    self.reclaimable_bytes = 0;
-                    self.surviving_bytes = self.total_bytes;
-                }
-            }
-        }
+    fn recompute_for_refs(&mut self, live_refs_by_gen: &LiveRefsByGen) {
+        let empty = HashSet::new();
+        let refs = live_refs_by_gen.get(&self.gen_id).unwrap_or(&empty);
+        let (live, orphaned, bytes) = self.index.estimate_gc(refs, self.total_bytes);
+        self.remove_whole_dir = live == 0;
+        self.orphan_rows = if live == 0 {
+            self.index.total_rows()
+        } else {
+            orphaned
+        };
+        self.reclaimable_bytes = if live == 0 {
+            self.total_bytes
+        } else {
+            bytes.min(self.total_bytes)
+        };
     }
 }
 
-fn collect_live_refs_by_gen(
-    surviving_checkout_ids: &HashSet<String>,
-    checkout_refs: &CheckoutRefsMap,
-) -> LiveRefsByGen {
-    let mut by_gen: LiveRefsByGen = HashMap::new();
-    for id in surviving_checkout_ids {
-        if let Some((gen_id, refs)) = checkout_refs.get(id) {
-            by_gen
-                .entry(gen_id.clone())
-                .or_default()
-                .extend(refs.iter().cloned());
-        }
-    }
-    by_gen
+fn store_refs(path: &Path) -> StoreRefs {
+    read_blob_refs_readonly_at(path)
+        .and_then(|refs| refs.ok_or_else(|| io::Error::other("unreadable store")))
+        .map(|refs| {
+            (
+                refs.analysis_generation.unwrap_or_else(generation_segment),
+                refs.files,
+            )
+        })
+        .map_err(|err| {
+            io::Error::other(format!(
+                "cannot verify references of {}: {err}",
+                path.display()
+            ))
+        })
 }
 
-fn handle_prune_filtered(
-    base: &Path,
-    max_age_secs: Option<u64>,
-    size_budget: Option<u64>,
-    force: bool,
-) -> DispatchResult {
+// Only current stores participate in the eviction prefix. Any retired store
+// still here survived the first pass, so its references stay live throughout.
+fn collect_live_refs_by_gen<'a>(
+    checkout_refs: &'a CheckoutRefsMap,
+    removed: &HashSet<usize>,
+) -> Result<LiveRefsByGen, Vec<&'a io::Error>> {
+    let mut errors = Vec::new();
+    let mut by_gen = LiveRefsByGen::new();
+    for (&(index, db), result) in checkout_refs {
+        if db == SNAPSHOT_DB_FILE && removed.contains(&index) {
+            continue;
+        }
+        let (generation, refs) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                errors.push(err);
+                continue;
+            }
+        };
+        by_gen
+            .entry(generation.clone())
+            .or_default()
+            .extend(refs.iter().cloned());
+    }
+    if errors.is_empty() {
+        Ok(by_gen)
+    } else {
+        Err(errors)
+    }
+}
+
+struct PruneInventory {
+    bucket_items: Vec<MeasuredBucketEntry>,
+    blob_stores: Vec<MeasuredBlobStore>,
+    grand_total_before: u64,
+    failed: usize,
+}
+
+// Finish all filesystem walks and SQLite estimates before taking any bucket lock.
+fn measure_prune(base: &Path) -> Result<PruneInventory, DispatchResult> {
     let Ok(project_entries) = enumerate_store_sub_entries(base, "projects") else {
-        return DispatchResult::Exit(2);
+        return Err(DispatchResult::Exit(2));
     };
     let Ok(checkout_entries) = enumerate_store_sub_entries(base, CHECKOUTS_DIR) else {
-        return DispatchResult::Exit(2);
+        return Err(DispatchResult::Exit(2));
     };
     let Ok(blob_entries) = enumerate_store_sub_entries(base, BLOBS_DIR) else {
-        return DispatchResult::Exit(2);
+        return Err(DispatchResult::Exit(2));
     };
 
-    if project_entries.is_empty() && checkout_entries.is_empty() && blob_entries.is_empty() {
-        if force {
-            return clean_orphans_only(base, false);
-        }
-        println!("Nothing to clean.");
-        return DispatchResult::Exit(0);
-    }
-
-    // Lock every project/checkout bucket deterministically before measuring when `--force` is set.
-    let mut lock_ids = BTreeSet::new();
-    for entry in project_entries.iter().chain(checkout_entries.iter()) {
-        lock_ids.insert(entry.file_name().to_string_lossy().into_owned());
-    }
-    let _bucket_locks = match if force {
-        try_lock_bucket_ids(&lock_ids)
-    } else {
-        Ok(Vec::new())
-    } {
-        Ok(locks) => locks,
-        Err((bucket_id, err)) => {
-            eprintln!(
-                "Cannot safely clean cache: failed to lock bucket '{}': {}. No cache entries were removed.",
-                bucket_id, err
-            );
-            return DispatchResult::Exit(2);
-        }
-    };
-
+    let mut failed = 0usize;
     // Measure projects newest-first so shared hardlinked payloads are charged
     // to the newest project bucket that retains them.
     let mut raw_projects: Vec<(String, PathBuf, SystemTime)> =
         Vec::with_capacity(project_entries.len());
     for entry in &project_entries {
         let path = entry.path();
-        let Ok(mtime) = entry_effective_mtime(&path, None) else {
+        let Ok(mtime) = project_revision(&path) else {
             eprintln!(
                 "Cannot safely apply --max-size: bucket measurement was incomplete for {}.",
                 path.display()
             );
-            return DispatchResult::Exit(2);
+            failed += 1;
+            continue;
         };
         let id = entry.file_name().to_string_lossy().into_owned();
         raw_projects.push((id, path, mtime));
@@ -947,459 +786,438 @@ fn handle_prune_filtered(
 
     for (id, path, mtime) in raw_projects {
         let sample = dir_size_shared(&path, &mut seen_files);
-        if sample.truncated && size_budget.is_some() {
+        if sample.truncated {
             eprintln!(
                 "Cannot safely apply --max-size: bucket measurement was incomplete for {} \
                  (entry/time ceiling or filesystem/traversal/metadata error). Narrow the \
                  cleanup with --project or --older-than.",
                 path.display()
             );
-            return DispatchResult::Exit(2);
+            failed += 1;
+            continue;
         }
         projects_total_before = projects_total_before.saturating_add(sample.bytes);
         bucket_items.push(MeasuredBucketEntry {
             kind: PruneBucketKind::Project,
+            files: StoreFiles::default(),
             id,
             path,
             mtime,
-            total_bytes: sample.bytes,
             reclaimable_bytes: sample.bytes,
         });
     }
 
     let objects_dir = base.join("objects");
+    if objects_dir.is_symlink() {
+        eprintln!("Refusing linked objects directory.");
+        return Err(DispatchResult::Exit(2));
+    }
     let objects_extra_before = if objects_dir.exists() {
         let s = dir_size_shared(&objects_dir, &mut seen_files);
-        if s.truncated && size_budget.is_some() {
+        if s.truncated {
             eprintln!(
                 "Cannot safely apply --max-size: bucket measurement was incomplete for {}.",
                 objects_dir.display()
             );
-            return DispatchResult::Exit(2);
+            return Err(DispatchResult::Exit(2));
         }
         s.bytes
     } else {
         0
     };
 
-    let current_gen = generation_segment();
     let mut checkouts_total_before: u64 = 0;
-    let mut checkout_refs: CheckoutRefsMap = HashMap::new();
-    let mut surviving_checkout_ids: HashSet<String> = HashSet::new();
+    let mut incomplete_checkout = false;
 
     for entry in &checkout_entries {
         let path = entry.path();
         let id = entry.file_name().to_string_lossy().into_owned();
-        let Ok(mtime) = entry_effective_mtime(&path, Some(SNAPSHOT_DB_FILE)) else {
-            eprintln!(
-                "Cannot safely apply --max-size: bucket measurement was incomplete for {}.",
-                path.display()
-            );
-            return DispatchResult::Exit(2);
-        };
         let sample = dir_size(&path);
-        if sample.truncated && size_budget.is_some() {
-            eprintln!(
-                "Cannot safely apply --max-size: bucket measurement was incomplete for {} \
-                 (entry/time ceiling or filesystem/traversal/metadata error). Narrow the \
-                 cleanup with --project or --older-than.",
-                path.display()
-            );
-            return DispatchResult::Exit(2);
-        }
-        let reclaimable = checkout_removal_size(&path).bytes;
-        checkouts_total_before = checkouts_total_before.saturating_add(sample.bytes);
-
-        if let Ok(Some(refs)) = read_blob_refs_readonly_at(&path.join(SNAPSHOT_DB_FILE)) {
-            let gen_id = refs
-                .analysis_generation
-                .unwrap_or_else(|| current_gen.clone());
-            checkout_refs.insert(id.clone(), (gen_id, refs.files));
-        }
-        surviving_checkout_ids.insert(id.clone());
-
+        checkouts_total_before += sample.bytes;
+        let files = match StoreFiles::checkout(&path) {
+            Ok(files) if !sample.truncated => files,
+            _ => {
+                eprintln!(
+                    "Skipped {id}: incomplete checkout measurement. Keeping shared blob rows."
+                );
+                incomplete_checkout = true;
+                failed += 1;
+                continue;
+            }
+        };
         bucket_items.push(MeasuredBucketEntry {
             kind: PruneBucketKind::Checkout,
             id,
             path,
-            mtime,
-            total_bytes: sample.bytes,
-            reclaimable_bytes: reclaimable,
+            mtime: files.modified(SNAPSHOT_DB_FILE),
+            reclaimable_bytes: files.bytes(SNAPSHOT_DB_FILE),
+            files,
         });
     }
 
-    let mut blobs_total_before: u64 = 0;
-    let mut blob_stores: Vec<MeasuredBlobStore> = Vec::with_capacity(blob_entries.len());
-    for entry in &blob_entries {
+    let mut blobs_total_before = 0;
+    let mut blob_stores = Vec::new();
+    for entry in blob_entries {
         let path = entry.path();
-        let gen_id = entry.file_name().to_string_lossy().into_owned();
-        let Ok(mtime) = entry_effective_mtime(&path, Some(ANALYSES_DB_FILE)) else {
-            eprintln!(
-                "Cannot safely apply --max-size: bucket measurement was incomplete for {}.",
-                path.display()
-            );
-            return DispatchResult::Exit(2);
-        };
         let sample = dir_size(&path);
-        if sample.truncated && size_budget.is_some() {
-            eprintln!(
-                "Cannot safely apply --max-size: bucket measurement was incomplete for {}.",
-                path.display()
-            );
-            return DispatchResult::Exit(2);
+        blobs_total_before += sample.bytes;
+        if incomplete_checkout {
+            continue;
         }
-        blobs_total_before = blobs_total_before.saturating_add(sample.bytes);
-        let index = load_blob_entries_readonly(&path.join(ANALYSES_DB_FILE))
+        let Ok(files) = StoreFiles::read(&path, &[ANALYSES_DB_FILE]) else {
+            eprintln!("Skipped {}: unsafe blob store.", path.display());
+            failed += 1;
+            continue;
+        };
+        if !files.has(ANALYSES_DB_FILE) {
+            continue;
+        }
+        let Some(index) = load_blob_entries_readonly(&path.join(ANALYSES_DB_FILE))
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|_| !sample.truncated)
+        else {
+            eprintln!("Skipped {}: incomplete blob measurement.", path.display());
+            failed += 1;
+            continue;
+        };
+        let total_bytes = files.bytes(ANALYSES_DB_FILE);
         blob_stores.push(MeasuredBlobStore {
-            gen_id,
+            gen_id: entry.file_name().to_string_lossy().into_owned(),
             path,
-            mtime,
-            total_bytes: sample.bytes,
+            files,
+            total_bytes,
             index,
             remove_whole_dir: false,
             orphan_rows: 0,
             reclaimable_bytes: 0,
-            surviving_bytes: sample.bytes,
         });
     }
+    let grand_total_before =
+        projects_total_before + checkouts_total_before + blobs_total_before + objects_extra_before;
+    Ok(PruneInventory {
+        bucket_items,
+        blob_stores,
+        grand_total_before,
+        failed,
+    })
+}
 
-    let grand_total_before = projects_total_before
-        .saturating_add(checkouts_total_before)
-        .saturating_add(blobs_total_before)
-        .saturating_add(objects_extra_before);
-
-    // Phase 1: GC orphaned blobs (not referenced by any surviving checkout).
-    let mut live_refs = collect_live_refs_by_gen(&surviving_checkout_ids, &checkout_refs);
-    for blob in &mut blob_stores {
-        blob.recompute_for_refs(&live_refs, !surviving_checkout_ids.is_empty(), &current_gen);
-    }
-
-    // Phase 2A: Prune entries matching `--older-than`.
+fn handle_prune_filtered(
+    base: &Path,
+    max_age_secs: Option<u64>,
+    size_budget: Option<u64>,
+    force: bool,
+) -> DispatchResult {
+    let PruneInventory {
+        mut bucket_items,
+        mut blob_stores,
+        grand_total_before,
+        mut failed,
+    } = match measure_prune(base) {
+        Ok(inventory) => inventory,
+        Err(exit) => return exit,
+    };
+    let all = max_age_secs.is_none() && size_budget.is_none();
     let now = SystemTime::now();
-    let mut remove_bucket = vec![false; bucket_items.len()];
-    if let Some(max_secs) = max_age_secs {
-        for (idx, item) in bucket_items.iter().enumerate() {
-            let age_secs = now
-                .duration_since(item.mtime)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if age_secs >= max_secs {
-                remove_bucket[idx] = true;
-                if item.kind == PruneBucketKind::Checkout {
-                    surviving_checkout_ids.remove(&item.id);
+    let expired = |mtime| {
+        max_age_secs
+            .is_some_and(|age| now.duration_since(mtime).unwrap_or_default().as_secs() >= age)
+    };
+    let mut projects_removed = 0usize;
+    let mut project_bytes = 0u64;
+    let mut retired = 0;
+    let mut retired_bytes = 0;
+    let mut order = Vec::new();
+    let mut blocked_retired = false;
+    let mut checkout_refs = CheckoutRefsMap::new();
+    for (i, item) in bucket_items.iter_mut().enumerate() {
+        let mut blocked = false;
+        let mut keep_old = item.files.0.contains_key(RETIRED_DB);
+        if item.files.has(RETIRED_DB)
+            && (all || size_budget.is_some() || expired(item.files.modified(RETIRED_DB)))
+        {
+            match item.clean(base, RETIRED_DB, force) {
+                Ok(bytes) => {
+                    keep_old = false;
+                    retired += 1;
+                    retired_bytes += bytes;
+                    if force {
+                        item.files.0.retain(|name, _| !store_file(name, RETIRED_DB));
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    blocked_retired = true;
+                    blocked = true;
+                    eprintln!(
+                        "Skipped busy or changed checkout {} (snapshot.db): {err}",
+                        item.id
+                    );
                 }
             }
         }
-        for blob in &mut blob_stores {
-            let age_secs = now
-                .duration_since(blob.mtime)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if age_secs >= max_secs {
-                blob.remove_whole_dir = true;
-                blob.reclaimable_bytes = blob.total_bytes;
-                blob.surviving_bytes = 0;
+        // Never open databases that were just retired (or would be in a preview).
+        if !blob_stores.is_empty() {
+            if keep_old {
+                checkout_refs.insert((i, RETIRED_DB), store_refs(&item.path.join(RETIRED_DB)));
             }
-        }
-        live_refs = collect_live_refs_by_gen(&surviving_checkout_ids, &checkout_refs);
-        for blob in &mut blob_stores {
-            if !blob.remove_whole_dir {
-                blob.recompute_for_refs(
-                    &live_refs,
-                    !surviving_checkout_ids.is_empty(),
-                    &current_gen,
+            if item.files.0.contains_key(SNAPSHOT_DB_FILE) {
+                checkout_refs.insert(
+                    (i, SNAPSHOT_DB_FILE),
+                    store_refs(&item.path.join(SNAPSHOT_DB_FILE)),
                 );
             }
         }
+        if !blocked && (item.kind == PruneBucketKind::Project || item.files.has(SNAPSHOT_DB_FILE)) {
+            order.push(i);
+        }
     }
-
-    let current_surviving_total =
-        |removed: &[bool], items: &[MeasuredBucketEntry], blobs: &[MeasuredBlobStore]| -> u64 {
-            let buckets_bytes: u64 = items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    if removed[i] {
-                        item.total_bytes.saturating_sub(item.reclaimable_bytes)
-                    } else {
-                        item.total_bytes
-                    }
-                })
-                .sum();
-            let blobs_bytes: u64 = blobs.iter().map(|b| b.surviving_bytes).sum();
-            buckets_bytes
-                .saturating_add(blobs_bytes)
-                .saturating_add(objects_extra_before)
-        };
-
-    // Phase 2B: Evict oldest surviving `projects/` and `checkouts/` entries until under `--max-size`,
-    // re-GCing newly orphaned blobs after each pruned checkout.
-    if let Some(budget) = size_budget {
-        let mut order: Vec<usize> = (0..bucket_items.len())
-            .filter(|&i| !remove_bucket[i])
-            .collect();
-        order.sort_by(|&a, &b| {
-            bucket_items[a]
-                .mtime
-                .cmp(&bucket_items[b].mtime)
-                .then_with(|| bucket_items[a].path.cmp(&bucket_items[b].path))
+    // A busy current store or seed generation cannot fund eviction.
+    // Probe without creating lock files. Removal still needs its own locks.
+    let mut blocked_current = false;
+    let mut blocked_blobs = false;
+    if size_budget.is_some_and(|budget| grand_total_before.saturating_sub(retired_bytes) > budget) {
+        order.retain(|&i| {
+            let item = &bucket_items[i];
+            if let Err(err) = item.clean(base, SNAPSHOT_DB_FILE, false) {
+                blocked_current = true;
+                failed += 1;
+                eprintln!("Skipped busy or changed bucket {}: {err}", item.id);
+                return false;
+            }
+            true
         });
-
-        for idx in order {
-            if current_surviving_total(&remove_bucket, &bucket_items, &blob_stores) <= budget {
-                break;
+        blob_stores.retain(|blob| {
+            let path = crate::snapshot::blobs_generation_lock_path_in(base, &blob.gen_id);
+            if let Err(err) = clean_lock(&path, false) {
+                blocked_blobs = true;
+                failed += 1;
+                eprintln!("Skipped blob store {}: {err}", blob.gen_id);
+                return false;
             }
-            remove_bucket[idx] = true;
-            if bucket_items[idx].kind == PruneBucketKind::Checkout {
-                surviving_checkout_ids.remove(&bucket_items[idx].id);
-                live_refs = collect_live_refs_by_gen(&surviving_checkout_ids, &checkout_refs);
-                for blob in &mut blob_stores {
-                    if !blob.remove_whole_dir {
-                        blob.recompute_for_refs(
-                            &live_refs,
-                            !surviving_checkout_ids.is_empty(),
-                            &current_gen,
-                        );
+            true
+        });
+    }
+    order.sort_by_key(|&i| (bucket_items[i].mtime, &bucket_items[i].path));
+    // The age filter applies whether or not the size limit can be met.
+    let mut gone: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&i| all || expired(bucket_items[i].mtime))
+        .collect();
+    let mut estimate = |gone: &[usize]| {
+        let mut removed = HashSet::new();
+        let mut remaining = grand_total_before.saturating_sub(retired_bytes);
+        for &idx in gone {
+            let item = &bucket_items[idx];
+            remaining = remaining.saturating_sub(item.reclaimable_bytes);
+            if item.kind == PruneBucketKind::Checkout {
+                removed.insert(idx);
+            }
+        }
+        // Unknown references pin the entire shared store. Removing the
+        // unreadable checkout itself can make its rows collectible again.
+        if let Ok(refs) = collect_live_refs_by_gen(&checkout_refs, &removed) {
+            for blob in &mut blob_stores {
+                blob.recompute_for_refs(&refs);
+                remaining = remaining.saturating_sub(blob.reclaimable_bytes);
+            }
+        }
+        remaining
+    };
+    let mut unreachable = false;
+    if let Some(budget) = size_budget
+        && estimate(&gone) > budget
+    {
+        let minimum = estimate(&order);
+        if minimum > budget {
+            unreachable = true;
+            eprintln!(
+                "Cannot meet --max-size: at least {} would remain. Keeping current stores{}.",
+                format_size(minimum),
+                if max_age_secs.is_some() {
+                    " newer than --older-than"
+                } else {
+                    ""
+                }
+            );
+            if blocked_retired {
+                eprintln!(
+                    "Busy or changed retired snapshot.db stores could not be removed. Retry later when they are free."
+                );
+            } else if blocked_current {
+                eprintln!(
+                    "Some current stores are busy or changed. Retry later when they are free."
+                );
+            } else if blocked_blobs {
+                eprintln!("Shared blob stores are busy. Retry later when they are free.");
+            } else {
+                eprintln!(
+                    "Preserved context-atlas data, payloads and other retained files count toward the budget. Raise --max-size or review {}.",
+                    base.display()
+                );
+            }
+        } else {
+            // Start from the smallest possible cache and keep what fits, newest
+            // first. One large store then never costs the others for nothing.
+            // An unreadable store comes last: it needs a new scan anyway, and
+            // its unknown references pin every shared row.
+            let mut used = minimum;
+            let everything = order.iter().copied().collect();
+            let mut live = collect_live_refs_by_gen(&checkout_refs, &everything).ok();
+            let rows: Vec<_> = blob_stores
+                .iter()
+                .map(|blob| (&blob.gen_id, blob.total_bytes, blob.index.bytes_by_ref()))
+                .collect();
+            let refs = |i| checkout_refs.get(&(i, SNAPSHOT_DB_FILE));
+            order.sort_by_key(|&i| {
+                let item = &bucket_items[i];
+                let unreadable = refs(i).is_some_and(|refs| refs.is_err());
+                (unreadable, std::cmp::Reverse(item.mtime), &item.path)
+            });
+            for &i in order.iter().filter(|&&i| !expired(bucket_items[i].mtime)) {
+                // Rows that stay for another store cost nothing again.
+                let added: u64 = match (&live, refs(i)) {
+                    (None, _) | (_, None) => 0,
+                    (Some(live), Some(Err(_))) => rows
+                        .iter()
+                        .map(|(gen_id, total, sizes)| {
+                            let kept = live.get(*gen_id).into_iter().flatten();
+                            let kept: u64 = kept.filter_map(|pair| sizes.get(pair)).sum();
+                            total.saturating_sub(kept)
+                        })
+                        .sum(),
+                    (Some(live), Some(Ok((generation, refs)))) => {
+                        let kept = live.get(generation);
+                        rows.iter()
+                            .filter(|(gen_id, ..)| *gen_id == generation)
+                            .flat_map(|(.., sizes)| {
+                                refs.iter()
+                                    .filter(|&pair| !kept.is_some_and(|kept| kept.contains(pair)))
+                                    .filter_map(|pair| sizes.get(pair))
+                            })
+                            .sum()
+                    }
+                };
+                let cost = bucket_items[i].reclaimable_bytes + added;
+                if used + cost > budget {
+                    gone.push(i);
+                    continue;
+                }
+                used += cost;
+                match refs(i) {
+                    Some(Err(_)) => live = None,
+                    Some(Ok((generation, refs))) => {
+                        if let Some(live) = &mut live {
+                            let kept = live.entry(generation.clone()).or_default();
+                            kept.extend(refs.iter().cloned());
+                        }
+                    }
+                    None => {}
+                }
+            }
+            gone.sort_by_key(|&i| (bucket_items[i].mtime, &bucket_items[i].path));
+        }
+    }
+    let mut removed = HashSet::new();
+    let mut checkouts_removed = 0;
+    let mut checkout_bytes = 0;
+    for &idx in &gone {
+        let item = &bucket_items[idx];
+        match item.clean(base, SNAPSHOT_DB_FILE, force) {
+            Ok(bytes) if item.kind == PruneBucketKind::Project => {
+                projects_removed += 1;
+                project_bytes += bytes;
+            }
+            Ok(bytes) => {
+                removed.insert(idx);
+                checkouts_removed += 1;
+                checkout_bytes += bytes;
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!("Skipped busy or changed bucket {}: {err}", item.id);
+            }
+        }
+    }
+    let mut blobs_cleaned = 0;
+    let mut blobs_rows_removed = 0;
+    let mut blob_bytes = 0;
+    let mut blob_estimate = 0;
+    match collect_live_refs_by_gen(&checkout_refs, &removed) {
+        Err(errors) => {
+            for err in errors {
+                eprintln!("Keeping shared blob rows: {err}");
+                failed += 1;
+            }
+        }
+        Ok(retained_refs) => {
+            for blob in &mut blob_stores {
+                blob.recompute_for_refs(&retained_refs);
+                if !blob.remove_whole_dir && blob.orphan_rows == 0 {
+                    continue;
+                }
+                match blob.clean(base, force) {
+                    Ok((rows, bytes)) => {
+                        blobs_cleaned += 1;
+                        blobs_rows_removed += rows;
+                        blob_bytes += bytes;
+                        blob_estimate += blob.reclaimable_bytes;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        eprintln!("Skipped blob store {}: {err}", blob.gen_id);
                     }
                 }
             }
         }
-
-        // Phase 3: If total cache is STILL over `--max-size`, prune oldest remaining blobs safely.
-        if current_surviving_total(&remove_bucket, &bucket_items, &blob_stores) > budget {
-            let mut blob_order: Vec<usize> = (0..blob_stores.len())
-                .filter(|&i| !blob_stores[i].remove_whole_dir && blob_stores[i].surviving_bytes > 0)
-                .collect();
-            blob_order.sort_by(|&a, &b| {
-                blob_stores[a]
-                    .mtime
-                    .cmp(&blob_stores[b].mtime)
-                    .then_with(|| blob_stores[a].path.cmp(&blob_stores[b].path))
-            });
-            for b_idx in blob_order {
-                if current_surviving_total(&remove_bucket, &bucket_items, &blob_stores) <= budget {
-                    break;
-                }
-                blob_stores[b_idx].remove_whole_dir = true;
-                blob_stores[b_idx].reclaimable_bytes = blob_stores[b_idx].total_bytes;
-                blob_stores[b_idx].surviving_bytes = 0;
-            }
-        }
     }
-
-    let proj_candidates: Vec<(PathBuf, DirSizeSample)> = bucket_items
-        .iter()
-        .enumerate()
-        .filter(|(i, item)| remove_bucket[*i] && item.kind == PruneBucketKind::Project)
-        .map(|(_, item)| {
-            (
-                item.path.clone(),
-                DirSizeSample {
-                    bytes: item.reclaimable_bytes,
-                    truncated: false,
-                },
-            )
-        })
-        .collect();
-    let checkout_candidates: Vec<&MeasuredBucketEntry> = bucket_items
-        .iter()
-        .enumerate()
-        .filter(|(i, item)| remove_bucket[*i] && item.kind == PruneBucketKind::Checkout)
-        .map(|(_, item)| item)
-        .collect();
-    let blob_work_count = blob_stores
-        .iter()
-        .filter(|b| b.remove_whole_dir || b.orphan_rows > 0)
-        .count();
-
-    if proj_candidates.is_empty() && checkout_candidates.is_empty() && blob_work_count == 0 {
-        if force {
-            return clean_orphans_only(base, false);
-        }
+    let total = project_bytes + checkout_bytes + retired_bytes + blob_bytes;
+    eprintln!(
+        "Cache total before prune: {}.",
+        format_size(grand_total_before)
+    );
+    if !force {
+        eprintln!("Dry-run prune plan:");
+    }
+    eprintln!(
+        "  projects: {} ({})",
+        projects_removed,
+        format_size(project_bytes)
+    );
+    eprintln!(
+        "  checkouts: {} retired snapshot.db ({}), {} current ({})",
+        retired,
+        format_size(retired_bytes),
+        checkouts_removed,
+        format_size(checkout_bytes)
+    );
+    eprintln!(
+        "  blobs: {} store(s), {} orphaned seed(s) (~{})",
+        blobs_cleaned,
+        blobs_rows_removed,
+        format_size(blob_estimate)
+    );
+    if projects_removed + retired + checkouts_removed + blobs_cleaned == 0
+        && !unreachable
+        && failed == 0
+        && !all
+    {
         println!("Nothing to clean (no entries match criteria).");
         return DispatchResult::Exit(0);
     }
-
-    for (path, _) in &proj_candidates {
-        if let Err(err) = ensure_inactive_bucket(path) {
-            eprintln!("Cannot safely clean cache: {err}. No cache entries were removed.");
-            return DispatchResult::Exit(2);
-        }
-    }
-    for item in &checkout_candidates {
-        if let Err(err) = ensure_inactive_bucket(&item.path) {
-            eprintln!("Cannot safely clean cache: {err}. No cache entries were removed.");
-            return DispatchResult::Exit(2);
-        }
-    }
-
-    let proj_reclaim_bytes: u64 = proj_candidates.iter().map(|(_, s)| s.bytes).sum();
-    let checkout_reclaim_bytes: u64 = checkout_candidates
-        .iter()
-        .map(|c| c.reclaimable_bytes)
-        .sum();
-    let checkout_preserved: u64 = checkout_candidates
-        .iter()
-        .map(|c| c.total_bytes.saturating_sub(c.reclaimable_bytes))
-        .sum();
-    let blob_reclaim_bytes: u64 = blob_stores.iter().map(|b| b.reclaimable_bytes).sum();
-    let total_reclaim_bytes = proj_reclaim_bytes
-        .saturating_add(checkout_reclaim_bytes)
-        .saturating_add(blob_reclaim_bytes);
-    let estimated_remaining = current_surviving_total(&remove_bucket, &bucket_items, &blob_stores);
-
+    let planned = total - blob_bytes + blob_estimate;
+    eprintln!(
+        "Total reclaimable: ~{} (estimated remaining: ~{})",
+        format_size(planned),
+        format_size(grand_total_before.saturating_sub(planned))
+    );
     if !force {
-        let total_projects = bucket_items
-            .iter()
-            .filter(|item| item.kind == PruneBucketKind::Project)
-            .count();
-        let total_checkouts = bucket_items
-            .iter()
-            .filter(|item| item.kind == PruneBucketKind::Checkout)
-            .count();
-        let blob_whole_removes = blob_stores.iter().filter(|b| b.remove_whole_dir).count();
-        let blob_orphan_rows: usize = blob_stores
-            .iter()
-            .filter(|b| !b.remove_whole_dir)
-            .map(|b| b.orphan_rows)
-            .sum();
-
-        eprintln!(
-            "Cache total before prune: {} ({} projects, {} checkouts, {} blobs).",
-            format_size(grand_total_before),
-            format_size(projects_total_before),
-            format_size(checkouts_total_before),
-            format_size(blobs_total_before),
-        );
-        eprintln!("Dry-run prune plan:");
-        eprintln!(
-            "  projects:  remove {} of {} entry/entries (reclaimable {})",
-            proj_candidates.len(),
-            total_projects,
-            format_size(proj_reclaim_bytes),
-        );
-        eprintln!(
-            "  checkouts: remove {} of {} entry/entries (reclaimable {}{})",
-            checkout_candidates.len(),
-            total_checkouts,
-            format_size(checkout_reclaim_bytes),
-            if checkout_preserved > 0 {
-                format!(
-                    ", preserved context-atlas and other files {}",
-                    format_size(checkout_preserved)
-                )
-            } else {
-                String::new()
-            },
-        );
-        eprintln!(
-            "  blobs:     remove {} store(s) + gc {} orphaned seed(s) across {} store(s) (reclaimable ~{})",
-            blob_whole_removes,
-            blob_orphan_rows,
-            blob_stores.len(),
-            format_size(blob_reclaim_bytes),
-        );
-        eprintln!(
-            "Total reclaimable: ~{} (estimated remaining: ~{}{})",
-            format_size(total_reclaim_bytes),
-            format_size(estimated_remaining),
-            size_budget
-                .map(|b| format!(", budget: {}", format_size(b)))
-                .unwrap_or_default(),
-        );
         eprintln!("Use --force to skip this confirmation.");
         return DispatchResult::Exit(1);
     }
-
-    // Execute deletions (`--force` is set).
-    let mut summary = remove_candidates(&proj_candidates);
-    let mut checkouts_removed = 0usize;
-    let mut blobs_cleaned = 0usize;
-    let mut blobs_rows_removed = 0usize;
-    let mut skipped_active: Vec<String> = Vec::new();
-    let mut failed = summary.failed;
-
-    for item in checkout_candidates {
-        let before = dir_size(&item.path).bytes;
-        match retire_checkout_store_preserving_atlas(&item.path) {
-            Ok(()) => {
-                checkouts_removed += 1;
-                let after = if item.path.exists() {
-                    dir_size(&item.path).bytes
-                } else {
-                    0
-                };
-                summary.freed.bytes = summary
-                    .freed
-                    .bytes
-                    .saturating_add(before.saturating_sub(after));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                skipped_active.push(item.id.clone());
-            }
-            Err(err) => {
-                failed += 1;
-                eprintln!("Failed to retire checkout {}: {}", item.path.display(), err);
-            }
-        }
-    }
-
-    for blob in &blob_stores {
-        if !blob.remove_whole_dir && blob.orphan_rows == 0 {
-            continue;
-        }
-        let _guard = match crate::snapshot::try_acquire_blobs_gc_lock_in(base, &blob.gen_id) {
-            Ok(lock) => lock,
-            Err(SnapshotCacheLockError::Contended) => {
-                skipped_active.push(format!("blobs/{}", blob.gen_id));
-                continue;
-            }
-            Err(err) => {
-                failed += 1;
-                eprintln!("Failed to lock blob store {}: {}", blob.path.display(), err);
-                continue;
-            }
-        };
-        if blob.remove_whole_dir {
-            match fs::remove_dir_all(&blob.path) {
-                Ok(()) => {
-                    blobs_cleaned += 1;
-                    summary.freed.bytes = summary.freed.bytes.saturating_add(blob.total_bytes);
-                }
-                Err(err) => {
-                    failed += 1;
-                    eprintln!(
-                        "Failed to remove blob store {}: {}",
-                        blob.path.display(),
-                        err
-                    );
-                }
-            }
-        } else {
-            let empty = HashSet::new();
-            let refs = live_refs.get(&blob.gen_id).unwrap_or(&empty);
-            match gc_orphan_rows(&blob.path.join(ANALYSES_DB_FILE), refs) {
-                Ok(outcome) => {
-                    if outcome.removed_rows > 0 || outcome.bytes_freed > 0 {
-                        blobs_cleaned += 1;
-                        blobs_rows_removed += outcome.removed_rows;
-                        summary.freed.bytes =
-                            summary.freed.bytes.saturating_add(outcome.bytes_freed);
-                    }
-                }
-                Err(err) => {
-                    failed += 1;
-                    eprintln!(
-                        "Failed to GC orphaned seeds in {}: {}",
-                        blob.path.display(),
-                        err
-                    );
-                }
-            }
-        }
-    }
+    let mut freed = total;
 
     let mut reclaimed_locks = 0usize;
     let locks_dir = base.join("locks");
@@ -1408,15 +1226,18 @@ fn handle_prune_filtered(
     {
         for entry in entries.flatten().take(MAX_WALK_ENTRIES_PER_BUCKET as usize) {
             let path = entry.path();
-            if owns_lock(&path) && reclaim_dead_lock_metadata(&path).unwrap_or(false) {
+            if owns_lock(&path)
+                && check_lock_path(&path).is_ok()
+                && reclaim_dead_lock_metadata(&path).unwrap_or(false)
+            {
                 reclaimed_locks += 1;
             }
         }
     }
 
-    if summary.removed > 0 {
+    if projects_removed > 0 || all {
         match sweep_removed_objects(base) {
-            Ok(bytes) => summary.freed.bytes = summary.freed.bytes.saturating_add(bytes),
+            Ok(bytes) => freed = freed.saturating_add(bytes),
             Err(err) => {
                 eprintln!("Shared snapshot cleanup failed after removing views: {err}");
                 failed += 1;
@@ -1424,12 +1245,11 @@ fn handle_prune_filtered(
         }
     }
 
-    if !skipped_active.is_empty() {
+    if !unreachable && size_budget.is_some_and(|b| grand_total_before.saturating_sub(freed) > b) {
         eprintln!(
-            "Kept {} active store(s) held by a live process: {}.",
-            skipped_active.len(),
-            skipped_active.join(", ")
+            "Estimated cache size remains above budget. Retry after active work finishes or raise --max-size."
         );
+        failed += 1;
     }
     if reclaimed_locks > 0 {
         eprintln!(
@@ -1439,8 +1259,8 @@ fn handle_prune_filtered(
     }
 
     println!(
-        "Cleaned {} project(s), {} checkout(s), {} blob store(s){}, freed {}.",
-        summary.removed,
+        "Cleaned {} project(s), {retired} retired store(s), {} current checkout(s), {} blob store(s){}, freed {}.",
+        projects_removed,
         checkouts_removed,
         blobs_cleaned,
         if blobs_rows_removed > 0 {
@@ -1448,10 +1268,10 @@ fn handle_prune_filtered(
         } else {
             String::new()
         },
-        format_size_sample(summary.freed),
+        format_size(freed),
     );
 
-    if failed == 0 {
+    if failed == 0 && !unreachable {
         DispatchResult::Exit(0)
     } else {
         DispatchResult::Exit(1)
@@ -1516,9 +1336,7 @@ fn handle_clean_project(
     let cache_exists = cache_dir.exists()
         || (!cache_base_dir().is_relative()
             && crate::snapshot::validate_cache_base_for_root(&proj_path).is_ok()
-            && store_dir
-                .join(crate::snapshot_db::SNAPSHOT_DB_FILE)
-                .is_file());
+            && StoreFiles::checkout(&store_dir).is_ok_and(|files| !files.0.is_empty()));
     let atlas_runs = atlas_dir_for_project(&proj_path).join(CONTEXT_ATLAS_RUNS_DIR);
     let atlas_runs_exist = atlas_runs.is_dir();
     if !cache_exists && !atlas_runs_exist {
@@ -1528,23 +1346,14 @@ fn handle_clean_project(
         );
         return DispatchResult::Exit(2);
     }
-    // Hold the same exclusive lock Snapshot::save/load use so a concurrent
-    // writer cannot mutate the bucket between measurement and deletion.
-    let _cache_lock = if cache_exists && force {
-        match try_acquire_snapshot_cache_lock(&proj_path) {
-            Ok(lock) => Some(lock),
-            Err(err) => {
-                eprintln!(
-                    "Cannot safely clean cache for {}: {}. No cache entries were removed.",
-                    proj_path.display(),
-                    err
-                );
-                return DispatchResult::Exit(2);
-            }
-        }
-    } else {
-        None
-    };
+    if cache_dir.is_symlink()
+        || cache_dir.parent().is_some_and(Path::is_symlink)
+        || store_dir.is_symlink()
+        || store_dir.parent().is_some_and(Path::is_symlink)
+    {
+        eprintln!("Refusing unsafe cache directory.");
+        return DispatchResult::Exit(2);
+    }
     if cache_dir.exists()
         && let Err(err) = ensure_inactive_bucket(&cache_dir)
     {
@@ -1560,20 +1369,64 @@ fn handle_clean_project(
         && !relative_namespace
         && store_dir.is_dir()
         && crate::snapshot::validate_cache_base_for_root(&proj_path).is_ok();
-    if retire_store {
+    let measured = if retire_store {
         checkout_files.measure(&store_dir, true);
+        let Ok(files) = StoreFiles::checkout(&store_dir) else {
+            eprintln!("Incomplete checkout inventory.");
+            return DispatchResult::Exit(2);
+        };
+        files
+    } else {
+        StoreFiles::default()
+    };
+    let views = if relative_namespace && cache_exists {
+        match relative_cache_views(&cache_dir, &proj_path) {
+            Ok(views) => views,
+            Err(err) => {
+                eprintln!("Cannot safely enumerate relative cache views: {err}");
+                return DispatchResult::Exit(2);
+            }
+        }
+    } else if cache_dir.exists() {
+        let Ok(stamp) = project_revision(&cache_dir) else {
+            eprintln!("Incomplete project inventory.");
+            return DispatchResult::Exit(2);
+        };
+        vec![(cache_dir.clone(), stamp)]
+    } else {
+        Vec::new()
+    };
+    for (path, _) in &views {
+        checkout_files.measure(path, false);
     }
+    if checkout_files.truncated {
+        eprintln!("Incomplete cache measurement.");
+        return DispatchResult::Exit(2);
+    }
+    let lock_path = crate::snapshot::project_cache_lock_path(&proj_path);
+    let old_lock_path = cache_base_dir().join("locks").join(format!(
+        "{}.lock",
+        crate::snapshot::project_cache_id(&proj_path)
+    ));
     let task_keep = if all { 0 } else { TASK_ATLAS_KEEP_LAST };
     if !force {
         if cache_exists {
-            let size = if relative_namespace {
-                dir_size(&cache_dir)
-            } else {
-                if cache_dir.exists() {
-                    checkout_files.measure(&cache_dir, false);
+            let probe = || -> io::Result<()> {
+                clean_lock(&lock_path, false)?;
+                if measured.has(RETIRED_DB) {
+                    clean_lock(&old_lock_path, false)?;
+                    checkout_lease(&store_dir, true, false)?;
                 }
-                checkout_files.reclaimable()
+                if measured.has(SNAPSHOT_DB_FILE) {
+                    checkout_lease(&store_dir, false, false)?;
+                }
+                Ok(())
             };
+            if let Err(err) = probe() {
+                eprintln!("Skipped busy checkout: {err}");
+                return DispatchResult::Exit(2);
+            }
+            let size = checkout_files.reclaimable();
             eprintln!(
                 "Will remove cache for {} ({}).",
                 proj_path.display(),
@@ -1597,48 +1450,57 @@ fn handle_clean_project(
         return DispatchResult::Exit(1);
     }
     if cache_exists {
-        // Relative overrides are their own namespace, possibly `.loctree`
-        // beside authored config. Retire derived views, never the whole
-        // namespace (which also owns independently leased object payloads).
-        let summary = if relative_namespace {
-            match remove_relative_cache_views(&cache_dir, &proj_path) {
-                Ok(summary) => summary,
-                Err(error) => {
-                    eprintln!("Cannot safely enumerate relative cache views: {error}");
-                    return DispatchResult::Exit(1);
-                }
-            }
-        } else {
-            // The per-checkout SQLite store shares the project lock held
-            // above. Retire snapshot files but keep `context-atlas/`, which
-            // now lives inside the checkout bucket. Task-run pruning below
-            // still applies to that directory.
-            let candidates = cache_dir
-                .exists()
-                .then(|| (cache_dir.clone(), dir_size(&cache_dir)));
-            if retire_store {
-                if let Err(err) = ensure_inactive_bucket(&store_dir) {
-                    eprintln!("Refusing to remove {}: {err}", store_dir.display());
-                    return DispatchResult::Exit(1);
-                }
-                if let Err(err) = retire_checkout_store_preserving_atlas(&store_dir) {
-                    if err.kind() == std::io::ErrorKind::WouldBlock {
-                        eprintln!("Cannot clean {}: {err}", store_dir.display());
-                        return DispatchResult::Exit(2);
-                    }
-                    eprintln!(
-                        "Failed to retire checkout store {}: {err}",
-                        store_dir.display()
-                    );
-                    return DispatchResult::Exit(1);
-                }
-            }
-            remove_candidates_with_files(candidates.as_slice(), checkout_files)
+        let Ok(cache_lock) = clean_lock(&lock_path, true) else {
+            eprintln!("Skipped busy project cache.");
+            return DispatchResult::Exit(2);
         };
-        if summary.failed > 0 {
-            return DispatchResult::Exit(1);
+        if cache_dir.is_symlink()
+            || cache_dir.parent().is_some_and(Path::is_symlink)
+            || (cache_dir.exists() && ensure_inactive_bucket(&cache_dir).is_err())
+            || views.iter().any(|(path, stamp)| {
+                path.is_symlink() || project_revision(path).ok() != Some(*stamp)
+            })
+        {
+            eprintln!("Skipped active or changed project.");
+            return DispatchResult::Exit(2);
         }
-        let mut freed = summary.freed;
+        if retire_store {
+            let retire = || -> io::Result<()> {
+                let legacy = measured.has(RETIRED_DB);
+                let _old_lock = if legacy {
+                    clean_lock(&old_lock_path, true)?
+                } else {
+                    None
+                };
+                let _old_lease = if legacy {
+                    checkout_lease(&store_dir, true, true)?
+                } else {
+                    None
+                };
+                let _lease = checkout_lease(&store_dir, false, true)?;
+                ensure_inactive_bucket(&store_dir)?;
+                measured.unchanged(&store_dir, &[RETIRED_DB, SNAPSHOT_DB_FILE])?;
+                if legacy {
+                    StoreFiles::remove(&store_dir, RETIRED_DB)?;
+                }
+                if measured.has(SNAPSHOT_DB_FILE) {
+                    StoreFiles::remove(&store_dir, SNAPSHOT_DB_FILE)?;
+                }
+                Ok(())
+            };
+            if let Err(err) = retire() {
+                eprintln!("Skipped busy or changed checkout: {err}");
+                return DispatchResult::Exit(2);
+            }
+        }
+        for (path, _) in &views {
+            if let Err(err) = remove_view(path) {
+                eprintln!("Failed to remove {}: {err}", path.display());
+                return DispatchResult::Exit(1);
+            }
+        }
+        drop(cache_lock);
+        let mut freed = checkout_files.reclaimable();
         let base = if relative_namespace {
             Some(cache_dir.as_path())
         } else {
@@ -1687,10 +1549,10 @@ fn handle_clean_project(
 /// Only remove names produced by snapshot publication. In particular,
 /// config.toml, suppressions, feedback and unknown user files survive when
 /// `LOCT_CACHE_DIR=.loctree` places derived data beside project configuration.
-fn remove_relative_cache_views(
+fn relative_cache_views(
     namespace: &Path,
     project: &Path,
-) -> std::io::Result<RemovalSummary> {
+) -> io::Result<Vec<(PathBuf, SystemTime)>> {
     let current_scan = Snapshot::git_context_for(project).scan_id;
     let mut candidates = Vec::new();
     // Enumerate the CLI project's own relative snapshot-cache directory.
@@ -1731,16 +1593,18 @@ fn remove_relative_cache_views(
             name == "latest" || current_scan.as_deref() == Some(name) || historical_scan;
         if (file_type.is_file() && owned_file) || (file_type.is_dir() && owned_dir) {
             let path = entry.path();
-            candidates.push((path.clone(), dir_size(&path)));
+            candidates.push((path.clone(), project_revision(&path)?));
         }
     }
     // Enumeration must finish before the first mutation.
-    Ok(remove_candidates(&candidates))
+    Ok(candidates)
 }
 
 /// Acquire non-blocking exclusive locks for every global cache bucket, in
 /// deterministic path order. On the first failure, previously acquired locks
 /// are released automatically when the local `Vec` is dropped.
+#[cfg(test)]
+use crate::snapshot::{SnapshotCacheLockError, try_acquire_snapshot_cache_lock_for_bucket_id};
 #[cfg(test)]
 fn try_lock_global_cache_buckets(
     entries: &[std::fs::DirEntry],
@@ -2271,32 +2135,244 @@ fn dir_size_shared(path: &Path, seen: &mut HashSet<FileIdentity>) -> DirSizeSamp
     }
 }
 
-/// Only retire this generation and its SQLite sidecars. Other versions,
-/// acquisition locks and context atlases share the same checkout directory.
+const RETIRED_DB: &str = "snapshot.db";
+
+fn store_file(name: &str, db: &str) -> bool {
+    name.strip_prefix(db).is_some_and(|suffix| {
+        matches!(
+            suffix,
+            "" | "-wal" | "-shm" | "-journal" | ".invalid" | ".corrupt"
+        )
+    })
+}
+
 fn owns_checkout_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_prefix(SNAPSHOT_DB_FILE))
-        .is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "" | "-wal" | "-shm" | "-journal" | ".invalid" | ".corrupt"
-            )
-        })
+        .is_some_and(|n| store_file(n, RETIRED_DB) || store_file(n, SNAPSHOT_DB_FILE))
 }
 
-fn retire_checkout_store_preserving_atlas(store_dir: &Path) -> std::io::Result<()> {
-    let _lease = crate::snapshot_db::try_checkout_retirement(store_dir)?;
-    for entry in fs::read_dir(store_dir)? {
-        let path = entry?.path();
-        if owns_checkout_file(&path) {
-            fs::remove_file(path)?;
+#[derive(Default)]
+struct StoreFiles(BTreeMap<String, (FileIdentity, SystemTime, u64, u64)>);
+
+impl StoreFiles {
+    // Only direct children are owned. A nested snapshot.db may be a payload.
+    fn read(dir: &Path, databases: &[&str]) -> io::Result<Self> {
+        check_directory(dir)?;
+        let mut files = Self::default();
+        for (i, entry) in fs::read_dir(dir)?.enumerate() {
+            if i as u64 >= MAX_WALK_ENTRIES_PER_BUCKET {
+                return Err(io::Error::other("incomplete store inventory"));
+            }
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !databases.iter().any(|db| store_file(name, db)) {
+                continue;
+            }
+            let m = path.symlink_metadata()?;
+            if !m.is_file() {
+                return Err(io::Error::other("not a regular store file"));
+            }
+            files.0.insert(
+                name.to_owned(),
+                (
+                    file_identity(&path, &m),
+                    m.modified()?,
+                    m.len(),
+                    file_link_count(&m),
+                ),
+            );
+        }
+        Ok(files)
+    }
+    fn checkout(dir: &Path) -> io::Result<Self> {
+        Self::read(dir, &[RETIRED_DB, SNAPSHOT_DB_FILE])
+    }
+    fn has(&self, db: &str) -> bool {
+        self.0.keys().any(|n| store_file(n, db))
+    }
+    fn bytes(&self, db: &str) -> u64 {
+        let mut files = RemovalFiles::default();
+        for (name, (id, _, size, links)) in &self.0 {
+            if store_file(name, db) {
+                files.record(id.to_owned(), *size, *links);
+            }
+        }
+        files.reclaimable().bytes
+    }
+    // Reading a store makes SQLite rewrite its shared-memory index and may add
+    // an empty WAL. Neither carries a change, and our own measurement does it too.
+    fn durable(&self) -> impl Iterator<Item = (&String, &(FileIdentity, SystemTime, u64, u64))> {
+        self.0.iter().filter(|(name, (_, _, size, _))| {
+            !name.ends_with("-shm") && !(name.ends_with("-wal") && *size == 0)
+        })
+    }
+    fn unchanged(&self, dir: &Path, databases: &[&str]) -> io::Result<()> {
+        if Self::read(dir, databases)?.durable().eq(self.durable()) {
+            Ok(())
+        } else {
+            Err(changed())
         }
     }
-    // Never recursively delete a shared bucket, even if it looked empty.
-    match fs::remove_dir(store_dir) {
-        Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
-        result => result,
+    fn modified(&self, db: &str) -> SystemTime {
+        self.durable()
+            .filter(|(name, _)| store_file(name, db))
+            .map(|(_, v)| v.1)
+            .max()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+    fn remove(dir: &Path, db: &str) -> io::Result<()> {
+        // SQLite may have added or dropped a shared-memory index meanwhile.
+        for name in Self::read(dir, &[db])?.0.keys() {
+            fs::remove_file(dir.join(name))?;
+        }
+        match fs::remove_dir(dir) {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+            result => result,
+        }
+    }
+}
+
+fn check_directory(dir: &Path) -> io::Result<()> {
+    if dir.parent().is_some_and(Path::is_symlink) || !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("unsafe cache directory"));
+    }
+    Ok(())
+}
+
+fn check_lock_path(path: &Path) -> io::Result<()> {
+    if path.parent().is_some_and(Path::is_symlink) || path.is_symlink() {
+        return Err(io::Error::other("unsafe cache lock path"));
+    }
+    if path.try_exists()? {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || file_link_count(&meta) > 1 {
+            return Err(io::Error::other("unsafe cache lock file"));
+        }
+    }
+    Ok(())
+}
+
+// Preview probes existing locks only. A forced pass creates the same lock
+// files as writers, including the unversioned pair used before schema 15.
+fn clean_lock(path: &Path, force: bool) -> io::Result<Option<SnapshotCacheLock>> {
+    check_lock_path(path)?;
+    if !force {
+        if path.try_exists()? && !fs4::fs_std::FileExt::try_lock_exclusive(&fs::File::open(path)?)?
+        {
+            return Err(io::Error::other("busy cache lock"));
+        }
+        return Ok(None);
+    }
+    try_clean_lock(path).map(Some).map_err(io::Error::other)
+}
+
+fn checkout_lease(dir: &Path, retired: bool, force: bool) -> io::Result<Option<fs::File>> {
+    let path = dir.with_extension(if retired { "lease" } else { "v15.lease" });
+    check_lock_path(&path)?;
+    if !force && !path.try_exists()? {
+        return Ok(None);
+    }
+    if force && !retired {
+        return crate::snapshot_db::try_checkout_retirement(dir).map(Some);
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(force)
+        .create(force)
+        .truncate(false)
+        .open(path)?;
+    if !fs4::fs_std::FileExt::try_lock_exclusive(&file)? {
+        return Err(io::Error::other("active SQLite readers"));
+    }
+    Ok(Some(file))
+}
+
+fn changed() -> io::Error {
+    io::Error::other("entry changed since measurement")
+}
+
+impl MeasuredBucketEntry {
+    fn clean(&self, base: &Path, db: &str, force: bool) -> io::Result<u64> {
+        check_directory(&self.path)?;
+        if !crate::snapshot::is_valid_global_cache_bucket_id(&self.id) {
+            return Err(io::Error::other("invalid bucket id"));
+        }
+        let locks = base.join("locks");
+        let _lock = clean_lock(&locks.join(format!("{}.v15.lock", self.id)), force)?;
+        let _old_lock = if db == RETIRED_DB || self.kind == PruneBucketKind::Project {
+            clean_lock(&locks.join(format!("{}.lock", self.id)), force)?
+        } else {
+            None
+        };
+        ensure_inactive_bucket(&self.path)?;
+        if self.kind == PruneBucketKind::Project {
+            check_directory(&self.path)?;
+            if project_revision(&self.path)? != self.mtime {
+                return Err(changed());
+            }
+            if force {
+                remove_view(&self.path)?;
+            }
+            return Ok(self.reclaimable_bytes);
+        }
+        let _lease = checkout_lease(&self.path, db == RETIRED_DB, force)?;
+        self.files
+            .unchanged(&self.path, &[RETIRED_DB, SNAPSHOT_DB_FILE])?;
+        if force {
+            StoreFiles::remove(&self.path, db)?;
+        }
+        Ok(self.files.bytes(db))
+    }
+}
+
+fn fresh_blob_refs(base: &Path, generation: &str) -> io::Result<BlobKeySet> {
+    let mut live = HashSet::new();
+    for entry in enumerate_store_sub_entries(base, CHECKOUTS_DIR)
+        .map_err(|_| io::Error::other("incomplete checkout inventory"))?
+    {
+        let dir = entry.path();
+        for db in [SNAPSHOT_DB_FILE, RETIRED_DB] {
+            let path = dir.join(db);
+            if !path.try_exists()? {
+                continue;
+            }
+            let (gen_id, refs) = store_refs(&path)?;
+            if gen_id == generation {
+                live.extend(refs);
+            }
+        }
+    }
+    Ok(live)
+}
+
+impl MeasuredBlobStore {
+    fn clean(&self, base: &Path, force: bool) -> io::Result<(usize, u64)> {
+        let lock_path = crate::snapshot::blobs_generation_lock_path_in(base, &self.gen_id);
+        check_lock_path(&lock_path)?;
+        if !force {
+            clean_lock(&lock_path, false)?;
+            return Ok((self.orphan_rows, self.reclaimable_bytes));
+        }
+        let _guard = crate::snapshot::try_acquire_blobs_gc_lock_in(base, &self.gen_id)
+            .map_err(io::Error::other)?;
+        self.files.unchanged(&self.path, &[ANALYSES_DB_FILE])?;
+        // A checkout may have been published or skipped since the preview.
+        // Re-enumerate even when the plan expected no surviving checkouts.
+        let refs = fresh_blob_refs(base, &self.gen_id)?;
+        let index = &self.index;
+        let (live, orphans, _) = index.estimate_gc(&refs, self.total_bytes);
+        if live == 0 {
+            StoreFiles::remove(&self.path, ANALYSES_DB_FILE)?;
+            return Ok((orphans, self.total_bytes));
+        }
+        if orphans == 0 {
+            return Err(changed());
+        }
+        let result = gc_orphan_rows(&self.path.join(ANALYSES_DB_FILE), &refs)?;
+        Ok((result.removed_rows, result.bytes_freed))
     }
 }
 
@@ -2312,6 +2388,9 @@ fn ensure_inactive_bucket(path: &Path) -> std::io::Result<()> {
 }
 
 fn sweep_removed_objects(base: &Path) -> std::io::Result<u64> {
+    if base.join("objects").is_symlink() || base.join("projects").is_symlink() {
+        return Err(io::Error::other("unsafe shared object directory"));
+    }
     crate::snapshot::store::sweep_orphan_objects(base)
 }
 
@@ -2381,165 +2460,6 @@ fn print_store_inventory(base: &Path, only_checkout: Option<&str>) {
     }
 }
 
-#[derive(Default)]
-struct StoreSweep {
-    removed: usize,
-    bytes: u64,
-    failed: usize,
-    skipped_active: Vec<String>,
-    reclaimed_locks: usize,
-}
-
-/// GC the 0.16 SQLite stores.
-///
-/// - `checkouts/<id>`: only with `include_live` (`--all`), and only under
-///   the bucket's project lock; a bucket whose lock another process holds
-///   (a running scan, LSP or MCP writer) is skipped and reported. Ids in
-///   `held_ids` are already locked by this process.
-/// - `blobs/<generation>`: other generations can never seed and are always
-///   removed; the current generation only with `include_live`. Every removal
-///   takes the generation's lease exclusively; an active seeding pass holds
-///   it shared, so its bucket is skipped and reported instead of unlinked.
-/// - `locks/*.lock`: dead-PID owner metadata is cleared under a
-///   non-blocking exclusive lock; lock files are never unlinked.
-fn sweep_sqlite_stores(base: &Path, include_live: bool, held_ids: &HashSet<String>) -> StoreSweep {
-    let mut sweep = StoreSweep::default();
-    if base.is_relative() {
-        return sweep;
-    }
-    let current = generation_segment();
-    for dir in enumerate_store_dirs(base) {
-        let removable = match dir.kind {
-            "checkout" => include_live,
-            _ => include_live || dir.id != current,
-        };
-        if !removable {
-            continue;
-        }
-        let _guard = if dir.kind == "checkout" && !held_ids.contains(&dir.id) {
-            match try_acquire_snapshot_cache_lock_for_bucket_id(&dir.id) {
-                Ok(lock) => Some(lock),
-                Err(SnapshotCacheLockError::Contended) => {
-                    sweep.skipped_active.push(dir.id.clone());
-                    continue;
-                }
-                Err(_) => {
-                    sweep.failed += 1;
-                    continue;
-                }
-            }
-        } else if dir.kind == "blobs" {
-            // Seed writers/readers hold this lease shared; removing a blob
-            // bucket without it could unlink the store under an active
-            // seeding pass.
-            match crate::snapshot::try_acquire_blobs_gc_lock_in(base, &dir.id) {
-                Ok(lock) => Some(lock),
-                Err(SnapshotCacheLockError::Contended) => {
-                    sweep.skipped_active.push(format!("blobs/{}", dir.id));
-                    continue;
-                }
-                Err(_) => {
-                    sweep.failed += 1;
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let before = dir_size(&dir.path);
-        let removed = if dir.kind == "checkout" {
-            if let Err(err) = ensure_inactive_bucket(&dir.path) {
-                sweep.skipped_active.push(dir.id.clone());
-                let _ = err;
-                continue;
-            }
-            retire_checkout_store_preserving_atlas(&dir.path)
-        } else {
-            fs::remove_dir_all(&dir.path)
-        };
-        match removed {
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                sweep.skipped_active.push(dir.id.clone());
-            }
-            Ok(()) => {
-                sweep.removed += 1;
-                let after = if dir.path.exists() {
-                    dir_size(&dir.path).bytes
-                } else {
-                    0
-                };
-                sweep.bytes = sweep
-                    .bytes
-                    .saturating_add(before.bytes.saturating_sub(after));
-            }
-            Err(_) => sweep.failed += 1,
-        }
-    }
-    // Enumerate this cache namespace's own lock directory.
-    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
-    if let Ok(entries) = fs::read_dir(base.join("locks")) {
-        for entry in entries.flatten().take(MAX_WALK_ENTRIES_PER_BUCKET as usize) {
-            let path = entry.path();
-            if owns_lock(&path) && reclaim_dead_lock_metadata(&path).unwrap_or(false) {
-                sweep.reclaimed_locks += 1;
-            }
-        }
-    }
-    sweep
-}
-
-fn report_store_sweep(sweep: &StoreSweep) {
-    if sweep.removed > 0 {
-        println!(
-            "Removed {} SQLite store dir(s) ({}).",
-            sweep.removed,
-            format_size(sweep.bytes)
-        );
-    }
-    if !sweep.skipped_active.is_empty() {
-        eprintln!(
-            "Kept {} active checkout store(s) held by a live process: {}.",
-            sweep.skipped_active.len(),
-            sweep.skipped_active.join(", ")
-        );
-    }
-    if sweep.failed > 0 {
-        eprintln!("Failed to remove {} SQLite store dir(s).", sweep.failed);
-    }
-    if sweep.reclaimed_locks > 0 {
-        eprintln!(
-            "Cleared dead-owner metadata from {} lock file(s).",
-            sweep.reclaimed_locks
-        );
-    }
-}
-
-fn clean_orphans_only(base: &Path, all: bool) -> DispatchResult {
-    let stores = sweep_sqlite_stores(base, all, &HashSet::new());
-    report_store_sweep(&stores);
-    if stores.failed > 0 {
-        return DispatchResult::Exit(1);
-    }
-    match sweep_removed_objects(base) {
-        Ok(bytes) => {
-            let bytes = bytes.saturating_add(stores.bytes);
-            if bytes == 0 {
-                println!("Nothing to clean (no entries match criteria).");
-            } else {
-                println!(
-                    "No project views to clean; freed {} of unreferenced snapshot payloads.",
-                    format_size(bytes)
-                );
-            }
-            DispatchResult::Exit(0)
-        }
-        Err(error) => {
-            eprintln!("Shared snapshot cleanup failed: {error}");
-            DispatchResult::Exit(1)
-        }
-    }
-}
-
 fn size_in_mb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
@@ -2564,23 +2484,7 @@ fn format_size_sample(sample: DirSizeSample) -> String {
     )
 }
 
-fn summarize_sizes(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> DirSizeSample {
-    let mut seen = HashSet::new();
-    candidates.iter().fold(
-        DirSizeSample {
-            bytes: 0,
-            truncated: false,
-        },
-        |summary, (path, sample)| {
-            let size = dir_size_shared(path, &mut seen);
-            DirSizeSample {
-                bytes: summary.bytes.saturating_add(size.bytes),
-                truncated: summary.truncated || sample.truncated || size.truncated,
-            }
-        },
-    )
-}
-
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RemovalSummary {
     removed: usize,
@@ -2628,65 +2532,38 @@ impl RemovalFiles {
     }
 }
 
-fn remove_candidates(candidates: &[(std::path::PathBuf, DirSizeSample)]) -> RemovalSummary {
-    remove_candidates_with_files(candidates, RemovalFiles::default())
+fn remove_view(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if meta.is_dir() {
+        ensure_inactive_bucket(path)?;
+        fs::remove_dir_all(path)
+    } else if meta.is_file() {
+        fs::remove_file(path)
+    } else {
+        Err(changed())
+    }
 }
 
-fn remove_candidates_with_files(
-    candidates: &[(PathBuf, DirSizeSample)],
-    mut removed_files: RemovalFiles,
-) -> RemovalSummary {
-    let mut summary = RemovalSummary {
-        removed: 0,
-        failed: 0,
-        freed: DirSizeSample {
-            bytes: 0,
-            truncated: false,
-        },
-    };
-
-    for (path, size) in candidates {
-        if path.is_dir()
-            && let Err(err) = ensure_inactive_bucket(path)
-        {
-            summary.failed += 1;
-            eprintln!("Refusing to remove {}: {err}", path.display());
-            continue;
-        }
-        let mut files = Vec::new();
-        let truncated = walk_bucket_files(path, |path, metadata| {
-            files.push((
-                file_identity(path, metadata),
-                metadata.len(),
-                file_link_count(metadata),
-            ));
-        });
-        let removed = match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
-            Ok(_) => fs::remove_file(path),
-            Err(error) => Err(error),
-        };
-        if let Err(err) = removed {
-            summary.failed += 1;
-            eprintln!("Failed to remove {}: {}", path.display(), err);
-        } else {
-            summary.removed += 1;
-            removed_files.truncated |= size.truncated || truncated;
-            for (identity, bytes, links) in files {
-                removed_files.record(identity, bytes, links);
-            }
-            if let Some(name) = path.file_name() {
-                eprintln!(
-                    "  removed {} ({})",
-                    name.to_string_lossy(),
-                    format_size_sample(*size)
-                );
+#[cfg(test)]
+fn remove_candidates(candidates: &[(PathBuf, DirSizeSample)]) -> RemovalSummary {
+    let mut files = RemovalFiles::default();
+    let mut removed = 0;
+    for (path, _) in candidates {
+        let mut measured = RemovalFiles::default();
+        measured.measure(path, false);
+        if !measured.truncated && remove_view(path).is_ok() {
+            removed += 1;
+            for (id, (size, links, count)) in measured.links {
+                let entry = files.links.entry(id).or_insert((size, links, 0));
+                entry.2 += count;
             }
         }
     }
-
-    summary.freed = removed_files.reclaimable();
-    summary
+    RemovalSummary {
+        removed,
+        failed: candidates.len() - removed,
+        freed: files.reclaimable(),
+    }
 }
 
 /// Parse "7d" or "30d" into seconds.
@@ -3121,11 +2998,9 @@ mod tests {
             .filter(|path| path.exists())
             .collect();
         let projects = cache.path().join("projects");
-        let sweep = sweep_sqlite_stores(cache.path(), true, &HashSet::new());
-        assert_eq!(sweep.skipped_active.len(), 1);
         assert!(matches!(
             handle_clean(true, None, None, None, true),
-            DispatchResult::Exit(0)
+            DispatchResult::Exit(1)
         ));
         assert!(reader.generation().is_ok());
         drop(second);
@@ -3360,7 +3235,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn handle_clean_max_size_aborts_without_deletion_while_writer_holds_lock() {
+    fn handle_clean_max_size_skips_only_the_locked_bucket() {
         let (cache_dir, _guard) = crate::snapshot::test_env::isolated_cache();
         let projects = cache_dir.path().join("projects");
         let bucket_a = projects.join("aaaaaaaaaaaaaaaa");
@@ -3374,24 +3249,13 @@ mod tests {
         let _writer = try_acquire_snapshot_cache_lock_for_bucket_id("aaaaaaaaaaaaaaaa")
             .expect("writer acquires bucket lock");
 
-        match handle_clean(false, None, None, Some("1B"), true) {
-            DispatchResult::Exit(2) => {}
-            DispatchResult::Exit(code) => {
-                panic!("expected fail-closed exit 2, got exit {code}")
-            }
-            DispatchResult::ShowHelp
-            | DispatchResult::ShowLegacyHelp
-            | DispatchResult::ShowFullHelp
-            | DispatchResult::ShowVersion
-            | DispatchResult::Continue(_) => {
-                panic!("expected fail-closed exit 2, got non-exit dispatch result")
-            }
-        }
+        // The locked bucket alone exceeds this limit, so evicting b is pointless.
+        assert_exit(handle_clean(false, None, None, Some("1B"), true), 1);
+        assert!(bucket_b.exists(), "unreachable limit must not cost b");
 
-        assert!(
-            bucket_a.exists() && bucket_b.exists(),
-            "contended cleanup must not delete any measured bucket"
-        );
+        assert_exit(handle_clean(false, None, None, Some("100B"), true), 1);
+        assert!(bucket_a.exists(), "contended bucket must survive");
+        assert!(!bucket_b.exists(), "unrelated bucket should be cleaned");
     }
 
     #[test]

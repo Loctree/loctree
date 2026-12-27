@@ -1622,8 +1622,8 @@ pub fn handle_events_command(opts: &EventsOptions, global: &GlobalOptions) -> Di
         )
     };
 
-    // Level 1 Tauri anti-FP gate: non-Tauri source repos (e.g. ClipDo) must
-    // not surface generic `.emit()` / logger / Swift tokens as Tauri IPC ghosts.
+    // Without a Tauri stack, generic emit calls, logging and Swift tokens
+    // are not evidence of Tauri IPC.
     let tauri_present = crate::analyzer::for_ai::has_tauri_stack(&snapshot.files);
     let is_code_repo = snapshot.files.iter().any(|f| {
         matches!(

@@ -1451,9 +1451,11 @@ pub(crate) struct CheckoutBlobRefs {
 }
 
 /// Read `(rel_path, content_hash)` pairs and `analysis_generation` from a
-/// checkout `snapshot-v15.db` strictly read-only (no `.lease` or `-shm` creation).
+/// current or retired checkout strictly read-only (no `.lease` or `-shm` creation).
 pub(crate) fn read_blob_refs_readonly_at(db_path: &Path) -> io::Result<Option<CheckoutBlobRefs>> {
-    if db_path.with_file_name(INVALID_MARKER).exists() {
+    let mut marker = db_path.as_os_str().to_owned();
+    marker.push(".invalid");
+    if Path::new(&marker).try_exists()? {
         return Ok(None);
     }
     let Some(conn) = schema::open_readonly_no_create(db_path)? else {

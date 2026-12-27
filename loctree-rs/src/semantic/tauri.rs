@@ -30,8 +30,8 @@ impl RuntimeSemanticAnalyzer for TauriSemantics {
         registry: &IdiomRegistry,
         out: &mut SemanticFacts,
     ) -> anyhow::Result<()> {
-        // Level 1 anti-FP gate: in scanned repos with no Tauri stack (`ClipDo`),
-        // emit zero Tauri semantic facts, orphans, or dispatch edges.
+        // Skip Tauri facts, orphans and dispatch edges in source repositories
+        // that have no Tauri stack.
         if !crate::analyzer::for_ai::has_tauri_stack(files)
             && files.iter().any(|f| !f.language.is_empty())
         {

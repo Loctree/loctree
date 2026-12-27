@@ -1902,7 +1902,7 @@ CLEAN OPTIONS:
     --project <DIR>        Only clean cache for a specific project
     --older-than <DAYS>d   Only remove entries older than N days (e.g., 7d, 30d)
     --max-size <SIZE>      Cap total cache size across projects, checkouts, and blobs;
-                           GC orphaned blobs first, then evict oldest entries
+                           keeps the newest indexes that fit
                            (e.g., 1GB, 500MB, 250M, or plain bytes); fails
                            closed if inventory, recency, or size is incomplete,
                            or if a bucket lock cannot be acquired while a

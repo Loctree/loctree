@@ -204,16 +204,25 @@ pub(crate) fn open_readonly_no_create(db_path: &std::path::Path) -> io::Result<O
         Err(err) => return Err(err),
     }
 
-    if let Ok(conn) = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) && user_version(&conn).is_ok()
-    {
+    // SQLite can create sidecars even on a read-only connection. An
+    // immutable connection avoids that, but ignores committed WAL frames.
+    // Never use that fallback to decide which live seeds can be removed.
+    let mut wal = db_path.as_os_str().to_owned();
+    wal.push("-wal");
+    if std::path::Path::new(&wal).try_exists()? {
+        let mut shm = db_path.as_os_str().to_owned();
+        shm.push("-shm");
+        if !fs::symlink_metadata(wal)?.is_file() || !fs::symlink_metadata(shm)?.is_file() {
+            return Err(io::Error::other("cannot verify SQLite WAL"));
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sql_err)?;
+        user_version(&conn)?;
         return Ok(Some(conn));
     }
-
-    // Fallback for WAL databases whose `-shm` index is absent on disk:
-    // `immutable=1` reads the main database file without creating `-shm`.
     let abs = if db_path.is_absolute() {
         db_path.to_path_buf()
     } else {
