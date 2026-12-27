@@ -1,0 +1,692 @@
+name: Build Release Bundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Loctree release version to bundle (for example 0.17.5)"
+        required: true
+        type: string
+      source_commit:
+        description: "Full 40-hex commit in this repository"
+        required: true
+        type: string
+      candidate:
+        description: Build a candidate without requiring a release tag
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LOCT_IO_ROOT: ${{ github.workspace }}/loct-io
+  CANDIDATE: ${{ inputs.candidate }}
+  ARTIFACT_PREFIX: ${{ inputs.candidate && 'candidate-' || '' }}
+
+jobs:
+  verify:
+    name: Verify Bundle Input
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      aicx_version: ${{ steps.meta.outputs.aicx_version }}
+    steps:
+      - name: Check out the requested source
+        # actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve versions
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+
+          VERSION="$INPUT_VERSION"
+          if [[ ! "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "version must look like x.y.z" >&2
+            exit 1
+          fi
+          if [[ ! "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ \
+            || "$(git rev-parse HEAD)" != "$SOURCE_COMMIT" ]]; then
+            echo "source_commit must be the full commit checked out" >&2
+            exit 1
+          fi
+          if [[ "$CANDIDATE" != true ]]; then
+            test "$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}")" = "$SOURCE_COMMIT" || {
+              echo "source_commit must match tag v$VERSION" >&2
+              exit 1
+            }
+          fi
+
+          AICX_VERSION="$(bash distribution/build-bundle.sh "$VERSION" --print-aicx-version)"
+          if [[ ! "$AICX_VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "aicx_version must look like x.y.z" >&2
+            exit 1
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "aicx_version=$AICX_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Loctree bundle version: $VERSION"
+          echo "AICX included version: $AICX_VERSION"
+
+      - name: Check Cargo workspace version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          WORKSPACE_VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as fh:
+              print(tomllib.load(fh)["workspace"]["package"]["version"])
+          PY
+          )
+          if [[ "$WORKSPACE_VERSION" != "$VERSION" ]]; then
+            echo "Cargo workspace version $WORKSPACE_VERSION does not match $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Test release bundle contracts
+        env:
+          WORKFLOW_COMMIT: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Test the running workflow even when the source tag lacks this file.
+          # Only the verification job writes it. Builds use separate checkouts.
+          workflow=.github/workflows/release-bundles.yml
+          mkdir -p .github/workflows
+          git show "$WORKFLOW_COMMIT:$workflow" > "$workflow"
+          node distribution/tests/npm_wrapper_test.js
+          bash distribution/tests/windows_bundle_test.sh
+
+      - name: Check AICX release assets are addressable
+        env:
+          AICX_VERSION: ${{ steps.meta.outputs.aicx_version }}
+        run: |
+          set -euo pipefail
+          base_url="https://github.com/Loctree/aicx/releases/download/v${AICX_VERSION}"
+          targets=(
+            aarch64-apple-darwin
+            x86_64-unknown-linux-gnu
+            x86_64-pc-windows-msvc
+          )
+          for target in "${targets[@]}"; do
+            asset=$(bash distribution/build-bundle.sh "$AICX_VERSION" \
+              --aicx-version "$AICX_VERSION" \
+              --no-sync \
+              --dry-run \
+              --print-aicx-asset "$target")
+            echo "checking $asset"
+            curl -fsLI "${base_url}/${asset}" >/dev/null
+            curl -fsLI "${base_url}/${asset}.sha256" >/dev/null
+          done
+
+  build:
+    name: Build ${{ matrix.target }} Bundle
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      # Editors also download the raw language server on supported platforms.
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            bundle_flavor: full
+            artifact_suffix: ""
+            lsp_asset: loctree-lsp-darwin-arm64
+          # Intel macOS uses the standard archive name even without AICX.
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            bundle_flavor: core
+            artifact_suffix: ""
+            lsp_asset: loctree-lsp-darwin-x64
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            bundle_flavor: full
+            artifact_suffix: ""
+            lsp_asset: loctree-lsp-linux-x64
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            bundle_flavor: core
+            artifact_suffix: "-core"
+            lsp_asset: ""
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            bundle_flavor: full
+            artifact_suffix: ""
+            lsp_asset: loctree-lsp-windows-x64.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the requested source
+        # actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the reviewed release commit
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          # Require a clean checkout before replacing the privacy gate.
+          test -z "$(git status --porcelain)"
+
+      # The tag is immutable, so a correction to the privacy gate comes from the
+      # commit that runs this workflow.
+      - name: Load the current release privacy gate
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-gate
+          sparse-checkout: distribution/check_release_privacy.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Use the current privacy gate in the release source
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          gate=distribution/check_release_privacy.py
+          # The build scripts stamp `git status` and `git describe --dirty` into
+          # the programs. Only this file is exempt; any other change still shows.
+          git update-index --skip-worktree "$gate"
+          cp "release-gate/$gate" "$gate"
+          rm -rf release-gate
+          test "$(git ls-files -v | grep -c '^S')" = 1
+          test -z "$(git status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          description="$(git describe --always --dirty --tags)"
+          echo "Source description: $description"
+          [[ "$description" != *-dirty ]]
+          if [[ "$CANDIDATE" != true ]]; then
+            test "$description" = "v$VERSION"
+          fi
+
+      - name: Setup Rust
+        # dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Normalize runner temp for bash tools
+        run: |
+          set -euo pipefail
+          bash_runner_temp="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            command -v cygpath >/dev/null 2>&1
+            bash_runner_temp="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+          printf 'BASH_RUNNER_TEMP=%s\n' "$bash_runner_temp" >> "$GITHUB_ENV"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          NEED_APT=0
+          command -v protoc >/dev/null 2>&1 || NEED_APT=1
+          if [[ "$NEED_APT" -eq 1 ]]; then
+            sudo apt-get update
+            APT_PKGS=()
+            command -v protoc >/dev/null 2>&1 || APT_PKGS+=(protobuf-compiler)
+            sudo apt-get install -y "${APT_PKGS[@]}"
+          fi
+          # Linux gnu uses cargo-zigbuild for the glibc floor; Linux musl uses
+          # cargo-zigbuild for a static target without repo-local linker config.
+          if [[ "${TARGET}" == *-linux-gnu || "${TARGET}" == *-linux-musl ]]; then
+            command -v cargo-zigbuild >/dev/null 2>&1 || cargo install --locked cargo-zigbuild
+            # pip install of ziglang dies on PEP 668 (externally-managed env) on
+            # managed Linux runners — install a pinned official zig tarball instead.
+            if ! command -v zig >/dev/null 2>&1 && ! python3 -m ziglang version >/dev/null 2>&1; then
+              ZIG_VERSION=0.16.0
+              ZIG_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+              curl -fsSL -o "$BASH_RUNNER_TEMP/zig.tar.xz" \
+                "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+              echo "${ZIG_SHA256}  $BASH_RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+              mkdir -p "$BASH_RUNNER_TEMP/zig"
+              tar -xJf "$BASH_RUNNER_TEMP/zig.tar.xz" -C "$BASH_RUNNER_TEMP/zig" --strip-components=1
+              echo "$BASH_RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+            fi
+          fi
+
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            choco install protoc --yes --no-progress
+          }
+          protoc --version
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+          }
+          $chocoBin = 'C:\ProgramData\chocolatey\bin'
+          if (Test-Path $chocoBin) {
+            if ($env:GITHUB_PATH) {
+              Add-Content -Path $env:GITHUB_PATH -Value $chocoBin
+            }
+            if (-not ($env:PATH -split ';' | Where-Object { $_ -eq $chocoBin })) {
+              $env:PATH = "$chocoBin;$env:PATH"
+            }
+          }
+          Get-Command unzip -ErrorAction Stop | Out-Null
+          unzip -v | Select-Object -First 1
+
+      - name: Build release bundle
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          AICX_VERSION: ${{ needs.verify.outputs.aicx_version }}
+          TARGET: ${{ matrix.target }}
+          BUNDLE_FLAVOR: ${{ matrix.bundle_flavor }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          CODESIGN: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # artifact_suffix is the single source of truth for the published
+          # artifact name; --bundle-suffix makes build-bundle.sh agree with it
+          # instead of deriving a second, divergent name from the flavor.
+          bundle_args=(
+            --target "$TARGET" \
+            --bundle-flavor "$BUNDLE_FLAVOR" \
+            --bundle-suffix "$ARTIFACT_SUFFIX" \
+            --loct-io-root "$LOCT_IO_ROOT" \
+            --no-sync
+          )
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            bundle_args+=(--allow-unsigned-macos)
+          fi
+          bash distribution/build-bundle.sh "$VERSION" "${bundle_args[@]}"
+
+      - name: Verify release bundle contents
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BUNDLE_FLAVOR: ${{ matrix.bundle_flavor }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+        run: |
+          set -euo pipefail
+          bundle="dist/release-bundles/${VERSION}/loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}.tar.gz"
+          root="loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}"
+          suffix=""
+          if [[ "$TARGET" == *-windows-* ]]; then
+            suffix=".exe"
+          fi
+          tar -tzf "$bundle" > "$BASH_RUNNER_TEMP/bundle-files.txt"
+          # Loctree native binaries are mandatory on every target.
+          REQUIRED=(
+            "$root/bin/loct${suffix}"
+            "$root/bin/loctree${suffix}"
+            "$root/bin/loctree-mcp${suffix}"
+            "$root/bin/loctree-lsp${suffix}"
+            "$root/components.json"
+            "$root/CHECKSUMS.sha256"
+            "$root/README.md"
+          )
+          if [[ "$BUNDLE_FLAVOR" == "full" ]]; then
+            REQUIRED+=("$root/bin/aicx${suffix}" "$root/bin/aicx-mcp${suffix}" "$root/components/loctree-aicx.json")
+          else
+            REQUIRED+=("$root/components/loctree-aicx.json")
+            FORBIDDEN=("$root/bin/aicx" "$root/bin/aicx-mcp")
+            for path in "${FORBIDDEN[@]}"; do
+              if grep -Fx "$path" "$BASH_RUNNER_TEMP/bundle-files.txt" >/dev/null; then
+                echo "core bundle must not include $path" >&2
+                exit 1
+              fi
+            done
+          fi
+          for path in "${REQUIRED[@]}"; do
+            grep -Fx "$path" "$BASH_RUNNER_TEMP/bundle-files.txt" >/dev/null
+          done
+          verify_dir="$BASH_RUNNER_TEMP/bundle-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          # Every program must carry the clean release commit.
+          stamp="${VERSION}+g$(git rev-parse --short=8 "$SOURCE_COMMIT")"
+          tar -xzf "$bundle" -C "$verify_dir" "$root/bin"
+          for bin in loct loctree loctree-mcp loctree-lsp; do
+            LC_ALL=C grep -aF "$stamp" "$verify_dir/$root/bin/${bin}${suffix}" >/dev/null
+            if LC_ALL=C grep -aF "$stamp.dirty" "$verify_dir/$root/bin/${bin}${suffix}" >/dev/null; then
+              echo "$bin was built from a modified source tree" >&2
+              exit 1
+            fi
+          done
+          VERIFY_PATHS=("$root/components.json" "$root/README.md")
+          VERIFY_PATHS+=("$root/components/loctree-aicx.json")
+          tar -xzf "$bundle" -C "$verify_dir" "${VERIFY_PATHS[@]}"
+          if [[ "$BUNDLE_FLAVOR" == "core" ]]; then
+            grep -F '"bundled": false' "$verify_dir/$root/components.json" >/dev/null
+            grep -F 'AICX is not bundled in this core artifact' "$verify_dir/$root/README.md" >/dev/null
+            grep -F '"bundle_flavor": "core"' "$verify_dir/$root/components/loctree-aicx.json" >/dev/null
+            grep -F '"optional_runtime_dependency": true' "$verify_dir/$root/components/loctree-aicx.json" >/dev/null
+          else
+            # Only a pinned AICX release records its source commit.
+            grep -E '"commit": "[0-9a-f]{40}"' "$verify_dir/$root/components/loctree-aicx.json" >/dev/null
+          fi
+
+      - name: Smoke all bundled versions and scan a committed fixture
+        if: matrix.bundle_flavor == 'full'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+        run: |
+          set -euo pipefail
+          bundle="dist/release-bundles/${VERSION}/loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}.tar.gz"
+          root="loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}"
+          extract_dir="$BASH_RUNNER_TEMP/version-smoke"
+          suffix=""
+          if [[ "$TARGET" == *-windows-* ]]; then
+            suffix=".exe"
+          fi
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar -xzf "$bundle" -C "$extract_dir"
+          for bin in loct loctree loctree-mcp loctree-lsp aicx aicx-mcp; do
+            "$extract_dir/$root/bin/${bin}${suffix}" --version
+          done
+          "$extract_dir/$root/bin/loct${suffix}" scan \
+            "$PWD/distribution/tests/fixtures/release-smoke"
+
+      # Both editor download paths must deliver the same bytes.
+      - name: Stage per-platform loctree-lsp asset
+        if: matrix.lsp_asset != ''
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          LSP_ASSET: ${{ matrix.lsp_asset }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="dist/release-bundles/${VERSION}"
+          root="loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}"
+          bundle="${dist}/${root}.tar.gz"
+          work="$BASH_RUNNER_TEMP/lsp-asset"
+          rm -rf "$work"
+          mkdir -p "$work"
+          suffix=""
+          if [[ "$TARGET" == *-windows-* ]]; then
+            suffix=".exe"
+          fi
+          tar -xzf "$bundle" -C "$work" "$root/bin/loctree-lsp${suffix}"
+          install -m 0755 "$work/$root/bin/loctree-lsp${suffix}" "${dist}/${LSP_ASSET}"
+          # Sidecar shape is "<sha256>  <name>". Every consumer reads whitespace
+          # field 1 of the first line: fetch-release-lsp.js expectedSha(),
+          # client.ts expectedShaFromSidecar(), JetBrains CachedBinaryVerifier
+          # via PlatformAsset.checksumAssetName().
+          if command -v shasum >/dev/null 2>&1; then
+            (cd "$dist" && shasum -a 256 "$LSP_ASSET" > "${LSP_ASSET}.sha256")
+          else
+            (cd "$dist" && sha256sum "$LSP_ASSET" > "${LSP_ASSET}.sha256")
+          fi
+          test -s "${dist}/${LSP_ASSET}"
+          test -s "${dist}/${LSP_ASSET}.sha256"
+          cat "${dist}/${LSP_ASSET}.sha256"
+
+      - name: Smoke Linux glibc portability
+        if: runner.os == 'Linux' && endsWith(matrix.target, '-linux-gnu')
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+        run: |
+          set -euo pipefail
+          bundle="dist/release-bundles/${VERSION}/loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}.tar.gz"
+          root="loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}"
+          extract_dir="$BASH_RUNNER_TEMP/linux-glibc-smoke"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar -xzf "$bundle" -C "$extract_dir"
+          make smoke-release-linux-gnu SMOKE_BIN_DIR="$extract_dir/$root/bin"
+
+      - name: Smoke Linux musl on Debian 12
+        if: runner.os == 'Linux' && endsWith(matrix.target, '-linux-musl')
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+        run: |
+          set -euo pipefail
+          command -v docker >/dev/null 2>&1 || {
+            echo "docker is required for Debian 12 musl smoke" >&2
+            exit 1
+          }
+          bundle="dist/release-bundles/${VERSION}/loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}.tar.gz"
+          root="loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}"
+          extract_dir="$BASH_RUNNER_TEMP/linux-musl-smoke"
+          fixture_dir="$BASH_RUNNER_TEMP/linux-musl-fixture"
+          rm -rf "$extract_dir" "$fixture_dir"
+          mkdir -p "$extract_dir" "$fixture_dir"
+          printf 'fn main() { println!("debian musl smoke"); }\n' > "$fixture_dir/main.rs"
+          git -C "$fixture_dir" init -q
+          git -C "$fixture_dir" add main.rs
+          git -C "$fixture_dir" \
+            -c user.name=smoke \
+            -c user.email=smoke@loct.io \
+            commit -qm fixture
+          tar -xzf "$bundle" -C "$extract_dir"
+          file "$extract_dir/$root/bin/loct"
+          { ldd "$extract_dir/$root/bin/loct" 2>&1 || true; } | tee "$BASH_RUNNER_TEMP/linux-musl-ldd.txt"
+          if ! grep -E 'not a dynamic executable|statically linked' "$BASH_RUNNER_TEMP/linux-musl-ldd.txt" >/dev/null; then
+            echo "loct is not reported as static by ldd" >&2
+            exit 1
+          fi
+          smoke_image=""
+          for candidate in \
+            mirror.gcr.io/library/debian:12 \
+            public.ecr.aws/docker/library/debian:12 \
+            debian:12; do
+            if docker pull "$candidate"; then
+              smoke_image="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$smoke_image" ]]; then
+            echo "failed to pull Debian 12 image for musl smoke" >&2
+            exit 1
+          fi
+          docker run --rm \
+            -v "$extract_dir/$root:/bundle:ro" \
+            -v "$fixture_dir:/fixture:ro" \
+            "$smoke_image" \
+            /bin/bash -lc '/bundle/bin/loct --version && /bundle/bin/loct scan /fixture'
+
+      - name: Smoke macOS dylib portability
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+        run: |
+          set -euo pipefail
+          bundle="dist/release-bundles/${VERSION}/loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}.tar.gz"
+          root="loctree-${VERSION}-${TARGET}${ARTIFACT_SUFFIX}"
+          extract_dir="$BASH_RUNNER_TEMP/macos-dylib-smoke"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar -xzf "$bundle" -C "$extract_dir"
+          bins=()
+          for b in loct loctree loctree-mcp loctree-lsp aicx aicx-mcp; do
+            if [[ -x "$extract_dir/$root/bin/$b" ]]; then
+              bins+=("$extract_dir/$root/bin/$b")
+            fi
+          done
+          if [[ ${#bins[@]} -eq 0 ]]; then
+            echo "no staged binaries to smoke in $extract_dir/$root/bin" >&2
+            exit 1
+          fi
+          bash distribution/macos/smoke-releaseability.sh "${bins[@]}"
+
+      - name: Upload release bundle artifacts
+        # actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}loctree-${{ needs.verify.outputs.version }}-${{ matrix.target }}${{ matrix.artifact_suffix }}
+          path: |
+            dist/release-bundles/${{ needs.verify.outputs.version }}/loctree-${{ needs.verify.outputs.version }}-${{ matrix.target }}${{ matrix.artifact_suffix }}.tar.gz
+            dist/release-bundles/${{ needs.verify.outputs.version }}/loctree-${{ needs.verify.outputs.version }}-${{ matrix.target }}${{ matrix.artifact_suffix }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Upload per-platform loctree-lsp asset
+        if: matrix.lsp_asset != ''
+        # actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}loctree-lsp-asset-${{ matrix.target }}
+          path: |
+            dist/release-bundles/${{ needs.verify.outputs.version }}/${{ matrix.lsp_asset }}
+            dist/release-bundles/${{ needs.verify.outputs.version }}/${{ matrix.lsp_asset }}.sha256
+          # Fail-closed: a missing plugin runtime asset must stop the release,
+          # not produce a quietly incomplete one.
+          if-no-files-found: error
+
+  assemble:
+    name: Verify and combine bundles
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      ASSET_DIR: ${{ github.workspace }}/release-assets
+    steps:
+      - name: Download bundle artifacts
+        # actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: ${{ env.ASSET_DIR }}
+          pattern: ${{ env.ARTIFACT_PREFIX }}loctree-*
+          merge-multiple: true
+
+      - name: Verify the complete asset set
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$ASSET_DIR"
+
+          # Combined bundles. fetch-release-lsp.js builds this exact name from
+          # `loctree-${version}-${target}.tar.gz` and extracts
+          # `loctree-${version}-${target}/bin/loctree-lsp`; client.ts's
+          # archiveAssetName()/archiveRootDir() agree byte-for-byte.
+          ARCHIVES=(
+            "loctree-${VERSION}-aarch64-apple-darwin.tar.gz"
+            "loctree-${VERSION}-x86_64-apple-darwin.tar.gz"
+            "loctree-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "loctree-${VERSION}-x86_64-unknown-linux-musl-core.tar.gz"
+            "loctree-${VERSION}-x86_64-pc-windows-msvc.tar.gz"
+          )
+          # Raw per-platform runtimes. These are PlatformAsset.assetName()'s
+          # return values, and the lsp_asset column of vscode-extension.yml.
+          LSP_ASSETS=(
+            loctree-lsp-darwin-arm64
+            loctree-lsp-darwin-x64
+            loctree-lsp-linux-x64
+            loctree-lsp-windows-x64.exe
+          )
+
+          missing=0
+          for asset in "${ARCHIVES[@]}" "${LSP_ASSETS[@]}"; do
+            for path in "$asset" "$asset.sha256"; do
+              if [[ ! -s "$path" ]]; then
+                echo "::error::missing or empty release asset: $path"
+                missing=1
+              fi
+            done
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            echo "::error::Incomplete asset set for v${VERSION}."
+            exit 1
+          fi
+
+          # The archive contract is the path the plugins extract, not just the
+          # file name. Assert it rather than trusting the bundle build.
+          for asset in "${ARCHIVES[@]}"; do
+            root="${asset%.tar.gz}"
+            member="$root/bin/loctree-lsp"
+            if [[ "$asset" == *-windows-msvc.tar.gz ]]; then
+              member="${member}.exe"
+            fi
+            # Do not pipe a full tar listing into grep -q under pipefail: grep
+            # exits at the match and tar then dies on SIGPIPE, producing a
+            # false "missing member" result for a valid archive.
+            if ! tar -tzf "$asset" "$member" >/dev/null; then
+              echo "::error::$asset does not contain $member"
+              exit 1
+            fi
+          done
+
+          # Every sidecar must actually describe its asset.
+          for asset in "${ARCHIVES[@]}" "${LSP_ASSETS[@]}"; do
+            expected="$(awk '{print $1; exit}' "$asset.sha256")"
+            actual="$(sha256sum "$asset" | awk '{print $1}')"
+            if [[ "$expected" != "$actual" ]]; then
+              echo "::error::sha256 sidecar mismatch for $asset: sidecar=$expected actual=$actual"
+              exit 1
+            fi
+          done
+
+          # The raw loctree-lsp assets must be the very binaries inside the
+          # matching archives. Same-version is worth little if the two delivery
+          # paths can drift.
+          declare -A PAIRS=(
+            [loctree-lsp-darwin-arm64]="loctree-${VERSION}-aarch64-apple-darwin"
+            [loctree-lsp-darwin-x64]="loctree-${VERSION}-x86_64-apple-darwin"
+            [loctree-lsp-linux-x64]="loctree-${VERSION}-x86_64-unknown-linux-gnu"
+            [loctree-lsp-windows-x64.exe]="loctree-${VERSION}-x86_64-pc-windows-msvc"
+          )
+          work="$RUNNER_TEMP/archive-lsp"
+          for raw in "${!PAIRS[@]}"; do
+            root="${PAIRS[$raw]}"
+            rm -rf "$work"
+            mkdir -p "$work"
+            member="$root/bin/loctree-lsp"
+            if [[ "$raw" == *.exe ]]; then
+              member="${member}.exe"
+            fi
+            tar -xzf "$root.tar.gz" -C "$work" "$member"
+            a="$(sha256sum "$raw" | awk '{print $1}')"
+            b="$(sha256sum "$work/$member" | awk '{print $1}')"
+            if [[ "$a" != "$b" ]]; then
+              echo "::error::$raw differs from $root/bin/loctree-lsp ($a != $b)"
+              exit 1
+            fi
+            echo "ok: $raw == $root/bin/loctree-lsp ($a)"
+          done
+
+          # Reject unexpected files before uploading the entire directory.
+          shopt -s dotglob
+          files=(*)
+          if (( ${#files[@]} != 2 * (${#ARCHIVES[@]} + ${#LSP_ASSETS[@]}) )); then
+            echo "::error::unexpected files in the asset directory"
+            exit 1
+          fi
+          sha256sum "${ARCHIVES[@]}" "${LSP_ASSETS[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          echo "--- SHA256SUMS ---"
+          cat SHA256SUMS
+
+      - name: Upload verified bundles
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}bundles-${{ env.VERSION }}
+          path: ${{ env.ASSET_DIR }}
+          if-no-files-found: error
