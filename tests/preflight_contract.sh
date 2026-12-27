@@ -5,7 +5,7 @@ set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 bash "$ROOT_DIR/tests/crates_io_index_wait_contract.sh"
-bash "$ROOT_DIR/tests/installer_registry_test.sh" "$ROOT_DIR/public_dist/install.sh"
+bash "$ROOT_DIR/distribution/tests/installer_registry_test.sh" "$ROOT_DIR/public_dist/install.sh"
 dry_run="$(make -sn -C "$ROOT_DIR" preflight)"
 test_dry_run="$(make -sn -C "$ROOT_DIR" test | tail -n 1)"
 
@@ -98,7 +98,9 @@ done
 
 CI_WORKFLOW="$ROOT_DIR/.github/workflows/ci.yml"
 ci_executable="$(sed 's/[[:space:]]*#.*$//' "$CI_WORKFLOW")"
-if ! printf '%s\n' "$ci_executable" | grep -Fq 'pull_request: {}'; then
+ci_pull_request="$(printf '%s\n' "$ci_executable" | sed -n '/^  pull_request:/,/^[^ ]/p')"
+if ! printf '%s\n' "$ci_pull_request" | grep -Eq '^    types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft\][[:space:]]*$' ||
+  printf '%s\n' "$ci_pull_request" | grep -Eq '^    (branches|branches-ignore|paths|paths-ignore):'; then
   echo "CI does not cover internal pull requests to stacked base branches" >&2
   exit 1
 fi
@@ -119,8 +121,8 @@ if printf '%s\n' "$ci_executable" | grep -Eq 'self-hosted|runner-private'; then
   exit 1
 fi
 if ! printf '%s\n' "$ci_executable" | grep -Eq \
-  "^[[:space:]]+if:[[:space:]]+github.event_name != 'pull_request' \\|\\| github.event.pull_request.head.repo.full_name == github.repository[[:space:]]*$"; then
-  echo "self-hosted CI is not guarded from fork pull requests" >&2
+  "^[[:space:]]+if:[[:space:]]+github.event_name != 'pull_request' \\|\\| \\(!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository\\)[[:space:]]*$"; then
+  echo "CI is not guarded from draft and fork pull requests" >&2
   exit 1
 fi
 

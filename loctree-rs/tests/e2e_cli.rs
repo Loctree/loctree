@@ -111,7 +111,10 @@ fn fixtures_path() -> PathBuf {
 fn loctree() -> Command {
     let mut cmd = cargo_bin_cmd!("loctree");
     cmd.env("LOCT_OPEN_BROWSER", "0");
-    cmd.env("LOCT_CACHE_DIR", test_cache_dir());
+    cmd.env("HOME", test_cache_dir())
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
+        .env("LOCT_CACHE_DIR", test_cache_dir());
     cmd.env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1");
     cmd
 }
@@ -122,7 +125,10 @@ fn loctree() -> Command {
 fn loct() -> Command {
     let mut cmd = cargo_bin_cmd!("loct");
     cmd.env("LOCT_OPEN_BROWSER", "0");
-    cmd.env("LOCT_CACHE_DIR", test_cache_dir());
+    cmd.env("HOME", test_cache_dir())
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
+        .env("LOCT_CACHE_DIR", test_cache_dir());
     cmd.env(loctree::snapshot::LOCT_ALLOW_NON_GIT_ROOT_ENV, "1");
     cmd
 }
@@ -2675,15 +2681,28 @@ mod auto_scan {
             .expect("snapshot.db or legacy snapshot.json should exist in cache")
     }
 
-    /// Quiet context exports may name the resolved atlas directory. Scan
-    /// progress and other diagnostics stay forbidden on that path.
-    fn context_stderr_is_only_atlas_notice(stderr: &[u8]) -> bool {
-        String::from_utf8_lossy(stderr).lines().all(|line| {
+    /// Context exports may name the resolved atlas directory, and the first
+    /// export without a snapshot announces its cold scan once. Any other
+    /// diagnostic (scan summaries, progress, stale reuse) stays forbidden, and
+    /// a warm or silenced call must not repeat the cold-scan notice.
+    fn context_stderr_is_only_atlas_and_cold_scan_notice(
+        stderr: &[u8],
+        expect_cold_scan_notice: bool,
+    ) -> bool {
+        const COLD_SCAN: &str = "[loct][context] no snapshot found in ";
+        let text = String::from_utf8_lossy(stderr);
+        let mut cold_notices = 0;
+        let only_known = text.lines().all(|line| {
             let line = line.trim();
+            if line.starts_with(COLD_SCAN) && line.contains(", scanning...") {
+                cold_notices += 1;
+                return true;
+            }
             line.is_empty()
                 || line.starts_with("atlas_dir: ")
                 || line.starts_with("stale in-tree context atlas at ")
-        })
+        });
+        only_known && cold_notices == usize::from(expect_cold_scan_notice)
     }
 
     #[test]
@@ -2705,24 +2724,29 @@ mod auto_scan {
         ).unwrap();
         commit_all(temp.path(), "shell resolution fixture");
 
-        // Initial, cached and explicit fresh exports must all stay silent.
-        for args in [
-            vec!["context", "--full", "--markdown", "--no-aicx"],
-            vec!["context", "--full", "--markdown", "--no-aicx"],
-            vec!["--fresh", "context", "--json", "--no-aicx"],
-            vec![
-                "--verbose",
-                "--quiet",
-                "--fresh",
-                "context",
-                "--json",
-                "--no-aicx",
-            ],
+        // The first export pays for the cold scan and says so on stderr, once.
+        // Cached, forced-fresh and explicitly quiet exports stay silent, and the
+        // payload on stdout is never mixed with any of it.
+        for (args, expect_cold_scan_notice) in [
+            (vec!["context", "--full", "--markdown", "--no-aicx"], true),
+            (vec!["context", "--full", "--markdown", "--no-aicx"], false),
+            (vec!["--fresh", "context", "--json", "--no-aicx"], false),
+            (
+                vec![
+                    "--verbose",
+                    "--quiet",
+                    "--fresh",
+                    "context",
+                    "--json",
+                    "--no-aicx",
+                ],
+                false,
+            ),
         ] {
             let output = loct()
                 .current_dir(temp.path())
                 .env("LOCT_CACHE_DIR", cache.path())
-                .args(args)
+                .args(&args)
                 .output()
                 .unwrap();
             assert!(
@@ -2731,11 +2755,19 @@ mod auto_scan {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
-                context_stderr_is_only_atlas_notice(&output.stderr),
-                "{}",
+                context_stderr_is_only_atlas_and_cold_scan_notice(
+                    &output.stderr,
+                    expect_cold_scan_notice
+                ),
+                "{args:?} expected cold-scan notice: {expect_cold_scan_notice}; stderr: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(!output.stdout.is_empty());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(!stdout.is_empty());
+            assert!(
+                !stdout.contains("no snapshot found") && !stdout.contains("scan completed"),
+                "{args:?} leaked progress into stdout"
+            );
         }
 
         let snapshot = snapshot_from_cache(temp.path(), cache.path());
@@ -2839,7 +2871,7 @@ mod auto_scan {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            context_stderr_is_only_atlas_notice(&output.stderr),
+            context_stderr_is_only_atlas_and_cold_scan_notice(&output.stderr, false),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -5289,7 +5321,7 @@ mod management_commands {
     ) -> std::path::PathBuf {
         let dir = cache.join("checkouts").join(spec.checkout_id);
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("snapshot.db");
+        let db_path = dir.join(loctree::snapshot_db::SNAPSHOT_DB_FILE);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.pragma_update(None, "user_version", 1i64).unwrap();
         conn.execute_batch(

@@ -102,14 +102,14 @@ impl Suppressions {
     }
 
     fn try_load_from_path(path: &Path) -> Result<Self, String> {
-        let content = match std::fs::read_to_string(path) {
+        let content = match crate::fs_utils::read_source_file(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
             Err(error) => return Err(format!("Cannot read {}: {error}", path.display())),
         };
-        let value: Self = toml::from_str(&content)
+        let value: Self = crate::config::parse_toml(&content)
             .map_err(|error| format!("Cannot parse {}: {error}", path.display()))?;
         for rule in &value.items {
             validate_rule(&rule.suppression_type, &rule.symbol, rule.file.as_deref())

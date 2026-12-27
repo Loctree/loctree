@@ -71,7 +71,13 @@ pub struct ExtractedResolverConfig {
 impl TsPathResolver {
     pub(crate) fn from_tsconfig(root: &Path) -> Option<Self> {
         let ts_path = find_tsconfig(root)?;
-        let json = load_tsconfig_recursive(&ts_path)?;
+        Self::from_config_path(root, &ts_path)
+    }
+
+    /// Keep alias targets relative to their config, but emit paths in the
+    /// same coordinates as the rest of the scan, including sibling packages.
+    pub(crate) fn from_config_path(root: &Path, ts_path: &Path) -> Option<Self> {
+        let json = load_tsconfig_recursive(ts_path, &mut HashSet::new())?;
         let compiler = json
             .get("compilerOptions")
             .and_then(|v| v.as_object())
@@ -837,8 +843,11 @@ pub(crate) fn find_tsconfig(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn load_tsconfig_recursive(ts_path: &Path) -> Option<Value> {
-    let content = std::fs::read_to_string(ts_path).ok()?;
+fn load_tsconfig_recursive(ts_path: &Path, seen: &mut HashSet<PathBuf>) -> Option<Value> {
+    if seen.len() >= 64 || !seen.insert(ts_path.canonicalize().ok()?) {
+        return None;
+    }
+    let content = crate::fs_utils::read_source_file(ts_path).ok()?;
     let mut current: Value = parse_tsconfig_value(&content)?;
 
     if let Some(ext) = current.get("extends").and_then(|v| v.as_str()) {
@@ -851,7 +860,7 @@ fn load_tsconfig_recursive(ts_path: &Path) -> Option<Value> {
                 .unwrap_or_else(|| PathBuf::from(ext))
         };
         if base_path.exists()
-            && let Some(parent) = load_tsconfig_recursive(&base_path)
+            && let Some(parent) = load_tsconfig_recursive(&base_path, seen)
         {
             if let (Some(child_co), Some(parent_co)) = (
                 current
@@ -919,7 +928,7 @@ fn load_package_exports(root: &Path) -> Option<HashMap<String, String>> {
         return None;
     }
 
-    let content = std::fs::read_to_string(&package_json_path).ok()?;
+    let content = crate::fs_utils::read_source_file(&package_json_path).ok()?;
     let json: Value = serde_json::from_str(&content).ok()?;
 
     let exports = json.get("exports")?;
@@ -989,7 +998,7 @@ fn load_sveltekit_aliases(root: &Path) -> HashMap<String, String> {
             continue;
         }
 
-        let content = match std::fs::read_to_string(&config_path) {
+        let content = match crate::fs_utils::read_source_file(&config_path) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -1084,7 +1093,7 @@ fn load_vite_aliases(root: &Path) -> HashMap<String, PathBuf> {
             continue;
         }
 
-        let content = match std::fs::read_to_string(&config_path) {
+        let content = match crate::fs_utils::read_source_file(&config_path) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -1729,7 +1738,7 @@ fn find_workspace_root_dir_uncached(crate_root: &Path, root: &Path) -> Option<Pa
     let start = canonicalize_cached(crate_root)?;
     for directory in start.ancestors().take_while(|dir| dir.starts_with(&root)) {
         if has_case_exact_file(directory, "Cargo.toml")
-            && let Ok(content) = std::fs::read_to_string(directory.join("Cargo.toml"))
+            && let Ok(content) = crate::fs_utils::read_source_file(directory.join("Cargo.toml"))
             && content.contains("[workspace]")
         {
             return Some(directory.to_owned());
@@ -1869,7 +1878,7 @@ fn get_declared_dependencies(manifest_path: &Path) -> Arc<HashSet<String>> {
     }
 
     let mut deps = HashSet::new();
-    if let Ok(content) = std::fs::read_to_string(manifest_path)
+    if let Ok(content) = crate::fs_utils::read_source_file(manifest_path)
         && let Ok(value) = toml::from_str::<toml::Value>(&content)
     {
         for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -1912,7 +1921,7 @@ fn get_local_mod_declarations(crate_root: &Path) -> Arc<HashSet<String>> {
             continue;
         }
         let path = crate_root.join(entry_name);
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Ok(content) = crate::fs_utils::read_source_file(&path) else {
             continue;
         };
         collect_declared_mods(&content, &mut mods);

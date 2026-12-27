@@ -80,6 +80,9 @@ fn scanned_repo() -> ScannedRepo {
         .current_dir(root)
         // Keep every artifact inside the tempdir, away from the shared cache
         // (and outside the checkout, which the DB-first store refuses).
+        .env("HOME", fixture_cache_dir(root))
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
         .env("LOCT_CACHE_DIR", fixture_cache_dir(root))
         .assert()
         .success();
@@ -93,6 +96,9 @@ fn context_output(root: &Path, aicx_binary: &str) -> String {
     let output = loct()
         .arg("context")
         .current_dir(root)
+        .env("HOME", fixture_cache_dir(root))
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
         .env("LOCT_CACHE_DIR", fixture_cache_dir(root))
         .env("LOCT_AICX_BINARY", aicx_binary)
         .output()
@@ -114,6 +120,9 @@ fn local_identity(root: &Path) -> (String, String, String) {
         .arg("json")
         .arg(root)
         .current_dir(root)
+        .env("HOME", fixture_cache_dir(root))
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
         .env("LOCT_CACHE_DIR", fixture_cache_dir(root))
         .output()
         .expect("run loct anchors");

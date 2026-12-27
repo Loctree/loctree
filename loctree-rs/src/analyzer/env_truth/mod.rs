@@ -118,11 +118,28 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
     // ranking entirely and compared key-by-key in template-drift mode below.
     let mut template_keys: Vec<(String, Vec<String>)> = Vec::new();
 
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut declaration_root = |path: &Path| {
+        let root = config
+            .roots
+            .iter()
+            .find(|root| path.starts_with(root))
+            .unwrap_or(&scan_root);
+        let allowed = dotenv::declaration_input(root, path).is_some();
+        if !allowed {
+            excluded.insert(io_helpers::relativize(path, root));
+        }
+        allowed.then_some(root)
+    };
+
     // Sensors — order doesn't matter for correctness; sources merge by name.
     for path in &candidates.dotenv {
+        let Some(root) = declaration_root(path) else {
+            continue;
+        };
         let pairs = dotenv::parse_dotenv_file(
             path,
-            &scan_root,
+            root,
             *table.get(&EnvSourceKind::DotEnv).unwrap_or(&30),
             false,
         );
@@ -137,11 +154,11 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         push_pairs(&mut bucket, pairs);
     }
     for path in &candidates.envrc {
-        let pairs = dotenv::parse_envrc_file(
-            path,
-            &scan_root,
-            *table.get(&EnvSourceKind::EnvRc).unwrap_or(&8),
-        );
+        let Some(root) = declaration_root(path) else {
+            continue;
+        };
+        let pairs =
+            dotenv::parse_envrc_file(path, root, *table.get(&EnvSourceKind::EnvRc).unwrap_or(&8));
         push_pairs(&mut bucket, pairs);
     }
     for path in &candidates.dockerfile {
@@ -166,12 +183,12 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
     // Resolve env_file: chain references — parse those dotenv files at the
     // DockerComposeEnvFile rank so they don't merge with regular dotenvs.
     for path in &env_file_chain {
-        if !path.exists() {
+        let Some(root) = declaration_root(path) else {
             continue;
-        }
+        };
         let pairs = dotenv::parse_dotenv_file(
             path,
-            &scan_root,
+            root,
             *table
                 .get(&EnvSourceKind::DockerComposeEnvFile)
                 .unwrap_or(&45),
@@ -345,6 +362,13 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
             authority,
         };
         warnings::compute_warnings(&mut decl, has_env_contracts, config.stale_threshold_days);
+        // The comparison is finished. Do not retain a value fingerprint in
+        // the public report, even for callers logging it via Debug.
+        for source in &mut decl.sources {
+            if let ValuePresence::Plain { value_hash } = &mut source.value_present {
+                *value_hash = String::new();
+            }
+        }
         declarations.push(decl);
     }
 
@@ -378,6 +402,10 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
         .map(|d| d.name.as_str())
         .collect();
     let mut template_drift: Vec<TemplateDrift> = Vec::new();
+    // Absence cannot be inferred from live files we were not allowed to read.
+    if !excluded.is_empty() {
+        template_keys.clear();
+    }
     for (template_path, keys) in &template_keys {
         let template_dir = Path::new(template_path)
             .parent()
@@ -431,7 +459,11 @@ pub fn compute_env_truth(config: &ComputeConfig, snapshot: Option<&Snapshot>) ->
     for (kind, rank) in &table {
         precedence_table_out.insert(kind_to_key(*kind).into(), *rank);
     }
+    if !excluded.is_empty() {
+        warnings_by_kind.insert("excluded_env_files".into(), excluded.len());
+    }
     let summary = EnvTruthSummary {
+        excluded_files: excluded.into_iter().collect(),
         total_declarations: declarations.len(),
         total_sources,
         orphan_reads: orphan_reads.len(),
@@ -557,9 +589,7 @@ const ENV_TRUTH_HARD_BYTES: usize = 32_767;
 pub struct RenderOptions {
     /// Full per-declaration dump (`--all`).
     pub all: bool,
-    /// Show `sha256:` value hashes (`--hashes`). Hidden by default — the
-    /// hash reads like a value at a glance and is only useful when
-    /// comparing sources by eye.
+    /// Legacy flag. Reports explicitly acknowledge the redaction.
     pub show_hashes: bool,
     /// Optional per-section entry limit (`--limit`).
     pub limit: Option<usize>,
@@ -586,6 +616,13 @@ pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String 
         report.summary.total_sources,
         report.summary.orphan_reads
     ));
+    if !report.summary.excluded_files.is_empty() {
+        md.push_str(&format!(
+            "- Skipped {} private, ignored or unreadable files. Template drift unknown. {}\n",
+            report.summary.excluded_files.len(),
+            report.summary.excluded_files.join(", ")
+        ));
+    }
     if !report.summary.warnings_by_kind.is_empty() {
         md.push_str("\n### Warnings by kind\n\n");
         md.push_str("| Kind | Count |\n|---|---|\n");
@@ -636,7 +673,7 @@ pub fn render_markdown(report: &EnvTruthReport, opts: &RenderOptions) -> String 
         md
     } else {
         md.push_str(
-            "\n> Top-problems view. Run `loct env-truth --all` for the full declaration dump, `--hashes` for value hashes.\n",
+            "\n> Top-problems view. Run `loct env-truth --all` for the full declaration dump. Values and hashes are withheld.\n",
         );
         crate::output_budget::cap_to(&md, ENV_TRUTH_SOFT_BYTES, ENV_TRUTH_HARD_BYTES)
     }
@@ -803,10 +840,9 @@ fn render_template_drift(report: &EnvTruthReport, md: &mut String) {
 
 fn render_value_presence(v: &ValuePresence, show_hashes: bool) -> String {
     match v {
-        // Label hashes explicitly so the displayed prefix cannot be mistaken for a value.
-        ValuePresence::Plain { value_hash } => {
+        ValuePresence::Plain { .. } => {
             if show_hashes {
-                format!("plain hash `sha256:{value_hash}`")
+                "plain (hash sha256: withheld)".into()
             } else {
                 "plain".into()
             }

@@ -1256,7 +1256,7 @@ fn synthetic_untracked_slice_leaf(
         .strip_prefix(root)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| target.trim_start_matches("./").replace('\\', "/"));
-    let text = std::fs::read_to_string(&candidate).ok()?;
+    let text = crate::fs_utils::read_source_file(&candidate).ok()?;
     let loc = text.lines().count();
     let language = candidate
         .extension()

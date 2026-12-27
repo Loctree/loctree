@@ -545,7 +545,7 @@ pub fn resolve_shell_source(spec: &str, file_path: &Path, root: &Path) -> Option
     let mut expanded = clean_spec.to_string();
     if clean_spec.contains('$') {
         let vars = if file_path.exists() && file_path.is_file() {
-            std::fs::read_to_string(file_path)
+            crate::fs_utils::read_source_file(file_path)
                 .map(|content| extract_variable_assignments(&content))
                 .unwrap_or_default()
         } else {

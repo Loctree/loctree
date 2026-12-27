@@ -7,7 +7,6 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::io;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -92,7 +91,7 @@ pub fn scan_css_layout(root: &Path, opts: &LayoutmapOptions) -> io::Result<Vec<L
             continue;
         }
 
-        let content = match fs::read_to_string(path) {
+        let content = match crate::fs_utils::read_source_file(path) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -184,7 +183,7 @@ pub fn detect_tailwind(root: &Path) -> bool {
             return true;
         }
         if name == "package.json" {
-            if let Ok(content) = fs::read_to_string(path)
+            if let Ok(content) = crate::fs_utils::read_source_file(path)
                 && content.contains("tailwindcss")
             {
                 return true;
@@ -193,7 +192,7 @@ pub fn detect_tailwind(root: &Path) -> bool {
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if matches!(ext, "css" | "scss" | "sass" | "less")
-            && let Ok(content) = fs::read_to_string(path)
+            && let Ok(content) = crate::fs_utils::read_source_file(path)
             && (content.contains("@import \"tailwindcss")
                 || content.contains("@import 'tailwindcss")
                 || content.contains("@tailwind "))
@@ -214,7 +213,7 @@ pub fn detect_tailwind(root: &Path) -> bool {
 /// interpreted as globs, to avoid a wrong substring match masquerading as a
 /// glob match.
 fn gitignore_patterns(root: &Path) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(root.join(".gitignore")) else {
+    let Ok(content) = crate::fs_utils::read_source_file(root.join(".gitignore")) else {
         return Vec::new();
     };
     content

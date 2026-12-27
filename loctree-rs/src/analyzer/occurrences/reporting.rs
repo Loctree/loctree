@@ -61,8 +61,13 @@ impl OccurrenceResults {
     /// same query produces the same total order on every call, including from
     /// loctree-lsp and loctree-mcp, which page through this same function.
     pub fn rank_occurrences(&mut self) {
-        self.occurrences
-            .sort_by(|a, b| rank_key(a).cmp(&rank_key(b)));
+        let name = matches!(self.match_mode, super::MatchMode::Regex)
+            && super::uses_token_boundaries(&self.query, false);
+        self.occurrences.sort_by(|a, b| {
+            (name && a.partial_identifier)
+                .cmp(&(name && b.partial_identifier))
+                .then_with(|| rank_key(a).cmp(&rank_key(b)))
+        });
     }
 
     /// Apply [`ReportOptions`] in place. Must be called on the full result set

@@ -8,38 +8,64 @@
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use super::io_helpers::{hash_value, mtime_info, relativize};
 use super::precedence::refine_dotenv_rank;
 use super::types::{EnvSource, EnvSourceKind, ValuePresence};
 
-/// Parse a single `.env*` file into its declarations. Lines that fail to
-/// parse are silently skipped (logging is the orchestrator's job).
-pub fn parse_dotenv_file(
+/// The only exception to private source reads. Only dotenv declarations
+/// may cross this boundary, never file contents or right-hand sides.
+/// Compose can reference arbitrary paths, so check both names and the root.
+pub(super) fn parse_dotenv_file(
     path: &Path,
     root: &Path,
     base_rank: u8,
     is_envrc: bool,
 ) -> Vec<(String, EnvSource)> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
+    let Some(input) = declaration_input(root, path) else {
+        return Vec::new();
+    };
+    let Ok(file) = std::fs::File::open(input.as_path()) else {
+        return Vec::new();
     };
     let rel = relativize(path, root);
     let (mtime, age) = mtime_info(path);
     let mtime_str = mtime.unwrap_or_default();
     let mut out = Vec::new();
-    for (idx, raw_line) in raw.lines().enumerate() {
-        let Some((name, value)) = parse_line(raw_line) else {
-            continue;
+    let mut lines = BufReader::new(file).lines().enumerate();
+    while let Some((idx, line)) = lines.next() {
+        let Ok(mut line) = line else {
+            return Vec::new();
         };
-        let presence = if value.is_empty() {
-            ValuePresence::Empty
-        } else {
-            ValuePresence::Plain {
-                value_hash: hash_value(&value),
+        // Consume a logical assignment before looking for another key. Even
+        // malformed or unterminated values must not turn into declarations.
+        if !line.trim_start().starts_with('#')
+            && let Some((_, rhs)) = line.split_once('=')
+        {
+            let rhs = rhs.trim_start();
+            let quote = rhs
+                .chars()
+                .next()
+                .filter(|ch| matches!(ch, '"' | '\'' | '`'));
+            let mut continued = match quote {
+                Some(q) => !has_closing_quote(&rhs[1..], q),
+                None => line_continues(rhs),
+            };
+            while continued {
+                let Some((_, next)) = lines.next() else { break };
+                let Ok(next) = next else { return Vec::new() };
+                continued = match quote {
+                    Some(q) => !has_closing_quote(&next, q),
+                    None => line_continues(&next),
+                };
+                line.push('\n');
+                line.push_str(&next);
             }
+        }
+        let Some((name, presence)) = parse_line(&line) else {
+            continue;
         };
         let kind = if is_envrc {
             EnvSourceKind::EnvRc
@@ -68,9 +94,39 @@ pub fn parse_dotenv_file(
     out
 }
 
-/// Parse one `.env`-style line. Returns `Some((name, value))` for valid
-/// declarations, `None` for blank/comment lines or malformed input.
-fn parse_line(line: &str) -> Option<(String, String)> {
+/// Keep credentials and key files outside the exception even when
+/// supplied by a Compose env_file directive or hidden behind a symlink.
+pub(super) fn declaration_input(
+    root: &Path,
+    path: &Path,
+) -> Option<crate::fs_utils::SanitizedPath> {
+    let input = crate::fs_utils::SanitizedPath::within(root, path).ok()?;
+    (allowed_input(path) && allowed_input(input.as_path()) && input.as_path().is_file())
+        .then_some(input)
+}
+
+fn allowed_input(path: &Path) -> bool {
+    crate::fs_utils::private_source_kind(path) != Some(crate::fs_utils::PrivateSource::Credential)
+}
+
+fn has_closing_quote(line: &str, quote: char) -> bool {
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            return true;
+        }
+        if ch == '\\' {
+            chars.next();
+        }
+    }
+    false
+}
+
+fn line_continues(line: &str) -> bool {
+    line.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
+}
+
+fn parse_line(line: &str) -> Option<(String, ValuePresence)> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
@@ -87,7 +143,14 @@ fn parse_line(line: &str) -> Option<(String, String)> {
     }
     let value_raw = rest[eq_idx + 1..].trim();
     let value = strip_quotes(value_raw);
-    Some((name, value))
+    let presence = if value.is_empty() {
+        ValuePresence::Empty
+    } else {
+        ValuePresence::Plain {
+            value_hash: hash_value(value),
+        }
+    };
+    Some((name, presence))
 }
 
 fn is_valid_env_name(s: &str) -> bool {
@@ -101,20 +164,20 @@ fn is_valid_env_name(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn strip_quotes(value: &str) -> String {
+fn strip_quotes(value: &str) -> &str {
     if value.len() >= 2 {
         let bytes = value.as_bytes();
         let first = bytes[0];
         let last = bytes[bytes.len() - 1];
         if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            return value[1..value.len() - 1].to_string();
+            return &value[1..value.len() - 1];
         }
     }
     // Strip trailing inline comment for unquoted values: `KEY=val # comment`.
     if let Some(idx) = value.find(" #") {
-        return value[..idx].trim().to_string();
+        return value[..idx].trim();
     }
-    value.to_string()
+    value
 }
 
 /// `.envrc` support is a thin wrapper around `parse_dotenv_file` — direnv

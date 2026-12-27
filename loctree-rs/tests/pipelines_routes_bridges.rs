@@ -979,6 +979,97 @@ export async function testOnlyProbe() {
 }
 
 #[test]
+fn commands_match_exposed_tauri_names_and_ignore_rust_strings() {
+    let project = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let root = project.path();
+
+    write(
+        root,
+        "package.json",
+        r#"{"name":"demo","dependencies":{"@tauri-apps/api":"^2.0.0"}}"#,
+    );
+    write(
+        root,
+        "src-tauri/Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\ntauri = \"2\"\n",
+    );
+    // Omit generate_handler! so registration filtering cannot hide a false handler.
+    write(
+        root,
+        "src-tauri/src/lib.rs",
+        r##"
+const LABEL: &str = "café 🦀";
+// Zażółć gęślą jaźń
+#[tauri::command(rename = "env_has")]
+pub async fn check_variable() {}
+
+#[tauri::command(
+    rename_all = "snake_case",
+    /* public name */ rename = "env_read",
+)]
+pub fn read_variable() {}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn list_variables() {}
+
+#[tauri::command]
+pub fn ping() {}
+
+const EXAMPLE: &str = r#"
+#[tauri::command]
+pub fn string_only() {}
+"#;
+"##,
+    );
+    write(
+        root,
+        "src/api.ts",
+        r#"
+import { invoke } from "@tauri-apps/api/core";
+invoke("env_has");
+invoke("env_read");
+invoke("list_variables");
+invoke("ping");
+invoke("string_only");
+invoke("unknown_action");
+"#,
+    );
+
+    let commands = |args: &[&str]| {
+        let output = loct(root, cache.path())
+            .env("HOME", home.path())
+            .args(args)
+            .assert()
+            .success();
+        let mut bridges: Vec<loctree::snapshot::CommandBridge> =
+            serde_json::from_slice(&output.get_output().stdout).expect("command bridges");
+        bridges.sort_by(|a, b| a.name.cmp(&b.name));
+        bridges
+            .into_iter()
+            .map(|b| (b.name, b.has_handler, b.is_called))
+            .collect::<Vec<_>>()
+    };
+
+    let missing = vec![
+        ("string_only".to_owned(), false, true),
+        ("unknown_action".to_owned(), false, true),
+    ];
+    assert_eq!(commands(&["commands", "--missing-only", "--json"]), missing);
+
+    // In Tauri rename_all changes argument names, never the command name.
+    let mut expected = vec![
+        ("env_has".to_owned(), true, true),
+        ("env_read".to_owned(), true, true),
+        ("list_variables".to_owned(), true, true),
+        ("ping".to_owned(), true, true),
+    ];
+    expected.extend(missing);
+    assert_eq!(commands(&["commands", "--json"]), expected);
+}
+
+#[test]
 fn tauri_command_comments_and_channel_param_validation() {
     let tmp = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();

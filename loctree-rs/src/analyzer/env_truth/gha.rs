@@ -26,7 +26,7 @@ pub fn parse_workflow_file(
     env_rank: u8,
     secret_rank: u8,
 ) -> Vec<(String, EnvSource)> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::fs_utils::read_source_file(path) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
@@ -167,7 +167,7 @@ fn walk_strings<F: FnMut(&str)>(value: &Value, f: &mut F) {
 /// Inspect workflow shell blocks for environment reads. Workflow-level
 /// settings can be overridden by jobs and steps.
 pub fn parse_workflow_shell_reads(path: &Path, root: &Path) -> Vec<(String, EnvReadSite)> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::fs_utils::read_source_file(path) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };

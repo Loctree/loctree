@@ -9,6 +9,7 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches: [main, develop]
 
 # The default GITHUB_TOKEN is read-only for every job here; a job that has to
@@ -19,8 +20,14 @@ permissions:
 env:
   HEALTH_THRESHOLD: 60
 
+# A newer push to a pull request cancels its older run. Other runs never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   loctree-analysis:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:

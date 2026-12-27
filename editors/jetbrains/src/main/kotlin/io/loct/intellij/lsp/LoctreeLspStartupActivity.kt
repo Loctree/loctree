@@ -145,7 +145,7 @@ class LoctreeLspStartupActivity : ProjectActivity {
 
     companion object {
         private const val LOCTREE_DIR = ".loctree"
-        private const val SNAPSHOT_DB_FILE = "snapshot.db"
+        private const val SNAPSHOT_DB_FILE = "snapshot-v15.db"
         private const val PROJECTS_DIR = "projects"
         private const val CHECKOUTS_DIR = "checkouts"
         private const val CACHE_NAME = "loctree"

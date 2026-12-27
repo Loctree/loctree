@@ -44,6 +44,9 @@ fn git_fixture(files: &[(&str, &str)]) -> (TempDir, TempDir) {
 fn loct(cwd: &Path, cache: &Path) -> assert_cmd::Command {
     let mut cmd = cargo_bin_cmd!("loct");
     cmd.current_dir(cwd)
+        .env("HOME", cache)
+        .env("LOCT_AICX_BINARY", "/usr/bin/false")
+        .env("AICX_MCP_BINARY", "/usr/bin/false")
         .env("LOCT_CACHE_DIR", cache)
         .env("LOCT_NO_GITIGNORE", "1")
         .env("LOCT_OPEN_BROWSER", "0");
@@ -63,7 +66,10 @@ fn snapshot_db_counts(cache: &Path) -> BTreeMap<PathBuf, i64> {
             let path = entry.expect("cache entry").path();
             if path.is_dir() {
                 directories.push(path);
-            } else if path.file_name().is_some_and(|name| name == "snapshot.db") {
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == loctree::snapshot_db::SNAPSHOT_DB_FILE)
+            {
                 let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .expect("open snapshot.db read-only");
                 let count = conn

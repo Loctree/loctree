@@ -28,7 +28,7 @@ use super::types::{EnvSource, EnvSourceKind, ValuePresence};
 /// Parse a Helm `values*.yaml` file. Returns env declarations from any
 /// `env:` mapping found at any depth.
 pub fn parse_values_file(path: &Path, root: &Path, base_rank: u8) -> Vec<(String, EnvSource)> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::fs_utils::read_source_file(path) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };

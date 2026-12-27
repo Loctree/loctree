@@ -244,7 +244,7 @@ fn read_source(workspace_root: &Path, rel: &str) -> Option<String> {
     } else {
         workspace_root.join(path)
     };
-    std::fs::read_to_string(absolute).ok()
+    loctree::fs_utils::read_source_file(absolute).ok()
 }
 
 fn line_diagnostic(

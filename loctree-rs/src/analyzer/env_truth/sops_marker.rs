@@ -24,7 +24,7 @@ use super::types::{EnvSource, EnvSourceKind, ValuePresence};
 /// inside the encrypted payload — by design we cannot enumerate them).
 pub fn parse_sops_file(path: &Path, root: &Path, base_rank: u8) -> Option<(String, EnvSource)> {
     let mut head = String::new();
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = std::fs::File::open(crate::fs_utils::source_path(path).ok()?).ok()?;
     let mut buf = [0u8; 16 * 1024];
     let n = file.read(&mut buf).ok()?;
     head.push_str(&String::from_utf8_lossy(&buf[..n]));

@@ -25,7 +25,7 @@ const SNAPSHOT: &str = "snapshot.json";
 const OWNED: &[&str] = &[
     SNAPSHOT,
     VIEW,
-    "snapshot.reuse-fence",
+    crate::snapshot::REUSE_FENCE_FILE,
     "snapshot.used",
     "analysis.json",
     "findings.json",

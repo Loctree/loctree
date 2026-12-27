@@ -95,7 +95,7 @@ pub fn run_with_limit(
     } else {
         // Markdown is the default human surface; --md is the explicit flag.
         // Default view is "Top problems"; `--all` restores the full dump
-        // and `--hashes` reveals sha256 value hashes.
+        // and the legacy `--hashes` flag explains the redaction.
         let render_opts = RenderOptions {
             all: opts.all,
             show_hashes: opts.show_hashes,

@@ -65,7 +65,7 @@ pub fn detect_project_stack(project_root: &Path) -> ProjectStack {
 
 pub fn read_makefile_test_targets(project_root: &Path) -> Vec<String> {
     let path = project_root.join("Makefile");
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(content) = crate::fs_utils::read_source_file(path) else {
         return Vec::new();
     };
 
@@ -127,7 +127,7 @@ pub fn extract_ci_test_commands(project_root: &Path) -> Vec<String> {
         ) {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = crate::fs_utils::read_source_file(path) else {
             continue;
         };
         commands.extend(extract_run_commands_from_workflow(&content));
@@ -199,10 +199,10 @@ fn detect_python_stack(project_root: &Path) -> Option<ProjectStack> {
         .as_ref()
         .and_then(|value| value.get("tool"))
         .and_then(|value| value.as_table());
-    let requirements = std::fs::read_to_string(project_root.join("requirements.txt"))
+    let requirements = crate::fs_utils::read_source_file(project_root.join("requirements.txt"))
         .unwrap_or_default()
         .to_lowercase();
-    let tox = std::fs::read_to_string(project_root.join("tox.ini"))
+    let tox = crate::fs_utils::read_source_file(project_root.join("tox.ini"))
         .unwrap_or_default()
         .to_lowercase();
 
@@ -227,7 +227,7 @@ fn detect_node_stack(project_root: &Path) -> Option<ProjectStack> {
     if !package_json.exists() {
         return None;
     }
-    let content = std::fs::read_to_string(package_json).ok()?;
+    let content = crate::fs_utils::read_source_file(package_json).ok()?;
     let json: JsonValue = serde_json::from_str(&content).ok()?;
     let scripts = json.get("scripts").and_then(|value| value.as_object());
 
@@ -273,7 +273,7 @@ fn package_name_from_toml(value: &TomlTable) -> Option<String> {
 }
 
 fn parse_toml_file(path: &Path) -> Option<TomlTable> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = crate::fs_utils::read_source_file(path).ok()?;
     content.parse::<TomlTable>().ok()
 }
 

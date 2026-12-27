@@ -138,7 +138,7 @@ pub(crate) fn collect_shell_build_env(
                 .to_ascii_lowercase();
 
             if matches!(ext.as_str(), "sh" | "bash" | "zsh") {
-                if let Ok(content) = std::fs::read_to_string(path) {
+                if let Ok(content) = crate::fs_utils::read_source_file(path) {
                     let rel = relativize(path, &scan_root);
                     inv.files_scanned += 1;
                     let sourced = crate::semantic::shell::extract_shell_source_targets(&content);
@@ -146,7 +146,7 @@ pub(crate) fn collect_shell_build_env(
                     shell_files.push((rel, content, sourced, own_locals));
                 }
             } else if fname == "makefile" || fname == "gnumakefile" || ext == "mk" {
-                if let Ok(content) = std::fs::read_to_string(path) {
+                if let Ok(content) = crate::fs_utils::read_source_file(path) {
                     let rel = relativize(path, &scan_root);
                     let (mtime, age) = mtime_info(path);
                     inv.files_scanned += 1;
@@ -159,7 +159,7 @@ pub(crate) fn collect_shell_build_env(
                     );
                 }
             } else if (fname == "info.plist" || ext == "plist")
-                && let Ok(content) = std::fs::read_to_string(path)
+                && let Ok(content) = crate::fs_utils::read_source_file(path)
             {
                 let rel = relativize(path, &scan_root);
                 let (mtime, age) = mtime_info(path);

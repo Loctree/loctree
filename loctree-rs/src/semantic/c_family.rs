@@ -13,7 +13,6 @@ use crate::types::FileAnalysis;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Enrich the merged snapshot symbol graph with Swift/ObjC runtime dispatch
@@ -32,7 +31,7 @@ pub(crate) fn enrich_symbol_graph(
         let Some(source_path) = resolve_source_path(&file.path, roots) else {
             continue;
         };
-        let Ok(source) = fs::read_to_string(&source_path) else {
+        let Ok(source) = crate::fs_utils::read_source_file(&source_path) else {
             continue;
         };
         enrich_source(graph, &file.path, language, &source);
@@ -570,7 +569,7 @@ fn enrich_bridging_and_c_abi_edges(
                 }
             }
             if let Some(source_path) = resolve_source_path(&hdr.path, roots)
-                && let Ok(src) = fs::read_to_string(&source_path)
+                && let Ok(src) = crate::fs_utils::read_source_file(&source_path)
             {
                 for (name, line) in extract_header_c_decls(&src) {
                     if is_bridgeable_symbol_name(&name)
@@ -682,7 +681,7 @@ fn enrich_bridging_and_c_abi_edges(
         }
         let Ok(src) = resolve_source_path(&file.path, roots)
             .ok_or(())
-            .and_then(|p| fs::read_to_string(p).map_err(|_| ()))
+            .and_then(|p| crate::fs_utils::read_source_file(p).map_err(|_| ()))
         else {
             // Fallback for synthetic FileAnalysis entries without on-disk files (e.g. Zig export_fn/extern_fn)
             if ext == "zig" {

@@ -140,7 +140,8 @@ pub(super) fn pin_path(
     if !view.try_exists()? {
         let file = File::open(path)?;
         lock_file_bounded(&file, path, true, LockRole::Reader)?;
-        if !read_only {
+        // A legacy .loctree snapshot belongs to the checkout, not the cache.
+        if !read_only && path.starts_with(project_cache_dir(root)) {
             let marker = path.with_file_name("snapshot.used");
             let recent = marker
                 .metadata()
@@ -1720,7 +1721,7 @@ mod tests {
             super::super::test_env::EnvVarGuard::set_str(LOCT_CACHE_DIR_ENV, ".loctree");
         assert_eq!(
             project_cache_lock_path(project.path()),
-            project_cache_dir(project.path()).join("locks/.loctree.lock")
+            project_cache_dir(project.path()).join("locks/.loctree.v15.lock")
         );
     }
 

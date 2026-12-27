@@ -1080,7 +1080,6 @@ pub(crate) fn compose_context_pack_and_snapshot(
             }
             if !effective_opts.json {
                 pack.risk = RiskSlice::missing_snapshot();
-                merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
             }
         } else if !targets.is_empty() {
             // Snapshot-global facts (git status, importer map, project stack)
@@ -1117,7 +1116,6 @@ pub(crate) fn compose_context_pack_and_snapshot(
             dedup_memory(&mut pack.memory);
 
             merge_runtime_into_authority(&pack.runtime, &mut pack.authority);
-            merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
             merge_memory_into_authority(&pack.memory, &mut pack.authority);
         } else {
             pack.structural = compose_structural_slice(&effective_opts, &snapshot);
@@ -1137,10 +1135,10 @@ pub(crate) fn compose_context_pack_and_snapshot(
                 aicx_client.as_ref(),
             );
             merge_runtime_into_authority(&pack.runtime, &mut pack.authority);
-            merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
             merge_memory_into_authority(&pack.memory, &mut pack.authority);
         }
     }
+    finalize_context_commands(&mut pack, false);
     if bare_context && pack.scope.is_none() {
         enrich_repo_runtime_inventory(project_root, &snapshot, &mut pack.runtime);
         dedup_runtime(&mut pack.runtime);
@@ -1224,7 +1222,6 @@ pub fn compose_context_pack_from_snapshot(
     } else if targets.is_empty() && (effective_opts.changed || effective_opts.task.is_some()) {
         if !effective_opts.json {
             pack.risk = RiskSlice::missing_snapshot();
-            merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
         }
     } else if !targets.is_empty() {
         let shared = PackSharedIndex::default();
@@ -1259,7 +1256,6 @@ pub fn compose_context_pack_from_snapshot(
         dedup_memory(&mut pack.memory);
 
         merge_runtime_into_authority(&pack.runtime, &mut pack.authority);
-        merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
         merge_memory_into_authority(&pack.memory, &mut pack.authority);
     } else {
         pack.structural = compose_structural_slice(&effective_opts, snapshot);
@@ -1279,10 +1275,10 @@ pub fn compose_context_pack_from_snapshot(
             aicx_client.as_ref(),
         );
         merge_runtime_into_authority(&pack.runtime, &mut pack.authority);
-        merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
         merge_memory_into_authority(&pack.memory, &mut pack.authority);
     }
 
+    finalize_context_commands(&mut pack, false);
     if bare_context && pack.scope.is_none() {
         enrich_repo_runtime_inventory(project_root, snapshot, &mut pack.runtime);
         dedup_runtime(&mut pack.runtime);
@@ -1300,6 +1296,39 @@ pub fn compose_context_pack_from_snapshot(
     Ok(pack)
 }
 
+// Each target contributes candidates. Bound the combined list only after
+// merging, so empty scopes and snapshot-free packs get the same CLI guidance.
+fn finalize_context_commands(pack: &mut ContextPack, missing: bool) {
+    let action = &mut pack.action;
+    let commands = &mut action.next_safe_commands;
+    commands.truncate(3);
+    if missing {
+        commands.push("loct scan".into());
+    }
+    for example in [
+        "loct tree --files --match 'test|spec'",
+        "loct find --literal main --limit 20",
+        "loct repo-view",
+        "loct follow hotspots --limit 10",
+        "loct tree --depth 2",
+    ] {
+        if commands.len() == 5 {
+            break;
+        }
+        if !commands.iter().any(|cmd| cmd == example) {
+            commands.push(example.into());
+        }
+    }
+    action.next_safe_command_authorities = commands
+        .iter()
+        .map(|cmd| ActionAuthorityClaim {
+            item: cmd.clone(),
+            authority: AuthorityLabel::LoctreeDerived,
+        })
+        .collect();
+    merge_risk_action_into_authority(&pack.risk, action, &mut pack.authority);
+}
+
 pub(crate) fn missing_snapshot_context_pack(
     opts: &ContextOptions,
     project_root: &Path,
@@ -1311,7 +1340,7 @@ pub(crate) fn missing_snapshot_context_pack(
     let mut pack = ContextPack::empty(project_identity(&effective_opts));
     pack.receipt = QueryReceipt::bind(project_root, None);
     pack.risk = RiskSlice::missing_snapshot();
-    merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
+    finalize_context_commands(&mut pack, true);
     pack
 }
 
@@ -1324,15 +1353,7 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
                 "[loct][context] no snapshot found in {} and --no-scan in effect; using empty ContextPack",
                 root.display()
             );
-            let mut effective_opts = opts.clone();
-            if effective_opts.project.is_none() {
-                effective_opts.project = Some(project_root.clone());
-            }
-            let mut pack = ContextPack::empty(project_identity(&effective_opts));
-            pack.receipt = QueryReceipt::bind(&project_root, None);
-            pack.risk = RiskSlice::missing_snapshot();
-            merge_risk_action_into_authority(&pack.risk, &pack.action, &mut pack.authority);
-            pack
+            missing_snapshot_context_pack(opts, &project_root)
         }
         Err(ContextLoadError::StaleInCiMode { current, snapshot }) => {
             eprintln!(
@@ -1454,7 +1475,7 @@ fn try_load_snapshot_with_auto_scan(
             if global.no_scan {
                 return Err(ContextLoadError::NoSnapshotNoScanMode { root });
             }
-            if global.verbose && !global.quiet {
+            if !global.quiet {
                 eprintln!(
                     "[loct][context] no snapshot found in {}, scanning... (use --no-scan to skip)",
                     root.display()
@@ -2103,7 +2124,7 @@ fn enrich_repo_runtime_inventory(
 }
 
 fn collect_cargo_owner_hints(project_root: &Path, manifest_path: &str, slice: &mut RuntimeSlice) {
-    let Ok(raw) = std::fs::read_to_string(project_root.join(manifest_path)) else {
+    let Ok(raw) = crate::fs_utils::read_source_file(project_root.join(manifest_path)) else {
         return;
     };
     let Ok(manifest) = toml::from_str::<toml::Value>(&raw) else {
@@ -3131,6 +3152,20 @@ fn cache_scope_authority(scope: &RiskCacheScope) -> AuthorityLabel {
     }
 }
 
+// Quote the argument before interpolating it. Splitting a finished command
+// on whitespace loses the boundary between a path and the next argument.
+fn shell_arg(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_./:-".contains(c))
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 pub fn compute_power_path(
     opts: &ContextOptions,
     structural: &StructuralSlice,
@@ -3147,7 +3182,7 @@ pub fn compute_power_path(
     {
         // 1. Slice is always recommended for file-focused tasks
         path.push(SuggestedCommand {
-            command: format!("loct slice {file_str}"),
+            command: format!("loct slice {}", shell_arg(&file_str)),
             reason: "Slice this file to inspect its direct dependencies and immediate consumers before editing.".to_string(),
         });
 
@@ -3157,7 +3192,7 @@ pub fn compute_power_path(
             || risk.high_fan_in.iter().any(|h| h.file == file_str);
         if has_consumers {
             path.push(SuggestedCommand {
-                command: format!("loct impact {file_str}"),
+                command: format!("loct impact {}", shell_arg(&file_str)),
                 reason: "Assess the transitive blast radius and downstream consumers of this file before modifying.".to_string(),
             });
         }
@@ -3183,7 +3218,7 @@ pub fn compute_power_path(
         {
             target_sym = Some(sym.name.clone());
             path.push(SuggestedCommand {
-                command: format!("loct body {}", sym.name),
+                command: format!("loct body {}", shell_arg(&sym.name)),
                 reason: format!("View the definition body of symbol '{}' to understand its implementation structure.", sym.name),
             });
         }
@@ -3191,11 +3226,11 @@ pub fn compute_power_path(
         // 4. occurrences / find --literal for exact queries
         if let Some(ref sym) = target_sym {
             path.push(SuggestedCommand {
-                command: format!("loct find --literal {sym}"),
+                command: format!("loct find --literal {}", shell_arg(sym)),
                 reason: format!("Execute a literal exact-identifier scan for '{}' to find exact matches across the codebase.", sym),
             });
             path.push(SuggestedCommand {
-                command: format!("loct occurrences {sym}"),
+                command: format!("loct occurrences {}", shell_arg(sym)),
                 reason: format!("Perform a literal boundary-sensitive occurrences scan for '{}' to locate all references.", sym),
             });
         } else if let Some(ref task) = opts.task {
@@ -3205,7 +3240,7 @@ pub fn compute_power_path(
                 let clean_word = word.trim_matches(|c: char| !c.is_alphanumeric());
                 if !clean_word.is_empty() {
                     path.push(SuggestedCommand {
-                        command: format!("loct find --literal {clean_word}"),
+                        command: format!("loct find --literal {}", shell_arg(clean_word)),
                         reason: format!(
                             "Perform a literal exact-identifier scan for task keyword '{}'.",
                             clean_word
@@ -3224,11 +3259,11 @@ pub fn compute_power_path(
         // Not file-focused (bare or task-only context)
         if let Some(hot) = risk.hotspots.first() {
             path.push(SuggestedCommand {
-                command: format!("loct slice {}", hot.file),
+                command: format!("loct slice {}", shell_arg(&hot.file)),
                 reason: "Slice the primary hotspot file to analyze its central role in the dependency graph.".to_string(),
             });
             path.push(SuggestedCommand {
-                command: format!("loct impact {}", hot.file),
+                command: format!("loct impact {}", shell_arg(&hot.file)),
                 reason: "Check the downstream impact of changing the primary workspace hotspot."
                     .to_string(),
             });
@@ -4062,7 +4097,7 @@ fn stack_derived_verification_gates(
 /// Lockfiles pick the runner (`bun`, `pnpm`, `yarn`, otherwise `npx`).
 /// Existing script gates stay untouched: this runs only when `has_test` is false.
 fn manifest_test_runner(root: &Path, package_manager: PackageManager) -> Option<String> {
-    let raw = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let raw = crate::fs_utils::read_source_file(root.join("package.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let has_dep = |name: &str| {
         ["dependencies", "devDependencies", "peerDependencies"]
@@ -4146,7 +4181,7 @@ fn node_verification_commands(
 }
 
 fn has_workspace_manifest(project_root: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(project_root.join("Cargo.toml")) else {
+    let Ok(content) = crate::fs_utils::read_source_file(project_root.join("Cargo.toml")) else {
         return false;
     };
     content
@@ -4190,23 +4225,29 @@ fn next_safe_commands_for(
     if bare {
         // Move 1: deepest hotspot — the file most other code depends on.
         if let Some(hot) = risk.hotspots.first() {
-            push_unique(format!("loct slice {}", hot.file), &mut cmds);
+            push_unique(format!("loct slice {}", shell_arg(&hot.file)), &mut cmds);
         }
         // Move 2: most informative entrypoint, preferring server / app-style
         // kinds. Falls back to whatever the structural slice surfaced.
         if let Some(entry) = pick_informative_entrypoint(structural) {
-            push_unique(format!("loct context --file {entry}"), &mut cmds);
+            push_unique(
+                format!("loct context --file {}", shell_arg(&entry)),
+                &mut cmds,
+            );
         }
         // Move 3: top public symbol the rest of the codebase actually uses.
         if let Some(sym) = top_imported_public_symbol(snapshot) {
-            push_unique(format!("loct find {sym}"), &mut cmds);
+            push_unique(format!("loct find {}", shell_arg(&sym)), &mut cmds);
         }
         // Backfill if heuristics could not produce three distinct commands.
         if let Some(hot) = risk.hotspots.first() {
-            push_unique(format!("loct impact {}", hot.file), &mut cmds);
+            push_unique(format!("loct impact {}", shell_arg(&hot.file)), &mut cmds);
         }
         if let Some(file) = structural.files.first() {
-            push_unique(format!("loct context --file {}", file.path), &mut cmds);
+            push_unique(
+                format!("loct context --file {}", shell_arg(&file.path)),
+                &mut cmds,
+            );
         }
     } else {
         // Targeted: the chosen target comes before neighboring/global hubs.
@@ -4226,11 +4267,14 @@ fn next_safe_commands_for(
             })
             .or_else(|| risk.hotspots.first().map(|hot| hot.file.clone()));
         if let Some(target) = target {
-            push_unique(format!("loct slice {target}"), &mut cmds);
+            push_unique(format!("loct slice {}", shell_arg(&target)), &mut cmds);
             if let Some(handler_sym) = first_runtime_handler_symbol(runtime) {
-                push_unique(format!("loct follow trace --to {handler_sym}"), &mut cmds);
+                push_unique(
+                    format!("loct follow trace --to {}", shell_arg(&handler_sym)),
+                    &mut cmds,
+                );
             }
-            push_unique(format!("loct impact {target}"), &mut cmds);
+            push_unique(format!("loct impact {}", shell_arg(&target)), &mut cmds);
         }
     }
 

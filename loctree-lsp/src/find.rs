@@ -503,7 +503,7 @@ fn scan_literal_raw(
                 }
                 None => std::path::PathBuf::from(&file.path),
             };
-            std::fs::read_to_string(&resolved)
+            loctree::fs_utils::read_source_file(&resolved)
                 .ok()
                 .map(|text| (file.path.clone(), text))
         })

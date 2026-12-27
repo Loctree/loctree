@@ -83,7 +83,7 @@ test('startup recognizes legacy cache after a database miss', async (t) => {
     const id = createHash('sha256').update(root).digest('hex').slice(0, 16);
     const signal = () => hasProjectSignal(Uri.file(root), root);
     assert.equal(await signal(), false);
-    const db = path.join(cache, 'checkouts', id, 'snapshot.db');
+    const db = path.join(cache, 'checkouts', id, 'snapshot-v15.db');
     fs.mkdirSync(path.dirname(db), { recursive: true });
     fs.writeFileSync(db, '');
     assert.equal(await signal(), true);

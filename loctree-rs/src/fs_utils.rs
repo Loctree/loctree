@@ -10,6 +10,105 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::Options;
 
+/// A source name is private regardless of case, tracking, scan flags or mode.
+/// Check both the requested name and the resolved target before opening a file.
+pub fn is_private_source(path: &Path) -> bool {
+    private_source_kind(path).is_some()
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum PrivateSource {
+    Dotenv,
+    Credential,
+}
+
+/// Classify credentials first. A dotenv-looking basename inside .ssh, or
+/// a key with a dotenv prefix, must never get the declaration exception.
+pub(crate) fn private_source_kind(path: &Path) -> Option<PrivateSource> {
+    let path = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    let key = name
+        .strip_suffix(".old")
+        .or_else(|| name.strip_suffix(".bak"))
+        .unwrap_or(name);
+    if parts.clone().any(|part| part == ".ssh")
+        || matches!(
+            name,
+            ".netrc"
+                | "_netrc"
+                | ".git-credentials"
+                | ".npmrc"
+                | ".pypirc"
+                | ".pgpass"
+                | ".htpasswd"
+                | "credentials.json"
+                | ".vault-token"
+        )
+        || matches!(
+            (parts.next(), name),
+            (Some(".aws"), "credentials")
+                | (Some(".docker"), "config.json")
+                | (Some(".kube"), "config")
+        )
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".p8"]
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+        || name.ends_with(".tfstate")
+        || name.contains(".tfstate.")
+        || name.ends_with(".tfvars")
+    {
+        return Some(PrivateSource::Credential);
+    }
+    if name == ".env.d.ts"
+        || [".env.example", ".env.sample", ".env.template"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    {
+        return None;
+    }
+    let ext = name.rsplit('.').next().unwrap_or_default();
+    let embedded_env = name.contains(".env.")
+        && !crate::analyzer::occurrences::is_source_extension(ext)
+        && !matches!(ext, "mts" | "cts");
+    (matches!(
+        name,
+        ".env" | ".envrc" | "env.prod" | "env.production" | "env.staging" | "env.local" | "env.dev"
+    ) || name.starts_with(".env.")
+        || name.starts_with(".env-")
+        || name.starts_with(".env_")
+        || name.ends_with(".env")
+        || embedded_env)
+        .then_some(PrivateSource::Dotenv)
+}
+
+pub(crate) fn check_source_name(candidate: &Path, resolved: &Path) -> io::Result<()> {
+    if is_private_source(candidate) || is_private_source(resolved) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private source file",
+        ));
+    }
+    Ok(())
+}
+
+/// Direct source reads outside a scan (body, config and untracked fallbacks).
+pub fn read_source_file(path: impl AsRef<Path>) -> io::Result<String> {
+    fs::read_to_string(source_path(path.as_ref())?)
+}
+
+pub(crate) fn source_path(path: &Path) -> io::Result<PathBuf> {
+    let resolved = path.canonicalize()?;
+    check_source_name(path, &resolved)?;
+    Ok(resolved)
+}
+
 /// Newtype proving a path has been:
 /// 1. Canonicalized (symlinks resolved)
 /// 2. Verified to live underneath an allowed root
@@ -146,12 +245,14 @@ impl StaticAssetName {
 /// one call site that Semgrep's `tainted-path` analysis can see.
 pub fn read_within(root: &Path, candidate: &Path) -> io::Result<Vec<u8>> {
     let sanitized = SanitizedPath::within(root, candidate)?;
+    check_source_name(candidate, sanitized.as_path())?;
     fs::read(sanitized.as_path())
 }
 
 /// Sanitize then read UTF-8 string.
 pub fn read_to_string_within(root: &Path, candidate: &Path) -> io::Result<String> {
     let sanitized = SanitizedPath::within(root, candidate)?;
+    check_source_name(candidate, sanitized.as_path())?;
     fs::read_to_string(sanitized.as_path())
 }
 
@@ -159,6 +260,7 @@ pub fn read_to_string_within(root: &Path, candidate: &Path) -> io::Result<String
 /// several trusted roots.
 pub fn read_to_string_within_any(roots: &[&Path], candidate: &Path) -> io::Result<String> {
     let sanitized = SanitizedPath::within_any(roots, candidate)?;
+    check_source_name(candidate, sanitized.as_path())?;
     fs::read_to_string(sanitized.as_path())
 }
 
@@ -208,6 +310,7 @@ pub fn read_static_artifact_within(
 ) -> io::Result<Vec<u8>> {
     let src = src_dir.join(name.as_str());
     let sanitized = SanitizedPath::within(allowed_root, &src)?;
+    check_source_name(&src, sanitized.as_path())?;
     fs::read(sanitized.as_path())
 }
 
@@ -448,6 +551,20 @@ pub struct IgnoreMatchers {
     pub ignore_globs: Option<Arc<globset::GlobSet>>,
 }
 
+// The walker checks the directory entry before following any symlink.
+// Resolve the scan root (including macOS /var aliases), never an ignored
+// entry: target -> .. must not turn the parent into an ignored prefix.
+fn literal_ignore_path(root: &Path, pattern: &str) -> PathBuf {
+    let candidate = Path::new(pattern);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.canonicalize()
+            .unwrap_or_else(|_| root.to_path_buf())
+            .join(candidate)
+    }
+}
+
 pub fn build_ignore_matchers(patterns: &[String], root: &Path) -> IgnoreMatchers {
     let mut ignore_paths: Vec<PathBuf> = Vec::new();
     let mut builder = globset::GlobSetBuilder::new();
@@ -499,13 +616,7 @@ pub fn build_ignore_matchers(patterns: &[String], root: &Path) -> IgnoreMatchers
         }
 
         // Literal path prefix ignore (fast)
-        let candidate = PathBuf::from(trimmed);
-        let full = if candidate.is_absolute() {
-            candidate
-        } else {
-            root.join(candidate)
-        };
-        ignore_paths.push(full.canonicalize().unwrap_or(full));
+        ignore_paths.push(literal_ignore_path(root, trimmed));
     }
 
     let ignore_globs = if any_globs {
@@ -528,7 +639,7 @@ pub fn build_ignore_matchers(patterns: &[String], root: &Path) -> IgnoreMatchers
 
 /// Whether `matchers` exclude `abs_path`, using the same two-pronged logic the
 /// scanner applies: literal-prefix `ignore_paths` and glob `ignore_globs`.
-fn matchers_exclude(matchers: &IgnoreMatchers, abs_path: &Path) -> bool {
+pub(crate) fn matchers_exclude(matchers: &IgnoreMatchers, abs_path: &Path) -> bool {
     if matchers
         .ignore_paths
         .iter()
@@ -593,15 +704,7 @@ pub fn normalise_ignore_patterns(patterns: &[String], root: &Path) -> Vec<PathBu
                 && !trimmed.starts_with("@loctignore:")
                 && !is_glob_pattern(trimmed)
         })
-        .map(|pattern| {
-            let candidate = PathBuf::from(pattern);
-            let full = if candidate.is_absolute() {
-                candidate
-            } else {
-                root.join(candidate)
-            };
-            full.canonicalize().unwrap_or(full)
-        })
+        .map(|pattern| literal_ignore_path(root, pattern.trim()))
         .collect()
 }
 
@@ -617,7 +720,7 @@ pub fn count_lines(path: &Path) -> Option<usize> {
     {
         return None;
     }
-    count_text_lines(File::open(path).ok()?)
+    count_text_lines(File::open(source_path(path).ok()?).ok()?)
 }
 
 fn count_text_lines(mut reader: impl Read) -> Option<usize> {
@@ -780,6 +883,9 @@ pub fn matches_extensionless_source_shebang(
     path: &Path,
     extensions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
+    if is_private_source(path) {
+        return false;
+    }
     if path.extension().is_some() {
         return false;
     }
@@ -792,7 +898,7 @@ pub fn matches_extensionless_source_shebang(
     {
         return false;
     }
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = source_path(path).and_then(File::open) else {
         return false;
     };
     let mut reader = BufReader::new(file);
@@ -811,6 +917,9 @@ const EXTENSIONLESS_TEXT_SNIFF_BYTES: usize = 512;
 /// truth surfaces (LICENSE, Dockerfile, CODEOWNERS, extensionless scripts).
 /// Reads only a small prefix and accepts files whose prefix contains no NUL.
 pub fn matches_extensionless_text(path: &Path) -> bool {
+    if is_private_source(path) {
+        return false;
+    }
     if path.extension().is_some() {
         return false;
     }
@@ -821,7 +930,7 @@ pub fn matches_extensionless_text(path: &Path) -> bool {
         return false;
     }
 
-    let Ok(mut file) = File::open(path) else {
+    let Ok(mut file) = source_path(path).and_then(File::open) else {
         return false;
     };
     let mut buffer = [0u8; EXTENSIONLESS_TEXT_SNIFF_BYTES];
@@ -835,6 +944,9 @@ pub fn matches_extensionless_shell(
     path: &Path,
     extensions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
+    if is_private_source(path) {
+        return false;
+    }
     if extensions.is_none() {
         return false;
     }
@@ -849,7 +961,7 @@ pub fn matches_extensionless_shell(
     {
         return false;
     }
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = source_path(path).and_then(File::open) else {
         return false;
     };
     let mut reader = BufReader::new(file);
@@ -1271,6 +1383,9 @@ fn gather_files_inner(
             }
         };
         if file_type.is_symlink() {
+            if is_private_source(&path) {
+                continue;
+            }
             let target = match fs::canonicalize(&path) {
                 Ok(p) => p,
                 Err(_) => {

@@ -90,6 +90,7 @@ fn validate_and_canonicalize_from_root(root: &Path, path: &str) -> anyhow::Resul
 /// by design).
 pub(crate) fn read_validated_semantic_input(path: &str) -> anyhow::Result<String> {
     let canonical = validate_and_canonicalize(path)?;
+    crate::fs_utils::check_source_name(Path::new(path), &canonical)?;
     std::fs::read_to_string(&canonical)
         .with_context(|| format!("read semantic input {}", canonical.display()))
 }
@@ -100,6 +101,7 @@ pub(crate) fn read_validated_semantic_input_from_root(
     path: &str,
 ) -> anyhow::Result<String> {
     let canonical = validate_and_canonicalize_from_root(workspace_root, path)?;
+    crate::fs_utils::check_source_name(Path::new(path), &canonical)?;
     std::fs::read_to_string(&canonical)
         .with_context(|| format!("read semantic input {}", canonical.display()))
 }

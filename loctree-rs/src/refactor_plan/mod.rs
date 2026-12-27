@@ -979,7 +979,7 @@ fn relocation_contract(
     }
     let package = boundary.expect("verified package boundary");
     let manifest_path = package.join("package.json");
-    let manifest_source = std::fs::read_to_string(&manifest_path)
+    let manifest_source = crate::fs_utils::read_source_file(&manifest_path)
         .map_err(|_| "Unsupported ESM contract: package.json is required")?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest_source)
         .map_err(|_| "Unsupported ESM contract: package.json must be valid JSON")?;
@@ -989,7 +989,7 @@ fn relocation_contract(
     let mut inputs = vec![(manifest_path, manifest_source)];
     if file.path.ends_with(".ts") {
         let config_path = package.join("tsconfig.json");
-        let config_source = std::fs::read_to_string(&config_path)
+        let config_source = crate::fs_utils::read_source_file(&config_path)
             .map_err(|_| "Unsupported TypeScript contract: explicit tsconfig.json ESM emission scope required")?;
         let config: serde_json::Value = serde_json::from_str(&config_source).map_err(
             |_| "Unsupported TypeScript contract: JSONC/extended configurations are not translated",
@@ -999,7 +999,7 @@ fn relocation_contract(
     }
     inspect_move_path(root, &file.path, false)?;
     inspect_move_path(root, target, true)?;
-    let source = std::fs::read_to_string(root.join(&file.path))
+    let source = crate::fs_utils::read_source_file(root.join(&file.path))
         .map_err(|e| format!("Source unavailable: {e}"))?;
     if !file.imports.is_empty()
         || !file.reexports.is_empty()

@@ -687,12 +687,11 @@ fn handle_clean_all(base: &Path, force: bool) -> DispatchResult {
     for entry in &checkout_entries {
         let path = entry.path();
         let total = dir_size(&path);
-        let atlas_bytes = preserved_atlas_size(&path);
-        checkouts_reclaim.bytes = checkouts_reclaim
-            .bytes
-            .saturating_add(total.bytes.saturating_sub(atlas_bytes));
-        checkouts_reclaim.truncated |= total.truncated;
-        preserved_atlas_bytes = preserved_atlas_bytes.saturating_add(atlas_bytes);
+        let reclaim = checkout_removal_size(&path);
+        checkouts_reclaim.bytes = checkouts_reclaim.bytes.saturating_add(reclaim.bytes);
+        checkouts_reclaim.truncated |= total.truncated || reclaim.truncated;
+        preserved_atlas_bytes =
+            preserved_atlas_bytes.saturating_add(total.bytes.saturating_sub(reclaim.bytes));
     }
     let mut blobs_total = DirSizeSample {
         bytes: 0,
@@ -762,13 +761,16 @@ fn handle_clean_all(base: &Path, force: bool) -> DispatchResult {
     }
 }
 
-fn preserved_atlas_size(checkout_dir: &Path) -> u64 {
-    let atlas = checkout_dir.join(super::context::atlas::CONTEXT_ATLAS_DIR);
-    if atlas.is_dir() {
-        dir_size(&atlas).bytes
-    } else {
-        0
-    }
+fn owns_lock(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.ends_with(".v15.lock") || n == format!("blobs-{}.lock", generation_segment())
+    })
+}
+
+fn checkout_removal_size(path: &Path) -> DirSizeSample {
+    let mut removal = RemovalFiles::default();
+    removal.measure(path, true);
+    removal.reclaimable()
 }
 
 fn entry_effective_mtime(dir: &Path, inner_file: Option<&str>) -> std::io::Result<SystemTime> {
@@ -1005,8 +1007,7 @@ fn handle_prune_filtered(
             );
             return DispatchResult::Exit(2);
         }
-        let atlas_bytes = preserved_atlas_size(&path);
-        let reclaimable = sample.bytes.saturating_sub(atlas_bytes);
+        let reclaimable = checkout_removal_size(&path).bytes;
         checkouts_total_before = checkouts_total_before.saturating_add(sample.bytes);
 
         if let Ok(Some(refs)) = read_blob_refs_readonly_at(&path.join(SNAPSHOT_DB_FILE)) {
@@ -1239,7 +1240,7 @@ fn handle_prune_filtered(
         .iter()
         .map(|c| c.reclaimable_bytes)
         .sum();
-    let checkout_preserved_atlas: u64 = checkout_candidates
+    let checkout_preserved: u64 = checkout_candidates
         .iter()
         .map(|c| c.total_bytes.saturating_sub(c.reclaimable_bytes))
         .sum();
@@ -1284,10 +1285,10 @@ fn handle_prune_filtered(
             checkout_candidates.len(),
             total_checkouts,
             format_size(checkout_reclaim_bytes),
-            if checkout_preserved_atlas > 0 {
+            if checkout_preserved > 0 {
                 format!(
-                    ", preserved context-atlas {}",
-                    format_size(checkout_preserved_atlas)
+                    ", preserved context-atlas and other files {}",
+                    format_size(checkout_preserved)
                 )
             } else {
                 String::new()
@@ -1407,9 +1408,7 @@ fn handle_prune_filtered(
     {
         for entry in entries.flatten().take(MAX_WALK_ENTRIES_PER_BUCKET as usize) {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "lock")
-                && reclaim_dead_lock_metadata(&path).unwrap_or(false)
-            {
+            if owns_lock(&path) && reclaim_dead_lock_metadata(&path).unwrap_or(false) {
                 reclaimed_locks += 1;
             }
         }
@@ -1712,7 +1711,7 @@ fn remove_relative_cache_views(
             name,
             "snapshot.json"
                 | "snapshot.view.json"
-                | "snapshot.reuse-fence"
+                | crate::snapshot::REUSE_FENCE_FILE
                 | "snapshot.used"
                 | "analysis.json"
                 | "findings.json"
@@ -2272,32 +2271,33 @@ fn dir_size_shared(path: &Path, seen: &mut HashSet<FileIdentity>) -> DirSizeSamp
     }
 }
 
-/// Delete a checkout bucket's snapshot store and keep `context-atlas/`.
-///
-/// The atlas lives inside [`checkout_dir`], so `remove_dir_all` on the
-/// bucket would destroy cards before task-run pruning. A checkout with no
-/// atlas directory is removed entirely.
+/// Only retire this generation and its SQLite sidecars. Other versions,
+/// acquisition locks and context atlases share the same checkout directory.
+fn owns_checkout_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(SNAPSHOT_DB_FILE))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "" | "-wal" | "-shm" | "-journal" | ".invalid" | ".corrupt"
+            )
+        })
+}
+
 fn retire_checkout_store_preserving_atlas(store_dir: &Path) -> std::io::Result<()> {
     let _lease = crate::snapshot_db::try_checkout_retirement(store_dir)?;
-    let atlas_name = std::ffi::OsStr::new(super::context::atlas::CONTEXT_ATLAS_DIR);
-    if !store_dir.join(atlas_name).is_dir() {
-        return fs::remove_dir_all(store_dir);
-    }
-    // Walk this checkout's own cache bucket; ensure_inactive_bucket ran before retirement.
-    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
     for entry in fs::read_dir(store_dir)? {
-        let entry = entry?;
-        if entry.file_name() == atlas_name {
-            continue;
-        }
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
+        let path = entry?.path();
+        if owns_checkout_file(&path) {
+            fs::remove_file(path)?;
         }
     }
-    Ok(())
+    // Never recursively delete a shared bucket, even if it looked empty.
+    match fs::remove_dir(store_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
 }
 
 fn ensure_inactive_bucket(path: &Path) -> std::io::Result<()> {
@@ -2480,9 +2480,7 @@ fn sweep_sqlite_stores(base: &Path, include_live: bool, held_ids: &HashSet<Strin
     if let Ok(entries) = fs::read_dir(base.join("locks")) {
         for entry in entries.flatten().take(MAX_WALK_ENTRIES_PER_BUCKET as usize) {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "lock")
-                && reclaim_dead_lock_metadata(&path).unwrap_or(false)
-            {
+            if owns_lock(&path) && reclaim_dead_lock_metadata(&path).unwrap_or(false) {
                 sweep.reclaimed_locks += 1;
             }
         }
@@ -2599,10 +2597,9 @@ struct RemovalFiles {
 }
 
 impl RemovalFiles {
-    fn measure(&mut self, root: &Path, keep_atlas: bool) {
-        let atlas = root.join(super::context::atlas::CONTEXT_ATLAS_DIR);
+    fn measure(&mut self, root: &Path, checkout_only: bool) {
         self.truncated |= walk_bucket_files(root, |path, metadata| {
-            if !keep_atlas || !path.starts_with(&atlas) {
+            if !checkout_only || (path.parent() == Some(root) && owns_checkout_file(path)) {
                 self.record(
                     file_identity(path, metadata),
                     metadata.len(),
@@ -3118,7 +3115,7 @@ mod tests {
         let reader = open();
         let second = open();
         let db = reader.db_path().to_owned();
-        let sidecars: Vec<_> = ["snapshot.db-wal", "snapshot.db-shm"]
+        let sidecars: Vec<_> = ["snapshot-v15.db-wal", "snapshot-v15.db-shm"]
             .map(|name| db.with_file_name(name))
             .into_iter()
             .filter(|path| path.exists())

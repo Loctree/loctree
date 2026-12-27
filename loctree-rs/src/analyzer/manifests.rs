@@ -21,7 +21,7 @@ fn summarize_package_json(root: &Path) -> Option<PackageJsonSummary> {
     if !path.exists() {
         return None;
     }
-    let content = std::fs::read_to_string(&path).ok()?;
+    let content = crate::fs_utils::read_source_file(&path).ok()?;
     let json: JsonValue = serde_json::from_str(&content).ok()?;
 
     let name = json
@@ -164,7 +164,7 @@ fn summarize_cargo_toml(root: &Path) -> Option<CargoTomlSummary> {
     if !path.exists() {
         return None;
     }
-    let content = std::fs::read_to_string(&path).ok()?;
+    let content = crate::fs_utils::read_source_file(&path).ok()?;
     let table: toml::Table = content.parse().ok()?;
 
     let mut summary = CargoTomlSummary::default();
@@ -267,7 +267,7 @@ fn summarize_pyproject_toml(root: &Path) -> Option<PyProjectSummary> {
     if !path.exists() {
         return None;
     }
-    let content = std::fs::read_to_string(&path).ok()?;
+    let content = crate::fs_utils::read_source_file(&path).ok()?;
     let table: toml::Table = content.parse().ok()?;
 
     let mut scripts = Vec::new();

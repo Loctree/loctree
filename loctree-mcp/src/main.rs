@@ -56,8 +56,8 @@ use loctree::analyzer::dead_parrots::{
     DeadFilterConfig, SymbolFileMatch, SymbolMatchKind, find_dead_exports,
 };
 use loctree::analyzer::occurrences::{
-    FileScope, OccurrenceResults, ReportOptions, ScanOptions, enrich_with_snapshot,
-    scan_files_for_literal_query, scan_files_with_regex_opts,
+    FileScope, IndexedUniverse, LiteralScopeStats, MatchMode, OccurrenceResults, ReportOptions,
+    ScanOptions, enrich_with_snapshot, scan_files_for_literal_query, scan_files_with_regex_opts,
 };
 use loctree::analyzer::pipelines::build_pipeline_summary;
 use loctree::analyzer::root_scan::scan_results_from_snapshot;
@@ -618,10 +618,10 @@ fn enforce_allowed_root(canonical: &Path, allowed_roots: Option<&[PathBuf]>) -> 
 /// Inputs for the tools that need nothing but a project: `repo-view`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ForAiParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
 }
@@ -631,56 +631,49 @@ struct ForAiParams {
 /// format plus section cursor.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ContextParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Do not scan when a snapshot is missing or stale; return an error or stale snapshot.
+    /// Never refresh.
     #[serde(default)]
     no_scan: bool,
-    /// Return an error instead of using or refreshing a stale snapshot.
+    /// Reject stale snapshots.
     #[serde(default)]
     fail_stale: bool,
-    /// Force a fresh scan before composing context.
+    /// Force scan.
     #[serde(default)]
     fresh: bool,
-    /// Optional: focus context on a specific file
+    /// Repo-relative path.
     #[serde(default)]
     file: Option<String>,
-    /// Optional: focus on a task description (token-overlap matcher)
     #[serde(default)]
     task: Option<String>,
-    /// Optional: deterministic structural filter (repeatable; multiple = AND)
+    /// Structural filters, e.g. path:src.
     #[serde(default, alias = "scopes")]
     scope: Vec<String>,
-    /// Combine repeated scope filters: "all" = AND (default), "any" = OR/union.
+    /// all (AND) or any (OR).
     #[serde(default)]
     scope_mode: Option<String>,
-    /// Optional: limit to changed files (git-aware)
+    /// Git changes only.
     #[serde(default)]
     changed: bool,
-    /// Engage AICX memory overlay (default: true for MCP)
     #[serde(default = "default_true")]
     with_aicx: bool,
-    /// Opt-out of AICX (overrides with_aicx)
+    /// Overrides with_aicx.
     #[serde(default)]
     no_aicx: bool,
-    /// Optional override for the AICX project identity (owner/repo or bucket name).
+    /// AICX owner/repo.
     #[serde(default, alias = "aicx_bucket")]
     aicx_project: Option<String>,
-    /// Output format: json (default) or markdown.
     #[serde(default)]
     format: ContextFormat,
-    /// Reserved. MCP rejects true on every transport.
+    /// Must be false.
     #[serde(default)]
     expand_macros: bool,
-    /// (markdown format only) Zero-based section cursor for paginated reading.
-    /// When the full markdown pack would exceed the MCP token cap, the response
-    /// is split on its top-level `## ` sections; pass the `next_section` cursor
-    /// from the previous response to walk the pack card-at-a-time. Single
-    /// oversized sections are emitted intact without mid-section truncation.
+    /// Markdown next_section cursor.
     #[serde(default)]
     section: Option<usize>,
 }
@@ -699,36 +692,34 @@ enum ContextFormat {
 /// traversal depth, and an optional forced rescan for freshly created files.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct SliceParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// File path relative to project root (e.g., 'src/App.tsx').
-    /// Mutually exclusive with `files`.
+    /// Single path, excludes files.
     #[serde(default)]
     file: Option<String>,
-    /// Batch of repo-relative files. Mutually exclusive with `file`.
-    /// One snapshot read is pinned across the batch.
+    /// Batch, excludes file.
     #[serde(default)]
     files: Option<Vec<String>>,
-    /// Include consumer files (files that import this file)
+    /// Include importers.
     #[serde(default = "default_true")]
     consumers: bool,
-    /// Explicit inverse alias matching CLI `--no-consumers` semantics.
+    /// Overrides consumers.
     #[serde(default)]
     no_consumers: bool,
-    /// Maximum dependency/consumer traversal depth (default: 2).
+    /// Default 2.
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     depth: Option<usize>,
-    /// Force a fresh snapshot before slicing so newly-created files are visible.
+    /// Refresh snapshot.
     #[serde(default)]
     rescan: bool,
-    /// Reserved. MCP rejects true on every transport.
+    /// Must be false.
     #[serde(default)]
     expand_macros: bool,
 }
@@ -737,100 +728,482 @@ struct SliceParams {
 /// ignored elsewhere — the literal-mode tuning block in particular.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct FindParams {
-    /// Attach corroborated AICX decision memory (same as CLI --with-aicx).
+    /// Totals and every matching source line, no paging or grouping.
+    #[serde(default)]
+    locations_only: bool,
+    /// Detailed response with published fields.
+    #[serde(default)]
+    full: bool,
     #[serde(default)]
     with_aicx: bool,
-    /// Explicit canonical AICX project identity (owner/repo).
+    /// AICX owner/repo.
     #[serde(default)]
     aicx_project: Option<String>,
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Symbol name or regex pattern. Optional with preset="cursor" and mode="ast".
+    /// Symbol, text or pattern.
     #[serde(default)]
     name: String,
-    /// Tree-sitter S-expression for `mode="ast"`. Does not require `name`.
+    /// AST S-expression, otherwise an alias for name.
     #[serde(default)]
     query: Option<String>,
-    /// Snapshot-relative files for `mode="ast"`.
+    /// AST paths.
     #[serde(default)]
     files: Option<Vec<String>>,
-    /// Add cursor identifiers and a Swift surface_authority audit. Supported preset: "cursor".
+    /// cursor (name optional).
     #[serde(default)]
     preset: Option<String>,
-    /// Search mode: symbols (default), discover, who-imports, where-symbol, tagmap, literal, regex. A preset defaults to literal.
+    /// symbols (default), discover, literal (occurrences), regex, where-symbol, who-imports, tagmap or ast.
     #[serde(default)]
     mode: String,
-    /// Optional maximum results to return (default: unlimited).
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     limit: Option<usize>,
-    /// Filter results by language extension (e.g. 'rs', 'ts', 'py')
     #[serde(default)]
     lang: Option<String>,
-    /// Only return exported symbols
     #[serde(default)]
     exported_only: bool,
-    /// Only return symbols from dead-export files
     #[serde(default)]
     dead_only: bool,
-    /// Minimum similarity score for fuzzy searches
     #[serde(default)]
     min_score: Option<f64>,
-    /// Trigger fuzzy-only mode with similar symbol
+    /// Fuzzy search only.
     #[serde(default)]
     similar: Option<String>,
-    /// Optional file path to narrow results (e.g., 'src/App.tsx')
+    /// File or path suffix.
     #[serde(default)]
     file: Option<String>,
-    /// (literal mode) Treat `-` as token-internal so `backdrop` does not match
-    /// inside `overlay-backdrop` / `--demo-z-overlay-backdrop`. Opt-in; the
-    /// default boundary is unchanged. Ignored outside `mode="literal"`.
+    /// Treat hyphens as word characters.
     #[serde(default)]
     whole_token: bool,
-    /// Exclude test-scoped hits in literal, regex and symbols/discover modes.
     #[serde(default)]
     exclude_tests: bool,
-    /// (literal/regex mode) Filter out generated and minified artifact files from results. Opt-in.
+    /// Skip generated/minified hits.
     #[serde(default)]
     no_generated: bool,
-    /// (literal mode) Attach a per-file occurrence rollup (`by_file`).
     #[serde(default)]
     group_by_file: bool,
-    /// (literal mode) Suppress the full occurrence list, keep only counters
-    /// (`slim`). Accepts the alias `slim` as a bool, `"true"`, or `1`.
+    /// Counts only (alias slim).
     #[serde(
         default,
         alias = "slim",
         deserialize_with = "deserialize_bool_lenient::deserialize"
     )]
     count_only: bool,
-    /// (literal mode) Zero-based occurrence offset for paged output.
+    /// Zero-based hit offset.
     #[serde(default, deserialize_with = "deserialize_usize_lenient::deserialize")]
     offset: usize,
-    /// Reserved. MCP rejects true on every transport.
+    /// Must be false.
     #[serde(default)]
     expand_macros: bool,
+}
+
+impl FindParams {
+    fn preview(&self) -> bool {
+        !self.full && !self.count_only && !self.with_aicx && self.preset.is_none()
+    }
+}
+
+const PREVIEW_LIMIT: usize = 20;
+
+// Symbol contexts may only say "export function name". Read the declaration
+// at the indexed site, never a namesake selected by another symbol lookup.
+fn declaration_signature(source: &[&str], line: usize) -> Option<String> {
+    let mut signature = String::new();
+    let mut depth = 0i32;
+    for part in source.get(line.checked_sub(1)?..)?.iter().take(16) {
+        if !signature.is_empty() {
+            signature.push(' ');
+        }
+        for c in part.trim().chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                '{' | ';' if depth == 0 => break,
+                _ => {}
+            }
+            signature.push(c);
+            if signature.len() >= 1024 {
+                break;
+            }
+        }
+        if depth <= 0 || signature.len() >= 1024 {
+            break;
+        }
+    }
+    let signature = signature.trim();
+    (!signature.is_empty()).then(|| signature.to_string())
+}
+
+// Serialize these structs directly. A JSON Value intermediary would reorder
+// the fields and put the truncation signal below the source lines.
+#[derive(Serialize)]
+struct PreviewFile<'a> {
+    file: &'a str,
+    count: usize,
+}
+
+// Keep each reason next to its count. The tracked total and binary
+// subtotal need no filenames. Full details retain all protected paths.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PreviewGap<'a> {
+    Count(usize),
+    Named { count: usize, example: &'a str },
+}
+
+// Keep the completeness signal before any hits. A page may contain all
+// known hits and still be incomplete because some inputs were skipped.
+#[derive(Serialize)]
+struct FindPreview<'a> {
+    total: usize,
+    complete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    skipped: std::collections::BTreeMap<&'a str, PreviewGap<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exact_definition: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_matched: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    by_file: Vec<PreviewFile<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a LiteralScopeStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    match_mode: Option<MatchMode>,
+}
+
+fn compact_response(tool: &str, project: &Path, preview: &impl Serialize) -> String {
+    touch_activity();
+    match serde_json::to_string(preview) {
+        Ok(raw) => budget_tool_response(tool, Some(project), raw),
+        Err(error) => json_error(error),
+    }
+}
+
+/// Make room for coverage details without cutting the matched text out of
+/// a source row. Symbol signatures and gap-free pages keep their usual cap.
+fn preview_excerpt(context: &str, matched: Option<&str>, complete: bool) -> String {
+    let line = context.trim().trim_start_matches('␉');
+    let mut width = if !complete && matched.is_some() {
+        64
+    } else {
+        180
+    };
+    let size = line.chars().count();
+    if size <= width {
+        return line.to_owned();
+    }
+    let mut start = 0;
+    if let Some(token) = matched
+        && let Some(pos) = line.find(token)
+    {
+        let len = token.chars().count();
+        width = width.max(len).min(180);
+        start = line[..pos]
+            .chars()
+            .count()
+            .saturating_sub(width.saturating_sub(len) / 2)
+            .min(size - width);
+        // Prefer a nearby token boundary to starting halfway through a name.
+        // Look only before the match so the match itself stays visible.
+        if start > 0
+            && let Some(boundary) = line[..pos]
+                .chars()
+                .skip(start)
+                .take(8)
+                .position(|c| c.is_whitespace() || c == '.')
+        {
+            start += boundary + 1;
+        }
+    }
+    let mut excerpt: String = line.chars().skip(start).take(width).collect();
+    if start > 0 {
+        excerpt.insert(0, '…');
+    }
+    if start + width < size {
+        if start > 0 && width == 180 {
+            excerpt.pop();
+        }
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// The tracked total includes the binary subtotal. A text answer is
+/// complete only when that subtotal accounts for every known exclusion.
+fn binary_only_gap(universe: &IndexedUniverse) -> Option<usize> {
+    let mut binary = 0;
+    let mut tracked = 0;
+    for gap in &universe.exclusions {
+        let Some(count) = gap.files.filter(|&n| n > 0) else {
+            continue;
+        };
+        match gap.kind.as_str() {
+            "binary" => binary += count,
+            "tracked_not_scanned" => tracked += count,
+            _ => return None,
+        }
+    }
+    (binary > 0 && tracked == binary).then_some(binary)
+}
+
+// Count the complete result before bounding either dimension of the preview.
+fn find_preview<'a>(
+    hits: impl Iterator<Item = (&'a str, Option<usize>, &'a str, Option<&'a str>)>,
+    universe: &'a IndexedUniverse,
+    group: bool,
+    limit: usize,
+    offset: usize,
+) -> FindPreview<'a> {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut lines = Vec::new();
+    let mut total = 0usize;
+    for (file, line, context, matched) in hits {
+        *counts.entry(file).or_insert(0usize) += 1;
+        total += 1;
+        if total > offset && lines.len() < limit {
+            let number = line.map_or_else(|| "?".into(), |n| n.to_string());
+            let text = preview_excerpt(context, matched, universe.scan_complete);
+            lines.push(format!("{file}:{number}: {text}"));
+        }
+    }
+    let truncated = total > lines.len();
+    let mut examples_left = 3;
+    let mut skipped = std::collections::BTreeMap::new();
+    for exclusion in &universe.exclusions {
+        let Some(count) = exclusion.files.filter(|&n| n > 0) else {
+            continue;
+        };
+        let reason = match exclusion.kind.as_str() {
+            "too_large" => "over 2 MiB",
+            kind => kind,
+        };
+        let gap = if reason != "binary"
+            && examples_left > 0
+            && let Some(example) = exclusion.sample.first()
+        {
+            examples_left -= 1;
+            PreviewGap::Named { count, example }
+        } else {
+            PreviewGap::Count(count)
+        };
+        skipped.insert(reason, gap);
+    }
+    let only_binary = binary_only_gap(universe);
+    let complete =
+        !truncated && ((universe.scan_complete && skipped.is_empty()) || only_binary.is_some());
+    let hint = if truncated && limit > 0 && offset + lines.len() < total {
+        Some(format!(
+            "Next: offset={} (limit=1 for one hit)",
+            offset + lines.len()
+        ))
+    } else if truncated {
+        Some("Restart with offset=0, limit=1".into())
+    } else {
+        only_binary.map(|_| "complete for text".to_owned())
+    };
+    let files = counts.len();
+    let mut by_file = Vec::new();
+    if truncated || group {
+        by_file.extend(
+            counts
+                .into_iter()
+                .map(|(file, count)| PreviewFile { file, count }),
+        );
+        by_file.sort_by_key(|row| std::cmp::Reverse(row.count));
+        by_file.truncate(if group { PREVIEW_LIMIT } else { limit.max(1) });
+    }
+    FindPreview {
+        total,
+        complete,
+        truncated,
+        skipped,
+        hint,
+        exact_definition: None,
+        files_matched: (!by_file.is_empty()).then_some(files),
+        files_omitted: (files > by_file.len() && !by_file.is_empty())
+            .then_some(files - by_file.len()),
+        by_file,
+        lines,
+        scope: None,
+        match_mode: None,
+    }
+}
+
+fn apply_find_report(hits: &mut OccurrenceResults, params: &FindParams) {
+    hits.apply_report(ReportOptions {
+        group_by_file: params.group_by_file,
+        count_only: params.count_only,
+        offset: params.offset,
+        limit: params.limit,
+    });
+}
+
+/// Restore whole lines from the bytes used by the scanner, before dropping
+/// them. Only the first ranked hit on each line needs the full text.
+fn restore_location_lines(hits: &mut OccurrenceResults, contents: &[(String, String)]) {
+    use loctree::analyzer::occurrences::sanitize_context;
+    hits.rank_occurrences();
+    let mut sites = std::collections::HashMap::<_, std::collections::HashMap<_, _>>::new();
+    for hit in &mut hits.occurrences {
+        sites
+            .entry(hit.file.as_str())
+            .or_default()
+            .entry(hit.line)
+            .or_insert(&mut hit.context);
+    }
+    for (file, source) in contents {
+        let Some(mut rows) = sites.remove(file.as_str()) else {
+            continue;
+        };
+        for (index, line) in source.lines().enumerate() {
+            if let Some(context) = rows.remove(&(index + 1)) {
+                *context = sanitize_context(line.trim()).into_owned();
+            }
+            if rows.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
+fn location_list(hits: &OccurrenceResults) -> String {
+    use std::fmt::Write as _;
+    let mut counts = std::collections::HashMap::new();
+    let mut files = BTreeSet::new();
+    for hit in &hits.occurrences {
+        files.insert(&hit.file);
+        *counts.entry((&hit.file, hit.line)).or_insert(0usize) += 1;
+    }
+    let mut text = format!(
+        "{} hits on {} lines in {} files",
+        hits.total,
+        counts.len(),
+        files.len()
+    );
+    let only_binary = binary_only_gap(&hits.universe);
+    if let Some(count) = only_binary {
+        let noun = if count == 1 { "file" } else { "files" };
+        let _ = write!(
+            text,
+            "; complete for text; {count} binary {noun} not searched"
+        );
+    } else if hits.universe.scan_complete {
+        text.push_str("; complete");
+    } else {
+        text.push_str("; incomplete");
+    }
+    for gap in &hits.universe.exclusions {
+        let Some(count) = gap.files.filter(|&n| n > 0) else {
+            continue;
+        };
+        if gap.kind == "tracked_not_scanned" || (only_binary.is_some() && gap.kind == "binary") {
+            continue;
+        }
+        let _ = write!(
+            text,
+            "; skipped {count} files ({}): {}",
+            gap.reason,
+            gap.sample
+                .iter()
+                .map(|p| loctree::analyzer::occurrences::sanitize_context(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if count > gap.sample.len() {
+            let _ = write!(text, " and {} more", count - gap.sample.len());
+        }
+    }
+    text.push('\n');
+    for hit in &hits.occurrences {
+        let Some(count) = counts.remove(&(&hit.file, hit.line)) else {
+            continue;
+        };
+        let _ = write!(
+            text,
+            "{}:{}: {}",
+            loctree::analyzer::occurrences::sanitize_context(&hit.file),
+            hit.line,
+            hit.context.trim()
+        );
+        if count > 1 {
+            let _ = write!(text, " x{count}");
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn occurrence_preview(project: &Path, hits: &mut OccurrenceResults, params: &FindParams) -> String {
+    if !params.locations_only {
+        hits.rank_occurrences();
+    }
+    let limit = params.limit.unwrap_or(PREVIEW_LIMIT).min(PREVIEW_LIMIT);
+    let offset = params.offset.min(hits.total);
+    if params.locations_only {
+        let text = location_list(hits);
+        let budget = context_markdown_budget();
+        if text.chars().count() <= budget {
+            return text;
+        }
+        let header = text.lines().next().unwrap_or_default();
+        return match payloads::write_locations(project, &text) {
+            Ok(path) => format!("{header}; full list saved to {}", path.display()),
+            Err(error) => format!("{header}; rows omitted, cannot save full list: {error}"),
+        };
+    }
+    let mut preview = find_preview(
+        hits.occurrences.iter().map(|hit| {
+            (
+                hit.file.as_str(),
+                Some(hit.line),
+                hit.context.as_str(),
+                Some(hit.matched_text.as_str()),
+            )
+        }),
+        &hits.universe,
+        params.group_by_file,
+        limit,
+        offset,
+    );
+    if preview.truncated {
+        preview.scope = hits.scope.as_ref();
+        if !matches!(hits.match_mode, MatchMode::Regex) {
+            preview.match_mode = Some(hits.match_mode);
+        }
+    }
+    compact_response("find", project, &preview)
 }
 
 /// Inputs for `impact`: the file whose blast radius is wanted, and how far up
 /// the reverse-dependency graph to walk.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ImpactParams {
-    /// Project directory (default: current directory)
+    /// Omit dependency chains.
+    #[serde(default)]
+    compact: bool,
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// File path to analyze impact for
+    /// Repo-relative path.
     file: String,
-    /// Maximum reverse-dependency traversal depth (default: unlimited).
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
@@ -842,37 +1215,35 @@ struct ImpactParams {
 /// duplicate definitions, and the per-body line cap.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct BodyParams {
-    /// Project directory (default: current directory).
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Symbol whose bounded source body should be returned.
     symbol: String,
-    /// Optional repo-relative file/path suffix used to disambiguate definitions.
+    /// Path suffix to disambiguate.
     #[serde(default)]
     file: Option<String>,
-    /// Explicit maximum source lines per body (default: unlimited).
+    /// Lines per body.
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     line_cap: Option<usize>,
-    /// Explicit Unicode character cap per returned body (never analysis).
+    /// Characters per body.
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     max_chars: Option<usize>,
-    /// Opt into full monster lines. An explicit line_cap still applies;
-    /// mutually exclusive with max_chars.
+    /// Incompatible with max_chars.
     #[serde(default)]
     no_limit: bool,
-    /// Force a fresh snapshot before resolving the symbol.
+    /// Refresh snapshot.
     #[serde(default)]
     rescan: bool,
-    /// Reserved. MCP rejects true on every transport.
+    /// Must be false.
     #[serde(default)]
     expand_macros: bool,
 }
@@ -881,24 +1252,23 @@ struct BodyParams {
 /// generated or vendored exports count as changes.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct DiffParams {
-    /// Attach corroborated AICX decision memory (same as CLI --with-aicx).
     #[serde(default)]
     with_aicx: bool,
-    /// Explicit canonical AICX project identity (owner/repo).
+    /// AICX owner/repo.
     #[serde(default)]
     aicx_project: Option<String>,
-    /// Project directory (default: current directory).
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Git refs require a git repository.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Snapshot path or git ref to compare from (for example HEAD~1).
+    /// Base ref or snapshot.
     since: String,
-    /// Target snapshot path or git ref; omitted means fresh working tree.
+    /// Target ref or snapshot (default working tree).
     #[serde(default)]
     to: Option<String>,
-    /// Include generated/vendored/template exports in symbol changes.
+    /// Include generated and vendor exports.
     #[serde(default)]
     include_artifacts: bool,
 }
@@ -913,25 +1283,24 @@ fn default_prism_limit() -> usize {
 /// other, plus the AICX overlay controls and per-section example cap.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct PrismParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Task framings to compare. Pass at least two distinct phrasings of the same concept.
+    /// Two or more distinct phrasings.
     #[serde(default, alias = "tasks")]
     task: Vec<String>,
-    /// Engage AICX memory overlay (default: true).
     #[serde(default = "default_true")]
     with_aicx: bool,
-    /// Opt-out of AICX memory overlay (overrides with_aicx).
+    /// Overrides with_aicx.
     #[serde(default)]
     no_aicx: bool,
-    /// Optional override for the AICX project bucket (defaults to the project root identity).
+    /// AICX owner/repo.
     #[serde(default)]
     aicx_project: Option<String>,
-    /// Maximum example items per section (default: 8).
+    /// Examples per section.
     #[serde(
         default = "default_prism_limit",
         deserialize_with = "deserialize_usize_lenient::deserialize"
@@ -953,37 +1322,40 @@ fn default_true() -> bool {
 fn read_literal_universe_contents(
     snapshot: &Snapshot,
     base: &std::path::Path,
-) -> Vec<(String, String)> {
-    let mut contents: Vec<(String, String)> = snapshot
+) -> loctree::text_universe::TextSupplement {
+    let mut contents: Vec<_> = snapshot
         .files
         .iter()
         .filter_map(|file| {
-            let joined = base.join(&file.path);
-            let resolved = if joined.exists() {
-                joined
-            } else {
-                std::path::PathBuf::from(&file.path)
-            };
-            std::fs::read_to_string(&resolved)
+            let path = base.join(&file.path);
+            loctree::fs_utils::read_to_string_within(base, &path)
                 .ok()
+                .filter(|text| !text.contains('\0'))
                 .map(|text| (file.path.clone(), text))
         })
         .collect();
-    let indexed: std::collections::HashSet<String> = snapshot
-        .files
+    let indexed = contents
         .iter()
-        .map(|file| {
-            file.path
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string()
-        })
+        .map(|(path, _)| path.replace('\\', "/").trim_start_matches("./").to_owned())
         .collect();
-    contents.extend(loctree::text_universe::read_text_universe(base, &indexed));
-    contents
+    let mut supplement = loctree::text_universe::read_text_supplement(base, &indexed);
+    contents.append(&mut supplement.contents);
+    supplement.contents = contents;
+    supplement
 }
 
-/// Mode `find` falls back to when the caller does not name one.
+fn in_find_scope(path: &str, params: &FindParams) -> bool {
+    params
+        .lang
+        .as_deref()
+        .is_none_or(|lang| path_lang_matches(path, lang))
+        && (!params.exclude_tests || !loctree::analyzer::occurrences::is_search_test_path(path))
+        && params
+            .file
+            .as_deref()
+            .is_none_or(|filter| path_filter_matches(path, filter))
+}
+
 /// Run the literal occurrence scan over a snapshot's files, reading raw bytes
 /// from disk relative to `base`.
 ///
@@ -1001,13 +1373,17 @@ fn scan_literal_occurrences(
     base: &std::path::Path,
     ident: &str,
     opts: ScanOptions,
-    scope: FileScope<'_>,
+    params: &FindParams,
 ) -> OccurrenceResults {
     // Best-effort read: a binary/deleted/unreadable file is simply not a literal
     // match site, exactly as in the CLI handler. Same file set as the CLI:
     // snapshot files plus tracked non-AST config/infra text files.
-    let contents = read_literal_universe_contents(snapshot, base);
-    let borrowed = contents
+    let scope = FileScope {
+        file: params.file.as_deref(),
+    };
+    let input = read_literal_universe_contents(snapshot, base);
+    let borrowed = input
+        .contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect::<Vec<_>>();
@@ -1057,6 +1433,13 @@ fn scan_literal_occurrences(
     // (role_summary, hit_shape, file_context, namesakes) matches what MCP
     // actually returns.
     enrich_with_snapshot(&mut results, snapshot);
+    if params.locations_only {
+        restore_location_lines(&mut results, &input.contents);
+    }
+    input
+        .coverage
+        .apply_to(&mut results.universe, |path| in_find_scope(path, params));
+    results.refresh_coverage_line();
     results
 }
 
@@ -1069,11 +1452,15 @@ fn scan_regex_occurrences(
     base: &Path,
     pattern: &str,
     opts: ScanOptions,
-    scope: FileScope<'_>,
+    params: &FindParams,
 ) -> Result<OccurrenceResults, regex::Error> {
     let re = regex::Regex::new(pattern)?;
-    let contents = read_literal_universe_contents(snapshot, base);
-    let borrowed = contents
+    let scope = FileScope {
+        file: params.file.as_deref(),
+    };
+    let input = read_literal_universe_contents(snapshot, base);
+    let borrowed = input
+        .contents
         .iter()
         .map(|(path, body)| (path.as_str(), body.as_str()))
         .collect::<Vec<_>>();
@@ -1121,6 +1508,13 @@ fn scan_regex_occurrences(
     // enrichment; see the final report for this deliberate deviation from a
     // literal reading of the MCP-parity finding, which named this function
     // alongside the literal one.
+    if params.locations_only {
+        restore_location_lines(&mut matches, &input.contents);
+    }
+    input
+        .coverage
+        .apply_to(&mut matches.universe, |path| in_find_scope(path, params));
+    matches.refresh_coverage_line();
     Ok(matches)
 }
 
@@ -1691,49 +2085,43 @@ fn full_markdown_sha256(markdown: &str) -> String {
 /// ignored / artifact toggles.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct TreeParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Maximum depth. Omit for unlimited traversal, matching the CLI.
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     depth: Option<usize>,
-    /// LOC threshold for highlighting (default: 500)
     #[serde(default = "default_loc_threshold")]
     loc_threshold: usize,
-    /// Restrict output to one or more repo-relative path prefixes.
+    /// Relative path prefixes.
     #[serde(default, alias = "path")]
     paths: Vec<String>,
-    /// Emit files instead of the directory rollup (`loct tree --files`).
     #[serde(default, alias = "files")]
     files_only: bool,
-    /// Regex filter applied to repo-relative output paths (`loct tree --match`).
     #[serde(default, alias = "match")]
     path_filter: Option<String>,
-    /// Return only the N largest files (`loct tree --top N`).
+    /// Largest N files.
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     top: Option<usize>,
-    /// Include an N-entry largest-file summary (`loct tree --summary N`).
+    /// Largest N summary.
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     summary: Option<usize>,
-    /// Include dot-paths in the response.
     #[serde(default)]
     show_hidden: bool,
-    /// Include snapshot entries marked ignored.
     #[serde(default)]
     show_ignored: bool,
-    /// Restrict output to generated/vendor/build-artifact candidates.
+    /// Only generated, vendor or build files.
     #[serde(default)]
     find_artifacts: bool,
 }
@@ -1742,30 +2130,28 @@ struct TreeParams {
 /// included (with an explicit inverse alias), and the dependency depth.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct FocusParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Directory to focus on (e.g., 'src/components')
     directory: String,
-    /// Include files outside the directory that consume the focused module.
+    /// Include importers.
     #[serde(default = "default_true")]
     consumers: bool,
-    /// Explicit inverse alias matching CLI `--no-consumers` semantics.
+    /// Overrides consumers.
     #[serde(default)]
     no_consumers: bool,
-    /// Maximum external dependency traversal depth (default: 2).
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     depth: Option<usize>,
-    /// Force a fresh snapshot before focusing so newly-created files are visible.
+    /// Refresh snapshot.
     #[serde(default)]
     rescan: bool,
-    /// Reserved. MCP rejects true on every transport.
+    /// Must be false.
     #[serde(default)]
     expand_macros: bool,
 }
@@ -1781,23 +2167,16 @@ fn default_follow_scope() -> String {
 ///
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct SuppressionsParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// Filter to specific silencer kinds (omit for all). Tokens:
-    /// `allow`, `dead-code`, `nosemgrep`, `ts-ignore`, `ts-expect-error`,
-    /// `ts-nocheck`, `eslint-disable`, `noqa`, `type-ignore`,
-    /// `pylint-disable`, `mypy-ignore`, `shellcheck`, `unsafe`,
-    /// `unsafe-env-var`, `ignore`. Accepts `kind` (singular alias) for
-    /// callers that pass one filter.
+    /// Filter by silencer kind, e.g. allow, noqa, ts-ignore, unsafe.
     #[serde(default, alias = "kind", alias = "types")]
     kinds: Vec<String>,
-    /// Include paths normally excluded by `.semgrepignore` (fixtures,
-    /// vendored tests, CLI entry-points). Default OFF for hygiene parity
-    /// with `semgrep` audits.
+    /// Include .semgrepignore paths.
     #[serde(default)]
     include_fixtures: bool,
 }
@@ -1806,30 +2185,28 @@ struct SuppressionsParams {
 /// `trace` scope requires, and the per-trail cap.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct FollowParams {
-    /// Project directory (default: current directory)
+    /// Project root.
     #[serde(default = "default_project")]
     project: String,
-    /// Allow non-git directories. Default false guards accidental scans outside a repo.
+    /// Allow non-Git roots.
     #[serde(default)]
     force_no_git: bool,
-    /// What to follow: "dead", "cycles", "twins", "hotspots", "trace", "commands", "events", "pipelines", or "all"
+    /// dead, cycles, twins, hotspots, trace, commands, events, pipelines or all.
     #[serde(default = "default_follow_scope")]
     scope: String,
-    /// Handler name for trace scope (e.g., "toggle_assistant")
+    /// Required for trace.
     #[serde(default)]
     handler: Option<String>,
-    /// Optional max trails to return per scope (default: unlimited).
+    /// Trails per scope.
     #[serde(
         default,
         deserialize_with = "deserialize_usize_lenient::deserialize_option"
     )]
     limit: Option<usize>,
-    /// Twin class filter for the twins trail.
-    /// CSV of EXACT, SHAPE_SIMILAR, NAME_COLLISION, IDIOM.
-    /// Aliases: `structural` (EXACT + SHAPE_SIMILAR), `naming` (NAME_COLLISION + IDIOM).
+    /// Twins CSV: EXACT, SHAPE_SIMILAR, NAME_COLLISION, IDIOM, structural or naming.
     #[serde(default)]
     class: Option<String>,
-    /// Twin-family groups to skip after the class filter, before `limit`.
+    /// Twin groups to skip.
     #[serde(default, deserialize_with = "deserialize_usize_lenient::deserialize")]
     offset: usize,
 }
@@ -2130,7 +2507,9 @@ impl LoctreeServer {
         if let Some(roots) = http_authorized_roots() {
             enforce_allowed_root(&canonical, Some(roots))?;
         }
-        if !force_no_git && find_git_root(&canonical).is_none() {
+        let git_root = find_git_root(&canonical);
+        loctree::snapshot::validate_cache_base_for_root(git_root.as_deref().unwrap_or(&canonical))?;
+        if !force_no_git && git_root.is_none() {
             anyhow::bail!(
                 "Project is not inside a git repository: {}. Pass force_no_git=true to opt out for scratch directories.",
                 canonical.display()
@@ -2219,6 +2598,13 @@ impl LoctreeServer {
         // served instead of erroring.
         info!("Loading snapshot for {:?}", project);
 
+        // A waiter checks disk freshness *after* the winner has published.
+        // Explicit no-scan readers may continue to use SQLite WAL.
+        let acquisition = if load_options.no_scan || load_options.fail_stale {
+            None
+        } else {
+            Some(snapshot_acquisition_guard(&snapshot_root).await?)
+        };
         let snapshot = loctree::snapshot::acquire_snapshot(
             std::slice::from_ref(&project_owned),
             loctree::snapshot::SnapshotReusePolicy::Strict,
@@ -2226,7 +2612,8 @@ impl LoctreeServer {
                 fresh: load_options.fresh,
                 no_scan: load_options.no_scan,
                 fail_stale: load_options.fail_stale,
-                quiet: true,
+                quiet: false,
+                print_scan_summary: false,
                 no_scan_uses_stale: true,
                 full_scan: load_options.fresh,
                 strategy,
@@ -2256,6 +2643,7 @@ impl LoctreeServer {
             }
         })?;
 
+        drop(acquisition);
         info!(
             "Snapshot loaded: {} files, {} edges",
             snapshot.files.len(),
@@ -2425,6 +2813,16 @@ impl LoctreeServer {
         exclusion_note: &str,
     ) -> io::Result<serde_json::Value> {
         let (path, rel) = Self::resolve_existing_file_under_project(project, file)?;
+        if loctree::fs_utils::is_private_source(&project.join(file))
+            || loctree::fs_utils::is_private_source(&path)
+            || loctree::fs_utils::GitIgnoreChecker::new(project)
+                .is_some_and(|git| git.is_ignored(&path))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("skipped private or ignored untracked file: {file}"),
+            ));
+        }
         let content = loctree::fs_utils::read_to_string_within(project, &path)?;
         let loc = content.lines().count();
         let language = Self::disk_file_language(&path);
@@ -2561,7 +2959,8 @@ impl LoctreeServer {
     /// Compose the full Agent Context Pack for a project, under a server-side deadline.
     #[tool(
         name = "context",
-        description = "Get a complete Agent Context Pack with structural, runtime, risk, action, authority, and optional AICX memory context. Start here for onboarding."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg to map structure, runtime and risks before a task. Focus by file, task, scope or changed files."
     )]
     async fn context(&self, Parameters(params): Parameters<ContextParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -2739,7 +3138,8 @@ impl LoctreeServer {
     /// Get repository overview for AI agents
     #[tool(
         name = "repo-view",
-        description = "Get a compact repository overview: file count, LOC, languages, health summary, top hubs, and quick wins."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg for a quick repository overview, languages, size, hubs and health."
     )]
     async fn repo_view(&self, Parameters(params): Parameters<ForAiParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -2833,7 +3233,8 @@ impl LoctreeServer {
     /// Get file slice with dependencies and consumers
     #[tool(
         name = "slice",
-        description = "Get file context: the file + all its imports + all files that depend on it. USE THIS BEFORE modifying any file. One call = complete understanding of a file's role. Pass files=[...] to pin one snapshot across a batch; file and files are mutually exclusive."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg to see imports and consumers around a file or batch of files."
     )]
     async fn slice(&self, Parameters(params): Parameters<SliceParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -2960,7 +3361,8 @@ impl LoctreeServer {
     /// Retrieve a symbol definition body from the shared library layer.
     #[tool(
         name = "body",
-        description = "Return the complete source body/range for a symbol by default (pass line_cap or max_chars to cap explicitly). Uses the same loctree::body query as the CLI and reports extent/truncation metadata. Use after find(where-symbol), without falling back to offset-based file reads."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg for a complete symbol body with its file and line range."
     )]
     async fn body(&self, Parameters(params): Parameters<BodyParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -3007,7 +3409,8 @@ impl LoctreeServer {
     /// Find symbol definitions (supports multi-query: "foo|bar|baz")
     #[tool(
         name = "find",
-        description = "Find symbols, trace imports, or explore features. Use preset=cursor for cursor identifiers and a Swift surface_authority audit; name is optional with the preset. Set exclude_tests=true to omit test hits in literal, regex and symbols/discover searches. Set with_aicx=true for optional decision memory (symbols/discover, literal, regex); aicx_project overrides owner/repo. Modes: 'symbols' (default) — symbol/param search with regex. 'who-imports' — what files import this file (reverse deps). 'where-symbol' — where is this symbol defined. 'tagmap' — unified keyword search (files + facts + dead). 'literal' (alias 'occurrences') — exact identifier-boundary occurrences over the indexed universe, which includes tracked config/infra text files (*.conf, Caddyfile*, *.plist, *.entitlements, *.xcstrings, *.yaml/*.yml, *.toml, .env.example); coverage stated per query; 'not found' means not found, with fuzzy hints kept strictly separate. At parity with `loct occurrences` / `loct find --literal`. Multi-literal OR: pass simple identifiers as `NameA|NameB` (pipe) for exact-union (`match_mode: multi_literal`) — prefer this over shell grep for agent multi-pattern search. Literal-mode tuning (all opt-in, ignored otherwise): every occurrence carries a language-aware `occurrence_kind` (css_property, class_token, custom_property, comment, string_literal, data_attribute, identifier, plus the Rust role shapes; `unknown` only as honest fallback); `whole_token=true` treats '-' as token-internal so e.g. 'backdrop' stops matching inside 'overlay-backdrop'/'--demo-z-overlay-backdrop'; `no_generated=true` filters out generated/minified artifact files from results; `group_by_file=true` adds a per-file `by_file` count rollup; `count_only`/`slim=true` suppresses the full occurrence list (keeping `total`/`files_matched`/`by_file`) for token economy."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg for ranked symbols or source hits by name, mode, file, lang and limit. Previews show up to 20 hits, full=true gives details. Use offset to page and check skipped for coverage gaps. A cut list has truncated=true. For every literal or regex location use locations_only=true without paging. Literal matches identifier boundaries and supports A|B. Regex also matches substrings."
     )]
     async fn find(&self, Parameters(mut params): Parameters<FindParams>) -> String {
         use loctree::analyzer::cursor_surface::{FindPreset, cursor_surface_authority};
@@ -3048,7 +3451,24 @@ impl LoctreeServer {
                 "with_aicx, exclude_tests and preset support symbols/discover, literal and regex modes",
             );
         }
+        if params.locations_only
+            && (!matches!(mode.as_str(), "literal" | "regex")
+                || !params.preview()
+                || params.limit.is_some()
+                || params.offset != 0
+                || params.group_by_file)
+        {
+            return json_error(
+                "locations_only requires literal or regex without paging, full, grouping, preset, count_only or memory",
+            );
+        }
         if mode != "ast" {
+            if let Some(query) = params.query.take().filter(|s| !s.trim().is_empty()) {
+                if !params.name.trim().is_empty() && params.name != query {
+                    return json_error("find received conflicting name and query");
+                }
+                params.name = query;
+            }
             if let Some(preset) = preset {
                 params.name = preset.expand(&params.name, mode == "regex");
             } else if params.name.trim().is_empty() {
@@ -3076,6 +3496,24 @@ impl LoctreeServer {
             Err(e) => return format!("Error loading project: {}", e),
         };
 
+        // Text search can still use tracked files in a text-only checkout.
+        if snapshot.files.is_empty() && !matches!(mode.as_str(), "literal" | "regex") {
+            let mut universe = IndexedUniverse::from_analyses(&[], None);
+            loctree::text_universe::symbol_coverage(&project, &Default::default())
+                .apply_to(&mut universe, |path| in_find_scope(path, &params));
+            if !universe.scan_complete {
+                return compact_response(
+                    "find",
+                    &project,
+                    &serde_json::json!({
+                        "error": "0 indexed files", "complete": false, "exclusions": universe.exclusions,
+                    }),
+                );
+            }
+            return json_error(
+                "0 indexed files. Check the project root and ignore rules, then run loct scan --fresh.",
+            );
+        }
         let surface = preset.map(|_| cursor_surface_authority(&snapshot));
 
         if mode == "ast" {
@@ -3304,9 +3742,7 @@ impl LoctreeServer {
                     whole_token: false,
                     no_generated: params.no_generated,
                 },
-                FileScope {
-                    file: params.file.as_deref(),
-                },
+                &params,
             ) {
                 Ok(matches) => matches,
                 Err(err) => {
@@ -3321,22 +3757,31 @@ impl LoctreeServer {
                     );
                 }
             };
+            if snapshot.files.is_empty()
+                && regex_matches.total == 0
+                && regex_matches.universe.scan_complete
+            {
+                if params.locations_only {
+                    return "0 hits on 0 lines in 0 files; incomplete; 0 indexed files. Check the project root and ignore rules.".into();
+                }
+                return json_error(
+                    "0 indexed files. Search coverage is incomplete. Check the project root and ignore rules, then run loct scan --fresh.",
+                );
+            }
             if params.exclude_tests {
                 regex_matches.exclude_test_hits(&snapshot);
             }
             retain_occurrence_lang(&mut regex_matches, params.lang.as_deref());
+            if params.preview() {
+                return occurrence_preview(&project, &mut regex_matches, &params);
+            }
             let symbols = if params.with_aicx {
                 loctree::analyzer::search::occurrence_memory_symbols(&snapshot, &regex_matches)
             } else {
                 Vec::new()
             };
             let memory = find_memory(snapshot.clone(), &params, preset, symbols).await;
-            regex_matches.apply_report(ReportOptions {
-                group_by_file: params.group_by_file,
-                count_only: params.count_only,
-                offset: params.offset,
-                limit: params.limit,
-            });
+            apply_find_report(&mut regex_matches, &params);
             let total = regex_matches.total;
             let mut payload = serde_json::json!({
                 "mode": "regex",
@@ -3346,7 +3791,7 @@ impl LoctreeServer {
                 "matches": &regex_matches,
                 "regex_trust": {
                     "matched_as_regex": true,
-                    "absence_trustworthy": true,
+                    "absence_trustworthy": regex_matches.universe.scan_complete,
                 },
                 "scope": regex_matches.scope,
                 "total": total,
@@ -3374,26 +3819,33 @@ impl LoctreeServer {
                     whole_token: params.whole_token,
                     no_generated: params.no_generated,
                 },
-                FileScope {
-                    file: params.file.as_deref(),
-                },
+                &params,
             );
+            if snapshot.files.is_empty()
+                && literal_matches.total == 0
+                && literal_matches.universe.scan_complete
+            {
+                if params.locations_only {
+                    return "0 hits on 0 lines in 0 files; incomplete; 0 indexed files. Check the project root and ignore rules.".into();
+                }
+                return json_error(
+                    "0 indexed files. Search coverage is incomplete. Check the project root and ignore rules, then run loct scan --fresh.",
+                );
+            }
             if params.exclude_tests {
                 literal_matches.exclude_test_hits(&snapshot);
             }
             retain_occurrence_lang(&mut literal_matches, params.lang.as_deref());
+            if params.preview() {
+                return occurrence_preview(&project, &mut literal_matches, &params);
+            }
             let symbols = if params.with_aicx {
                 loctree::analyzer::search::occurrence_memory_symbols(&snapshot, &literal_matches)
             } else {
                 Vec::new()
             };
             let memory = find_memory(snapshot.clone(), &params, preset, symbols).await;
-            literal_matches.apply_report(ReportOptions {
-                group_by_file: params.group_by_file,
-                count_only: params.count_only,
-                offset: params.offset,
-                limit: params.limit,
-            });
+            apply_find_report(&mut literal_matches, &params);
             let total = literal_matches.total;
             let multi_literal = matches!(
                 literal_matches.match_mode,
@@ -3491,11 +3943,16 @@ impl LoctreeServer {
         } else {
             search_files.as_ref()
         };
-        let search_results = run_search(
-            &query,
-            search_files,
-            snapshot.metadata.roots.first().map(std::path::Path::new),
-        );
+        let mut search_results = run_search(&query, search_files, None);
+        let indexed = snapshot
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        loctree::text_universe::symbol_coverage(&project, &indexed)
+            .apply_to(&mut search_results.universe, |path| {
+                in_find_scope(path, &params)
+            });
 
         let symbols = if params.with_aicx {
             search_results.memory_symbols(&snapshot)
@@ -3534,22 +3991,6 @@ impl LoctreeServer {
 
         let total_symbol_matches: usize =
             filtered_symbol_files.iter().map(|f| f.matches.len()).sum();
-        let symbol_matches: Vec<_> = filtered_symbol_files
-            .iter()
-            .flat_map(|f| {
-                f.matches.iter().map(move |m| {
-                    serde_json::json!({
-                        "file": f.file,
-                        "symbol": loctree::analyzer::search::symbol_token_from_context(&m.context),
-                        "kind": if m.is_definition { "definition" } else { "usage" },
-                        "line": m.line,
-                        "context": m.context
-                    })
-                })
-            })
-            .take(params.limit.unwrap_or(total_symbol_matches))
-            .collect();
-
         // Convert param matches to JSON format (honoring optional file scope)
         let filtered_param_matches: Vec<_> = search_results
             .param_matches
@@ -3565,6 +4006,128 @@ impl LoctreeServer {
             matched_files.insert(pm.file.as_str());
         }
         let files_matched = matched_files.len();
+
+        // Preserve the original order within each rank, even in detailed replies.
+        let mut ranked: Vec<_> = filtered_symbol_files
+            .iter()
+            .flat_map(|f| f.matches.iter().map(move |m| (f.file.as_str(), m)))
+            .collect();
+        let symbol = loctree::analyzer::search::symbol_token_from_context;
+        ranked.sort_by_key(|(_, m)| {
+            (
+                !m.is_definition,
+                m.is_definition && symbol(&m.context) != Some(query.as_str()),
+            )
+        });
+
+        if params.preview() {
+            let parameters = filtered_param_matches
+                .iter()
+                .map(|pm| (pm.file.as_str(), pm.line, pm.param_name.as_str()));
+            let symbols = ranked
+                .iter()
+                .map(|(file, m)| (*file, Some(m.line), m.context.as_str()));
+            let offset = params
+                .offset
+                .min(total_symbol_matches + filtered_param_matches.len());
+            let limit = params.limit.unwrap_or(PREVIEW_LIMIT).min(PREVIEW_LIMIT);
+            let hits = symbols.chain(parameters);
+            // Read only the requested page, one source file at a time.
+            let mut sites = std::collections::BTreeMap::new();
+            for (index, (file, line, _)) in hits.clone().enumerate().skip(offset).take(limit) {
+                if let Some(line) = line {
+                    sites
+                        .entry(file)
+                        .or_insert_with(Vec::new)
+                        .push((index, line));
+                }
+            }
+            let mut page = std::collections::BTreeMap::new();
+            for (file, locations) in sites {
+                let Ok(source) =
+                    loctree::fs_utils::read_to_string_within(&project, &project.join(file))
+                else {
+                    continue;
+                };
+                let lines: Vec<_> = source.lines().collect();
+                for (i, line) in locations {
+                    let text = if i < role_definitions {
+                        declaration_signature(&lines, line)
+                    } else {
+                        line.checked_sub(1)
+                            .and_then(|n| lines.get(n))
+                            .map(|s| s.to_string())
+                    };
+                    if let Some(text) = text {
+                        page.insert(i, text);
+                    }
+                }
+            }
+            let mut summary = find_preview(
+                hits.enumerate().map(|(i, (file, line, fallback))| {
+                    (
+                        file,
+                        line,
+                        page.get(&i).map_or(fallback, String::as_str),
+                        None,
+                    )
+                }),
+                &search_results.universe,
+                params.group_by_file,
+                limit,
+                offset,
+            );
+            for row in summary
+                .lines
+                .iter_mut()
+                .take(role_definitions.saturating_sub(offset))
+            {
+                if let Some(pos) = row.find(": ") {
+                    row.insert_str(pos + 2, "[definition] ");
+                }
+            }
+            // Never substitute a prefix match or a clipped body for the first site.
+            if offset == 0
+                && limit > 0
+                && let Some(&(file, m)) = ranked.first()
+                && m.is_definition
+                && symbol(&m.context) == Some(query.as_str())
+            {
+                let bodies = query_symbol_body_in_file(
+                    &project,
+                    &snapshot,
+                    &query,
+                    Some(FIND_DEFINITION_LINE_CAP),
+                    Some(file),
+                );
+                summary.exact_definition = bodies
+                    .bodies
+                    .into_iter()
+                    .find(|b| {
+                        b.file == file
+                            && b.start_line == m.line
+                            && !b.truncated
+                            && b.source.len() <= 800
+                    })
+                    .map(|b| serde_json::json!({"file": file, "line": m.line, "source": b.source}));
+            }
+            return compact_response("find", &project, &summary);
+        }
+
+        let symbol_matches: Vec<_> = ranked
+            .iter()
+            .copied()
+            .take(params.limit.unwrap_or(total_symbol_matches))
+            .map(|(file, m)| {
+                serde_json::json!({
+                    "file": file,
+                    "symbol": symbol(&m.context),
+                    "kind": if m.is_definition { "definition" } else { "usage" },
+                    "line": m.line,
+                    "context": m.context
+                })
+            })
+            .collect();
 
         let param_limit = params
             .limit
@@ -3584,7 +4147,7 @@ impl LoctreeServer {
             })
             .collect();
 
-        let (definitions, definitions_total) = extract_find_definitions(
+        let (mut definitions, definitions_total) = extract_find_definitions(
             &project,
             &snapshot,
             &query,
@@ -3592,6 +4155,10 @@ impl LoctreeServer {
             &filtered_symbol_files,
             params.file.as_deref(),
         );
+
+        if let Some(limit) = params.limit {
+            definitions.truncate(limit);
+        }
 
         // Convert semantic matches to JSON format
         let semantic_matches: Vec<_> = search_results
@@ -3701,6 +4268,15 @@ impl LoctreeServer {
             && param_matches.is_empty()
             && semantic_matches.is_empty();
         let mut result = result;
+        if let Some(private) = search_results
+            .universe
+            .exclusions
+            .iter()
+            .find(|e| e.kind == "private")
+        {
+            result["excluded_private_files"] =
+                serde_json::json!({"count": private.files, "paths": private.sample});
+        }
         loctree::analyzer::search::attach_find_memory(&mut result, memory.as_ref());
         if let Some(surface) = surface {
             result["surface_authority"] = surface;
@@ -3721,7 +4297,8 @@ impl LoctreeServer {
     /// Analyze impact of changing/removing a file
     #[tool(
         name = "impact",
-        description = "What breaks if you change or delete this file? Shows direct and transitive consumers. USE THIS BEFORE deleting or major refactor."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg before changing a file to see direct and transitive consumers. Set compact=true for lists without chains."
     )]
     async fn impact(&self, Parameters(params): Parameters<ImpactParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -3830,7 +4407,7 @@ impl LoctreeServer {
             })
         };
 
-        let result = serde_json::json!({
+        let mut result = serde_json::json!({
             "file": params.file,
             "project": project.display().to_string(),
             "depth": params.depth,
@@ -3839,12 +4416,10 @@ impl LoctreeServer {
             "direct_consumers": {
                 "count": direct.len(),
                 "files": direct.iter().map(|entry| &entry.file).collect::<Vec<_>>(),
-                "entries": direct
             },
             "transitive_consumers": {
                 "count": transitive.len(),
                 "files": transitive.iter().map(|entry| &entry.file).collect::<Vec<_>>(),
-                "entries": transitive
             },
             // Return unknown when the graph does not cover all consumers.
             "safe_to_delete": false,
@@ -3854,13 +4429,18 @@ impl LoctreeServer {
             "propagation": impact.propagation
         });
 
-        tool_json_response("impact", Some(&project), result)
+        if !params.compact {
+            result["direct_consumers"]["entries"] = serde_json::json!(direct);
+            result["transitive_consumers"]["entries"] = serde_json::json!(transitive);
+        }
+        compact_response("impact", &project, &result)
     }
 
     /// Compare the live project snapshot with a snapshot materialized from a git ref.
     #[tool(
         name = "diff",
-        description = "Compare the current live project snapshot with a git ref such as HEAD~1. Materializes the base through the shared snapshot/diff library, includes dirty working-tree structure in the current side, and returns file/graph/export/impact changes. Set with_aicx=true to attach hunk-bound decision memory; aicx_project optionally overrides owner/repo."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg to compare exports, edges and consumers across Git refs or snapshots."
     )]
     async fn diff(&self, Parameters(params): Parameters<DiffParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -3964,7 +4544,8 @@ impl LoctreeServer {
     /// Get directory tree with LOC counts
     #[tool(
         name = "tree",
-        description = "Get directory structure with LOC counts. Depth is unlimited when omitted, matching CLI. Supports paths, files_only/files, path_filter/match regex, summary, top, show_hidden, show_ignored, and find_artifacts."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg to list paths and line counts with path_filter (regex), files_only, paths and depth."
     )]
     async fn tree(&self, Parameters(params): Parameters<TreeParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -4097,7 +4678,8 @@ impl LoctreeServer {
     /// Focus on a specific directory
     #[tool(
         name = "focus",
-        description = "Focus on a directory: files, exports, dependencies and optional consumers. Supports depth, consumers/no_consumers, and rescan, matching CLI traversal controls."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg for a directory’s exports, dependencies and consumers."
     )]
     async fn focus(&self, Parameters(params): Parameters<FocusParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -4206,7 +4788,8 @@ impl LoctreeServer {
     /// Follow signals flagged by repo-view at field level
     #[tool(
         name = "follow",
-        description = "Pursue structural signals at field level. Scopes: 'dead' — unused exports with nearest consumers. 'cycles' — circular imports with weakest link. 'twins' — duplicate exports plus route-level twins (CLI `loct twins` parity). 'hotspots' — high-importer files. 'trace' — trace a Tauri/IPC handler end-to-end (requires handler param). 'commands' — Tauri FE<->BE handler coverage. 'events' — event emit/listen flow analysis. 'pipelines' — pipeline summary (events + commands + risks). 'all' — dead + cycles + twins (incl. route_twins) + hotspots."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg to trace handlers or investigate dead exports, cycles, twins and hotspots."
     )]
     async fn follow(&self, Parameters(params): Parameters<FollowParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -4708,7 +5291,8 @@ impl LoctreeServer {
     /// Inventory source-side silencers across the project (literal-only).
     #[tool(
         name = "suppressions",
-        description = "Source-side silencer inventory. LITERAL-ONLY detection: surfaces every Rust #[allow(...)], Rust #[ignore], Rust unsafe { ... } (with Rust 2024 env-var boilerplate triaged as 'unsafe-env-var'), Semgrep nosemgrep comments, TypeScript @ts-ignore, @ts-expect-error, @ts-nocheck, ESLint eslint-disable, Python # noqa, Python # type: ignore, Python # pylint: disable, Python # mypy:, Shell # shellcheck disable. Returns structured JSON: { matches: [{ kind, file, line, snippet, rule_id }], counts: { kind: count }, files_per_kind: { kind: file_count }, total, total_files }. Filter with kinds=[...]. The inventory does not classify suppressions by intent. Distinct from .loctree/suppressions.toml (that's loctree's OWN finding-suppression file; different concept, similar name)."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg to inventory literal lint suppressions by kind. This does not classify suppressions by intent."
     )]
     async fn suppressions(&self, Parameters(params): Parameters<SuppressionsParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -4766,7 +5350,8 @@ impl LoctreeServer {
     /// Score conceptual smear across two or more framings of the same task.
     #[tool(
         name = "prism",
-        description = "Score conceptual smear across two or more task framings. Composes one ContextPack per task, computes file overlap and Jaccard distance, and emits the canonical loctree.prism.v1 JSON schema (axes, band, recommendation, task summaries, overlap). Use when a feature feels like it lives in multiple places at once and you need to decide whether task review is warranted."
+        annotations(read_only_hint = true),
+        description = "Use instead of rg to compare which files different descriptions of the same task reach."
     )]
     async fn prism(&self, Parameters(params): Parameters<PrismParams>) -> String {
         let _in_flight = InFlightRequestGuard::enter();
@@ -4791,6 +5376,12 @@ impl LoctreeServer {
             limit: params.limit.max(1),
         };
 
+        // Prism loads its own context snapshot outside get_snapshot.
+        let root = loctree::snapshot::resolve_snapshot_root(std::slice::from_ref(&project));
+        let _acquisition = match snapshot_acquisition_guard(&root).await {
+            Ok(guard) => guard,
+            Err(error) => return json_error(error),
+        };
         let report = match loctree::run_prism(&opts) {
             Ok(report) => report,
             Err(err) => return json_error(err),
@@ -4909,8 +5500,14 @@ impl ServerHandler for LoctreeServer {
 // Activity Watchdog & Single-Instance Lock
 // ============================================================================
 
-static START_INSTANT: OnceLock<Instant> = OnceLock::new();
-static LAST_ACTIVITY_ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct ActivityTracker {
+    start: OnceLock<Instant>,
+    last_ms: AtomicU64,
+}
+
+static ACTIVITY: std::sync::LazyLock<ActivityTracker> =
+    std::sync::LazyLock::new(ActivityTracker::default);
 static IN_FLIGHT_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII guard tracking active MCP/HTTP requests so the idle watchdog never
@@ -4932,17 +5529,27 @@ impl Drop for InFlightRequestGuard {
     }
 }
 
+impl ActivityTracker {
+    fn now_ms(&self) -> u64 {
+        self.start.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    fn touch(&self) {
+        self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    fn elapsed(&self) -> Duration {
+        let last = self.last_ms.load(Ordering::Relaxed);
+        Duration::from_millis(self.now_ms().saturating_sub(last))
+    }
+}
+
 pub(crate) fn touch_activity() {
-    let start = START_INSTANT.get_or_init(Instant::now);
-    let elapsed = start.elapsed().as_millis() as u64;
-    LAST_ACTIVITY_ELAPSED_MS.store(elapsed, Ordering::Relaxed);
+    ACTIVITY.touch();
 }
 
 pub(crate) fn time_since_last_activity() -> Duration {
-    let start = START_INSTANT.get_or_init(Instant::now);
-    let last = LAST_ACTIVITY_ELAPSED_MS.load(Ordering::Relaxed);
-    let now = start.elapsed().as_millis() as u64;
-    Duration::from_millis(now.saturating_sub(last))
+    ACTIVITY.elapsed()
 }
 
 pub(crate) fn idle_timeout_from_env() -> Option<Duration> {
@@ -5011,6 +5618,32 @@ fn wait_for_shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
             let _ = tokio::signal::ctrl_c().await;
         })
     }
+}
+
+/// Serialize the decision to scan as well as the scan. The store's own
+/// writer lock protects publication only and cannot prevent two cold builds.
+/// Keep the inode stable across waiters. Closing the handle releases the
+/// lock even when a client disappears. Never hold it while waiting on stdin.
+async fn snapshot_acquisition_guard(root: &Path) -> Result<std::fs::File> {
+    let dir = loctree::snapshot_db::checkout_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("mcp-acquire-v15.lock"))?;
+    let start = Instant::now();
+    while !file.try_lock_exclusive()? {
+        if start.elapsed() >= Duration::from_secs(600) {
+            anyhow::bail!(
+                "Timed out waiting for snapshot acquisition for {}",
+                root.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(file)
 }
 
 fn lock_disabled() -> bool {
@@ -5165,6 +5798,7 @@ async fn run_server() -> Result<()> {
     if args.allow_expand_macros {
         tracing::warn!("--allow-expand-macros is ignored. Macro expansion is disabled in MCP.");
     }
+    loctree::snapshot::disable_legacy_snapshot_migration();
     payloads::spawn_payload_gc();
     if args
         .relay_url
@@ -5191,7 +5825,9 @@ async fn run_server() -> Result<()> {
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&project_dir));
 
-    let _lock_guard = if lock_disabled() {
+    // Only the reusable HTTP daemon owns a lifetime PID. A stdio stream
+    // belongs to one client and cannot be shared with another client.
+    let _lock_guard = if matches!(args.transport, TransportKind::Stdio) || lock_disabled() {
         None
     } else {
         Some(SingleInstanceLock::acquire(&canonical_root)?)
@@ -5351,14 +5987,15 @@ mod tests {
 
     #[test]
     fn activity_tracker_advances() {
-        touch_activity();
-        let elapsed1 = time_since_last_activity();
+        let tracker = ActivityTracker::default();
+        tracker.touch();
+        let elapsed1 = tracker.elapsed();
         std::thread::sleep(Duration::from_millis(15));
-        let elapsed2 = time_since_last_activity();
+        let elapsed2 = tracker.elapsed();
         assert!(elapsed2 >= elapsed1);
 
-        touch_activity();
-        let reset_elapsed = time_since_last_activity();
+        tracker.touch();
+        let reset_elapsed = tracker.elapsed();
         assert!(reset_elapsed <= Duration::from_millis(10));
     }
 
@@ -5998,6 +6635,7 @@ pub fn public_entry() {
 
         let output = server
             .impact(Parameters(ImpactParams {
+                compact: false,
                 project: project.path().display().to_string(),
                 force_no_git: true,
                 file: "fixtures/local.rs".to_string(),
@@ -6306,6 +6944,8 @@ pub fn public_entry() {
         ] {
             let output = server
                 .find(Parameters(FindParams {
+                    locations_only: false,
+                    full: false,
                     preset: None,
                     exclude_tests: false,
                     with_aicx: false,
@@ -6388,6 +7028,8 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: false,
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -6458,6 +7100,8 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: false,
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -6539,6 +7183,8 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: false,
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -6660,6 +7306,8 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: true, // detail contract: the preview carries counts only
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -6858,6 +7506,8 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: true,
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -6925,6 +7575,8 @@ pub fn public_entry() {
 
         let output = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: true, // detail contract: literal_trust and rows live behind full=true
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -7025,6 +7677,8 @@ pub fn public_entry() {
         // 1) Default (no_generated = false): both files matched
         let output_default = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: true,
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -7057,6 +7711,8 @@ pub fn public_entry() {
         // 2) Opt-in (no_generated = true): minified file filtered
         let output_filtered = server
             .find(Parameters(FindParams {
+                locations_only: false,
+                full: true,
                 preset: None,
                 exclude_tests: false,
                 with_aicx: false,
@@ -8383,14 +9039,47 @@ pub fn page() {
             24
         );
 
-        // 2) find without `limit` emits all 61 literal occurrences (>50)
-        let find_unbounded: FindParams = serde_json::from_value(serde_json::json!({
+        // 2a) the default broad search is a preview: the complete count, a hard
+        // cap of 20 lines and an explicit truncation flag. It must never pass
+        // for the full 61-hit result.
+        let find_default: FindParams = serde_json::from_value(serde_json::json!({
             "project": project.path().display().to_string(),
             "force_no_git": true,
             "name": "dup_item",
             "mode": "literal"
         }))
-        .expect("deserialize FindParams without limit");
+        .expect("deserialize FindParams without limit or full");
+        assert!(find_default.limit.is_none() && !find_default.full);
+        let preview_out = server.find(Parameters(find_default)).await;
+        let preview: Value = serde_json::from_str(&preview_out).expect("find preview JSON");
+        assert_eq!(preview["complete"], false, "{preview_out}");
+        assert_eq!(preview["total"], 61, "{preview_out}");
+        assert_eq!(
+            preview["hint"], "Next: offset=20 (limit=1 for one hit)",
+            "{preview_out}"
+        );
+        assert_eq!(preview["truncated"], true, "{preview_out}");
+        assert_eq!(
+            preview["lines"].as_array().map(Vec::len),
+            Some(20),
+            "{preview_out}"
+        );
+        assert!(
+            preview.get("occurrences").is_none(),
+            "a preview must not carry the detailed rows: {preview_out}"
+        );
+        assert_eq!(preview["files_matched"], 1, "{preview_out}");
+        assert!(preview["scope"]["files_scanned"].as_u64().unwrap() > 0);
+
+        // 2b) full=true emits all 61 literal occurrences (>50)
+        let find_unbounded: FindParams = serde_json::from_value(serde_json::json!({
+            "project": project.path().display().to_string(),
+            "force_no_git": true,
+            "name": "dup_item",
+            "mode": "literal",
+            "full": true
+        }))
+        .expect("deserialize FindParams with full=true");
         assert!(find_unbounded.limit.is_none());
         let find_out = server.find(Parameters(find_unbounded)).await;
         let find_val_raw: Value = serde_json::from_str(&find_out).expect("find JSON");
@@ -8406,6 +9095,13 @@ pub fn page() {
             find_val_raw
         };
         assert_eq!(find_val["matches"]["total"], 61);
+        assert!(
+            find_val["matches"]["coverage_line"]
+                .as_str()
+                .unwrap()
+                .contains("scanned")
+        );
+        assert_eq!(find_val["matches"]["scope"], preview["scope"]);
         assert_eq!(
             find_val["matches"]["occurrences"]
                 .as_array()
@@ -8421,7 +9117,7 @@ pub fn page() {
             "force_no_git": true,
             "name": "dup_item",
             "mode": "literal",
-            "limit": 5
+            "limit": 5, "full": true
         }))
         .expect("deserialize FindParams with explicit limit");
         let find_cap_out = server.find(Parameters(find_capped)).await;
@@ -8489,7 +9185,7 @@ pub fn page() {
             "force_no_git": true,
             "name": "proxy_pass",
             "mode": "occurrences",
-            "limit": 1,
+            "full": true, "limit": 1,
         });
         let params = serde_json::from_value::<FindParams>(request).expect("find params");
         let output = server.find(Parameters(params)).await;
@@ -8553,7 +9249,9 @@ pub fn page() {
         );
 
         drop(guard);
-        tokio::time::timeout(Duration::from_secs(2), watchdog)
+        // The in-flight counter is shared by the whole process, so parallel
+        // tests can keep the watchdog waiting after this guard is released.
+        tokio::time::timeout(Duration::from_secs(60), watchdog)
             .await
             .expect("idle watchdog should finish after in-flight request completes")
             .expect("watchdog task should succeed");
@@ -8580,6 +9278,7 @@ pub fn page() {
             "project": project.path().display().to_string(),
             "force_no_git": true,
             "name": "helper",
+            "full": true,
         });
         let params = serde_json::from_value::<FindParams>(request).expect("find params");
         let output = server.find(Parameters(params)).await;

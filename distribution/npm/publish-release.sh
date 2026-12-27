@@ -162,31 +162,40 @@ if [[ "$PUBLISH_CONFIRM" == "1" && "$AUTH_MODE" == "token" ]]; then
   npm whoami --registry=https://registry.npmjs.org/ >/dev/null
 fi
 
-publish_package() {
-  local package_dir="$1"
-  if [[ "$PUBLISH_CONFIRM" == "1" ]]; then
-    provenance=false
-    [[ "$AUTH_MODE" != "oidc" ]] || provenance=true
-    node "$publisher_dir/publish-if-missing.mjs" \
-      --package-dir "$package_dir" --version "$VERSION" --provenance "$provenance"
-  else
-    (cd "$package_dir" && npm pack --dry-run >/dev/null)
+# Upload every given package, then wait once until npm shows all of them.
+publish_packages() {
+  local package_dir provenance=false
+  local package_args=()
+  if [[ "$PUBLISH_CONFIRM" != "1" ]]; then
+    for package_dir in "$@"; do
+      (cd "$package_dir" && npm pack --dry-run >/dev/null)
+    done
+    return
   fi
+  for package_dir in "$@"; do
+    package_args+=(--package-dir "$package_dir")
+  done
+  [[ "$AUTH_MODE" != "oidc" ]] || provenance=true
+  node "$publisher_dir/publish-if-missing.mjs" \
+    "${package_args[@]}" --version "$VERSION" --provenance "$provenance"
 }
 
-for platform_dir in "$stage"/platform-packages/*; do
-  publish_package "$platform_dir"
-done
+# The wrappers depend on the platform packages, so they are uploaded only when
+# npm shows every platform package. A wrapper that is visible first installs
+# without a program for the user's platform.
+publish_packages "$stage"/platform-packages/*
 
 wrapper_names=("@loctree/loctree" "@loctree/loct" "loctree")
+wrappers=()
 for package_name in "${wrapper_names[@]}"; do
   safe_name="${package_name//@/}"
   safe_name="${safe_name//\//-}"
   wrapper="$work/wrapper-$safe_name"
   cp -R "$stage" "$wrapper"
   (cd "$wrapper" && npm pkg set "name=$package_name" >/dev/null)
-  publish_package "$wrapper"
+  wrappers+=("$wrapper")
 done
+publish_packages "${wrappers[@]}"
 
 if [[ "$PUBLISH_CONFIRM" != "1" ]]; then
   echo "npm release verification passed; set PUBLISH_CONFIRM=1 to publish"

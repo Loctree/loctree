@@ -60,7 +60,9 @@ impl IdiomRegistry {
         for path in override_paths {
             let content =
                 crate::semantic::io::read_validated_semantic_input(&path.to_string_lossy())?;
-            registry.merge_toml_str(&content)?;
+            registry
+                .merge_toml_str(&content)
+                .map_err(|err| anyhow::anyhow!("{}: {err}", path.display()))?;
         }
 
         Ok(registry)
@@ -74,7 +76,7 @@ impl IdiomRegistry {
     }
 
     fn merge_toml_str(&mut self, content: &str) -> anyhow::Result<()> {
-        let parsed: IdiomFile = toml::from_str(content)?;
+        let parsed: IdiomFile = crate::config::parse_toml(content)?;
         for entry in parsed.idiom {
             let bucket = self.by_language.entry(entry.language.clone()).or_default();
             if let Some(pos) = bucket

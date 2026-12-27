@@ -21,7 +21,7 @@ class LoctreeLspStartupActivityTest {
         fun signal() = startup.hasProjectSignal(root.toString(), cache.toString())
 
         assertFalse(signal())
-        val db = Files.createDirectories(cache.resolve("checkouts/$id")).resolve("snapshot.db")
+        val db = Files.createDirectories(cache.resolve("checkouts/$id")).resolve("snapshot-v15.db")
         Files.createFile(db)
         assertTrue(signal())
         Files.delete(db)

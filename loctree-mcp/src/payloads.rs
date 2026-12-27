@@ -17,6 +17,9 @@ use tempfile::NamedTempFile;
 /// Directory name under the checkout bucket.
 pub(crate) const PAYLOAD_DIR_NAME: &str = "mcp-payloads";
 
+// Keep the old cleanup contract exercised, but never link a checkout
+// deletion path into the read-only server.
+#[cfg(test)]
 /// In-repo directory written by 0.15 MCP builds.
 pub(crate) const LEGACY_DIR_NAME: &str = "mcp-response-payloads";
 
@@ -89,6 +92,19 @@ pub(crate) fn write_full_tool_payload(
     project: Option<&Path>,
     raw: &str,
 ) -> io::Result<PathBuf> {
+    write_payload(tool, project, raw, "full.json")
+}
+
+pub(crate) fn write_locations(project: &Path, raw: &str) -> io::Result<PathBuf> {
+    write_payload("find", Some(project), raw, "locations.txt")
+}
+
+fn write_payload(
+    tool: &str,
+    project: Option<&Path>,
+    raw: &str,
+    suffix: &str,
+) -> io::Result<PathBuf> {
     let dir = payload_dir_for(project);
     // Check each bucket before creating anything below it or changing its mode.
     let levels = if project.is_some() { 4 } else { 2 };
@@ -102,7 +118,7 @@ pub(crate) fn write_full_tool_payload(
     owner_only_dir(&dir)?;
 
     let digest = sha256_hex(raw);
-    let file_name = format!("{}-{digest}.full.json", sanitize_artifact_stem(tool));
+    let file_name = format!("{}-{digest}.{suffix}", sanitize_artifact_stem(tool));
     let final_path = dir.join(file_name);
     let published = || {
         final_path
@@ -124,9 +140,7 @@ pub(crate) fn write_full_tool_payload(
         }
         return Err(error.error);
     }
-    if let Some(project) = project {
-        let _ = clean_legacy_payload_dir(project);
-    }
+    // Serving a read must never remove legacy payloads in the project.
     Ok(final_path)
 }
 
@@ -175,7 +189,8 @@ pub(crate) fn is_payload_name(name: &str) -> bool {
 /// Remove `<project>/.loctree/mcp-response-payloads/` only when every entry
 /// is a known 0.15 payload filename. A foreign file keeps the directory.
 #[cfg(unix)]
-pub(crate) fn clean_legacy_payload_dir(project: &Path) -> io::Result<bool> {
+#[cfg(test)]
+fn clean_legacy_payload_dir(project: &Path) -> io::Result<bool> {
     use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, unlinkat};
     use rustix::io::Errno;
 
@@ -214,7 +229,8 @@ pub(crate) fn clean_legacy_payload_dir(project: &Path) -> io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn clean_legacy_payload_dir(project: &Path) -> io::Result<bool> {
+#[cfg(test)]
+fn clean_legacy_payload_dir(project: &Path) -> io::Result<bool> {
     if !plain_directory(project) {
         return Ok(false);
     }
@@ -255,6 +271,14 @@ pub(crate) fn clean_legacy_payload_dir(project: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+fn is_cache_payload(name: &str) -> bool {
+    is_payload_name(name)
+        || name
+            .strip_prefix("find-")
+            .and_then(|s| s.strip_suffix(".locations.txt"))
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// GC every checkout payload bucket plus the no-project cache bucket.
 pub(crate) fn gc_all_payloads() {
     gc_payloads_in(&loctree::snapshot::cache_base_dir(), SystemTime::now());
@@ -286,7 +310,7 @@ fn gc_payloads_in(cache: &Path, now: SystemTime) {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !entry.file_type().is_file() || !name.to_str().is_ok_and(is_payload_name) {
+            if !entry.file_type().is_file() || !name.to_str().is_ok_and(is_cache_payload) {
                 continue;
             }
             let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
@@ -358,7 +382,7 @@ fn gc_payloads_in(cache: &Path, now: SystemTime) {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if entry.file_name().to_str().is_some_and(is_payload_name)
+            if entry.file_name().to_str().is_some_and(is_cache_payload)
                 && path
                     .symlink_metadata()
                     .is_ok_and(|meta| expired(&meta, now))

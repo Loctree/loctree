@@ -31,10 +31,9 @@ fn snapshot_contents(cache: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let path = entry.expect("cache entry").path();
             if path.is_dir() {
                 directories.push(path);
-            } else if path
-                .file_name()
-                .is_some_and(|name| name == "snapshot.json" || name == "snapshot.db")
-            {
+            } else if path.file_name().is_some_and(|name| {
+                name == "snapshot.json" || name == loctree::snapshot_db::SNAPSHOT_DB_FILE
+            }) {
                 // DB-first publication plus the legacy JSON. WAL sidecars
                 // (`-wal`/`-shm`) are reader-materialized scratch and stay out
                 // of the "no refresh happened" byte comparison.
@@ -146,7 +145,7 @@ fn missing_warm_slice_does_not_refresh_dirty_snapshot() {
     let bucket = std::fs::read_dir(cache.path().join("checkouts"))
         .expect("cache entries")
         .filter_map(Result::ok)
-        .map(|entry| entry.path().join("snapshot.db"))
+        .map(|entry| entry.path().join(loctree::snapshot_db::SNAPSHOT_DB_FILE))
         .find(|path| path.is_file())
         .expect("snapshot");
     let before = std::fs::read(&bucket).expect("before");

@@ -243,12 +243,42 @@ pub fn config_path_for_scope(scope: ConfigScope, project_root: Option<&Path>) ->
     }
 }
 
+/// TOML's Display includes the offending source line. Even message() can
+/// contain a key, a value or a user-defined deserialization error. Replace
+/// the error at the parse boundary so Debug and chained errors are safe too.
+pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(
+    input: &str,
+) -> Result<T, toml::de::Error> {
+    toml::from_str(input).map_err(|error| {
+        let reason = match error.message() {
+            s if s.starts_with("invalid type") => "invalid type",
+            s if s.starts_with("unknown field") => "unknown field",
+            s if s.starts_with("missing field") => "missing field",
+            s if s.starts_with("duplicate") => "duplicate key",
+            _ => "invalid TOML syntax or value",
+        };
+        let Some(span) = error.span() else {
+            return serde::de::Error::custom(reason);
+        };
+        let prefix = &input[..input.floor_char_boundary(span.start)];
+        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        serde::de::Error::custom(format!("line {line}, column {column}: {reason}"))
+    })
+}
+
 fn read_toml_table(path: &Path) -> Option<toml::Table> {
     if !path.exists() {
         return None;
     }
     match std::fs::read_to_string(path) {
-        Ok(content) => match toml::from_str::<toml::Table>(&content) {
+        Ok(content) => match parse_toml::<toml::Table>(&content) {
             Ok(table) => Some(table),
             Err(e) => {
                 eprintln!("[loctree][warn] Failed to parse {}: {}", path.display(), e);
@@ -310,11 +340,10 @@ impl LoctreeConfig {
                 validate_cache_retention(&mut config, &project_path.display().to_string());
                 config
             }
-            Err(e) => {
+            Err(_) => {
                 eprintln!(
-                    "[loctree][warn] Failed to deserialize merged config for {}: {}",
-                    project_path.display(),
-                    e
+                    "[loctree][warn] Failed to deserialize merged config for {}: invalid setting or type",
+                    project_path.display()
                 );
                 Self::default()
             }
@@ -340,7 +369,7 @@ impl LoctreeConfig {
         }
 
         match std::fs::read_to_string(path) {
-            Ok(content) => match toml::from_str::<Self>(&content) {
+            Ok(content) => match parse_toml::<Self>(&content) {
                 Ok(mut config) => {
                     validate_cache_retention(&mut config, &path.display().to_string());
                     config
@@ -502,7 +531,7 @@ pub fn render_onboarding_toml(
         )
     })?;
     let rendered = format!("# Loctree configuration\n{body}");
-    let _parsed: LoctreeConfig = toml::from_str(&rendered).map_err(|err| {
+    let _parsed: LoctreeConfig = parse_toml(&rendered).map_err(|err| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("Rendered config failed LoctreeConfig validation: {err}"),
@@ -539,7 +568,7 @@ pub fn reset_onboarding_flag(path: &Path) -> std::io::Result<()> {
         )
     })?;
     let rendered = format!("# Loctree configuration\n{body}");
-    let _parsed: LoctreeConfig = toml::from_str(&rendered).map_err(|err| {
+    let _parsed: LoctreeConfig = parse_toml(&rendered).map_err(|err| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("Rendered config failed LoctreeConfig validation: {err}"),

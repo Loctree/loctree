@@ -20,10 +20,7 @@ pub fn handle_find_files_command(opts: &FindOptions, global: &GlobalOptions) -> 
             return DispatchResult::Exit(2);
         }
     };
-    let snapshot = match load_or_create_query_snapshot_for_roots(
-        &opts.scan_roots(),
-        &query_global_options(global),
-    ) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(&opts.scan_roots(), global) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             eprintln!("[loct][error] {error}");
@@ -106,8 +103,7 @@ pub fn handle_find_where_symbol_command(
     }
 
     let roots = opts.scan_roots();
-    let query_global = query_global_options(global);
-    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, &query_global) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, global) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[loct][error] {}", e);
@@ -229,7 +225,7 @@ fn handle_body_range(
             crate::text_universe::resolve_text_file(&snapshot.metadata.roots, wanted)
         {
             let content = snapshot.metadata.roots.iter().find_map(|root| {
-                std::fs::read_to_string(std::path::Path::new(root).join(&text.path)).ok()
+                crate::fs_utils::read_source_file(std::path::Path::new(root).join(&text.path)).ok()
             });
             let Some(content) = content else {
                 eprintln!(
@@ -318,8 +314,7 @@ pub fn handle_body_command(opts: &BodyOptions, global: &GlobalOptions) -> Dispat
         .as_ref()
         .map(|r| vec![r.clone()])
         .unwrap_or_else(|| vec![std::path::PathBuf::from(".")]);
-    let query_global = query_global_options(global);
-    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, &query_global) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, global) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[loct][error] {}", e);
@@ -529,8 +524,7 @@ pub fn handle_query_command(opts: &QueryOptions, global: &GlobalOptions) -> Disp
 
     // Load snapshot (auto-scan if missing). Honor --root/--project from find/query.
     let roots = opts.scan_roots();
-    let query_global = query_global_options(global);
-    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, &query_global) {
+    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, global) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[loct][error] {}", e);
@@ -539,7 +533,7 @@ pub fn handle_query_command(opts: &QueryOptions, global: &GlobalOptions) -> Disp
     };
 
     if matches!(opts.kind, QueryKind::SwiftTypes) {
-        let source = match std::fs::read_to_string(&opts.target) {
+        let source = match crate::fs_utils::read_source_file(&opts.target) {
             Ok(source) => source,
             Err(e) => {
                 eprintln!("[loct][error] Failed to read {}: {}", opts.target, e);
@@ -681,14 +675,13 @@ pub fn handle_ast_query(
     use crate::ast_query::{AstQueryRequest, execute_ast_query};
 
     let roots = vec![root.to_path_buf()];
-    let snapshot =
-        match load_or_create_query_snapshot_for_roots(&roots, &query_global_options(global)) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                eprintln!("[loct][error] {error}");
-                return DispatchResult::Exit(1);
-            }
-        };
+    let snapshot = match load_or_create_query_snapshot_for_roots(&roots, global) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("[loct][error] {error}");
+            return DispatchResult::Exit(1);
+        }
+    };
     let request = AstQueryRequest {
         root,
         query,
@@ -762,14 +755,6 @@ fn print_query_truncation(result: &crate::query::QueryResult) {
     }
 }
 
-fn query_global_options(global: &GlobalOptions) -> GlobalOptions {
-    let mut scoped = global.clone();
-    if !scoped.verbose {
-        scoped.quiet = true;
-    }
-    scoped
-}
-
 /// Artifacts the jq surface can be pointed at with `--artifact <name>`.
 ///
 /// `snapshot` is the historical default and stays first. The rest are the
@@ -799,7 +784,7 @@ fn artifacts_carrying_key(dir: &std::path::Path, key: &str, skip: &str) -> Vec<S
         .filter(|name| **name != skip)
         .filter(|name| {
             let path = dir.join(format!("{name}.json"));
-            std::fs::read_to_string(&path)
+            crate::fs_utils::read_source_file(&path)
                 .ok()
                 .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
                 .and_then(|value| value.as_object().map(|obj| obj.contains_key(key)))
@@ -883,7 +868,7 @@ pub fn handle_jq_query_command(opts: &JqQueryOptions, global: &GlobalOptions) ->
             return DispatchResult::Exit(1);
         };
         let path = dir.join(format!("{artifact_name}.json"));
-        let body = match std::fs::read_to_string(&path) {
+        let body = match crate::fs_utils::read_source_file(&path) {
             Ok(body) => body,
             Err(e) => {
                 eprintln!(
@@ -1179,11 +1164,9 @@ mod project_root_tests {
         };
 
         // where-symbol --project sibling-a finds the unique symbol
-        let snap_a = load_or_create_query_snapshot_for_roots(
-            std::slice::from_ref(&sibling_a),
-            &query_global_options(&global),
-        )
-        .expect("scan sibling-a");
+        let snap_a =
+            load_or_create_query_snapshot_for_roots(std::slice::from_ref(&sibling_a), &global)
+                .expect("scan sibling-a");
         let hit_a = query_where_symbol(&snap_a, "UNIQUE_SYM_AAA");
         assert!(
             !hit_a.results.is_empty(),
@@ -1191,11 +1174,9 @@ mod project_root_tests {
         );
 
         // Same symbol under sibling-b: not present
-        let snap_b = load_or_create_query_snapshot_for_roots(
-            std::slice::from_ref(&sibling_b),
-            &query_global_options(&global),
-        )
-        .expect("scan sibling-b");
+        let snap_b =
+            load_or_create_query_snapshot_for_roots(std::slice::from_ref(&sibling_b), &global)
+                .expect("scan sibling-b");
         let hit_b = query_where_symbol(&snap_b, "UNIQUE_SYM_AAA");
         assert!(
             hit_b.results.is_empty(),
@@ -1284,11 +1265,9 @@ mod project_root_tests {
         );
 
         // Also verify snapshot source reading: reading through query_symbol_body works with root
-        let snap_a = load_or_create_query_snapshot_for_roots(
-            std::slice::from_ref(&sibling_a),
-            &query_global_options(&global),
-        )
-        .expect("scan sibling-a");
+        let snap_a =
+            load_or_create_query_snapshot_for_roots(std::slice::from_ref(&sibling_a), &global)
+                .expect("scan sibling-a");
         let body_result = crate::body::query_symbol_body(&snap_a, "UNIQUE_BODY_SYM_AAA", None);
         assert_eq!(body_result.bodies.len(), 1);
         assert!(body_result.bodies[0].source.contains("let val = 100;"));

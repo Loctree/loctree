@@ -216,8 +216,12 @@ pub enum EnvSourceKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ValuePresence {
-    /// Plain literal value. `value_hash` is `sha256(value)[..12]` hex.
-    Plain { value_hash: String },
+    /// The comparison fingerprint is internal. Keep the published string
+    /// field empty even if a sensor result is serialized before comparison.
+    Plain {
+        #[serde(default, serialize_with = "redact_fingerprint")]
+        value_hash: String,
+    },
     /// Encrypted blob (SealedSecret / SOPS / `ENC[AES256_GCM,...]` markers).
     /// `marker` is the format hint, not the payload.
     Encrypted { marker: String },
@@ -229,6 +233,10 @@ pub enum ValuePresence {
     Secret,
     /// Declaration is present but value is empty (`KEY=` or `KEY:`).
     Empty,
+}
+
+fn redact_fingerprint<S: serde::Serializer>(_: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str("")
 }
 
 /// Code site that reads this env variable (from
@@ -309,6 +317,9 @@ pub enum EnvWarning {
 /// Roll-up counts plus the precedence table that was applied during scan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EnvTruthSummary {
+    /// Live inputs that cannot participate in precedence or drift checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_files: Vec<String>,
     pub total_declarations: usize,
     pub total_sources: usize,
     pub orphan_reads: usize,

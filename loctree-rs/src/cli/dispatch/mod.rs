@@ -905,10 +905,13 @@ pub(crate) fn load_or_create_query_snapshot_for_roots(
     roots: &[std::path::PathBuf],
     global: &GlobalOptions,
 ) -> std::io::Result<crate::snapshot::Snapshot> {
+    // Keep progress on stderr independent of the query payload on stdout.
+    let mut options = acquire_options_from_global(global);
+    options.print_scan_summary = false;
     crate::snapshot::acquire_snapshot(
         roots,
         crate::snapshot::SnapshotReusePolicy::ReuseFence,
-        &acquire_options_from_global(global),
+        &options,
     )
 }
 
@@ -921,7 +924,7 @@ pub(super) fn acquire_options_from_global(
         // `--no-rescan` serves the existing snapshot even when stale.
         no_scan_uses_stale: global.no_rescan,
         fail_stale: global.fail_stale,
-        // Query handlers default to quiet. In no-rescan mode there is no
+        // In no-rescan mode there is no
         // scan progress to suppress, and stale reuse must remain visible.
         quiet: global.quiet && !global.no_rescan,
         verbose: global.verbose && !global.quiet,

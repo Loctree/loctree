@@ -94,6 +94,9 @@ const SOURCE_CODE_EXTENSIONS: &[&str] = &[
 
 /// Check if a file is likely binary based on extension or magic bytes
 fn is_binary_file(path: &Path) -> bool {
+    if crate::fs_utils::is_private_source(path) {
+        return true;
+    }
     // Check extension first
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext_lower = ext.to_lowercase();
@@ -423,7 +426,9 @@ fn read_file_within_root(allowed_root: &Path, path: &Path) -> io::Result<String>
 /// the existing root-validation witness adjacent to the file-open boundary.
 pub(super) fn file_content_hash_within_root(root: &Path, path: &Path) -> io::Result<String> {
     use std::io::Read;
-    let path = crate::fs_utils::SanitizedPath::within(root, path)?;
+    let sanitized = crate::fs_utils::SanitizedPath::within(root, path)?;
+    crate::fs_utils::check_source_name(path, sanitized.as_path())?;
+    let path = sanitized;
     // Hash the project file SanitizedPath::within just accepted under the scan root.
     // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
     let mut file = std::fs::File::open(path.as_path())?;
@@ -768,6 +773,7 @@ pub fn collect_files(
         &mut visited,
         &mut files,
     )?;
+    files.retain(|path| !crate::fs_utils::is_private_source(path));
     Ok((files, visited))
 }
 

@@ -1240,7 +1240,7 @@ pub struct EnvTruthOptions {
     /// view (real conflicts + template drift + full orphan lists).
     pub all: bool,
 
-    /// Show `sha256:` value hashes in Markdown output (hidden by default).
+    /// Acknowledge hash redaction for legacy Markdown callers.
     pub show_hashes: bool,
 
     /// Maximum entries shown per section (`--limit <N>`).

@@ -29,11 +29,16 @@ echo "[3/7] Workspace check..."
 cargo check --workspace
 
 echo "[4/7] Workspace tests..."
-cargo test --workspace
+(
+  # Keep the installed toolchain, but isolate test processes from user
+  # configuration and AICX. Transport tests supply their own producers.
+  . "$SCRIPT_DIR/lib/test-home.sh"
+  cargo test --workspace
+)
 
 echo "[5/7] npm MCP adapter smoke..."
 node distribution/tests/npm_wrapper_test.js
-bash "$SCRIPT_DIR/../tests/installer_registry_test.sh" "$SCRIPT_DIR/../public_dist/install.sh"
+bash distribution/tests/installer_registry_test.sh
 
 echo "[6/7] Release dogfooding build..."
 cargo build -p loctree --release --quiet

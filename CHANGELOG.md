@@ -6,6 +6,88 @@ See the [release downloads](https://github.com/Loctree/loctree/releases).
 
 ## [Unreleased]
 
+## [0.17.5] - 2026-12-27
+
+### Added
+
+- MCP `find` accepts `full=true` for the detailed 0.17.4 fields. For a plain
+  list of all literal or regex hits, use `locations_only=true` without paging.
+- MCP `impact` accepts `compact=true` to omit the dependency chains while
+  retaining the direct and transitive file lists and removal assessment.
+
+### Changed
+
+- Release archives for Apple silicon, Linux with glibc and Windows include
+  AICX 0.17.7.
+- Loctree and older tools such as AICX 0.17.7 can share the same cache
+  directory. Loctree builds its own index once and leaves the older database
+  in place. Switching between tools no longer forces a full scan.
+- Search previews and location lists say when all text was searched and
+  report how many binary files were skipped. Unread text still makes an
+  answer incomplete.
+
+- `loct env-truth` compares dotenv declarations with code and reports key
+  names, locations, set or empty status, precedence and drift. Version 0.17.4
+  exposed part of a value hash in JSON and with `--all --hashes`. JSON now
+  leaves `value_hash` empty and the legacy flag says the hash is withheld.
+
+- Several MCP clients can read the same project at once. They share the saved
+  index and take turns building it when needed.
+- All twelve MCP tools advertise a read-only hint. Reading an older index
+  leaves the project directory unchanged.
+- MCP `find` accepts `query` as an alias for `name` outside AST mode.
+  `locations_only=true` reports totals and skipped files, then shows each
+  matching line once. A suffix such as `x2` counts matches on that line.
+- MCP `find` previews show the total, completeness and up to 20 source rows,
+  including when filtered by file, language or limit. A cut page gives the
+  next offset. Skipped inputs can make a result incomplete even when all
+  known matches fit. Check `skipped` for counts and `full=true` for details.
+- Exact symbol definitions come first, with their body when short.
+- Each MCP tool description opens with when to use it instead of a text search.
+- `loct context` and the MCP `context` tool always suggest five commands that
+  you can run as they are. When the project has not been scanned yet, the first
+  one is `loct scan`.
+- `loct tree --files --json` emits one JSON array of path strings, including
+  for zero or one file. Paths are relative for a single root and absolute for
+  multiple roots. Previously the output mixed plain paths with an empty array.
+- `loct tree --files` with several roots prints full paths, and each tree
+  heading names its root in full. Directories with the same name can now be
+  told apart.
+- When a query has to scan the project first, Loctree says so once on standard
+  error. Standard output contains only the answer. `--quiet` hides the message.
+
+### Fixed
+
+- Tauri commands with `rename = "..."` are found again under their new name.
+  `loct commands` reported them as missing. `rename_all` changes only argument
+  names, as in Tauri, and no longer the command name.
+- Configuration and policy errors give a location and reason without
+  printing the offending line. The suppressions report skips links that
+  lead outside the project.
+- `loct env-truth` skips the rest of a broken YAML stream and continues
+  with other files. Lines inside a multiline value no longer appear as
+  variable names.
+
+- Literal and regular expression searches include Git-tracked files in hidden
+  directories. Incomplete answers name skipped files and explain why.
+- Source files tracked by Git stay indexed even inside ignored directories.
+  When search looks for additional text outside the index, it respects Git
+  ignore rules even for committed files.
+- Search and source views skip private environment files, SSH files,
+  credential stores, key backups and Terraform state and variable files,
+  even when committed. Files ending in `.key` are always private.
+  Dotenv examples, samples and templates remain searchable, as do
+  `.environment.ts`, `.envoy.yaml`, `.env.d.ts` and `config.env.ts`.
+- `impact` follows import aliases such as `~/` defined in a nested
+  `tsconfig.json`, so it can find callers inside a subproject.
+- `loct context` quotes paths that contain spaces or shell characters, so the
+  suggested commands work when pasted into a shell.
+- `loct tree` accepts a symbolic link to a directory as a root.
+- A snapshot left by an older version is moved to the cache even when the cache
+  is on another disk. The old file stays in place.
+- When one npm platform package is slow to appear in the registry, the others
+  are no longer left unpublished.
+
 ## [0.17.4] - 2026-12-24
 
 ### Changed

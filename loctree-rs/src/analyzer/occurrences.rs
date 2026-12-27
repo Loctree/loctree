@@ -500,6 +500,9 @@ pub struct LiteralOccurrence {
     pub range: OccurrenceRange,
     /// The exact text matched (always equal to the query for identifier search).
     pub matched_text: String,
+    /// Compute before clipping context, so long lines rank correctly too.
+    #[serde(skip)]
+    pub(crate) partial_identifier: bool,
     /// The full source line, trimmed of trailing newline, for human context.
     pub context: String,
     /// Provenance marker. Always `"literal"` — never a fuzzy/semantic guess.
@@ -928,8 +931,20 @@ impl IndexedUniverse {
 
     /// Compact human line mirroring the JSON contract without hiding unknowns.
     pub fn summary_line(&self) -> String {
+        let private = self
+            .exclusions
+            .iter()
+            .find(|e| e.kind == "private")
+            .map(|gap| {
+                format!(
+                    "; skipped {} private files: {}",
+                    gap.sample.len(),
+                    gap.sample.join(", ")
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "universe: indexed={}, scanned={}, tracked={}, untracked={}, ignored={}, generated={}, fixtures={}, exclusions={}{}",
+            "universe: indexed={}, scanned={}, tracked={}, untracked={}, ignored={}, generated={}, fixtures={}, exclusions={}{}{private}",
             self.indexed_files,
             self.scanned_files,
             Self::optional_count(self.tracked.files),
@@ -2153,7 +2168,11 @@ pub(crate) fn is_source_extension(ext: &str) -> bool {
 /// File-level test scope for discovery and raw match filtering. The path
 /// check also handles snapshots built before the Swift conventions changed.
 pub fn is_search_test_file(file: &FileAnalysis) -> bool {
-    file.is_test || scope_classification(&file.path, None) == ScopeClassification::Test
+    file.is_test || is_search_test_path(&file.path)
+}
+
+pub fn is_search_test_path(path: &str) -> bool {
+    scope_classification(path, None) == ScopeClassification::Test
 }
 
 pub fn search_files(
@@ -2717,7 +2736,7 @@ const fn is_terminal_hostile(c: char) -> bool {
 /// [`LiteralOccurrence::matched_text`] and `range` stay RAW truth — JSON
 /// escapes control characters itself, and machine consumers must keep the
 /// real bytes. Only the human-facing `context` is rewritten.
-fn sanitize_context(text: &str) -> Cow<'_, str> {
+pub fn sanitize_context(text: &str) -> Cow<'_, str> {
     if !text.chars().any(is_terminal_hostile) {
         return Cow::Borrowed(text);
     }
@@ -2799,6 +2818,7 @@ pub fn scan_text_with(
                 matched_text: ident.to_string(),
                 context: context_snippet(raw_line, col, ident.chars().count()),
                 source: "literal",
+                partial_identifier: false,
                 occurrence_kind,
                 match_role,
                 confidence: match_confidence(occurrence_kind, match_role),
@@ -3080,6 +3100,14 @@ pub fn scan_text_regex(path: &str, text: &str, re: &regex::Regex) -> Vec<Literal
                 matched_text: matched.to_string(),
                 context: context_snippet(raw_line, col, matched.chars().count()),
                 source: "regex",
+                partial_identifier: raw_line[..m.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_ident_char)
+                    || raw_line[m.end()..]
+                        .chars()
+                        .next()
+                        .is_some_and(is_ident_char),
                 occurrence_kind,
                 match_role,
                 confidence: match_confidence(occurrence_kind, match_role),
@@ -3352,16 +3380,16 @@ pub fn enrich_with_snapshot(results: &mut OccurrenceResults, snapshot: &Snapshot
                 .or_insert_with(|| {
                     let path = std::path::Path::new(&occ.file);
                     let content = if path.is_absolute() {
-                        std::fs::read_to_string(path).ok()
+                        crate::fs_utils::read_source_file(path).ok()
                     } else {
                         snapshot_roots
                             .iter()
                             .map(|root| root.join(path))
                             .find(|candidate| candidate.is_file())
-                            .and_then(|candidate| std::fs::read_to_string(candidate).ok())
+                            .and_then(|candidate| crate::fs_utils::read_source_file(candidate).ok())
                             // Rootless fixture snapshots keep the old cwd
                             // behavior as a last resort.
-                            .or_else(|| std::fs::read_to_string(path).ok())
+                            .or_else(|| crate::fs_utils::read_source_file(path).ok())
                     };
                     content
                         .map(|content| cfg_test_line_ranges(&content))
@@ -4074,14 +4102,14 @@ impl SnapshotOccurrenceIndex {
             };
             let path = std::path::Path::new(file);
             let content = if path.is_absolute() {
-                std::fs::read_to_string(path).ok()
+                crate::fs_utils::read_source_file(path).ok()
             } else {
                 roots
                     .iter()
                     .map(|root| root.join(path))
                     .find(|candidate| candidate.is_file())
-                    .and_then(|candidate| std::fs::read_to_string(candidate).ok())
-                    .or_else(|| std::fs::read_to_string(path).ok())
+                    .and_then(|candidate| crate::fs_utils::read_source_file(candidate).ok())
+                    .or_else(|| crate::fs_utils::read_source_file(path).ok())
             };
             let language = std::path::Path::new(file)
                 .extension()

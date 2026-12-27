@@ -161,6 +161,7 @@ fn target_present(binding: &Binding<'_>, workspace: &WorkspaceFile<'_>) -> Optio
     // Use the dead-export source review budget for this secondary source.
     const MAX_MODULE_BYTES: u64 = 2 * 1024 * 1024;
     let path = workspace.in_root(&module_file)?;
+    crate::fs_utils::check_source_name(&module_file, path.as_path()).ok()?;
     let handle = std::fs::File::open(path.as_path()).ok()?;
     let metadata = handle.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_MODULE_BYTES {

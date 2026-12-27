@@ -421,6 +421,9 @@ impl GitRepo {
         let commit = self.repo.find_commit(oid)?;
         let tree = commit.tree()?;
 
+        if crate::fs_utils::is_private_source(file_path) {
+            return Err(GitError::OperationFailed("private file".into()));
+        }
         let entry = tree.get_path(file_path).map_err(|_| {
             GitError::OperationFailed(format!(
                 "file '{}' not found at commit {}",
@@ -559,6 +562,9 @@ impl GitRepo {
         let mut installed_links: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         for (rel, blob_oid, mode) in blobs {
             validate_tree_entry_path(&rel)?;
+            if crate::fs_utils::is_private_source(&rel) {
+                continue;
+            }
             let path = dest.join(&rel);
             if let Some(parent) = rel.parent() {
                 ensure_dirs_without_symlinks(dest, parent)?;
@@ -750,8 +756,8 @@ impl GitRepo {
     /// Get blame information for a file
     pub fn blame_file(&self, file_path: &Path) -> Result<Vec<BlameEntry>, GitError> {
         let blame = self.repo.blame_file(file_path, None)?;
-        let file_content =
-            std::fs::read_to_string(self.path.join(file_path)).map_err(GitError::IoError)?;
+        let file_content = crate::fs_utils::read_source_file(self.path.join(file_path))
+            .map_err(GitError::IoError)?;
         let lines: Vec<&str> = file_content.lines().collect();
 
         let mut entries = Vec::new();
@@ -801,8 +807,8 @@ impl GitRepo {
     pub fn symbol_blame_rust(&self, file_path: &Path) -> Result<FileSymbolBlame, GitError> {
         use regex::Regex;
 
-        let file_content =
-            std::fs::read_to_string(self.path.join(file_path)).map_err(GitError::IoError)?;
+        let file_content = crate::fs_utils::read_source_file(self.path.join(file_path))
+            .map_err(GitError::IoError)?;
 
         // Get blame for the file
         let blame_entries = self.blame_file(file_path)?;

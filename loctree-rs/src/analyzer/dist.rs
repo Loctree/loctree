@@ -5,6 +5,7 @@ use crate::test_env as env;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -567,8 +568,8 @@ fn parse_mappings(mappings: &str) -> Vec<SourceMapping> {
 }
 
 fn parse_source_map(path: &Path) -> Result<SourceMap, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read source map: {}", e))?;
+    let content = crate::fs_utils::read_source_file(path)
+        .map_err(|e| format!("Failed to read source map: {}", e))?;
     let map: SourceMap = serde_json::from_str(&content)
         .map_err(|e| format!("Failed to parse source map JSON: {}", e))?;
     if map.version != 3 {
@@ -1405,12 +1406,12 @@ impl ExportSourceProbe {
         if !self.cache.contains_key(path) {
             let direct = PathBuf::from(path);
             let text = if direct.is_absolute() {
-                fs::read_to_string(&direct).ok()
+                crate::fs_utils::read_source_file(&direct).ok()
             } else {
                 self.roots
                     .iter()
-                    .find_map(|root| fs::read_to_string(root.join(path)).ok())
-                    .or_else(|| fs::read_to_string(&direct).ok())
+                    .find_map(|root| crate::fs_utils::read_source_file(root.join(path)).ok())
+                    .or_else(|| crate::fs_utils::read_source_file(&direct).ok())
             };
             let loaded = text.map(|text| text.lines().map(str::to_string).collect::<Vec<_>>());
             self.cache.insert(path.to_string(), loaded);

@@ -17,6 +17,13 @@ fi
 
 mkdir -p "$TMP_ROOT/bin" "$TMP_ROOT/release-payload"
 
+# The public staging tree omits the repository-owned Makefile. Run the
+# builder against the same isolated make fixture in either checkout.
+mkdir -p "$TMP_ROOT/distribution"
+touch "$TMP_ROOT/Makefile"
+cp "$ROOT_DIR/distribution/build-bundle.sh" "$ROOT_DIR/distribution/check_release_privacy.py" "$TMP_ROOT/distribution/"
+builder="$TMP_ROOT/distribution/build-bundle.sh"
+
 cat > "$TMP_ROOT/bin/make" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -112,7 +119,7 @@ SH
 chmod +x "$TMP_ROOT/bin/tar"
 
 asset() {
-  bash "$ROOT_DIR/distribution/build-bundle.sh" 0.14.4 \
+  bash "$builder" 0.14.4 \
     --aicx-version 0.12.5 \
     --no-sync \
     --dry-run \
@@ -123,11 +130,29 @@ asset() {
 [[ "$(asset x86_64-unknown-linux-gnu)" == "aicx-v0.12.5-x86_64-linux-gnu-slim.tar.gz" ]]
 [[ "$(asset x86_64-pc-windows-msvc)" == "aicx-v0.12.5-x86_64-pc-windows-msvc-slim.zip" ]]
 
+verify_windows_bundle() {
+  local archive="$1"
+  local contents_file="$2"
+  local root="loctree-0.14.4-x86_64-pc-windows-msvc"
+  [[ -s "$archive" ]]
+  tar -tzf "$archive" > "$contents_file"
+  for bin in loct.exe loctree.exe loctree-mcp.exe loctree-lsp.exe aicx.exe aicx-mcp.exe; do
+    grep -Fx "$root/bin/$bin" "$contents_file" >/dev/null
+  done
+  grep -Fx "$root/CHECKSUMS.sha256" "$contents_file" >/dev/null
+  grep -Fx "$root/components.json" "$contents_file" >/dev/null
+  grep -Fx "$root/README.md" "$contents_file" >/dev/null
+  if grep -Fx "$root/bin/loct" "$contents_file" >/dev/null; then
+    echo "Windows bundle contains an unsuffixed loct binary" >&2
+    exit 1
+  fi
+}
+
 FAKE_RELEASE_DIR="$TMP_ROOT/release-payload" \
 FAKE_ARCHIVE_SHA="$archive_sha" \
 REAL_TAR="$real_tar" \
 LOCTREE_GPG_KEY_ID="" \
-PATH="$TMP_ROOT/bin:$PATH" bash "$ROOT_DIR/distribution/build-bundle.sh" 0.14.4 \
+PATH="$TMP_ROOT/bin:$PATH" bash "$builder" 0.14.4 \
   --aicx-version 0.12.5 \
   --target x86_64-pc-windows-msvc \
   --bundle-flavor full \
@@ -136,19 +161,39 @@ PATH="$TMP_ROOT/bin:$PATH" bash "$ROOT_DIR/distribution/build-bundle.sh" 0.14.4 
   --work-dir "$TMP_ROOT/work" \
   --no-sync
 
-archive="$TMP_ROOT/dist/loctree-0.14.4-x86_64-pc-windows-msvc.tar.gz"
-root="loctree-0.14.4-x86_64-pc-windows-msvc"
-[[ -s "$archive" ]]
-tar -tzf "$archive" > "$TMP_ROOT/contents.txt"
-for bin in loct.exe loctree.exe loctree-mcp.exe loctree-lsp.exe aicx.exe aicx-mcp.exe; do
-  grep -Fx "$root/bin/$bin" "$TMP_ROOT/contents.txt" >/dev/null
+verify_windows_bundle \
+  "$TMP_ROOT/dist/loctree-0.14.4-x86_64-pc-windows-msvc.tar.gz" \
+  "$TMP_ROOT/contents.txt"
+
+# Verify zip extraction falls back cleanly to python3 when unzip is absent.
+mkdir -p "$TMP_ROOT/no-unzip-bin"
+for cmd in awk basename bash cat chmod cp cut dirname env find grep gunzip gzip head install mkdir mktemp mv python3 rm sed sh sha256sum sort tail tr uname wc; do
+  if resolved=$(command -v "$cmd" 2>/dev/null); then
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$resolved" > "$TMP_ROOT/no-unzip-bin/$cmd"
+    chmod +x "$TMP_ROOT/no-unzip-bin/$cmd"
+  fi
 done
-grep -Fx "$root/CHECKSUMS.sha256" "$TMP_ROOT/contents.txt" >/dev/null
-grep -Fx "$root/components.json" "$TMP_ROOT/contents.txt" >/dev/null
-grep -Fx "$root/README.md" "$TMP_ROOT/contents.txt" >/dev/null
-if grep -Fx "$root/bin/loct" "$TMP_ROOT/contents.txt" >/dev/null; then
-  echo "Windows bundle contains an unsuffixed loct binary" >&2
+no_unzip_path="$TMP_ROOT/bin:$TMP_ROOT/no-unzip-bin"
+if PATH="$no_unzip_path" command -v unzip >/dev/null 2>&1; then
+  echo "synthetic PATH must exclude unzip" >&2
   exit 1
 fi
+
+FAKE_RELEASE_DIR="$TMP_ROOT/release-payload" \
+FAKE_ARCHIVE_SHA="$archive_sha" \
+REAL_TAR="$real_tar" \
+LOCTREE_GPG_KEY_ID="" \
+PATH="$no_unzip_path" bash "$builder" 0.14.4 \
+  --aicx-version 0.12.5 \
+  --target x86_64-pc-windows-msvc \
+  --bundle-flavor full \
+  --bundle-suffix "" \
+  --dist-dir "$TMP_ROOT/dist-no-unzip" \
+  --work-dir "$TMP_ROOT/work-no-unzip" \
+  --no-sync
+
+verify_windows_bundle \
+  "$TMP_ROOT/dist-no-unzip/loctree-0.14.4-x86_64-pc-windows-msvc.tar.gz" \
+  "$TMP_ROOT/contents-no-unzip.txt"
 
 echo "Windows release bundle contract passed"

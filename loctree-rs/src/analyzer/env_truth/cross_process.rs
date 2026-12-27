@@ -147,7 +147,7 @@ pub(crate) fn collect_cross_process_env(
             ) {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(path) else {
+            let Ok(content) = crate::fs_utils::read_source_file(path) else {
                 continue;
             };
             let rel = relativize(path, &scan_root);
@@ -171,7 +171,7 @@ pub(crate) fn collect_cross_process_env_for_file(
     } else {
         project_root.join(target)
     };
-    let Ok(content) = std::fs::read_to_string(&full) else {
+    let Ok(content) = crate::fs_utils::read_source_file(&full) else {
         return Vec::new();
     };
     let ext = Path::new(target)
@@ -333,7 +333,7 @@ fn scan_source_cross_process(
 }
 
 fn parse_services_yaml(path: &Path, root: &Path, inv: &mut CrossProcessInventory) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = crate::fs_utils::read_source_file(path) else {
         return;
     };
     let Ok(yaml) = serde_yaml::from_str::<Value>(&raw) else {

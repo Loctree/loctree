@@ -17,9 +17,10 @@ on:
       - '.github/workflows/gemini-scheduled-triage.yml'
   workflow_dispatch:
 
+# A newer push to a pull request cancels its older run. Other runs never cancel.
 concurrency:
-  group: '${{ github.workflow }}'
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -27,6 +28,7 @@ defaults:
 
 jobs:
   triage:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: 'ubuntu-latest'
     timeout-minutes: 7
     permissions:

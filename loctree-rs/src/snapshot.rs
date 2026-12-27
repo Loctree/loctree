@@ -34,7 +34,7 @@ pub const SNAPSHOT_SCHEMA_VERSION: &str = "0.11.0";
 /// JSON schema, release version, Git revision, and CLI/MCP/LSP build identity.
 /// Bump deliberately when an analyzer change makes persisted facts obsolete.
 /// Missing, empty, older and future generations are readable but not reusable.
-pub const ANALYSIS_GENERATION: &str = "loctree-structural-v12-wave-b-routes-uniffi-cfam-zig";
+pub const ANALYSIS_GENERATION: &str = "loctree-structural-v16-tauri-command-names";
 
 /// Extract major.minor from a semver string (e.g. "0.8.10" -> "0.8")
 /// Patch bumps don't change the snapshot schema, so we only compare major.minor.
@@ -61,8 +61,17 @@ const LOCT_CACHE_DIR_ENV: &str = "LOCT_CACHE_DIR";
 /// hosts must never set this — auto-scan without a git boundary is a host
 /// safety hazard (full-filesystem scan when cwd=`/`).
 pub const LOCT_ALLOW_NON_GIT_ROOT_ENV: &str = "LOCT_ALLOW_NON_GIT_ROOT";
+// Legacy migration writes a marker inside the checkout. A read-only host
+// opts out once before serving, including indirect loads by prism and diff.
+static DISABLE_LEGACY_MIGRATION: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Prevent legacy snapshot reads from modifying project files in this process.
+pub fn disable_legacy_snapshot_migration() {
+    DISABLE_LEGACY_MIGRATION.get_or_init(|| ());
+}
+
 const LEGACY_MIGRATION_MARKER: &str = ".snapshot-migrated-to-cache";
-const REUSE_FENCE_FILE: &str = "snapshot.reuse-fence";
+pub(crate) const REUSE_FENCE_FILE: &str = "snapshot-v15.reuse-fence";
 const REUSE_FENCE_ALGORITHM: &str = "sha256:loctree-reuse-fence-v2";
 
 /// Returns the global cache base directory for loctree artifacts.
@@ -264,7 +273,7 @@ pub(crate) fn store_cache_base(root: &Path) -> PathBuf {
 /// `LOCT_CACHE_DIR=.loctree` (relative) or an absolute path under the
 /// worktree would turn every scan into worktree dirt. The 0.15 JSON cache
 /// still honours such a setting for compatibility; the SQLite store does not.
-pub(crate) fn validate_cache_base_for_root(root: &Path) -> io::Result<()> {
+pub fn validate_cache_base_for_root(root: &Path) -> io::Result<()> {
     let checkout = cache_key_root(root);
     // Reject parent components before resolving a potentially missing directory.
     if let Ok(value) = env::var(LOCT_CACHE_DIR_ENV)
@@ -552,7 +561,7 @@ fn project_cache_lock_path(root: &Path) -> PathBuf {
     if cache_base_dir().is_relative() {
         return project_cache_dir(root)
             .join("locks")
-            .join(format!("{}.lock", project_cache_id(root)));
+            .join(format!("{}.v15.lock", project_cache_id(root)));
     }
     project_cache_lock_path_for_bucket_id(&project_cache_id(root))
 }
@@ -560,7 +569,7 @@ fn project_cache_lock_path(root: &Path) -> PathBuf {
 fn project_cache_lock_path_for_bucket_id(bucket_id: &str) -> PathBuf {
     cache_base_dir()
         .join("locks")
-        .join(format!("{bucket_id}.lock"))
+        .join(format!("{bucket_id}.v15.lock"))
 }
 
 /// Validate a global-cache bucket directory name before using it as a lock key.
@@ -2859,9 +2868,6 @@ impl Snapshot {
             return Ok(cache_snapshot_path);
         }
 
-        // Preserve complete legacy bytes without creating another full copy.
-        // Cross-device migration fails back to the original readable artifact;
-        // a later source scan publishes through the shared object store.
         let validated_path = validated_path.canonicalize()?;
         if !validated_path.starts_with(&canonical_root) {
             return Err(io::Error::new(
@@ -2872,7 +2878,21 @@ impl Snapshot {
         if let Some(parent) = cache_snapshot_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        store::link_atomic(&validated_path, &cache_snapshot_path)?;
+        if let Err(error) = store::link_atomic(&validated_path, &cache_snapshot_path) {
+            if error.kind() != io::ErrorKind::CrossesDevices {
+                return Err(error);
+            }
+            // Only publish complete bytes. Keep the legacy source readable
+            // even if the destination volume runs out of space mid-copy.
+            let parent = cache_snapshot_path
+                .parent()
+                .ok_or_else(|| io::Error::other("snapshot cache path needs a parent"))?;
+            let mut source = fs::File::open(&validated_path)?;
+            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+            io::copy(&mut source, &mut staged)?;
+            staged.as_file().sync_all()?;
+            staged.persist(&cache_snapshot_path).map_err(|e| e.error)?;
+        }
 
         if let Err(err) =
             Self::write_legacy_migration_marker(root, legacy_snapshot_path, &cache_snapshot_path)
@@ -3304,7 +3324,9 @@ impl Snapshot {
                 Ok(cache_path)
             }
             (Some(cache_path), None) => Ok(cache_path),
-            (None, Some(legacy_path)) if read_only => Ok(legacy_path),
+            (None, Some(legacy_path)) if read_only || DISABLE_LEGACY_MIGRATION.get().is_some() => {
+                Ok(legacy_path)
+            }
             (None, Some(legacy_path)) => {
                 match Self::migrate_legacy_snapshot_to_cache(&effective_root, &legacy_path) {
                     Ok(migrated) => Ok(migrated),
@@ -3716,6 +3738,7 @@ impl Snapshot {
         // Migration follows compatibility validation. Strict no-scan/fail-stale
         // and explicit stale reads leave both local and global caches untouched.
         if !read_only
+            && DISABLE_LEGACY_MIGRATION.get().is_none()
             && snapshot.analysis_is_compatible()
             && legacy_candidates.contains(&snapshot_path)
             && let Err(err) = Self::migrate_legacy_snapshot_to_cache(root, &snapshot_path)

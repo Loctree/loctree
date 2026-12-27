@@ -75,7 +75,7 @@ fn contained_file(root: &Path, relative: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let path = root.join(relative).canonicalize().ok()?;
+    let path = crate::fs_utils::source_path(&root.join(relative)).ok()?;
     if !path.is_file() || !path.starts_with(root) {
         return None;
     }
