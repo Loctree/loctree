@@ -4,6 +4,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Dates refer to source versions. Package availability varies by channel.
 See the [release downloads](https://github.com/Loctree/loctree/releases).
 
+## [Unreleased]
+
+## [0.17.8] - 2026-12-29
+
+### Security
+
+- Updated the bundled SQLite bindings (`rusqlite` 0.44, `libsqlite3-sys` 0.41),
+  which resolves RUSTSEC-2026-0459. Existing indexes keep working and are not
+  rebuilt.
+- The prebuilt packages still include AICX 0.17.7, which carries the older
+  SQLite. This update covers the Loctree programs only.
+
 ## [0.17.7] - 2026-12-27
 
 ### Fixed

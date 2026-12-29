@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Loctree release version to bundle (for example 0.17.7)"
+        description: "Loctree release version to bundle (for example 0.17.8)"
         required: true
         type: string
       source_commit:

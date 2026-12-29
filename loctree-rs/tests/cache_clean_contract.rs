@@ -15,9 +15,6 @@
 use assert_cmd::cargo::cargo_bin;
 use fs4::fs_std::FileExt;
 use loctree::snapshot_db::SNAPSHOT_DB_FILE;
-use nix::sys::signal::{Signal, kill};
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -322,7 +319,6 @@ const STOPPER: &str = r#"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -334,10 +330,16 @@ static char first[PATH_MAX];
 
 static void stop(const char *id) {
     done = 1;
-    FILE *report = fopen(getenv("LOCT_TEST_REPORT"), "w");
+    const char *path = getenv("LOCT_TEST_REPORT");
+    char part[PATH_MAX], go[PATH_MAX];
+    snprintf(part, sizeof part, "%s.part", path);
+    snprintf(go, sizeof go, "%s.go", path);
+    FILE *report = fopen(part, "w");
     fputs(id, report);
     fclose(report);
-    kill(getpid(), SIGSTOP);
+    rename(part, path);
+    /* Files, not SIGSTOP: on a busy Mac an early SIGCONT can get lost. */
+    while (access(go, F_OK)) usleep(5000);
 }
 
 static int is_locked(const char *path, const char *mark, const char *id) {
@@ -400,6 +402,8 @@ static STOPPER_LIBRARY: LazyLock<(TempDir, PathBuf)> = LazyLock::new(|| {
 struct Stopped {
     child: Child,
     log: PathBuf,
+    /// Its existence lets the process go on.
+    go: PathBuf,
     /// The checkout that the stop is about.
     bucket: String,
 }
@@ -408,6 +412,10 @@ impl Stopped {
     fn start(lab: &Lab, at: &str, args: &[&str]) -> Self {
         let log = lab.dir.path().join("clean.log");
         let report = lab.dir.path().join("stopped-at");
+        let go = lab.dir.path().join("stopped-at.go");
+        for old in [&report, &go] {
+            let _ = fs::remove_file(old);
+        }
         let library = &STOPPER_LIBRARY.1;
         let file = File::create(&log).unwrap();
         let child = lab
@@ -423,18 +431,16 @@ impl Stopped {
         let mut stopped = Self {
             child,
             log,
+            go,
             bucket: String::new(),
         };
-        let flags = WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG;
         let end = Instant::now() + DEADLINE;
-        loop {
-            match waitpid(stopped.pid(), Some(flags)).unwrap() {
-                WaitStatus::Stopped(..) => break,
-                WaitStatus::StillAlive => {}
-                other => panic!(
-                    "cleaning never reached the point '{at}' ({other:?}): {}",
+        while !report.exists() {
+            if let Some(status) = stopped.child.try_wait().unwrap() {
+                panic!(
+                    "cleaning never reached the point '{at}' ({status}): {}",
                     stopped.text()
-                ),
+                );
             }
             assert!(Instant::now() < end, "cleaning hangs: {}", stopped.text());
             std::thread::sleep(Duration::from_millis(5));
@@ -443,16 +449,12 @@ impl Stopped {
         stopped
     }
 
-    fn pid(&self) -> Pid {
-        Pid::from_raw(self.child.id() as i32)
-    }
-
     fn text(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 
     fn resume(mut self) -> Ran {
-        kill(self.pid(), Signal::SIGCONT).unwrap();
+        File::create(&self.go).unwrap();
         let end = Instant::now() + DEADLINE;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -492,6 +494,12 @@ fn hold(path: &Path, shared: bool) -> File {
     };
     assert!(held.unwrap(), "lock {}", path.display());
     file
+}
+
+/// Closing the file is not enough: a program started by a parallel test can
+/// inherit the open file for a moment, and with it the lock.
+fn release(held: File) {
+    FileExt::unlock(&held).unwrap();
 }
 
 /// Version 0.17.4 holds a shared `flock` on `checkouts/<id>.lease` while it
@@ -664,7 +672,7 @@ fn keeps_a_retired_store_until_it_is_free(holder: &str, mode: &str) {
         ran.text
     );
 
-    drop(held);
+    release(held);
     let ran = clean();
     assert!(ran.ok, "{holder}: {}", ran.text);
     assert_eq!(retired_left(&used), [""; 0], "{holder}: {}", ran.text);
@@ -901,7 +909,7 @@ fn skips_a_busy_bucket_and_cleans_the_rest(mode: &str) {
     );
     assert!(ran.code.is_some(), "{mode:?}: ended by a signal");
 
-    drop(held);
+    release(held);
     let ran = clean(1024);
     assert!(ran.ok, "{mode:?}: {}", ran.text);
     assert!(!busy.db().exists(), "{mode:?}: {}", ran.text);
@@ -1464,7 +1472,7 @@ fn a_current_store_with_a_live_reader_is_kept_until_it_is_free() {
     assert_eq!(kept(&repos), [true, false], "{}", ran.text);
     assert!(ran.names(&repos[0].id, BUSY), "{}", ran.text);
 
-    drop(held);
+    release(held);
     let ran = clean();
     assert_eq!(kept(&repos), [false, false], "{}", ran.text);
 }
@@ -1542,7 +1550,7 @@ fn a_busy_retired_store_costs_no_current_store(holder: &str, force: bool, used: 
     assert!(blames_active_work(&ran), "{}", ran.text);
     assert!(!ran.ok, "the budget is missed: {}", ran.text);
 
-    drop(held);
+    release(held);
     let ran = clean();
     assert_eq!(kept(&repos), [true; 4], "{}", ran.text);
     assert_eq!(counted(&ran, "retired"), Some(1), "{}", ran.text);
@@ -1776,7 +1784,7 @@ fn seed_rows_of_a_busy_retired_store_stay_until_it_is_free(holder: &str, mode: [
     seeded.promises_and_removes(mode, 1, &[&seeded.old, &seeded.current]);
     assert!(seeded.repo.retired().is_file());
 
-    drop(held);
+    release(held);
     seeded.promises_and_removes(mode, 1, &[&seeded.current]);
     assert!(!seeded.repo.retired().exists());
     assert!(seeded.repo.db().is_file());
