@@ -15,7 +15,7 @@ loct scan
 loct impact src/utils/greeting.ts
 ```
 
-The first lines of the impact report in Loctree 0.17.7 show the importer.
+The first lines of the impact report in Loctree 0.17.8 show the importer.
 
 ```text
 Impact analysis for: src/utils/greeting.ts
