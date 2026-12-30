@@ -1,4 +1,4 @@
-//! Sealed per-checkout snapshot store: `<cache>/checkouts/<checkout_id>/snapshot-v15.db`.
+//! Sealed per-checkout snapshot store: `<cache>/checkouts/<checkout_id>/snapshot-v<number>.db`.
 //!
 //! - One writer per checkout. The caller (`Snapshot::save`) already holds the
 //!   bounded project lock; SQLite's `BEGIN IMMEDIATE` plus a bounded
@@ -6,17 +6,17 @@
 //! - Every scan is committed in ONE transaction that bumps the monotonic
 //!   `meta.generation`. Readers in WAL mode see either the previous or the
 //!   new generation, never a mix.
-//! - Readers open `SQLITE_OPEN_READ_ONLY` (never `immutable=1`, which would
-//!   let SQLite skip locking and observe torn WAL state).
+//! - Query readers open read-only. Immutable mode requires a non-writable
+//!   database and directory and an absent WAL sidecar.
 //! - The database is never hard-linked or shared between checkouts.
 
-use super::SNAPSHOT_DB_FILE;
 use super::schema::{self, sql_err};
+use super::{INVALID_MARKER, SNAPSHOT_DB_FILE, SNAPSHOT_DB_SHM, SNAPSHOT_DB_WAL};
 use crate::fs_utils::GatherDiagnostics;
 use crate::semantic::SemanticFacts;
 use crate::snapshot::{
     ANALYSIS_GENERATION, BarrelFile, CommandBridge, EventBridge, GraphEdge, LockRole, Snapshot,
-    SnapshotMetadata, lock_budget,
+    SnapshotMetadata, lock_budget, validate_cache_path_for_root,
 };
 use crate::symbols::SymbolGraph;
 use crate::types::FileAnalysis;
@@ -32,11 +32,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Directory under the cache base that holds one bucket per checkout.
 pub const CHECKOUTS_DIR: &str = "checkouts";
-
-/// Marker written next to `snapshot-v15.db` when a save could not refresh the
-/// database. Readers treat a marked store as absent so they never prefer an
-/// older SQLite generation over a newer legacy JSON publication.
-pub(crate) const INVALID_MARKER: &str = "snapshot-v15.db.invalid";
 
 /// Per-checkout bucket directory: `<cache>/checkouts/<checkout_id>/`.
 ///
@@ -61,7 +56,16 @@ pub(crate) fn checkout_db_path(root: &Path) -> PathBuf {
 /// repository re-homes onto the parent's git root.
 pub(crate) fn store_present(root: &Path) -> bool {
     let db = checkout_db_path(root);
-    db.exists() && !db.with_file_name(INVALID_MARKER).exists()
+    db.is_file()
+        && validate_cache_path_for_root(root, &db).is_ok()
+        && !db.with_file_name(INVALID_MARKER).exists()
+}
+
+/// A generation is ordered only among revisions of the same index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRevision {
+    pub index_id: Option<String>,
+    pub generation: u64,
 }
 
 /// Cheap store summary for `doctor`, the LSP shim and `--no-rescan`. Built
@@ -80,6 +84,24 @@ pub struct StoreStatus {
 
 /// Keep the lease outside the removable bucket. An opener racing retirement
 /// must synchronize on the same inode even if the bucket is recreated.
+/// A lease that releases its lock before the file closes. A program started
+/// by another thread briefly holds a copy of the descriptor, and closing
+/// alone would leave the checkout looking busy for that moment.
+pub(crate) struct CheckoutLease(fs::File);
+
+impl CheckoutLease {
+    /// Take the lock only when nobody holds it.
+    pub(crate) fn try_exclusive(file: fs::File) -> io::Result<Option<Self>> {
+        Ok(fs4::fs_std::FileExt::try_lock_exclusive(&file)?.then_some(Self(file)))
+    }
+}
+
+impl Drop for CheckoutLease {
+    fn drop(&mut self) {
+        let _ = fs4::fs_std::FileExt::unlock(&self.0);
+    }
+}
+
 /// This is independent of the writer lock so WAL readers never block saves.
 fn lease_file(dir: &Path) -> io::Result<fs::File> {
     let path = dir.with_extension("v15.lease");
@@ -91,18 +113,12 @@ fn lease_file(dir: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-pub(crate) fn try_checkout_retirement(dir: &Path) -> io::Result<fs::File> {
-    let lease = lease_file(dir)?;
-    if !fs4::fs_std::FileExt::try_lock_exclusive(&lease)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "active SQLite readers",
-        ));
-    }
-    Ok(lease)
+pub(crate) fn try_checkout_retirement(dir: &Path) -> io::Result<CheckoutLease> {
+    CheckoutLease::try_exclusive(lease_file(dir)?)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "active SQLite readers"))
 }
 
-/// Outcome of inspecting a per-checkout `snapshot-v15.db` for diagnostics.
+/// Outcome of inspecting a per-checkout `snapshot database` for diagnostics.
 /// Unlike [`CheckoutStore::open_read_only_at`], this reports schema-0,
 /// newer-schema, or uncommitted databases as [`StoreInspection::Corrupt`]
 /// rather than treating them as absent.
@@ -112,11 +128,11 @@ pub(crate) enum StoreInspection {
     Corrupt(String),
 }
 
-/// Read-only handle on one checkout's `snapshot-v15.db`.
+/// Read-only handle on one checkout's `snapshot database`.
 pub struct CheckoutStore {
     conn: Connection,
     // Fields drop in declaration order. Close SQLite before releasing GC.
-    _lease: fs::File,
+    _lease: Option<CheckoutLease>,
     db_path: PathBuf,
 }
 
@@ -135,22 +151,23 @@ impl CheckoutStore {
     /// by a newer schema (`user_version` above this build), or when the last
     /// save marked it invalid.
     pub fn open_read_only(root: &Path) -> io::Result<Option<Self>> {
-        Self::open_read_only_at(&checkout_db_path(root))
+        let db_path = checkout_db_path(root);
+        validate_cache_path_for_root(root, &db_path)?;
+        Self::open_read_only_at(&db_path)
     }
 
-    /// Inspect a checkout `snapshot-v15.db` path without hiding corrupt,
+    /// Inspect a checkout `snapshot database` path without hiding corrupt,
     /// schema-0, newer-schema, or uncommitted stores behind `Absent`.
     pub(crate) fn inspect_at(db_path: &Path) -> StoreInspection {
         let Ok((conn, lease)) = open_reader_connection(db_path) else {
             return inspect_via_conn(db_path, None);
         };
-        inspect_via_conn(db_path, Some((conn, Some(lease))))
+        inspect_via_conn(db_path, Some((conn, lease)))
     }
 
-    /// Strictly read-only inspection that never creates `.lease`, `-wal`, or
-    /// `-shm` sidecars. Intended for read-only cache inventory (`loct cache list`).
+    /// Read-only inspection without a checkout lease. Intended for cache inventory.
     pub(crate) fn inspect_readonly_at(db_path: &Path) -> StoreInspection {
-        match schema::open_readonly_no_create(db_path) {
+        match schema::open_readonly_for_inspection(db_path) {
             Ok(Some(conn)) => inspect_via_conn(db_path, Some((conn, None))),
             Ok(None) => StoreInspection::Absent,
             Err(err) => StoreInspection::Corrupt(format!("db open failed: {err}")),
@@ -206,7 +223,7 @@ impl CheckoutStore {
     ) -> io::Result<T> {
         let db_path = checkout_db_path(root);
         let lock_owner_pid = crate::snapshot::snapshot_lock_owner_pid(root);
-        let Some(store) = Self::open_read_only_at(&db_path)? else {
+        let Some(store) = Self::open_read_only(root)? else {
             return read(
                 StoreStatus {
                     exists: false,
@@ -267,6 +284,14 @@ impl CheckoutStore {
                 io::ErrorKind::InvalidData,
                 format!("snapshot store generation is not a number: {raw}"),
             )
+        })
+    }
+
+    pub fn revision(&self) -> io::Result<SnapshotRevision> {
+        let _tx = self.conn.unchecked_transaction().map_err(sql_err)?;
+        Ok(SnapshotRevision {
+            index_id: self.meta(schema::META_INDEX_ID)?,
+            generation: self.generation()?,
         })
     }
 
@@ -410,14 +435,16 @@ impl CheckoutStore {
         // Phase 1: Pin one WAL generation, read all raw strings and covering-index
         // edges in a tight transaction, then drop `tx` before CPU-bound JSON parsing
         // so WAL readers release their snapshot mark immediately.
-        let (generation, mut ordered, edges, sections_raw) = {
+        let (generation, index_id, query_scan, mut ordered, edges, sections_raw) = {
             let tx = self.conn.unchecked_transaction().map_err(sql_err)?;
             let mut generation_raw: Option<String> = None;
+            let mut query_scan = None;
+            let mut index_id = None;
             let mut file_hint = 0usize;
             let mut edge_hint = 0usize;
             {
                 let mut stmt = tx
-                    .prepare("SELECT key, value FROM meta WHERE key IN (?1, ?2, ?3)")
+                    .prepare("SELECT key, value FROM meta WHERE key IN (?1, ?2, ?3, ?4, ?5)")
                     .map_err(sql_err)?;
                 let rows = stmt
                     .query_map(
@@ -425,6 +452,8 @@ impl CheckoutStore {
                             schema::META_GENERATION,
                             schema::META_FILE_COUNT,
                             schema::META_EDGE_COUNT,
+                            schema::META_QUERY_SCAN,
+                            schema::META_INDEX_ID,
                         ],
                         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                     )
@@ -433,6 +462,8 @@ impl CheckoutStore {
                     let (key, value) = row.map_err(sql_err)?;
                     match key.as_str() {
                         schema::META_GENERATION => generation_raw = Some(value),
+                        schema::META_QUERY_SCAN => query_scan = Some(value),
+                        schema::META_INDEX_ID => index_id = Some(value),
                         schema::META_FILE_COUNT => {
                             file_hint = value.parse::<usize>().unwrap_or(0);
                         }
@@ -533,12 +564,25 @@ impl CheckoutStore {
                 }
             }
 
-            (generation, ordered, edges, sections_raw)
+            (
+                generation,
+                index_id,
+                query_scan,
+                ordered,
+                edges,
+                sections_raw,
+            )
         };
 
         // Phase 2: Order by `ord`, then decode JSON payloads (in parallel for
         // non-trivial snapshots, dropping each raw JSON string immediately).
         ordered.sort_by_key(|(ord, _)| *ord);
+        let mut sections_raw = sections_raw;
+        let link_inputs = sections_raw
+            .link_inputs
+            .take()
+            .map(|payload| decode(&payload))
+            .transpose()?;
         let (files, sections) = decode_hydrated_payloads(ordered, sections_raw)?;
 
         let mut snapshot = Snapshot {
@@ -554,7 +598,21 @@ impl CheckoutStore {
             symbol_graph: sections.symbol_graph,
             scan_diagnostics: sections.scan_diagnostics,
         };
+        snapshot.cache_lease.link_inputs = link_inputs.map(std::sync::Arc::new);
         snapshot.normalize_symbol_fragments();
+        // An older writer can advance generation without clearing metadata
+        // keys it does not know. Only the matching generation owns this tag.
+        let query_scan = query_scan.and_then(|tag| {
+            let (tagged_generation, id) = tag.split_once(':')?;
+            (tagged_generation.parse::<u64>().ok() == Some(generation)).then(|| id.to_owned())
+        });
+        snapshot.bind_store_revision(
+            SnapshotRevision {
+                index_id,
+                generation,
+            },
+            query_scan,
+        );
         Ok((snapshot, generation))
     }
 }
@@ -593,6 +651,7 @@ fn open_writer_connection(db_path: &Path) -> io::Result<(Connection, String)> {
     Ok((conn, journal_mode))
 }
 
+#[cfg(test)]
 pub(crate) fn write_snapshot(
     root: &Path,
     snapshot: &Snapshot,
@@ -600,6 +659,17 @@ pub(crate) fn write_snapshot(
     metadata: Option<&SnapshotMetadata>,
     input_key: Option<&str>,
 ) -> io::Result<u64> {
+    write_snapshot_with_revision(root, snapshot, legacy_binding, metadata, input_key)
+        .map(|revision| revision.generation)
+}
+
+pub(crate) fn write_snapshot_with_revision(
+    root: &Path,
+    snapshot: &Snapshot,
+    legacy_binding: Option<&str>,
+    metadata: Option<&SnapshotMetadata>,
+    input_key: Option<&str>,
+) -> io::Result<SnapshotRevision> {
     // Exhaustive destructuring: adding a `Snapshot` section is a compile
     // error here instead of a silently unpersisted field.
     let Snapshot {
@@ -618,6 +688,7 @@ pub(crate) fn write_snapshot(
     let metadata = metadata.unwrap_or(snapshot_metadata);
     crate::snapshot::validate_cache_base_for_root(root)?;
     let dir = checkout_dir(root);
+    validate_cache_path_for_root(root, &dir)?;
     fs::create_dir_all(&dir)?;
     // Create the lease at publication so readers need only read access.
     lease_file(&dir)?;
@@ -645,14 +716,18 @@ pub(crate) fn write_snapshot(
         Err(err) if err.to_string().contains("is not a database") => {
             let _lease = try_checkout_retirement(&dir)?;
             let quarantined = db_path.with_extension("db.corrupt");
-            fs::rename(&db_path, &quarantined)?;
-            for sidecar in ["-wal", "-shm"] {
-                let mut name = db_path.as_os_str().to_owned();
-                name.push(sidecar);
-                // Remove SQLite -wal/-shm sidecars derived from this checkout's own db_path.
-                // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
-                let _ = fs::remove_file(PathBuf::from(name));
+            for sidecar in [
+                dir.join(SNAPSHOT_DB_WAL),
+                dir.join(SNAPSHOT_DB_SHM),
+                dir.join(format!("{SNAPSHOT_DB_FILE}-journal")),
+            ] {
+                match fs::remove_file(sidecar) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
             }
+            fs::rename(&db_path, &quarantined)?;
             eprintln!(
                 "[loct] warning: snapshot store was corrupt; rebuilt it (old bytes kept at {})",
                 quarantined.display()
@@ -663,10 +738,20 @@ pub(crate) fn write_snapshot(
     };
 
     let generation;
+    let index_id;
     {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
+        index_id = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [schema::META_INDEX_ID],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let previous = tx
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -767,6 +852,15 @@ pub(crate) fn write_snapshot(
             put(schema::SECTION_BARRELS, encode(barrels)?)?;
             let optional = [
                 (
+                    schema::SECTION_LINK_INPUTS,
+                    snapshot
+                        .cache_lease
+                        .link_inputs
+                        .as_deref()
+                        .map(encode)
+                        .transpose()?,
+                ),
+                (
                     schema::SECTION_SEMANTIC_FACTS,
                     semantic_facts.as_ref().map(encode).transpose()?,
                 ),
@@ -801,6 +895,13 @@ pub(crate) fn write_snapshot(
                     input_key.unwrap_or_default().to_owned(),
                 ),
                 (schema::META_GENERATION, generation.to_string()),
+                (schema::META_INDEX_ID, index_id.clone()),
+                (
+                    schema::META_QUERY_SCAN,
+                    snapshot
+                        .query_scan_id()
+                        .map_or_else(String::new, |id| format!("{generation}:{id}")),
+                ),
                 (schema::META_SCHEMA_VERSION, metadata.schema_version.clone()),
                 (
                     schema::META_ANALYSIS_GENERATION,
@@ -862,16 +963,20 @@ pub(crate) fn write_snapshot(
             );
         }
     }
-    Ok(generation)
+    Ok(SnapshotRevision {
+        index_id: Some(index_id),
+        generation,
+    })
 }
 
-/// Refuse to proceed when `root`'s `snapshot-v15.db` exists, is not hidden by an
+/// Refuse to proceed when `root`'s `snapshot database` exists, is not hidden by an
 /// invalid marker, and was written by a newer loctree (schema `user_version`
 /// above this build). DB-first loads call this after [`CheckoutStore::
 /// open_read_only`] reports "absent", so a newer store is an explicit error
 /// instead of a silent downgrade to an older legacy JSON publication.
 pub(crate) fn refuse_newer_schema_store(root: &Path) -> io::Result<()> {
     let db_path = checkout_db_path(root);
+    validate_cache_path_for_root(root, &db_path)?;
     match fs::symlink_metadata(&db_path) {
         Ok(meta) if meta.file_type().is_file() => {}
         _ => return Ok(()),
@@ -918,6 +1023,7 @@ pub(crate) fn stored_input_key(root: &Path) -> io::Result<Option<String>> {
 /// is untouched because the analyzed facts did not change.
 pub(crate) fn rebind_git_context(root: &Path, metadata: &SnapshotMetadata) -> io::Result<()> {
     let db_path = checkout_db_path(root);
+    validate_cache_path_for_root(root, &db_path)?;
     let (mut conn, _journal_mode) = open_writer_connection(&db_path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -952,7 +1058,7 @@ pub(crate) fn rebind_git_context(root: &Path, metadata: &SnapshotMetadata) -> io
 }
 
 /// Hide an existing store from readers after a save could not refresh it.
-/// Writes a marker file instead of unlinking `snapshot-v15.db`/`-wal`/`-shm`:
+/// Writes a marker file instead of unlinking `snapshot database`/`-wal`/`-shm`:
 /// unlinking a live WAL database under concurrent readers is unsafe.
 pub(crate) fn invalidate(root: &Path) -> io::Result<()> {
     let dir = checkout_dir(root);
@@ -965,7 +1071,7 @@ pub(crate) fn invalidate(root: &Path) -> io::Result<()> {
     )
 }
 
-fn open_reader_connection(db_path: &Path) -> io::Result<(Connection, fs::File)> {
+fn open_reader_connection(db_path: &Path) -> io::Result<(Connection, Option<CheckoutLease>)> {
     let dir = db_path
         .parent()
         .ok_or_else(|| io::Error::other("missing checkout bucket"))?;
@@ -975,10 +1081,17 @@ fn open_reader_connection(db_path: &Path) -> io::Result<(Connection, fs::File)> 
     let lease = match fs::File::open(&path) {
         Ok(file) => file,
         // A store published before leases were introduced.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => lease_file(dir)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(conn) = schema::open_immutable_if_readonly(db_path)? {
+                configure_reader_connection(&conn);
+                return Ok((conn, None));
+            }
+            lease_file(dir)?
+        }
         Err(err) => return Err(err),
     };
     crate::snapshot::lock_file_bounded(&lease, &path, true, LockRole::Reader)?;
+    let lease = CheckoutLease(lease);
     let budget = lock_budget(LockRole::Reader);
     if let Ok(conn) = Connection::open_with_flags(
         db_path,
@@ -990,8 +1103,12 @@ fn open_reader_connection(db_path: &Path) -> io::Result<(Connection, fs::File)> 
         // it cannot create the `-shm` index (SQLite >= 3.22 needs the files
         // to exist or be creatable).
         if schema::user_version(&conn).is_ok() {
-            return Ok((conn, lease));
+            return Ok((conn, Some(lease)));
         }
+    }
+    if let Some(conn) = schema::open_immutable_if_readonly(db_path)? {
+        configure_reader_connection(&conn);
+        return Ok((conn, Some(lease)));
     }
     // Fallback: open the existing file read-write (never CREATE) and pin it
     // to `query_only`, so this handle still cannot modify the store.
@@ -1004,7 +1121,7 @@ fn open_reader_connection(db_path: &Path) -> io::Result<(Connection, fs::File)> 
     conn.pragma_update(None, "query_only", true)
         .map_err(sql_err)?;
     configure_reader_connection(&conn);
-    Ok((conn, lease))
+    Ok((conn, Some(lease)))
 }
 
 fn configure_reader_connection(conn: &Connection) {
@@ -1024,6 +1141,7 @@ struct SectionsRaw {
     semantic_facts: Option<String>,
     symbol_graph: Option<String>,
     scan_diagnostics: Option<String>,
+    link_inputs: Option<String>,
 }
 
 impl SectionsRaw {
@@ -1036,6 +1154,7 @@ impl SectionsRaw {
             schema::SECTION_BARRELS => self.barrels = Some(payload),
             schema::SECTION_SEMANTIC_FACTS => self.semantic_facts = Some(payload),
             schema::SECTION_SYMBOL_GRAPH => self.symbol_graph = Some(payload),
+            schema::SECTION_LINK_INPUTS => self.link_inputs = Some(payload),
             schema::SECTION_SCAN_DIAGNOSTICS => self.scan_diagnostics = Some(payload),
             _ => {}
         }
@@ -1371,7 +1490,7 @@ fn decode<T: DeserializeOwned>(json: &str) -> io::Result<T> {
 
 fn inspect_via_conn(
     db_path: &Path,
-    opened: Option<(Connection, Option<fs::File>)>,
+    opened: Option<(Connection, Option<CheckoutLease>)>,
 ) -> StoreInspection {
     match fs::symlink_metadata(db_path) {
         Ok(meta) if meta.file_type().is_file() => {}
@@ -1401,12 +1520,12 @@ fn inspect_via_conn(
     };
     if version == 0 {
         return StoreInspection::Corrupt(
-            "snapshot-v15.db has uninitialized schema (user_version=0)".to_string(),
+            "snapshot database has uninitialized schema (user_version=0)".to_string(),
         );
     }
     if version > schema::CHECKOUT_SCHEMA_VERSION {
         return StoreInspection::Corrupt(format!(
-            "snapshot-v15.db schema v{version} is newer than supported v{}",
+            "snapshot database schema v{version} is newer than supported v{}",
             schema::CHECKOUT_SCHEMA_VERSION
         ));
     }
@@ -1422,7 +1541,7 @@ fn inspect_via_conn(
         Ok(Some(raw)) => raw,
         Ok(None) => {
             return StoreInspection::Corrupt(
-                "snapshot-v15.db has no committed generation".to_string(),
+                "snapshot database has no committed generation".to_string(),
             );
         }
         Err(err) => {
@@ -1443,7 +1562,7 @@ fn inspect_via_conn(
     }
 }
 
-/// Blob-seed keys referenced by a checkout's `snapshot-v15.db`.
+/// Blob-seed keys referenced by a checkout's `snapshot database`.
 #[derive(Debug, Default)]
 pub(crate) struct CheckoutBlobRefs {
     pub(crate) analysis_generation: Option<String>,
@@ -1451,14 +1570,14 @@ pub(crate) struct CheckoutBlobRefs {
 }
 
 /// Read `(rel_path, content_hash)` pairs and `analysis_generation` from a
-/// current or retired checkout strictly read-only (no `.lease` or `-shm` creation).
+/// current or retired checkout without acquiring a checkout lease.
 pub(crate) fn read_blob_refs_readonly_at(db_path: &Path) -> io::Result<Option<CheckoutBlobRefs>> {
     let mut marker = db_path.as_os_str().to_owned();
     marker.push(".invalid");
     if Path::new(&marker).try_exists()? {
         return Ok(None);
     }
-    let Some(conn) = schema::open_readonly_no_create(db_path)? else {
+    let Some(conn) = schema::open_readonly_for_inspection(db_path)? else {
         return Ok(None);
     };
     let version = schema::user_version(&conn)?;
@@ -1563,6 +1682,28 @@ mod tests {
             targets: vec!["src/foo/deep/x.rs".into()],
         });
         snapshot
+    }
+
+    /// `try_clone` stands in for the copy a starting program holds.
+    #[test]
+    fn a_released_lease_is_free_while_a_copy_of_its_file_is_open() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().join("checkout");
+        let lease = try_checkout_retirement(&dir).unwrap();
+        let copy = lease.0.try_clone().unwrap();
+        assert!(
+            try_checkout_retirement(&dir).is_err(),
+            "one owner at a time"
+        );
+        drop(lease);
+        drop(try_checkout_retirement(&dir).expect("free after release"));
+
+        let probed = lease_file(&dir).unwrap();
+        let second_copy = probed.try_clone().unwrap();
+        assert!(crate::snapshot::store::lock_is_free(&probed).unwrap());
+        drop(probed);
+        drop(try_checkout_retirement(&dir).expect("free after a probe"));
+        drop((copy, second_copy));
     }
 
     #[test]
@@ -1891,7 +2032,7 @@ mod tests {
     #[ignore = "manual benchmark profiling on LOCT_BENCH_DB"]
     fn profile_hydrate_from_env() {
         let db_path =
-            std::env::var("LOCT_BENCH_DB").expect("set LOCT_BENCH_DB=/path/to/snapshot-v15.db");
+            std::env::var("LOCT_BENCH_DB").expect("set LOCT_BENCH_DB to a checkout database path");
         let db_path = PathBuf::from(db_path);
         let t_total = std::time::Instant::now();
         let store = CheckoutStore::open_read_only_at(&db_path)

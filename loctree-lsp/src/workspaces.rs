@@ -1,7 +1,7 @@
 //! Multi-workspace snapshot routing.
 //!
 //! A monorepo can hold several sub-projects, each with its own
-//! `.git` identity or `.loctree/` snapshot directory. One LSP daemon
+//! `.git` identity, Loctree configuration, or cached snapshot. One LSP daemon
 //! serves them all by discovering project roots at `initialized` time and
 //! routing every request that carries `project: Option<PathBuf>` to
 //! the matching snapshot.
@@ -13,8 +13,8 @@
 //!   single-workspace handle). It is intentionally not duplicated into
 //!   the extras map — single source of truth.
 //! - Sub-projects are discovered by walking down from the workspace
-//!   root, capped at `max_depth` (default 4), and recording Git roots or
-//!   parents with a local `.loctree/snapshot.json`. The root itself is
+//!   root, capped at `max_depth` (default 4), and recording Git roots and
+//!   configured or previously scanned Loctree projects. The root itself is
 //!   excluded from extras — callers see it via the dedicated handle.
 //! - Common noise directories (`.git`, `target`, `node_modules`,
 //!   `dist`, `build`, `.next`, `.turbo`, `.cache`) are pruned during
@@ -153,10 +153,10 @@ fn env_u64(name: &str) -> Option<u64> {
 /// Detect an IDE mega-root from already-bounded workspace discovery.
 pub fn classify_workspace(root: &Path, discovered: &[PathBuf]) -> WorkspaceMode {
     // A generated atlas alone does not make an IDE container root a project.
-    // Require repository identity or a loadable local snapshot; otherwise an
+    // Require repository identity, authored configuration, or a cached snapshot; otherwise an
     // old `<mega-root>/.loctree/context-atlas` would permanently disable the
     // guard that exists to stop the root from being scanned again.
-    let root_is_project = root.join(".git").exists() || has_project_snapshot_signal(root);
+    let root_is_project = root.join(".git").exists() || has_loctree_project_signal(root);
     if !root_is_project && discovered.len() >= MEGAROOT_MIN_SUBPROJECTS {
         return WorkspaceMode::MegaRoot {
             subproject_count: discovered.len(),
@@ -181,8 +181,7 @@ pub fn estimated_snapshot_bytes(workspace_root: &Path) -> u64 {
 }
 
 /// The workspace's snapshot publication, DB-first: the per-checkout
-/// SQLite store is the 0.16 authority; the in-tree and cached snapshot.json
-/// files remain as legacy fallbacks for projects scanned by older builds.
+/// SQLite store is the authority, with cached JSON publications as a fallback.
 fn checkout_store_exists(workspace_root: &Path) -> bool {
     loctree::snapshot_db::CheckoutStore::status(workspace_root)
         .map(|status| status.exists)
@@ -196,20 +195,23 @@ fn snapshot_artifact_path(workspace_root: &Path) -> Option<PathBuf> {
                 .join(loctree::snapshot_db::SNAPSHOT_DB_FILE),
         );
     }
-    let local = workspace_root.join(".loctree").join("snapshot.json");
-    if local.is_file() {
-        return Some(local);
+    if !loctree::snapshot::Snapshot::exists(workspace_root) {
+        return None;
     }
-    let cached = loctree::snapshot::project_cache_dir(workspace_root).join("snapshot.json");
-    cached.is_file().then_some(cached)
+    let current = loctree::snapshot::Snapshot::snapshot_path(workspace_root);
+    if current.is_file() {
+        return Some(current);
+    }
+    let flat = loctree::snapshot::project_cache_dir(workspace_root).join("snapshot.json");
+    flat.is_file().then_some(flat)
 }
 
-/// `true` when `root` has a checkout store (`CheckoutStore::status`) or a
-/// legacy in-tree `.loctree/snapshot.json`. The JSON marker stays so
-/// pre-0.16 publications and the discovery fixtures still count as projects.
-/// Opening a real store here would write into the operator cache.
-fn has_project_snapshot_signal(root: &Path) -> bool {
-    root.join(".loctree").join("snapshot.json").is_file() || checkout_store_exists(root)
+/// Scans no longer read analysis results from files inside the scanned project.
+fn has_loctree_project_signal(root: &Path) -> bool {
+    let config_dir = root.join(".loctree");
+    config_dir.join("config.toml").is_file()
+        || config_dir.join("suppressions.toml").is_file()
+        || loctree::snapshot::Snapshot::exists(root)
 }
 
 #[derive(Clone)]
@@ -426,8 +428,6 @@ pub struct WorkspaceInfo {
     /// `true` for the workspace LSP started in.
     pub is_root: bool,
     /// `true` when the workspace currently has a loaded snapshot.
-    /// `false` for sub-projects whose `.loctree/snapshot.json` was
-    /// missing or unreadable at discovery time.
     pub has_snapshot: bool,
     /// Files in the loaded snapshot (0 when `has_snapshot=false`).
     pub files: usize,
@@ -464,7 +464,7 @@ pub fn max_depth_from_options(options: Option<&Value>) -> usize {
     raw.clamp(1, MAX_DEPTH_CEILING)
 }
 
-/// Walk `root` looking for Git roots or local Loctree snapshots.
+/// Walk `root` looking for Git roots or Loctree projects.
 ///
 /// Returns canonical parent paths (deduplicated, sorted). The root
 /// itself is never included — callers handle the root workspace
@@ -491,7 +491,7 @@ pub fn discover_loctree_dirs(root: &Path, max_depth: usize) -> Vec<PathBuf> {
         // even when their Loctree snapshot lives exclusively in the global
         // cache, and stopping at the project boundary avoids collecting nested
         // fixture repositories as sibling workspaces.
-        if current_depth > 0 && (dir.join(".git").exists() || has_project_snapshot_signal(&dir)) {
+        if current_depth > 0 && (dir.join(".git").exists() || has_loctree_project_signal(&dir)) {
             found.insert(canonicalize(&dir));
             continue;
         }
@@ -564,15 +564,10 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    /// Helper: create a `.loctree/snapshot.json` marker under `parent`
-    /// so `discover_loctree_dirs` recognizes the parent as a real
-    /// addressable sub-project. The file content is irrelevant to
-    /// discovery — only its presence matters (Snapshot::load handles
-    /// the parsing later).
     fn touch_loctree_marker(parent: &Path) {
         let dir = parent.join(".loctree");
         std::fs::create_dir_all(&dir).expect("create .loctree dir");
-        std::fs::write(dir.join("snapshot.json"), b"{}").expect("write snapshot.json marker");
+        std::fs::write(dir.join("config.toml"), b"").expect("write Loctree configuration");
     }
 
     fn touch_git_marker(parent: &Path) {
@@ -875,23 +870,15 @@ mod tests {
     }
 
     #[test]
-    fn discover_skips_empty_loctree_marker_without_snapshot() {
-        // Test fixtures sometimes leave behind `.loctree/` directories
-        // without `snapshot.json` (init artifacts, copy-paste setup,
-        // tools/fixtures/** integration scaffolds). Discovery must
-        // skip them so the LSP root does not log spurious
-        // "Snapshot not found at .../.loctree" warnings on every
-        // `initialized` and so the addressable workspace set stays
-        // truthful.
+    fn discover_skips_directories_without_project_configuration_or_cache() {
         let temp = TempDir::new().expect("tempdir");
         let root = temp.path();
-        // Real sub-project: has snapshot.json.
         touch_loctree_marker(&root.join("apps/real"));
-        // Empty markers: directory exists, no snapshot.json.
         std::fs::create_dir_all(root.join("tools/fixtures/dist-test/src/.loctree"))
             .expect("create empty fixture .loctree");
-        std::fs::create_dir_all(root.join("tools/fixtures/nodejs-loader/.loctree"))
-            .expect("create empty fixture .loctree");
+        let legacy = root.join("tools/fixtures/nodejs-loader/.loctree");
+        std::fs::create_dir_all(&legacy).expect("create fixture .loctree");
+        std::fs::write(legacy.join("snapshot.json"), b"{}").expect("write legacy fixture");
 
         let found = discover_loctree_dirs(root, MAX_DEPTH_CEILING);
         assert_eq!(

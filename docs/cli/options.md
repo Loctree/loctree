@@ -21,9 +21,9 @@ Brackets indicate optional values.
 | `--quiet`, `-q` | Reduce nonessential messages. |
 | `--verbose`, `-v` | Include progress and supporting detail. |
 | `--color MODE` | Choose `auto`, `always` or `never` for terminal colors. |
-| `--fresh` | Rebuild before reading the snapshot. Avoid combining this with read-only controls. |
+| `--fresh` | Require a full scan before answering. A matching full scan can serve requests that were already waiting. Incompatible with read-only controls. |
 | `--no-scan` | Prevent an automatic scan. Missing or stale data can cause an error. Check the command's behavior below. |
-| `--no-rescan` | Require an existing snapshot and allow stale reuse with a warning. |
+| `--no-rescan` | Require an existing readable snapshot and warn when serving stale data, including an older analysis generation. |
 | `--fail-stale` | Refuse stale or incompatible snapshot data. |
 | `--include-ignored` | Include files excluded by `.loctignore` for a temporary read, for example with `find`, `slice` or `impact`. Git ignore rules still apply. |
 | `--force-non-git`, `--force-non-git-repository-snapshot` | Allow a scan outside a Git checkout. The filesystem root is still excluded. |
@@ -37,9 +37,12 @@ findings. `loct env-truth --fail-on any` instead checks environment warnings.
 
 ## Environment settings
 
+Automatic retention uses `[cache]` from the user configuration. The project
+configuration can still control analysis settings.
+
 | Variable | Effect |
 | --- | --- |
-| `LOCT_CACHE_DIR` | Override the default user cache directory. Use the same setting for scans and subsequent queries. |
+| `LOCT_CACHE_DIR` | Override the default user cache directory with an absolute path outside the scanned checkout. The path may not contain `..` components. Use the same setting for scans and subsequent queries. |
 | `LOCT_OPEN_BROWSER` | Set to `0`, `false` or `no` to suppress automatic browser opening for reports. |
 | `LOCT_CONTEXT_LIKELY_TESTS_LIMIT` | Limit the likely-tests section of context output. |
 | `LOCT_CONTEXT_MEMORY_LIMIT` | Limit the history section of context output. |
@@ -752,8 +755,8 @@ The warning kinds are `stale-sealed-overrides-fresh-plain`, `stale-overrides-fre
 | --- | --- |
 | `--all`, `--global`, `-a` | Target all cache stores for cleanup. |
 | `--project DIR`, `-p DIR` | Limit cleanup to a project. |
-| `--older-than Nd` | Remove entries older than N days, for example `30d`. |
-| `--max-size SIZE` | Set a size budget such as `1GB`, `500MB` or a byte count. Cleanup removes stores of older versions and unused shared data, then keeps the newest indexes that fit. If the limit is out of reach, for example because a store is busy, current indexes stay and the command exits with a nonzero code. |
+| `--older-than Nd` | Remove entries older than N days, for example `30d`. For an index of another version, the last access counts as well as the last write. |
+| `--max-size SIZE` | Set a size budget such as `1GB`, `500MB` or a byte count. Cleanup removes stores of older versions and unused shared data, then keeps the newest indexes that fit. If the limit is out of reach, `--max-size` alone removes every available index and reports what remains. With `--older-than` also set, an unreachable size limit preserves newer indexes. The command exits nonzero while the cache exceeds the budget. |
 | `--force`, `-f` | Skip cleanup confirmation. |
 
 ### prune-old-artifacts

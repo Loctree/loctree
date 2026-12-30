@@ -7,6 +7,7 @@
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
+use super::super::link_inputs;
 use super::helpers::{bytes_match_keyword, extract_ascii_ident};
 
 /// Extract type names from decorator parameters.
@@ -641,8 +642,9 @@ fn collect_loader_or_lifespan(
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .map(|dir| root.join(dir).join(&literal));
             for candidate in beside.into_iter().chain([root.join(&literal)]) {
-                if let Ok(path) = crate::fs_utils::SanitizedPath::within(root, &candidate)
-                    && path.as_path().is_file()
+                if link_inputs::is_file(&candidate)
+                    && link_inputs::canonicalize(&candidate).is_ok()
+                    && let Ok(path) = crate::fs_utils::SanitizedPath::within(root, &candidate)
                     && let Ok(base) = root.canonicalize()
                     && let Ok(relative) = path.as_path().strip_prefix(base)
                 {

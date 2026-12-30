@@ -11,7 +11,6 @@
 
 package io.loct.intellij.actions
 
-import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
@@ -23,6 +22,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.VirtualFile
 import io.loct.intellij.LoctreeBundle
+import io.loct.intellij.lsp.LoctreeLspCommandRouter
 import io.loct.intellij.lsp.LoctreeLspGateway
 import io.loct.intellij.protocol.HealthParams
 import io.loct.intellij.toolwindow.LoctreeQueryRouter
@@ -141,18 +141,7 @@ class AnalyzeCycleAction : LoctreeProjectAction() {
 
 class OpenReportAction : LoctreeProjectAction() {
     override fun perform(project: Project, e: AnActionEvent) {
-        val base = project.basePath
-        if (base == null) {
-            LoctreeNotifier.warn(project, LoctreeBundle.message("notify.reportMissing"))
-            return
-        }
-        val report = Path.of(base, ".loctree", "report.html")
-        if (!java.nio.file.Files.isRegularFile(report)) {
-            LoctreeNotifier.warn(project, LoctreeBundle.message("notify.reportMissing"))
-            gateway(project).refresh()
-            return
-        }
-        BrowserUtil.browse(report.toUri())
+        LoctreeLspCommandRouter.openReport(project)
     }
 }
 

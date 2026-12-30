@@ -243,8 +243,8 @@ pub fn resolve_makefile_include(spec: &str, file_path: &Path, _root: &Path) -> O
     } else {
         parent.join(spec)
     };
-    if candidate.exists() {
-        let canon = candidate.canonicalize().unwrap_or(candidate);
+    if super::link_inputs::exists(&candidate) {
+        let canon = super::link_inputs::canonicalize(&candidate).unwrap_or(candidate);
         return Some(canon.to_string_lossy().to_string());
     }
     None

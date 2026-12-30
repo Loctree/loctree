@@ -26,8 +26,8 @@ use super::integrations::{
     resolve_home_dir,
 };
 use crate::config::{
-    ConfigScope, OnboardingPreferences, parse_cache_age, parse_cache_size, render_onboarding_toml,
-    save_onboarding_config, user_config_dir,
+    ConfigScope, OnboardingPreferences, parse_cache_age, parse_cache_size,
+    render_scoped_onboarding_toml, save_scoped_onboarding_config, user_config_dir,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -425,7 +425,7 @@ fn handle_connection(
                 library_mode: parsed.library_mode,
             };
 
-            if prefs.auto_clean {
+            if scope == ConfigScope::User && prefs.auto_clean {
                 if parse_cache_size(&prefs.max_size).is_none() {
                     write_json_response(
                         stream,
@@ -444,7 +444,7 @@ fn handle_connection(
                 }
             }
 
-            match save_onboarding_config(&target_path, &prefs, true) {
+            match save_scoped_onboarding_config(scope, &target_path, &prefs, true) {
                 Ok(written_toml) => {
                     write_json_response(
                         stream,
@@ -715,7 +715,8 @@ pub fn render_onboarding_html(cfg: &HttpServerConfig, csrf_token: &str) -> Strin
         .unwrap_or_else(|_| "{}".to_string())
         .replace("</", "<\\/");
     let default_preview =
-        render_onboarding_toml(None, &cfg.initial.prefs, true).unwrap_or_else(|_| String::new());
+        render_scoped_onboarding_toml(cfg.initial.scope, None, &cfg.initial.prefs, true)
+            .unwrap_or_else(|_| String::new());
 
     HTML_TEMPLATE
         .replace("__CSRF_TOKEN__", &escape_html(csrf_token))
@@ -1217,7 +1218,7 @@ const HTML_TEMPLATE: &str = r##"<!doctype html>
           </div>
 
           <div class="field">
-            <div class="field-label"><span>Automatic cache retention</span><span class="field-key">cache.auto_clean</span></div>
+            <div class="field-label"><span>Automatic cache retention (user configuration)</span><span class="field-key">cache.auto_clean</span></div>
             <p class="field-help">Prunes idle unleased snapshot buckets safely in the background.</p>
             <div class="pill-group">
               <button type="button" class="pill" data-auto-clean="true" aria-pressed="true">Enabled (true)</button>
@@ -1431,11 +1432,13 @@ const HTML_TEMPLATE: &str = r##"<!doctype html>
           "onboarding_completed = true",
           "library_mode = " + (state.library_mode ? "true" : "false"),
           "",
-          "[cache]",
-          "auto_clean = " + (state.auto_clean ? "true" : "false"),
-          "max_size = " + quoteTomlString(state.max_size),
-          "older_than = " + quoteTomlString(state.older_than),
-          "",
+          ...(state.scope === "user" ? [
+            "[cache]",
+            "auto_clean = " + (state.auto_clean ? "true" : "false"),
+            "max_size = " + quoteTomlString(state.max_size),
+            "older_than = " + quoteTomlString(state.older_than),
+            ""
+          ] : []),
           "[analyzer]",
           "parser = " + quoteTomlString(state.parser)
         ];

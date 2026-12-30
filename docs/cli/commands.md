@@ -38,6 +38,13 @@ For the help installed with your build, run `loct --help-full` or
 
 ## Scan and inspect
 
+Automatic graph queries refresh when eligible files appear, return, disappear,
+move or change contents. The same freshness rules apply outside Git when the
+non-Git scan flag is set. Questions already waiting can use the same scan,
+even during edits. Every answer from a scan that saw inputs change carries
+a warning, and that graph stays out of the saved index. Checkout lock waits
+are capped at 60 seconds per request.
+
 ### auto
 
 `loct auto [OPTIONS] [PATHS...]`
@@ -186,6 +193,15 @@ an empty result.
 ```sh
 loct find parse_body_command --where-symbol
 ```
+
+Literal and regex searches distinguish files left out by policy from files
+they could not read or decode. A zero with complete read coverage exits 0 and
+lists known omissions such as private, ignored and binary files. A zero with
+a read or UTF-8 decoding failure exits 1. Private file contents are never
+searched. In JSON, `literal_trust` and `regex_trust` report
+`absence_trustworthy_for_scanned`. For repository-wide searches,
+`absolute_absence_trustworthy` is false because paths outside the scanned set
+can still contain matches.
 
 [find options](options.md#find)
 

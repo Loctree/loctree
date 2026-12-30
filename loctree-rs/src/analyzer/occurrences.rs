@@ -610,6 +610,12 @@ pub struct UniverseExclusion {
     pub sample: Vec<String>,
 }
 
+impl UniverseExclusion {
+    pub fn is_read_failure(&self) -> bool {
+        matches!(self.kind.as_str(), "unreadable" | "unreadable_or_non_utf8")
+    }
+}
+
 /// Machine-readable declaration of the file universe behind a result.
 ///
 /// This is intentionally additive to the legacy `scope` counters. Every
@@ -689,10 +695,11 @@ impl IndexedUniverse {
                 }];
                 for bucket in &diag.buckets {
                     let mut reason = bucket.reason.describe().to_string();
-                    if bucket.count > bucket.sample.len() {
+                    let sample_len = bucket.sample.len().min(crate::fs_utils::GATHER_SAMPLE_CAP);
+                    if bucket.count > sample_len {
                         reason.push_str(&format!(
                             "; sample truncated to first {} of {} paths",
-                            bucket.sample.len(),
+                            sample_len,
                             bucket.count
                         ));
                     }
@@ -700,7 +707,7 @@ impl IndexedUniverse {
                         kind: bucket.reason.as_str().to_string(),
                         files: Some(bucket.count),
                         reason,
-                        sample: bucket.sample.clone(),
+                        sample: bucket.sample[..sample_len].to_vec(),
                     });
                 }
                 exclusions
@@ -788,13 +795,24 @@ impl IndexedUniverse {
                 stats.record(class);
             }
         }
-        Self::from_counts_with_diagnostics(
+        let mut universe = Self::from_counts_with_diagnostics(
             indexed_files,
             scanned_files.min(indexed_files),
             stats,
             ignored_files,
             snapshot.scan_diagnostics.as_ref(),
-        )
+        );
+        if scope.file.is_some() {
+            universe.exclusions.retain_mut(|entry| {
+                if entry.kind != "nested_repo" {
+                    return true;
+                }
+                entry.sample.retain(|path| scope.matches(path));
+                entry.files = Some(entry.sample.len());
+                !entry.sample.is_empty()
+            });
+        }
+        universe
     }
 
     /// Build accounting for analyzer-backed discovery results.
@@ -931,20 +949,8 @@ impl IndexedUniverse {
 
     /// Compact human line mirroring the JSON contract without hiding unknowns.
     pub fn summary_line(&self) -> String {
-        let private = self
-            .exclusions
-            .iter()
-            .find(|e| e.kind == "private")
-            .map(|gap| {
-                format!(
-                    "; skipped {} private files: {}",
-                    gap.sample.len(),
-                    gap.sample.join(", ")
-                )
-            })
-            .unwrap_or_default();
         format!(
-            "universe: indexed={}, scanned={}, tracked={}, untracked={}, ignored={}, generated={}, fixtures={}, exclusions={}{}{private}",
+            "universe: indexed={}, scanned={}, tracked={}, untracked={}, ignored={}, generated={}, fixtures={}, exclusions={}{}",
             self.indexed_files,
             self.scanned_files,
             Self::optional_count(self.tracked.files),
@@ -959,6 +965,83 @@ impl IndexedUniverse {
                 "; coverage incomplete"
             }
         )
+    }
+
+    pub fn searched_complete(&self) -> bool {
+        self.scanned_files > 0 && self.scan_complete
+    }
+
+    /// Describe the concrete text coverage gaps without repeating aggregate
+    /// categories. The snapshot can omit files beyond the named examples.
+    pub fn text_coverage_notes(&self) -> Vec<String> {
+        let details = |failed: bool| {
+            self.exclusions
+                .iter()
+                .filter(|entry| entry.is_read_failure() == failed)
+                .filter_map(|entry| {
+                    let count = entry.files.filter(|&count| count > 0)?;
+                    let label = match entry.kind.as_str() {
+                        "outside_snapshot" | "tracked_not_scanned" => return None,
+                        "nested_repo" => {
+                            let noun = if count == 1 {
+                                "repository"
+                            } else {
+                                "repositories"
+                            };
+                            let paths = entry
+                                .sample
+                                .iter()
+                                .take(3)
+                                .map(|name| sanitize_context(name))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Some(if paths.is_empty() {
+                                format!("{count} nested {noun}")
+                            } else {
+                                format!("{count} nested {noun} ({paths})")
+                            });
+                        }
+                        "private" => "private",
+                        "gitignore" | "gitignored" | "ignore_rule" => "ignored",
+                        "binary" => "binary",
+                        "unreadable" | "unreadable_or_non_utf8" => "",
+                        "excluded" => "excluded by scan rules",
+                        "too_large" => "over 2 MiB",
+                        "non_regular" => "non-regular",
+                        "untracked" => "untracked",
+                        "not_indexed" => "unindexed",
+                        _ => return None,
+                    };
+                    let noun = if count == 1 { "file" } else { "files" };
+                    let mut part = if label.is_empty() {
+                        format!("{count} {noun}")
+                    } else {
+                        format!("{count} {label} {noun}")
+                    };
+                    if !entry.sample.is_empty() {
+                        let names = entry
+                            .sample
+                            .iter()
+                            .map(|name| sanitize_context(name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        part.push_str(&format!(" ({names})"));
+                    }
+                    Some(part)
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let mut notes = Vec::new();
+        let failures = details(true);
+        if !failures.is_empty() {
+            notes.push(format!("Could not read: {failures}"));
+        }
+        let omissions = details(false);
+        if !omissions.is_empty() {
+            notes.push(format!("Not searched on purpose: {omissions}"));
+        }
+        notes
     }
 
     fn optional_count(files: Option<usize>) -> String {
@@ -1074,6 +1157,14 @@ pub struct FileScopeResolution {
 }
 
 impl FileScopeResolution {
+    /// Only a resolved individual file can prove absence within its selector.
+    /// A directory can also contain paths that the scan excluded.
+    pub fn is_single_file(&self) -> bool {
+        self.resolved
+            && matches!(self.matched_paths.as_slice(), [path]
+                if !path.strip_prefix(self.normalized.as_str()).is_some_and(|suffix| suffix.starts_with('/')))
+    }
+
     /// Resolve a CLI/MCP selector against the canonical paths stored in the
     /// snapshot. Directories and path prefixes expand to every indexed file
     /// under them. Full relative paths and unique suffixes win for a single
@@ -1594,6 +1685,26 @@ impl OccurrenceResults {
         let scanned_files = self.scope.as_ref().map_or(0, |stats| stats.files_scanned);
         self.universe = IndexedUniverse::from_snapshot(snapshot, scope, scanned_files);
         self.refresh_coverage_line();
+    }
+
+    /// Receipt for a zero in a completed text search.
+    pub fn text_zero_summary(&self) -> String {
+        let scanned = self.universe.scanned_files;
+        let indexed = self.universe.indexed_files;
+        let noun = if indexed == 1 { "file" } else { "files" };
+        let scope = if scanned == indexed {
+            "scanned"
+        } else {
+            "indexed"
+        };
+        let mut summary = format!("No matches in {scanned} of {indexed} {scope} {noun}.");
+        let notes = self.universe.text_coverage_notes();
+        if !notes.is_empty() {
+            summary.push(' ');
+            summary.push_str(&notes.join(". "));
+            summary.push('.');
+        }
+        summary
     }
 
     /// Overlay untracked accounting after [`Self::declare_snapshot_universe`].
@@ -3921,7 +4032,11 @@ impl SnapshotOccurrenceIndex {
                 if export.name == query {
                     definition_candidates.push(anchor.clone());
                 }
-                file_symbols.push(anchor);
+                // A Rust `pub use` has a navigation anchor, but introduces
+                // no lexical scope that can enclose hits on the directive.
+                if export.kind != "reexport" || !file.path.ends_with(".rs") {
+                    file_symbols.push(anchor);
+                }
             }
             for local in &file.local_symbols {
                 let anchor = SymbolAnchor {

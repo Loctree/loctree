@@ -475,10 +475,24 @@ fn serve_report(
     let content_type = match canon.extension().and_then(|e| e.to_str()) {
         Some("js") => "application/javascript; charset=utf-8",
         Some("html") => "text/html; charset=utf-8",
+        // The report embeds cards after validating the atlas manifest. Raw
+        // card files are served through the Context Atlas APIs instead.
+        _ if canon
+            .components()
+            .any(|part| part.as_os_str() == "context-atlas") =>
+        {
+            return false;
+        }
         _ => "application/octet-stream",
     };
 
     match fs::read(&canon) {
+        Ok(bytes)
+            if (target.is_empty() || content_type.starts_with("text/html"))
+                && !super::html::has_current_report_header(&bytes) =>
+        {
+            false
+        }
         Ok(bytes) => {
             write_response(stream, "HTTP/1.1 200 OK", content_type, &bytes, !head_only);
             true
@@ -532,6 +546,35 @@ fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_server_refuses_html_without_the_current_header() {
+        let dir = tempfile::tempdir().expect("reports");
+        let report = dir.path().join("report.html");
+        fs::write(&report, "<!DOCTYPE html>\n<h1>Older report</h1>").expect("old report");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).expect("client");
+        let (mut stream, _) = listener.accept().expect("server connection");
+        assert!(!serve_report(&mut stream, "/", &report, false));
+        assert!(!serve_report(&mut stream, "/report.html", &report, false));
+        let atlas = dir.path().join(".loctree/context-atlas");
+        fs::create_dir_all(&atlas).expect("old atlas");
+        fs::write(atlas.join("03-intent-map.md"), "# Older card").expect("old card");
+        assert!(!serve_report(
+            &mut stream,
+            "/.loctree/context-atlas/03-intent-map.md",
+            &report,
+            false,
+        ));
+
+        let current = format!(
+            "<!DOCTYPE html>\n<!-- loctree-report {} {} -->\n<h1>Current report</h1>",
+            crate::snapshot::ANALYSIS_GENERATION,
+            env!("CARGO_PKG_VERSION")
+        );
+        fs::write(&report, current).expect("current report");
+        assert!(serve_report(&mut stream, "/", &report, false));
+    }
 
     #[test]
     fn test_url_encode_simple() {

@@ -39,4 +39,5 @@ libc = "0.2"
 nix = { version = "0.31", default-features = false, features = ["feature"] }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 tempfile = "3"

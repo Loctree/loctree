@@ -16,7 +16,7 @@ npm, Homebrew and source builds. Each prebuilt package includes
 
 Check the installed version with `loctree-mcp --version`. The
 [crates.io package](https://crates.io/crates/loctree-mcp) is available
-at 0.15.2. Use a prebuilt package or build this checkout for 0.17.8.
+at 0.15.2. Use a prebuilt package or build this checkout for 0.17.9.
 
 ### Docker / Glama
 
@@ -80,6 +80,12 @@ The explicit `--package` form selects the MCP server from the package.
 | `suppressions` | Locate source annotations that suppress diagnostics. |
 | `prism` | Compare the files selected for two or more task descriptions. |
 
+For literal and regex `find`, `absence_trustworthy_for_scanned` describes
+read coverage even when a preview is truncated. Private, ignored and binary
+files can appear in the exclusion details without invalidating the scanned
+result. An I/O or UTF-8 decoding failure makes the coverage incomplete.
+`absolute_absence_trustworthy` remains false for these searches.
+
 All 12 tools accept `project`. For a directory outside Git, set
 `force_no_git` to `true`. By default the server caches one project
 snapshot in memory. Use `--snapshot-cache-capacity COUNT` to change the
@@ -87,6 +93,25 @@ limit or set it to `0` to disable the memory cache.
 
 For large results, look for `artifact_path` in the response. When present,
 it points to the full result on the server.
+
+## Snapshot freshness and concurrency
+
+Each checkout coalesces concurrent snapshot requests. Two server-wide slots
+limit disk hydration and scans for cold or large projects. Current resident
+graphs and known small projects can answer while those slots are busy.
+Checkout lock waits and response rendering use no slot. The request's
+acquisition deadline is at most 60 seconds.
+
+Adding, restoring, removing or renaming an eligible file invalidates the
+saved graph. The same check applies in non-Git directories selected with
+`force_no_git=true`. Questions waiting before the scan begins can share its
+graph, including a scan started by the CLI or language server. If files
+change during the scan, `snapshot_warning` explains the uncertainty. The
+transient graph stays out of the disk index and the server's resident cache.
+Questions arriving later can join a later scan.
+
+Restart servers from earlier versions after upgrading. They share the checkout
+lock file and can time out while the upgraded server scans.
 
 ## Recommended Flow
 

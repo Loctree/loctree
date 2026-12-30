@@ -43,7 +43,7 @@ time = { version = "0.3", features = ["formatting"] }
 report-leptos = { workspace = true }
 # Local repository analysis does not need git network transports. Keep libgit2
 # vendored so release binaries stay portable instead of inheriting Homebrew dylibs.
-git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 rusqlite = { workspace = true }
 toml = "1.0"
 urlencoding = "2.1"
@@ -65,6 +65,7 @@ tokio = { version = "1.0", features = ["rt-multi-thread"] }
 # Progress UI (spinners, progress bars)
 indicatif = "0.18"
 console = "0.16"
+const_format = "0.2.36"
 anyhow = "1.0"
 walkdir = "2.4"
 uuid = { version = "1.0", features = ["v4"] }
@@ -107,6 +108,9 @@ tree-sitter-cpp = "0.23.4"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [dev-dependencies]
 assert_cmd = "2.0"

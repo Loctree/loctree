@@ -27,7 +27,8 @@ state before scanning. The key includes Git common-directory identity, relative
 scope, analyzer generation, relevant environment, complete file names and bytes,
 ignore rules and analysis configuration. Custom extension/ignore/depth/library
 profiles cannot seed the default lookup. Multi-root scans still deduplicate equal
-payloads but do not use this single-root shortcut. `--fresh` always scans. Inherited TypeScript config files are fenced by their
+payloads but do not use this single-root shortcut. `--fresh` requires a full
+scan. Inherited TypeScript config files are fenced by their
 resolved locations and bytes. Deep-index builds retain payload deduplication
 but require independent scans until their external index inputs can be fenced.
 Authored absolute paths and file URIs are preserved literally; if their meaning
@@ -35,14 +36,72 @@ is tied to the producing checkout, the cross-checkout shortcut declines rather
 than redirecting them. Derived owned paths are rebound using typed fields.
 
 The effective analysis profile also guards ordinary warm reads, including
-changes to ignored `.loctree/config.toml`. Changing retention alone does not
-invalidate analysis. Cached parser facts require a matching source-content hash,
-not just matching whole-second mtime and size. The persisted freshness fence is
-built from exactly the bytes the parser consumed. Warm freshness checks verify
-indexed bytes even when Git reports a clean tree; Git's stat cache can miss
-same-size, same-second edits. Untracked ignored/generated
-resolver dependencies remain an explicit `--fresh` case; the shortcut does not
-claim to replace that existing operation.
+changes to ignored project configuration. Changing retention alone does not
+invalidate analysis. Freshness uses the same path selection and ignore rules as
+the scanner, with a path-only check for candidate additions, restorations,
+deletions and renames. Extensionless candidates are listed conservatively so the
+check can avoid opening them for classification. Indexed bytes are still
+verified against the parser's content hashes. These checks also work when Git
+is absent or reports a clean tree. Ignored resolver dependencies can still
+require an explicit `--fresh`.
+
+## Concurrent acquisition
+
+Automatic refresh takes the checkout's existing writer lock before deciding
+whether to scan. A scan announces an opaque identity under that lock before
+reading the analysis inputs. A waiting query records the identities it sees
+when it enters acquisition. A completed scan can serve that query only if
+its identity differs from both the scan already in progress and the previous
+completed result. The checkout lock orders announcements and completions.
+No clock establishes eligibility. Shared replies also require matching scan
+settings, including the publication format and Git handling. A full scan can
+answer either kind of request. An incremental scan can answer an ordinary
+request. Replies without a recorded scan mode count as incremental.
+
+A completed scan can be read outside the checkout writer lock. A stable
+result points to the exact committed SQLite generation. A scan that sees
+its inputs change answers with a warning and leaves the saved generation
+alone. Its graph is handed off separately, through one replaceable reply
+file per checkout. A partial write remains in a staging file and is ignored
+by readers. A later question checks the current saved index or waits for a
+later scan. An automatic query makes one scan attempt. Explicit index-writing
+commands require stable inputs before publication.
+
+A request has one acquisition deadline of at most 60 seconds for lock waits.
+`LOCT_LOCK_TIMEOUT_MS` can shorten it. Timeout messages identify the checkout
+or server and its lock holder when available. If a writer exits early, the
+kernel releases the lock and the next waiter makes the decision again. Older
+programs sharing the cache continue to read the committed index. Restart older
+servers after upgrading because both versions share the writer lock and older
+servers can time out during a longer scan.
+
+Read-only queries can still read a committed SQLite generation while another
+process builds. `--fail-stale` refuses stale data. `--no-rescan` can return the
+last readable generation with a stale warning. Explicit `--no-scan` can inspect
+a saved graph against live source in a non-Git directory. SQLite immutable mode
+is used only when the cache cannot be written and the database has no WAL
+sidecar. Writable caches and databases with WAL use SQLite locking.
+
+HTTP sessions and stdio requests within one MCP process share in-flight
+snapshots per project. Two server-wide slots limit cold or large snapshot
+loads and scans. Waiting for the checkout writer happens before taking a slot.
+Known projects with fewer than 2,000 indexed files can load or scan without a
+slot, and any current graph in memory can answer without one. A tool holds its
+graph lease while it answers. The slot is released before composing the
+response. A transient graph can be shared by eligible in-flight questions.
+It stays out of the resident cache and gets a `snapshot_warning` in JSON
+responses.
+
+To check concurrent acquisition, run a serial `loct slice PATH --json`, six
+parallel calls against a cold checkout, and six more after a one-line edit.
+Give each process an isolated home and all processes in a batch the same
+absolute cache directory. Compare every response with the serial response
+for the same source state and count committed SQLite generations. Record wall
+time, CPU time and peak resident memory. For HTTP MCP, use eight simultaneous
+client sessions on one checkout and then on four checkouts. Run each case
+against a fresh server and cache. Use local repositories with representative
+language mixes as well as a synthetic repository large enough to expose
+memory amplification.
 
 ## Symbol topology ownership
 
@@ -76,7 +135,9 @@ RSS limit: active requests and allocator behavior remain outside that budget.
 
 ## Automatic retention
 
-Configure the existing project `.loctree/config.toml`:
+Configure retention in your user settings at `~/.loctree/config.toml` or
+`$LOCTREE_CONFIG_DIR/config.toml`. Loctree ignores a project-level `[cache]`
+section and reports where it found it.
 
 ```toml
 [cache]
@@ -107,9 +168,24 @@ at most 1024 unleased historical view directories are retained. Interrupted unpu
 objects cannot permanently stall cleanup. Legacy migration uses hardlinks when
 possible and keeps the original readable artifact if filesystems differ.
 
+Preview and forced cleanup use the same eligibility checks and report busy
+indexes. For an index of another version, an age-only clean uses the latest
+access or modification time of the database and its journals. If access time is
+unavailable, modification time applies. For the unversioned `snapshot.db` of
+older releases, and for current indexes, only the last write counts. A full or size-limited clean can remove
+a retired index at any age. When size and age limits are combined, age still
+limits the eviction of current indexes if the size target cannot be reached.
+Automatic cleanup retains its grace period.
+
+Cleanup checks for retained index references before removing shared analysis.
+It removes orphaned objects even if an interrupted publication left no payload
+or lease. SQLite journals are removed before the corresponding database, and a
+journal removal failure leaves the database in place. Atlas cleanup skips
+symbolic links to atlas and run directories.
+
 Cleanup inventories before deleting and fails closed on incomplete or unreadable
 metadata. Strict `--no-scan` / `--fail-stale` reads do not refresh retention markers
-or create cache files. Existing `cache list` / `cache clean` understand shared
+or create indexes. SQLite may initialize WAL bookkeeping in writable caches. Existing `cache list` / `cache clean` understand shared
 payloads, active owners and orphan retirement. On Unix, size accounting deduplicates
 hardlinks by device and inode; it measures file bytes, not APFS clone allocation.
 
@@ -132,5 +208,9 @@ structured refusal. Unlimited body metadata has `line_cap: null`.
 
 The LSP watcher filters cache/log outputs using the canonical scan input rules,
 coalesces bounded wakeups, retains edits during scans/backoff and uses the shared
-acquisition authority. Structural and configuration changes request a fresh scan;
-unsaved editor buffers continue to use the live AST independently.
+acquisition authority. An index identity distinguishes a recreated index from
+the previous one, even when generation numbers repeat. Editor requests use the
+same refresh path, and diagnostics can stay empty while a graph is pending.
+The root, its subdirectories and discovered workspaces are valid project
+selectors. An unknown project is an error. Unsaved editor buffers continue to
+use the live AST independently.

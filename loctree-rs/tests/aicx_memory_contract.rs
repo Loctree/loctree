@@ -1253,7 +1253,8 @@ done
             .expect("add backup");
         repo.remote("origin", "git@host:acme/widgets.git")
             .expect("add origin");
-        assert_eq!(repo.remotes().expect("list remotes").get(0), Some("backup"));
+        let remotes = repo.remotes().expect("list remotes");
+        assert_eq!(remotes.get(0).expect("decode remote name"), Some("backup"));
         for mode in EVERY_MODE {
             for cwd in working_directories(&machine) {
                 let memory = memory_of_path(&machine, mode, &cwd, &machine.repo());

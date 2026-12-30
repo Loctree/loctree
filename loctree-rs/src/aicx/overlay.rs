@@ -3,7 +3,7 @@
 //! # Architecture
 //!
 //! The bare `loct context` render NEVER waits for the producer. It reads the
-//! last validated overlay document from `.loctree/aicx-overlay.v1.json`,
+//! last validated overlay document from Loctree's checkout cache,
 //! checks freshness against locally-provable truth (snapshot commit, anchor
 //! catalog revision, repo identity, schema version), and renders either:
 //!
@@ -356,19 +356,51 @@ pub fn parse_overlay(raw: &str) -> Result<OverlayDoc, OverlayError> {
 // ---------------------------------------------------------------------------
 
 pub fn overlay_cache_path(root: &Path) -> PathBuf {
-    root.join(".loctree").join("aicx-overlay.v1.json")
+    crate::snapshot_db::checkout_dir(root).join("aicx-overlay.v1.json")
 }
 
 fn last_key_sidecar_path(root: &Path) -> PathBuf {
-    root.join(".loctree").join("aicx-overlay.last-key.v1.json")
+    crate::snapshot_db::checkout_dir(root).join("aicx-overlay.last-key.v1.json")
 }
 
 fn refresh_lock_path(root: &Path) -> PathBuf {
-    root.join(".loctree").join("aicx-overlay.refresh.lock")
+    crate::snapshot_db::checkout_dir(root).join("aicx-overlay.refresh.lock")
 }
 
 fn refresh_error_path(root: &Path) -> PathBuf {
     crate::snapshot_db::checkout_dir(root).join("aicx-overlay.refresh-error.v1.txt")
+}
+
+fn checked_cache_path(root: &Path, path: PathBuf) -> std::io::Result<PathBuf> {
+    crate::snapshot::validate_cache_base_for_root(root)?;
+    let base = crate::snapshot::canonicalize_existing_ancestor(&crate::snapshot::cache_base_dir());
+    let relative = path
+        .strip_prefix(crate::snapshot::store_cache_base(root))
+        .map_err(std::io::Error::other)?;
+    let resolved = crate::snapshot::canonicalize_existing_ancestor(&path);
+    if resolved != base.join(relative) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Context notes path is outside its cache location: {}",
+                path.display()
+            ),
+        ));
+    }
+    crate::snapshot::validate_cache_path_for_root(root, &resolved)?;
+    Ok(resolved)
+}
+
+pub(crate) fn checked_overlay_cache_path(root: &Path) -> std::io::Result<PathBuf> {
+    checked_cache_path(root, overlay_cache_path(root))
+}
+
+fn read_refresh_error(root: &Path) -> Option<String> {
+    let path = checked_cache_path(root, refresh_error_path(root)).ok()?;
+    fs::read_to_string(path)
+        .ok()
+        .map(|diagnostic| diagnostic.trim().chars().take(4096).collect())
+        .filter(|diagnostic: &String| !diagnostic.is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -401,7 +433,7 @@ thread_local! {
 /// at most once per invocation while same-tick equal-length rewrites still
 /// invalidate the memo.
 pub fn load_cached_overlay(root: &Path) -> Result<Option<CachedOverlay>, OverlayError> {
-    let path = overlay_cache_path(root);
+    let path = checked_overlay_cache_path(root).map_err(OverlayError::Io)?;
     let mut file = match File::open(&path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -449,10 +481,7 @@ pub fn load_cached_overlay(root: &Path) -> Result<Option<CachedOverlay>, Overlay
         OverlayError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
     })?;
     if raw.trim().is_empty() {
-        let producer_diagnostic = fs::read_to_string(refresh_error_path(root))
-            .ok()
-            .map(|diagnostic| diagnostic.trim().chars().take(4096).collect())
-            .filter(|diagnostic: &String| !diagnostic.is_empty());
+        let producer_diagnostic = read_refresh_error(root);
         return Err(OverlayError::EmptyCache {
             path,
             producer_diagnostic,
@@ -499,7 +528,7 @@ fn probe_overlay_header(
     budget: Duration,
 ) -> Result<Option<HeaderProbe>, OverlayError> {
     let started = Instant::now();
-    let path = overlay_cache_path(root);
+    let path = checked_overlay_cache_path(root).map_err(OverlayError::Io)?;
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -507,10 +536,7 @@ fn probe_overlay_header(
     };
     let file_len = meta.len();
     if file_len == 0 {
-        let producer_diagnostic = fs::read_to_string(refresh_error_path(root))
-            .ok()
-            .map(|diagnostic| diagnostic.trim().chars().take(4096).collect())
-            .filter(|diagnostic: &String| !diagnostic.is_empty());
+        let producer_diagnostic = read_refresh_error(root);
         return Err(OverlayError::EmptyCache {
             path,
             producer_diagnostic,
@@ -540,10 +566,7 @@ fn probe_overlay_header(
     let prefix = String::from_utf8_lossy(&buf);
 
     if prefix.trim().is_empty() {
-        let producer_diagnostic = fs::read_to_string(refresh_error_path(root))
-            .ok()
-            .map(|diagnostic| diagnostic.trim().chars().take(4096).collect())
-            .filter(|diagnostic: &String| !diagnostic.is_empty());
+        let producer_diagnostic = read_refresh_error(root);
         return Err(OverlayError::EmptyCache {
             path,
             producer_diagnostic,
@@ -953,7 +976,7 @@ fn lifecycle_rank(status: OverlayLifecycle) -> u8 {
 /// replaced the world = a full-key cache miss made visible. Best-effort:
 /// sidecar I/O failures degrade to `None` (no claim), never to an error.
 fn note_key_transition(root: &Path, key: &OverlayKey) -> Option<Vec<String>> {
-    let sidecar = last_key_sidecar_path(root);
+    let sidecar = checked_cache_path(root, last_key_sidecar_path(root)).ok()?;
     let previous: Option<OverlayKey> = fs::read_to_string(&sidecar)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok());
@@ -1052,7 +1075,15 @@ fn spawn_detached_refresh_unix(root: &Path) -> bool {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let lock = refresh_lock_path(root);
+    let Ok(lock) = checked_cache_path(root, refresh_lock_path(root)) else {
+        return false;
+    };
+    let Ok(cache_path) = checked_overlay_cache_path(root) else {
+        return false;
+    };
+    let Ok(error_path) = checked_cache_path(root, refresh_error_path(root)) else {
+        return false;
+    };
     if let Ok(meta) = fs::metadata(&lock)
         && let Ok(mtime) = meta.modified()
         && SystemTime::now()
@@ -1071,14 +1102,6 @@ fn spawn_detached_refresh_unix(root: &Path) -> bool {
         return false;
     }
 
-    let error_path = refresh_error_path(root);
-    if let Some(parent) = error_path.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        let _ = fs::remove_file(&lock);
-        return false;
-    }
-
     // Paths travel via env vars, not string interpolation, so a repo path
     // containing shell metacharacters cannot break out of the script.
     let script = refresh_script();
@@ -1088,7 +1111,7 @@ fn spawn_detached_refresh_unix(root: &Path) -> bool {
         .arg(script)
         .env("LOCT_OVERLAY_BIN", super::shell::aicx_binary())
         .env("LOCT_OVERLAY_REPO", root)
-        .env("LOCT_OVERLAY_CACHE", overlay_cache_path(root))
+        .env("LOCT_OVERLAY_CACHE", cache_path)
         .env("LOCT_OVERLAY_ERROR", &error_path)
         .env("LOCT_OVERLAY_LOCK", &lock)
         .stdin(Stdio::null())

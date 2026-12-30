@@ -1,8 +1,7 @@
 //! Code action: "Open Context Atlas card" for loctree diagnostics.
 //!
 //! Each loctree diagnostic (dead export, cycle, twin) maps to one of
-//! the atlas cards materialized at `<repo>/.loctree/context-atlas/`
-//! (the per-repository layout). We surface that mapping as a
+//! the atlas cards in Loctree's checkout cache. We surface that mapping as a
 //! `CodeAction` with command form. The server validates the card
 //! exists and returns the path; the client (VS Code, Helix, etc.)
 //! opens the file via its own `loctree.openAtlasCard` handler.
@@ -22,31 +21,9 @@ use crate::diagnostic_codes::atlas_card_for_diagnostic_code;
 /// open the resolved card.
 pub const OPEN_ATLAS_CARD_COMMAND: &str = "loctree.openAtlasCard";
 
-/// Pre-0.16 in-tree atlas. Kept so a card that exists only there still opens.
-pub fn legacy_atlas_dir(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".loctree").join("context-atlas")
-}
-
-/// Cache atlas first, then the legacy in-tree directory.
-pub fn atlas_dirs(workspace_root: &Path) -> Vec<PathBuf> {
-    let cache = loctree::atlas::atlas_dir_for_project(workspace_root);
-    let legacy = legacy_atlas_dir(workspace_root);
-    if cache == legacy {
-        vec![cache]
-    } else {
-        vec![cache, legacy]
-    }
-}
-
-/// Prefer a materialized cache atlas. Fall back to the legacy directory
-/// when the cache one does not exist yet, which is what the LSP fixtures use.
+/// Atlas directory in Loctree's checkout cache.
 pub fn atlas_dir(workspace_root: &Path) -> PathBuf {
-    let cache = loctree::atlas::atlas_dir_for_project(workspace_root);
-    if cache.is_dir() {
-        cache
-    } else {
-        legacy_atlas_dir(workspace_root)
-    }
+    loctree::atlas::atlas_dir_for_project(workspace_root)
 }
 
 /// Map a diagnostic's `code` field to the atlas card filename that
@@ -67,10 +44,8 @@ pub fn atlas_card_action(diag: &Diagnostic, workspace_root: &Path) -> Option<Cod
         NumberOrString::Number(_) => return None,
     };
     let card_filename = card_for_diagnostic_code(code_str)?;
-    let card_path = atlas_dirs(workspace_root)
-        .into_iter()
-        .map(|dir| dir.join(card_filename))
-        .find(|path| path.exists())?;
+    let dir = loctree::atlas::checked_atlas_dir(workspace_root).ok()?;
+    let card_path = resolve_card(&dir, &dir.join(card_filename)).ok()?;
 
     let card_uri = Url::from_file_path(&card_path).ok()?;
     let title = format!("Open Context Atlas card: {card_filename}");
@@ -92,15 +67,7 @@ pub fn atlas_card_action(diag: &Diagnostic, workspace_root: &Path) -> Option<Cod
     })
 }
 
-/// Validate an `executeCommand` invocation: arguments parse, card path
-/// exists, and the resolved path lives under the workspace atlas
-/// directory (`<workspace_root>/.loctree/context-atlas/`). The server is
-/// intentionally a no-op for opening — the client opens the file — but it
-/// must not hand back an arbitrary on-disk path: any existing file would
-/// otherwise pass `path.exists()` and the client would open whatever the
-/// LSP returned. Returns the resolved (canonicalized) card path on
-/// success so clients can pick it up from the response or their own
-/// logging.
+/// Resolve an existing card within Loctree's cached atlas for the workspace.
 pub fn validate_open_atlas_card_args(
     args: &[serde_json::Value],
     workspace_root: &Path,
@@ -111,27 +78,48 @@ pub fn validate_open_atlas_card_args(
         .and_then(|v| v.as_str())
         .ok_or(OpenAtlasCardError::MissingCardPath)?;
     let path = PathBuf::from(card_path);
-    if !path.exists() {
-        return Err(OpenAtlasCardError::CardMissing(path));
-    }
-
-    // Path-boundary check (hardening #12): `path.exists()` alone lets any
-    // existing file on disk through. Canonicalize both the requested card
-    // and the atlas directory, then require the card to live under the
-    // atlas boundary. Reject otherwise even if the file exists.
-    let canonical_card = path
-        .canonicalize()
+    let dir = loctree::atlas::checked_atlas_dir(workspace_root)
         .map_err(|_| OpenAtlasCardError::OutsideAtlas(path.clone()))?;
-    let inside = atlas_dirs(workspace_root).iter().any(|atlas_root| {
-        atlas_root
-            .canonicalize()
-            .is_ok_and(|canonical_atlas| canonical_card.starts_with(&canonical_atlas))
-    });
-    if !inside {
-        return Err(OpenAtlasCardError::OutsideAtlas(canonical_card));
+    resolve_card(&dir, &path)
+}
+
+fn resolve_card(dir: &Path, path: &Path) -> Result<PathBuf, OpenAtlasCardError> {
+    let allowed = match loctree::fs_utils::SanitizedPath::within(dir, path) {
+        Ok(card) if card.as_path().is_file() => card,
+        Ok(_) => return Err(OpenAtlasCardError::CardMissing(path.to_path_buf())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OpenAtlasCardError::CardMissing(path.to_path_buf()));
+        }
+        Err(_) => return Err(OpenAtlasCardError::OutsideAtlas(path.to_path_buf())),
+    };
+    let card = allowed.as_path();
+    let leaf = card.parent().expect("contained atlas card has a parent");
+    if leaf != dir && leaf.parent() != Some(dir.join("runs").as_path()) {
+        return Err(OpenAtlasCardError::OutsideAtlas(path.to_path_buf()));
     }
 
-    Ok(canonical_card)
+    let manifest = loctree::atlas::read_compatible_manifest(leaf)
+        .map_err(|_| OpenAtlasCardError::AtlasNeedsRebuild(path.to_path_buf()))?;
+    let listed = manifest
+        .get("cards")
+        .and_then(|v| v.as_array())
+        .is_some_and(|cards| {
+            cards.iter().any(|entry| {
+                ["path", "full_path"].iter().any(|key| {
+                    entry
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(Path::new)
+                        .map(Path::as_os_str)
+                        == card.file_name()
+                })
+            })
+        });
+    if listed {
+        Ok(card.to_path_buf())
+    } else {
+        Err(OpenAtlasCardError::AtlasNeedsRebuild(path.to_path_buf()))
+    }
 }
 
 /// Errors surfaced by `validate_open_atlas_card_args`.
@@ -141,6 +129,7 @@ pub enum OpenAtlasCardError {
     MissingCardPath,
     CardMissing(PathBuf),
     OutsideAtlas(PathBuf),
+    AtlasNeedsRebuild(PathBuf),
 }
 
 impl std::fmt::Display for OpenAtlasCardError {
@@ -164,6 +153,11 @@ impl std::fmt::Display for OpenAtlasCardError {
                 "refusing to open path outside the workspace atlas directory: {}",
                 path.display()
             ),
+            Self::AtlasNeedsRebuild(path) => write!(
+                f,
+                "atlas card unavailable: {}. Run `loct context` to rebuild the atlas.",
+                path.display()
+            ),
         }
     }
 }
@@ -173,6 +167,21 @@ impl std::error::Error for OpenAtlasCardError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_current_card(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).expect("create atlas dir");
+        std::fs::write(dir.join(name), "# Atlas Card\n").expect("write atlas card");
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::json!({
+                "analysis_generation": loctree::snapshot::ANALYSIS_GENERATION,
+                "program_version": loctree::BUILD_VERSION,
+                "cards": [{ "path": name }],
+            })
+            .to_string(),
+        )
+        .expect("write atlas manifest");
+    }
     use tower_lsp::lsp_types::{Position, Range};
 
     fn diag_with_code(code: &str) -> Diagnostic {
@@ -245,7 +254,7 @@ mod tests {
 
     #[test]
     fn action_silent_when_atlas_dir_missing() {
-        // tempdir has no `.loctree/context-atlas/` — should not fabricate a link.
+        // tempdir has no cached atlas — should not fabricate a link.
         let temp = tempfile::tempdir().expect("create temp workspace");
         let action = atlas_card_action(&diag_with_code("dead-export"), temp.path());
         assert!(action.is_none(), "must not offer a broken atlas link");
@@ -271,9 +280,7 @@ mod tests {
     fn action_emitted_when_atlas_card_exists() {
         let temp = tempfile::tempdir().expect("create temp workspace");
         let dir = atlas_dir(temp.path());
-        std::fs::create_dir_all(&dir).expect("create atlas dir");
-        std::fs::write(dir.join("02-runtime-map.md"), "# Runtime Map\n")
-            .expect("write runtime atlas card");
+        write_current_card(&dir, "02-runtime-map.md");
 
         let action = atlas_card_action(&diag_with_code("dead-export"), temp.path())
             .expect("action should be emitted");
@@ -300,9 +307,8 @@ mod tests {
     fn validate_args_happy_path() {
         let temp = tempfile::tempdir().expect("create temp workspace");
         let dir = atlas_dir(temp.path());
-        std::fs::create_dir_all(&dir).expect("create atlas dir");
+        write_current_card(&dir, "01-structural-map.md");
         let card = dir.join("01-structural-map.md");
-        std::fs::write(&card, "# Structural Map\n").expect("write structural atlas card");
 
         let resolved = validate_open_atlas_card_args(
             &[serde_json::json!({

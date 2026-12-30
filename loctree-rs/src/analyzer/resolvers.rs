@@ -7,6 +7,9 @@ use regex::Regex;
 use serde_json;
 use serde_json::Value;
 
+use crate::analyzer::rust::skip_char_literal;
+
+use super::link_inputs::{self, LinkInputs};
 use crate::types::TargetKind;
 
 /// SvelteKit virtual modules that are provided by the framework at runtime.
@@ -46,7 +49,7 @@ pub(crate) struct TsPathResolver {
     base_dir: PathBuf,
     root: PathBuf,
     mappings: Vec<AliasMapping>,
-    cache: Mutex<HashMap<String, Option<String>>>,
+    cache: Mutex<HashMap<String, (Option<String>, LinkInputs)>>,
     package_exports: HashMap<String, String>,
     /// Vite resolve.alias mappings (prefix -> target path)
     vite_aliases: HashMap<String, PathBuf>,
@@ -142,7 +145,7 @@ impl TsPathResolver {
         let vite_aliases = load_vite_aliases(root);
 
         Some(Self {
-            base_dir: base_dir.canonicalize().unwrap_or(base_dir),
+            base_dir: link_inputs::canonicalize(&base_dir).unwrap_or(base_dir),
             root: root.to_path_buf(),
             mappings,
             cache: Mutex::new(HashMap::new()),
@@ -180,17 +183,18 @@ impl TsPathResolver {
         // Check cache first
         let cache_key = format!("{:?}:{}", exts, spec);
         if let Ok(cache) = self.cache.lock()
-            && let Some(cached) = cache.get(&cache_key)
+            && let Some((cached, inputs)) = cache.get(&cache_key)
         {
+            inputs.replay_for_file();
             return cached.clone();
         }
 
         let normalized = spec.replace('\\', "/");
-        let result = self.resolve_internal(&normalized, exts);
+        let (result, inputs) = link_inputs::capture(|| self.resolve_internal(&normalized, exts));
 
         // Store in cache
         if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(cache_key, result.clone());
+            cache.insert(cache_key, (result.clone(), inputs));
         }
 
         result
@@ -479,19 +483,19 @@ pub(crate) fn resolve_python_candidate(
     py_roots: &[PathBuf],
     exts: Option<&HashSet<String>>,
 ) -> Option<String> {
-    if candidate.is_dir() {
+    if link_inputs::is_dir(&candidate) {
         let init_candidates = [
             candidate.join("__init__.py"),
             candidate.join("__init__.pyi"),
             candidate.join("mod.py"),
         ];
         for init in init_candidates {
-            if init.exists() {
+            if link_inputs::exists(&init) {
                 return canonical_rel(&init, root).or_else(|| canonical_abs(&init));
             }
         }
 
-        if is_namespace_package(&candidate, py_roots) {
+        if is_namespace_package(&candidate, root, py_roots) {
             return canonical_rel(&candidate, root).or_else(|| canonical_abs(&candidate));
         }
 
@@ -520,30 +524,48 @@ pub(crate) fn resolve_python_candidate(
 /// transitively contained a `.py` file *anywhere* below it — a bare `scripts`
 /// dir, a Zig `src/os` dir — was wrongly accepted as a namespace package,
 /// producing phantom graph nodes.
-fn is_namespace_package(dir: &Path, py_roots: &[PathBuf]) -> bool {
+fn is_namespace_package(dir: &Path, root: &Path, py_roots: &[PathBuf]) -> bool {
     if !is_reachable_from_py_root(dir, py_roots) {
         return false;
     }
 
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
+    let (local, external) = python_namespace_layout(dir, root);
+    link_inputs::observe_python_namespace(dir, local, &external);
+    local
+        || external.iter().any(|path| {
+            // A live scan can inspect these children. Reuse can only check their
+            // identity and directory stamp, without listing outside the project.
+            link_inputs::canonicalize(path).ok();
+            link_inputs::observe_directory(path);
+            directly_holds_py_files(path)
+        })
+}
 
-    for entry in entries.flatten() {
+pub(super) fn python_namespace_layout(dir: &Path, root: &Path) -> (bool, Vec<PathBuf>) {
+    let Ok(entries) = link_inputs::entries(dir) else {
+        return (false, Vec::new());
+    };
+    let mut external = Vec::new();
+    for entry in entries {
         let path = entry.path();
-        if path.is_file() {
-            if let Some(ext) = path.extension()
-                && (ext == "py" || ext == "pyi")
-            {
-                return true;
+        if path.is_file() && python_suffix(&path) {
+            return (true, Vec::new());
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        if path.join("__init__.py").exists() {
+            return (true, Vec::new());
+        }
+        if path.canonicalize().is_ok_and(|dir| dir.starts_with(root)) {
+            if directly_holds_py_files(&path) {
+                return (true, Vec::new());
             }
-        } else if path.is_dir()
-            && (path.join("__init__.py").exists() || directly_holds_py_files(&path))
-        {
-            return true;
+        } else {
+            external.push(path);
         }
     }
-    false
+    (false, external)
 }
 
 /// True when `dir` sits at or under one of `py_roots`. An empty `py_roots`
@@ -555,9 +577,9 @@ fn is_reachable_from_py_root(dir: &Path, py_roots: &[PathBuf]) -> bool {
     if py_roots.is_empty() {
         return true;
     }
-    let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let dir_canon = link_inputs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     py_roots.iter().any(|py_root| {
-        let root_canon = py_root.canonicalize().unwrap_or_else(|_| py_root.clone());
+        let root_canon = link_inputs::canonicalize(py_root).unwrap_or_else(|_| py_root.clone());
         dir_canon.starts_with(&root_canon)
     })
 }
@@ -565,21 +587,29 @@ fn is_reachable_from_py_root(dir: &Path, py_roots: &[PathBuf]) -> bool {
 /// One bounded level: does `dir` itself (not a further descendant) contain a
 /// `.py`/`.pyi` file directly?
 fn directly_holds_py_files(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        path.is_file()
-            && path
-                .extension()
-                .map(|ext| ext == "py" || ext == "pyi")
-                .unwrap_or(false)
+    link_inputs::entries(dir).is_ok_and(|entries| {
+        entries.into_iter().any(|entry| {
+            let path = entry.path();
+            python_suffix(&path) && path.is_file()
+        })
     })
 }
 
+pub(super) fn directory_has_python_suffix(dir: &Path) -> bool {
+    link_inputs::entries(dir).is_ok_and(|entries| {
+        entries
+            .into_iter()
+            .any(|entry| python_suffix(&entry.path()))
+    })
+}
+
+fn python_suffix(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "py" || ext == "pyi")
+}
+
 pub(crate) fn has_py_typed_marker(package_dir: &Path) -> bool {
-    package_dir.join("py.typed").exists()
+    link_inputs::exists(package_dir.join("py.typed"))
 }
 
 pub(crate) fn resolve_python_absolute(
@@ -630,11 +660,20 @@ fn ts_esm_fallback_extensions(path: &Path) -> &'static [&'static str] {
 }
 
 fn detect_directory_dominant_language(dir: &Path) -> Option<String> {
+    let found = directory_dominant_language(dir);
+    link_inputs::observe_dominant_language(dir, found.as_deref());
+    found
+}
+
+pub(super) fn directory_dominant_language(dir: &Path) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut counts: HashMap<String, usize> = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
+        // Only a link needs another look at the disk.
+        if entry
+            .file_type()
+            .is_ok_and(|kind| kind.is_file() || (!kind.is_dir() && path.is_file()))
             && let Some(ext) = path.extension().and_then(|e| e.to_str())
         {
             let lang = crate::analyzer::classify::detect_language(ext);
@@ -743,21 +782,40 @@ pub(crate) fn resolve_with_extensions_hint(
     if !has_known_js_extension(&candidate)
         && let Some(set) = exts
     {
-        let ordered = order_extensions(set, candidate.parent(), lang_hint);
-        for ext in ordered {
+        // An extension with a dot of its own is not in that list.
+        let possible = set
+            .iter()
+            .all(|ext| ext.is_ascii() && !ext.contains('.'))
+            .then(|| link_inputs::possible_extensions(&candidate, root))
+            .flatten();
+        let may_exist = |ext: &str| {
+            possible.as_deref().is_none_or(|found| {
+                found
+                    .split('.')
+                    .any(|found| found.eq_ignore_ascii_case(ext))
+            })
+        };
+        // The language of the directory settles only a choice between files.
+        let is_choice = possible.as_deref().is_none_or(|found| found.contains('.'));
+        let parent = candidate.parent().filter(|_| is_choice);
+        let ordered = order_extensions(set, parent, lang_hint);
+        for ext in ordered.into_iter().filter(|ext| may_exist(ext)) {
             let mut new_name = candidate.as_os_str().to_os_string();
             new_name.push(".");
             new_name.push(ext);
             let with_ext = PathBuf::from(new_name);
-            if with_ext.exists() {
+            if link_inputs::exists(&with_ext) {
                 return canonical_rel(&with_ext, root).or_else(|| canonical_abs(&with_ext));
             }
         }
     }
 
-    if candidate.exists() {
+    if link_inputs::exists(&candidate) {
         // If the candidate is a directory, try to resolve to an index file
-        if candidate.is_dir() && !has_known_js_extension(&candidate) && lang_hint != Some("py") {
+        if link_inputs::is_dir(&candidate)
+            && !has_known_js_extension(&candidate)
+            && lang_hint != Some("py")
+        {
             for index_name in [
                 "index.ts",
                 "index.tsx",
@@ -768,7 +826,7 @@ pub(crate) fn resolve_with_extensions_hint(
                 "index.astro",
             ] {
                 let index_candidate = candidate.join(index_name);
-                if index_candidate.exists() {
+                if link_inputs::exists(&index_candidate) {
                     return canonical_rel(&index_candidate, root)
                         .or_else(|| canonical_abs(&index_candidate));
                 }
@@ -779,31 +837,13 @@ pub(crate) fn resolve_with_extensions_hint(
         if lang_hint != Some("py") {
             for ts_ext in ts_esm_fallback_extensions(&candidate) {
                 let ts_candidate = candidate.with_extension(ts_ext);
-                if ts_candidate.is_file() {
+                if link_inputs::is_file(&ts_candidate) {
                     return canonical_rel(&ts_candidate, root)
                         .or_else(|| canonical_abs(&ts_candidate));
                 }
             }
         }
-        // Candidate doesn't exist, try to find it with index files
-        if !has_known_js_extension(&candidate) && lang_hint != Some("py") {
-            let dir_path = candidate.clone();
-            for index_name in [
-                "index.ts",
-                "index.tsx",
-                "index.js",
-                "index.jsx",
-                "index.svelte",
-                "index.vue",
-                "index.astro",
-            ] {
-                let index_candidate = dir_path.join(index_name);
-                if index_candidate.exists() {
-                    return canonical_rel(&index_candidate, root)
-                        .or_else(|| canonical_abs(&index_candidate));
-                }
-            }
-        }
+        // A path that does not exist has no index file either.
         None
     }
 }
@@ -822,32 +862,20 @@ fn canonical_abs(path: &Path) -> Option<String> {
 }
 
 pub(crate) fn find_tsconfig(start: &Path) -> Option<PathBuf> {
-    let mut current = start
-        .canonicalize()
-        .ok()
-        .unwrap_or_else(|| start.to_path_buf());
-    loop {
-        let candidate = current.join("tsconfig.json");
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        if let Some(parent) = current.parent() {
-            if parent == current {
-                break;
-            }
-            current = parent.to_path_buf();
-        } else {
-            break;
-        }
+    let root = link_inputs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let candidate = root.join("tsconfig.json");
+    if link_inputs::exists(&candidate) {
+        Some(candidate)
+    } else {
+        link_inputs::config_above(&root, false)
     }
-    None
 }
 
 fn load_tsconfig_recursive(ts_path: &Path, seen: &mut HashSet<PathBuf>) -> Option<Value> {
-    if seen.len() >= 64 || !seen.insert(ts_path.canonicalize().ok()?) {
+    if seen.len() >= 64 || !seen.insert(link_inputs::canonicalize(ts_path).ok()?) {
         return None;
     }
-    let content = crate::fs_utils::read_source_file(ts_path).ok()?;
+    let content = link_inputs::read_source_file(ts_path).ok()?;
     let mut current: Value = parse_tsconfig_value(&content)?;
 
     if let Some(ext) = current.get("extends").and_then(|v| v.as_str()) {
@@ -859,7 +887,7 @@ fn load_tsconfig_recursive(ts_path: &Path, seen: &mut HashSet<PathBuf>) -> Optio
                 .map(|p| p.join(ext))
                 .unwrap_or_else(|| PathBuf::from(ext))
         };
-        if base_path.exists()
+        if link_inputs::exists(&base_path)
             && let Some(parent) = load_tsconfig_recursive(&base_path, seen)
         {
             if let (Some(child_co), Some(parent_co)) = (
@@ -924,11 +952,11 @@ fn merge_compiler_options(
 
 fn load_package_exports(root: &Path) -> Option<HashMap<String, String>> {
     let package_json_path = root.join("package.json");
-    if !package_json_path.exists() {
+    if !link_inputs::exists(&package_json_path) {
         return None;
     }
 
-    let content = crate::fs_utils::read_source_file(&package_json_path).ok()?;
+    let content = link_inputs::read_source_file(&package_json_path).ok()?;
     let json: Value = serde_json::from_str(&content).ok()?;
 
     let exports = json.get("exports")?;
@@ -962,27 +990,45 @@ fn load_package_exports(root: &Path) -> Option<HashMap<String, String>> {
     Some(result)
 }
 
+const VITE_CONFIG_NAMES: &[&str] = &[
+    "vite.config.js",
+    "vite.config.ts",
+    "vite.config.mjs",
+    "vite.config.mts",
+];
+const SVELTE_CONFIG_NAMES: &[&str] = &["svelte.config.js", "svelte.config.ts"];
+
+pub(super) fn child_config_paths(dir: &Path, vite: bool) -> Vec<PathBuf> {
+    let names = if vite {
+        VITE_CONFIG_NAMES
+    } else {
+        SVELTE_CONFIG_NAMES
+    };
+    link_inputs::entries(dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .flat_map(|path| names.iter().map(move |name| path.join(name)))
+        .filter(|path| path.exists())
+        .collect()
+}
+
 fn load_sveltekit_aliases(root: &Path) -> HashMap<String, String> {
     let mut result = HashMap::new();
 
-    let config_candidates = [root.join("svelte.config.js"), root.join("svelte.config.ts")];
-
-    let mut all_candidates: Vec<PathBuf> = config_candidates.to_vec();
-    for entry in ["apps", "packages"].iter() {
+    let mut all_candidates: Vec<_> = SVELTE_CONFIG_NAMES
+        .iter()
+        .map(|name| root.join(name))
+        .collect();
+    for entry in ["apps", "packages"] {
         let dir = root.join(entry);
-        if dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&dir)
-        {
-            for e in entries.flatten() {
-                let path = e.path();
-                if path.is_dir() {
-                    all_candidates.push(path.join("svelte.config.js"));
-                    all_candidates.push(path.join("svelte.config.ts"));
-                }
-            }
-        }
+        let configs = child_config_paths(&dir, false);
+        link_inputs::observe_child_configs(&dir, false, &configs);
+        all_candidates.extend(configs);
     }
 
+    all_candidates[SVELTE_CONFIG_NAMES.len()..].sort_unstable();
     let alias_regex = match Regex::new(r#"alias\s*:\s*\{([^}]+)\}"#) {
         Ok(re) => re,
         Err(_) => return result,
@@ -994,11 +1040,11 @@ fn load_sveltekit_aliases(root: &Path) -> HashMap<String, String> {
         };
 
     for config_path in all_candidates {
-        if !config_path.exists() {
+        if !link_inputs::exists(&config_path) {
             continue;
         }
 
-        let content = match crate::fs_utils::read_source_file(&config_path) {
+        let content = match link_inputs::read_source_file(&config_path) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -1017,7 +1063,7 @@ fn load_sveltekit_aliases(root: &Path) -> HashMap<String, String> {
                     config_dir.join(&path_str)
                 };
 
-                if let Ok(canonical) = resolved.canonicalize()
+                if let Ok(canonical) = link_inputs::canonicalize(&resolved)
                     && let Ok(rel) = canonical.strip_prefix(root)
                 {
                     result.insert(alias, rel.to_string_lossy().to_string());
@@ -1032,30 +1078,18 @@ fn load_sveltekit_aliases(root: &Path) -> HashMap<String, String> {
 fn load_vite_aliases(root: &Path) -> HashMap<String, PathBuf> {
     let mut result = HashMap::new();
 
-    let config_names = [
-        "vite.config.js",
-        "vite.config.ts",
-        "vite.config.mjs",
-        "vite.config.mts",
-    ];
-    let mut all_candidates: Vec<PathBuf> = config_names.iter().map(|n| root.join(n)).collect();
-
-    for entry in ["apps", "packages"].iter() {
+    let mut all_candidates: Vec<_> = VITE_CONFIG_NAMES
+        .iter()
+        .map(|name| root.join(name))
+        .collect();
+    for entry in ["apps", "packages"] {
         let dir = root.join(entry);
-        if dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&dir)
-        {
-            for e in entries.flatten() {
-                let path = e.path();
-                if path.is_dir() {
-                    for name in &config_names {
-                        all_candidates.push(path.join(name));
-                    }
-                }
-            }
-        }
+        let configs = child_config_paths(&dir, true);
+        link_inputs::observe_child_configs(&dir, true, &configs);
+        all_candidates.extend(configs);
     }
 
+    all_candidates[VITE_CONFIG_NAMES.len()..].sort_unstable();
     let alias_block_regex = match Regex::new(r#"resolve\s*:\s*\{[^}]*alias\s*:\s*\{([^}]+)\}"#) {
         Ok(re) => re,
         Err(_) => return result,
@@ -1089,11 +1123,11 @@ fn load_vite_aliases(root: &Path) -> HashMap<String, PathBuf> {
         };
 
     for config_path in all_candidates {
-        if !config_path.exists() {
+        if !link_inputs::exists(&config_path) {
             continue;
         }
 
-        let content = match crate::fs_utils::read_source_file(&config_path) {
+        let content = match link_inputs::read_source_file(&config_path) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -1120,7 +1154,7 @@ fn load_vite_aliases(root: &Path) -> HashMap<String, PathBuf> {
                         config_dir.join(&path_str)
                     };
 
-                    let final_path = resolved.canonicalize().unwrap_or(resolved);
+                    let final_path = link_inputs::canonicalize(&resolved).unwrap_or(resolved);
                     result.insert(alias, final_path);
                 }
             }
@@ -1151,7 +1185,7 @@ fn load_vite_aliases(root: &Path) -> HashMap<String, PathBuf> {
                         config_dir.join(&path_str)
                     };
 
-                    let final_path = resolved.canonicalize().unwrap_or(resolved);
+                    let final_path = link_inputs::canonicalize(&resolved).unwrap_or(resolved);
                     result.insert(alias, final_path);
                 }
             }
@@ -1173,7 +1207,7 @@ fn load_vite_aliases(root: &Path) -> HashMap<String, PathBuf> {
                 config_dir.join(&path_str)
             };
 
-            let final_path = resolved.canonicalize().unwrap_or(resolved);
+            let final_path = link_inputs::canonicalize(&resolved).unwrap_or(resolved);
             result.insert(alias, final_path);
         }
     }
@@ -1228,18 +1262,18 @@ pub(crate) fn resolve_rust_filesystem_path(
     let current_canon = canonical_rel(file_path, root);
 
     for candidate in &candidates {
-        if candidate.exists() {
-            let target_path = if candidate.is_dir() {
+        if link_inputs::exists(candidate) {
+            let target_path = if link_inputs::is_dir(candidate) {
                 let main_rs = candidate.join("src/main.rs");
-                if main_rs.exists() {
+                if link_inputs::exists(&main_rs) {
                     main_rs
                 } else {
                     let lib_rs = candidate.join("src/lib.rs");
-                    if lib_rs.exists() {
+                    if link_inputs::exists(&lib_rs) {
                         lib_rs
                     } else {
                         let cargo_toml = candidate.join("Cargo.toml");
-                        if cargo_toml.exists() {
+                        if link_inputs::exists(&cargo_toml) {
                             cargo_toml
                         } else {
                             candidate.clone()
@@ -1280,26 +1314,25 @@ pub(crate) struct FileModDeclarations {
 
 #[derive(Default)]
 struct RustResolverCache {
-    dir_entries: HashMap<PathBuf, Arc<DirEntries>>,
-    pub_use_reexports: HashMap<PathBuf, Arc<Vec<(String, String)>>>,
-    reexported_modules: HashMap<(PathBuf, String), Option<PathBuf>>,
-    reexported_items: HashMap<(PathBuf, String), Option<PathBuf>>,
-    glob_bindings: HashMap<(PathBuf, PathBuf), Arc<ExportBindingMap>>,
-    public_items: HashMap<PathBuf, Arc<HashSet<String>>>,
-    local_mod_decls: HashMap<PathBuf, Arc<HashSet<String>>>,
-    file_mod_decls: HashMap<PathBuf, Arc<FileModDeclarations>>,
-    declaring_parents: HashMap<PathBuf, Option<(PathBuf, String)>>,
-    crate_roots: HashMap<PathBuf, Option<PathBuf>>,
-    nearest_manifests: HashMap<(PathBuf, PathBuf), Option<PathBuf>>,
-    crate_manifests: HashMap<PathBuf, Option<crate::analyzer::cargo_manifest::CrateManifest>>,
-    path_dependencies: HashMap<PathBuf, Arc<Vec<crate::analyzer::cargo_manifest::PathDependency>>>,
-    declared_dependencies: HashMap<PathBuf, Arc<HashSet<String>>>,
-    workspace_roots: HashMap<(PathBuf, PathBuf), Option<PathBuf>>,
-    workspace_members: HashMap<
-        (PathBuf, PathBuf),
-        Option<Arc<crate::analyzer::cargo_manifest::CargoWorkspaceIndex>>,
-    >,
-    canonical_paths: HashMap<PathBuf, Option<PathBuf>>,
+    dir_entries: Memo<PathBuf, Arc<DirEntries>>,
+    pub_use_reexports: Memo<PathBuf, Arc<Vec<(String, String)>>>,
+    reexported_modules: Memo<(PathBuf, String, usize), Option<PathBuf>>,
+    reexported_items: Memo<(PathBuf, String, Option<PathBuf>, usize), Option<PathBuf>>,
+    glob_bindings: Memo<(PathBuf, PathBuf), Arc<ExportBindingMap>>,
+    public_items: Memo<(PathBuf, PathBuf), Arc<HashSet<String>>>,
+    local_mod_decls: Memo<PathBuf, Arc<HashSet<String>>>,
+    file_mod_decls: Memo<PathBuf, Arc<FileModDeclarations>>,
+    declaring_parents: Memo<(PathBuf, PathBuf), Option<(PathBuf, String)>>,
+    crate_roots: Memo<PathBuf, Option<PathBuf>>,
+    above_manifests: Memo<PathBuf, Option<PathBuf>>,
+    nearest_manifests: Memo<(PathBuf, PathBuf), Option<PathBuf>>,
+    crate_manifests: Memo<PathBuf, Option<crate::analyzer::cargo_manifest::CrateManifest>>,
+    path_dependencies: Memo<PathBuf, Arc<Vec<crate::analyzer::cargo_manifest::PathDependency>>>,
+    declared_dependencies: Memo<PathBuf, Arc<HashSet<String>>>,
+    workspace_roots: Memo<(PathBuf, PathBuf), Option<PathBuf>>,
+    workspace_members:
+        Memo<(PathBuf, PathBuf), Option<Arc<crate::analyzer::cargo_manifest::CargoWorkspaceIndex>>>,
+    canonical_paths: Memo<PathBuf, Option<PathBuf>>,
 }
 
 /// One scan's resolver facts. Overlapping scans must not share it: directory
@@ -1344,10 +1377,12 @@ pub(crate) fn current_rust_resolver_cache() -> Option<RustResolverCacheHandle> {
 /// Install this scan's cache on a worker thread. `thread::scope` does not
 /// inherit thread-locals, and a worker that missed the binding would recompute
 /// rather than observe another scan's facts.
+#[cfg(test)]
 pub(crate) struct RustResolverCacheBinding {
     previous: Option<RustResolverCacheHandle>,
 }
 
+#[cfg(test)]
 pub(crate) fn bind_rust_resolver_cache(
     cache: Option<RustResolverCacheHandle>,
 ) -> RustResolverCacheBinding {
@@ -1355,6 +1390,7 @@ pub(crate) fn bind_rust_resolver_cache(
     RustResolverCacheBinding { previous }
 }
 
+#[cfg(test)]
 impl Drop for RustResolverCacheBinding {
     fn drop(&mut self) {
         let previous = self.previous.take();
@@ -1362,134 +1398,142 @@ impl Drop for RustResolverCacheBinding {
     }
 }
 
-fn read_scan_cache<T>(f: impl FnOnce(&RustResolverCache) -> Option<T>) -> Option<T> {
-    let handle = RUST_RESOLVER_CACHE.with(|slot| slot.borrow().clone())?;
-    let cache = handle.cache.lock().ok()?;
-    f(&cache)
-}
+type Memo<K, V> = HashMap<K, V>;
 
-fn write_scan_cache(f: impl FnOnce(&mut RustResolverCache)) {
-    let Some(handle) = RUST_RESOLVER_CACHE.with(|slot| slot.borrow().clone()) else {
-        return;
+/// Rust bindings and edges run in one root capture. A memo hit can use the
+/// probes already recorded by the first computation.
+fn memo<K, V>(
+    field: impl Fn(&mut RustResolverCache) -> &mut Memo<K, V>,
+    key: K,
+    compute: impl FnOnce() -> V,
+) -> V
+where
+    K: std::hash::Hash + Eq,
+    V: Clone,
+{
+    let Some(handle) = current_rust_resolver_cache() else {
+        return compute();
     };
-    if let Ok(mut cache) = handle.cache.lock() {
-        f(&mut cache);
+    let cached = handle
+        .cache
+        .lock()
+        .ok()
+        .and_then(|mut cache| field(&mut cache).get(&key).cloned());
+    if let Some(value) = cached {
+        return value;
     }
+    let value = compute();
+    if let Ok(mut cache) = handle.cache.lock() {
+        field(&mut cache).insert(key, value.clone());
+    }
+    value
 }
 
 fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
-    if let Some(cached) = read_scan_cache(|cache| cache.canonical_paths.get(path).cloned()) {
-        return cached;
+    // JS/Python can use this helper during isolated file captures.
+    if link_inputs::capturing_file() {
+        return link_inputs::canonicalize(path).ok();
     }
-
-    let resolved = path.canonicalize().ok();
-    write_scan_cache(|cache| {
-        cache
-            .canonical_paths
-            .insert(path.to_path_buf(), resolved.clone());
-    });
-    resolved
+    memo(
+        |cache| &mut cache.canonical_paths,
+        path.to_path_buf(),
+        || link_inputs::canonicalize(path).ok(),
+    )
 }
 
 fn get_dir_entries(dir: &Path) -> Arc<DirEntries> {
-    if let Some(cached) = read_scan_cache(|cache| cache.dir_entries.get(dir).cloned()) {
-        return cached;
-    }
-
-    let mut entries = DirEntries::default();
-    if let Ok(read_dir) = std::fs::read_dir(dir) {
-        for entry in read_dir.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            let (is_file, is_dir) = match entry.file_type() {
-                Ok(ft) if ft.is_symlink() => match std::fs::metadata(entry.path()) {
-                    Ok(meta) => (meta.is_file(), meta.is_dir()),
-                    Err(_) => (false, false),
-                },
-                Ok(ft) => (ft.is_file(), ft.is_dir()),
-                Err(_) => (false, false),
-            };
-            if is_file {
-                entries.files.insert(name.to_string());
+    memo(
+        |cache| &mut cache.dir_entries,
+        dir.to_path_buf(),
+        || {
+            let mut entries = DirEntries::default();
+            if let Ok(read_dir) = link_inputs::entries(dir) {
+                for entry in read_dir {
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let is_file = path.is_file();
+                    let is_dir = !is_file && path.is_dir();
+                    if is_file {
+                        entries.files.insert(name.to_string());
+                    }
+                    if is_dir {
+                        entries.dirs.insert(name.to_string());
+                    }
+                }
             }
-            if is_dir {
-                entries.dirs.insert(name.to_string());
-            }
-        }
-    }
 
-    let arc = Arc::new(entries);
-    write_scan_cache(|cache| {
-        cache
-            .dir_entries
-            .insert(dir.to_path_buf(), Arc::clone(&arc));
-    });
-    arc
+            Arc::new(entries)
+        },
+    )
 }
 
 fn has_case_exact_file(dir: &Path, file_name: &str) -> bool {
-    get_dir_entries(dir).files.contains(file_name)
+    let found = case_exact_file(dir, file_name);
+    link_inputs::observe_case_exact(&dir.join(file_name), false, found);
+    found
 }
 
 fn has_case_exact_dir(dir: &Path, dir_name: &str) -> bool {
-    get_dir_entries(dir).dirs.contains(dir_name)
+    let found = get_dir_entries(dir).dirs.contains(dir_name);
+    link_inputs::observe_case_exact(&dir.join(dir_name), true, found);
+    found
+}
+
+pub(super) fn case_exact_file(dir: &Path, name: &str) -> bool {
+    get_dir_entries(dir).files.contains(name)
+}
+
+pub(super) fn rust_source_names(dir: &Path) -> Vec<String> {
+    let entries = get_dir_entries(dir);
+    let mut names: Vec<_> = entries
+        .files
+        .iter()
+        .filter(|name| name.ends_with(".rs"))
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 pub(crate) fn find_nearest_crate_manifest_cached(path: &Path, root: &Path) -> Option<PathBuf> {
-    let start_dir = if path.extension().is_some() || path.is_file() {
+    let start_dir = if path.extension().is_some() || link_inputs::is_file(path) {
         path.parent()?.to_path_buf()
     } else {
         path.to_path_buf()
     };
     let key = (start_dir.clone(), root.to_path_buf());
-    if let Some(cached) = read_scan_cache(|cache| cache.nearest_manifests.get(&key).cloned()) {
-        return cached;
-    }
-
-    let resolved = crate::analyzer::cargo_manifest::find_nearest_crate_manifest(&start_dir, root);
-    write_scan_cache(|cache| {
-        cache.nearest_manifests.insert(key, resolved.clone());
-    });
-    resolved
+    memo(
+        |cache| &mut cache.nearest_manifests,
+        key,
+        || crate::analyzer::cargo_manifest::find_nearest_crate_manifest(&start_dir, root),
+    )
 }
 
 pub(crate) fn parse_crate_manifest_cached(
     manifest_path: &Path,
 ) -> Option<crate::analyzer::cargo_manifest::CrateManifest> {
-    if let Some(cached) = read_scan_cache(|cache| cache.crate_manifests.get(manifest_path).cloned())
-    {
-        return cached;
-    }
-
-    let parsed = crate::analyzer::cargo_manifest::parse_crate_manifest(manifest_path).ok();
-    write_scan_cache(|cache| {
-        cache
-            .crate_manifests
-            .insert(manifest_path.to_path_buf(), parsed.clone());
-    });
-    parsed
+    memo(
+        |cache| &mut cache.crate_manifests,
+        manifest_path.to_path_buf(),
+        || crate::analyzer::cargo_manifest::parse_crate_manifest(manifest_path).ok(),
+    )
 }
 
 fn parse_path_dependencies_cached(
     manifest_path: &Path,
 ) -> Arc<Vec<crate::analyzer::cargo_manifest::PathDependency>> {
-    if let Some(cached) =
-        read_scan_cache(|cache| cache.path_dependencies.get(manifest_path).cloned())
-    {
-        return cached;
-    }
-
-    let parsed = Arc::new(crate::analyzer::cargo_manifest::parse_path_dependencies(
-        manifest_path,
-    ));
-    write_scan_cache(|cache| {
-        cache
-            .path_dependencies
-            .insert(manifest_path.to_path_buf(), Arc::clone(&parsed));
-    });
-    parsed
+    memo(
+        |cache| &mut cache.path_dependencies,
+        manifest_path.to_path_buf(),
+        || {
+            Arc::new(crate::analyzer::cargo_manifest::parse_path_dependencies(
+                manifest_path,
+            ))
+        },
+    )
 }
 
 pub(crate) fn resolve_rust_import(
@@ -1520,7 +1564,7 @@ pub(crate) fn resolve_rust_import(
         let module_path = if let Some(explicit_path) = remainder.strip_prefix("path:") {
             // #[path = "foo.rs"] mod bar; -> resolve the explicit path
             let resolved = parent.join(explicit_path);
-            if resolved.exists() {
+            if link_inputs::exists(&resolved) {
                 Some(resolved)
             } else {
                 None
@@ -1705,32 +1749,24 @@ fn cargo_workspace_index(
     let ws_root_canon = canonicalize_cached(&ws_root).unwrap_or_else(|| ws_root.clone());
 
     let key = (ws_root_canon, canonicalize_cached(root)?);
-    if let Some(cached) = read_scan_cache(|cache| cache.workspace_members.get(&key).cloned()) {
-        return cached;
-    }
-
-    let parsed = crate::analyzer::cargo_manifest::CargoWorkspaceIndex::build(&ws_root, root)
-        .ok()
-        .map(Arc::new);
-
-    write_scan_cache(|cache| {
-        cache.workspace_members.insert(key, parsed.clone());
-    });
-
-    parsed
+    memo(
+        |cache| &mut cache.workspace_members,
+        key,
+        || {
+            crate::analyzer::cargo_manifest::CargoWorkspaceIndex::build(&ws_root, root)
+                .ok()
+                .map(Arc::new)
+        },
+    )
 }
 
 fn find_workspace_root_dir(crate_root: &Path, root: &Path) -> Option<PathBuf> {
     let key = (crate_root.to_path_buf(), root.to_path_buf());
-    if let Some(cached) = read_scan_cache(|cache| cache.workspace_roots.get(&key).cloned()) {
-        return cached;
-    }
-
-    let resolved = find_workspace_root_dir_uncached(crate_root, root);
-    write_scan_cache(|cache| {
-        cache.workspace_roots.insert(key, resolved.clone());
-    });
-    resolved
+    memo(
+        |cache| &mut cache.workspace_roots,
+        key,
+        || find_workspace_root_dir_uncached(crate_root, root),
+    )
 }
 
 fn find_workspace_root_dir_uncached(crate_root: &Path, root: &Path) -> Option<PathBuf> {
@@ -1738,7 +1774,7 @@ fn find_workspace_root_dir_uncached(crate_root: &Path, root: &Path) -> Option<Pa
     let start = canonicalize_cached(crate_root)?;
     for directory in start.ancestors().take_while(|dir| dir.starts_with(&root)) {
         if has_case_exact_file(directory, "Cargo.toml")
-            && let Ok(content) = crate::fs_utils::read_source_file(directory.join("Cargo.toml"))
+            && let Ok(content) = link_inputs::read_source_file(directory.join("Cargo.toml"))
             && content.contains("[workspace]")
         {
             return Some(directory.to_owned());
@@ -1871,33 +1907,27 @@ fn resolve_path_dependency_import(
 }
 
 fn get_declared_dependencies(manifest_path: &Path) -> Arc<HashSet<String>> {
-    if let Some(cached) =
-        read_scan_cache(|cache| cache.declared_dependencies.get(manifest_path).cloned())
-    {
-        return cached;
-    }
-
-    let mut deps = HashSet::new();
-    if let Ok(content) = crate::fs_utils::read_source_file(manifest_path)
-        && let Ok(value) = toml::from_str::<toml::Value>(&content)
-    {
-        for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            let Some(table) = value.get(table_name).and_then(toml::Value::as_table) else {
-                continue;
-            };
-            for key in table.keys() {
-                deps.insert(key.replace('-', "_"));
+    memo(
+        |cache| &mut cache.declared_dependencies,
+        manifest_path.to_path_buf(),
+        || {
+            let mut deps = HashSet::new();
+            if let Ok(content) = link_inputs::read_source_file(manifest_path)
+                && let Ok(value) = toml::from_str::<toml::Value>(&content)
+            {
+                for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    let Some(table) = value.get(table_name).and_then(toml::Value::as_table) else {
+                        continue;
+                    };
+                    for key in table.keys() {
+                        deps.insert(key.replace('-', "_"));
+                    }
+                }
             }
-        }
-    }
 
-    let arc = Arc::new(deps);
-    write_scan_cache(|cache| {
-        cache
-            .declared_dependencies
-            .insert(manifest_path.to_path_buf(), Arc::clone(&arc));
-    });
-    arc
+            Arc::new(deps)
+        },
+    )
 }
 
 /// does the importing crate's own manifest declare `ident` as a
@@ -1911,29 +1941,25 @@ pub(crate) fn is_declared_external_dependency(ident: &str, crate_root: &Path, ro
 }
 
 fn get_local_mod_declarations(crate_root: &Path) -> Arc<HashSet<String>> {
-    if let Some(cached) = read_scan_cache(|cache| cache.local_mod_decls.get(crate_root).cloned()) {
-        return cached;
-    }
+    memo(
+        |cache| &mut cache.local_mod_decls,
+        crate_root.to_path_buf(),
+        || {
+            let mut mods = HashSet::new();
+            for entry_name in ["lib.rs", "main.rs", "mod.rs"] {
+                if !has_case_exact_file(crate_root, entry_name) {
+                    continue;
+                }
+                let path = crate_root.join(entry_name);
+                let Ok(content) = link_inputs::read_source_file(&path) else {
+                    continue;
+                };
+                collect_declared_mods(&content, &mut mods);
+            }
 
-    let mut mods = HashSet::new();
-    for entry_name in ["lib.rs", "main.rs", "mod.rs"] {
-        if !has_case_exact_file(crate_root, entry_name) {
-            continue;
-        }
-        let path = crate_root.join(entry_name);
-        let Ok(content) = crate::fs_utils::read_source_file(&path) else {
-            continue;
-        };
-        collect_declared_mods(&content, &mut mods);
-    }
-
-    let arc = Arc::new(mods);
-    write_scan_cache(|cache| {
-        cache
-            .local_mod_decls
-            .insert(crate_root.to_path_buf(), Arc::clone(&arc));
-    });
-    arc
+            Arc::new(mods)
+        },
+    )
 }
 
 /// is there an explicit `mod <ident>;` (or `pub mod <ident>;` /
@@ -2083,16 +2109,8 @@ fn try_skip_char_or_lifetime(content: &str, i: usize) -> Option<usize> {
     if i >= bytes.len() || bytes[i] != b'\'' {
         return None;
     }
-    let mut j = i + 1;
-    if j < bytes.len() && bytes[j] == b'\\' {
-        j = (j + 2).min(bytes.len());
-    } else if j < bytes.len() {
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b'\'' {
-        return Some(j + 1);
-    }
-    Some(i + 1)
+    // A lifetime has no closing quote: only its mark is skipped.
+    skip_char_literal(content, i).or(Some(i + 1))
 }
 
 fn try_read_attribute(content: &str, i: usize) -> Option<(String, usize)> {
@@ -2271,126 +2289,122 @@ fn scan_external_mod_decls(content: &str) -> Vec<(String, Option<String>)> {
 }
 
 pub(crate) fn get_file_mod_declarations(mod_file: &Path) -> Arc<FileModDeclarations> {
-    if let Some(cached) = read_scan_cache(|cache| cache.file_mod_decls.get(mod_file).cloned()) {
-        return cached;
-    }
-
-    let mut decls = FileModDeclarations::default();
-    if let (Some(parent), Some(file_name)) = (
-        mod_file.parent(),
-        mod_file.file_name().and_then(|n| n.to_str()),
-    ) && let Ok(content) = crate::fs_utils::read_to_string_within(parent, mod_file)
-    {
-        let cfg_kept = crate::analyzer::rust::strip_cfg_test_modules(&content);
-        let stripped = crate::semantic::rust::strip_comments(
-            &crate::analyzer::rust::strip_string_spans(&cfg_kept),
-        );
-        let search_dir = if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs") {
-            parent.to_path_buf()
-        } else if let Some(stem) = mod_file.file_stem().and_then(|s| s.to_str()) {
-            parent.join(stem)
-        } else {
-            parent.to_path_buf()
-        };
-
-        // cfg_kept has already dropped each external `#[cfg(test)]` module
-        // together with that module's `#[path]`, so the path cannot attach to
-        // the next declaration. Put those declarations back from the original
-        // text, each with its own path.
-        let mut found = scan_external_mod_decls(&cfg_kept);
-        for decl in crate::analyzer::rust::cfg_test_external_mod_declarations(&content) {
-            if found.iter().any(|(name, _)| name == &decl.name) {
-                continue;
-            }
-            found.push((decl.name, decl.path));
-        }
-
-        for (mod_name, path_attr) in found {
-            decls.declared_names.insert(mod_name.clone());
-
-            if let Some(explicit_rel) = path_attr.as_deref() {
-                let resolved_raw = parent.join(explicit_rel);
-                let exists_exact = resolved_raw
-                    .parent()
-                    .zip(resolved_raw.file_name().and_then(|n| n.to_str()))
-                    .is_some_and(|(dir, fname)| has_case_exact_file(dir, fname));
-                if exists_exact {
-                    let canon =
-                        canonicalize_cached(&resolved_raw).unwrap_or_else(|| resolved_raw.clone());
-                    decls.path_decls.insert(mod_name.clone(), canon.clone());
-                    decls.resolved_mods.insert(mod_name, canon);
-                }
-            } else {
-                let file_candidate = format!("{mod_name}.rs");
-                let resolved_raw = if has_case_exact_file(&search_dir, &file_candidate) {
-                    Some(search_dir.join(&file_candidate))
-                } else if has_case_exact_dir(&search_dir, &mod_name)
-                    && has_case_exact_file(&search_dir.join(&mod_name), "mod.rs")
-                {
-                    Some(search_dir.join(&mod_name).join("mod.rs"))
-                } else if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
-                    && has_case_exact_file(parent, &file_candidate)
-                {
-                    Some(parent.join(&file_candidate))
-                } else if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
-                    && has_case_exact_dir(parent, &mod_name)
-                    && has_case_exact_file(&parent.join(&mod_name), "mod.rs")
-                {
-                    Some(parent.join(&mod_name).join("mod.rs"))
+    memo(
+        |cache| &mut cache.file_mod_decls,
+        mod_file.to_path_buf(),
+        || {
+            let mut decls = FileModDeclarations::default();
+            if let (Some(parent), Some(file_name)) = (
+                mod_file.parent(),
+                mod_file.file_name().and_then(|n| n.to_str()),
+            ) && let Ok(content) = link_inputs::read_to_string_within(parent, mod_file)
+            {
+                let cfg_kept = crate::analyzer::rust::strip_cfg_test_modules(&content);
+                let stripped = crate::semantic::rust::strip_comments(
+                    &crate::analyzer::rust::strip_string_spans(&cfg_kept),
+                );
+                let search_dir = if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs") {
+                    parent.to_path_buf()
+                } else if let Some(stem) = mod_file.file_stem().and_then(|s| s.to_str()) {
+                    parent.join(stem)
                 } else {
-                    None
+                    parent.to_path_buf()
                 };
-                if let Some(raw_p) = resolved_raw {
-                    let canon = canonicalize_cached(&raw_p).unwrap_or(raw_p);
-                    decls.resolved_mods.insert(mod_name, canon);
-                }
-            }
-        }
 
-        for caps in crate::analyzer::regexes::regex_rust_use().captures_iter(&stripped) {
-            let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-            if raw.is_empty() {
-                continue;
-            }
-            if raw.contains('{') && raw.contains('}') {
-                if let Some((prefix, braces)) =
-                    crate::analyzer::rust::split_use_prefix_and_braces(raw)
-                {
-                    for (source, _orig, alias) in
-                        crate::analyzer::rust::expand_use_brace_paths(prefix, braces)
-                    {
-                        if !alias.is_empty() && alias != "*" {
-                            decls.use_imports.entry(alias).or_insert(source);
+                // cfg_kept has already dropped each external `#[cfg(test)]` module
+                // together with that module's `#[path]`, so the path cannot attach to
+                // the next declaration. Put those declarations back from the original
+                // text, each with its own path.
+                let mut found = scan_external_mod_decls(&cfg_kept);
+                for decl in crate::analyzer::rust::cfg_test_external_mod_declarations(&content) {
+                    if found.iter().any(|(name, _)| name == &decl.name) {
+                        continue;
+                    }
+                    found.push((decl.name, decl.path));
+                }
+
+                for (mod_name, path_attr) in found {
+                    decls.declared_names.insert(mod_name.clone());
+
+                    if let Some(explicit_rel) = path_attr.as_deref() {
+                        let resolved_raw = parent.join(explicit_rel);
+                        let exists_exact = resolved_raw
+                            .parent()
+                            .zip(resolved_raw.file_name().and_then(|n| n.to_str()))
+                            .is_some_and(|(dir, fname)| has_case_exact_file(dir, fname));
+                        if exists_exact {
+                            let canon = canonicalize_cached(&resolved_raw)
+                                .unwrap_or_else(|| resolved_raw.clone());
+                            decls.path_decls.insert(mod_name.clone(), canon.clone());
+                            decls.resolved_mods.insert(mod_name, canon);
+                        }
+                    } else {
+                        let file_candidate = format!("{mod_name}.rs");
+                        let resolved_raw = if has_case_exact_file(&search_dir, &file_candidate) {
+                            Some(search_dir.join(&file_candidate))
+                        } else if has_case_exact_dir(&search_dir, &mod_name)
+                            && has_case_exact_file(&search_dir.join(&mod_name), "mod.rs")
+                        {
+                            Some(search_dir.join(&mod_name).join("mod.rs"))
+                        } else if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
+                            && has_case_exact_file(parent, &file_candidate)
+                        {
+                            Some(parent.join(&file_candidate))
+                        } else if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
+                            && has_case_exact_dir(parent, &mod_name)
+                            && has_case_exact_file(&parent.join(&mod_name), "mod.rs")
+                        {
+                            Some(parent.join(&mod_name).join("mod.rs"))
+                        } else {
+                            None
+                        };
+                        if let Some(raw_p) = resolved_raw {
+                            let canon = canonicalize_cached(&raw_p).unwrap_or(raw_p);
+                            decls.resolved_mods.insert(mod_name, canon);
                         }
                     }
                 }
-            } else if let Some((path, alias)) = raw.split_once(" as ") {
-                let alias = alias.trim();
-                if !alias.is_empty() && alias != "_" {
-                    decls
-                        .use_imports
-                        .entry(alias.to_string())
-                        .or_insert_with(|| path.trim().to_string());
-                }
-            } else {
-                let name = raw.rsplit("::").next().unwrap_or(raw).trim();
-                if !name.is_empty() && name != "self" && name != "*" {
-                    decls
-                        .use_imports
-                        .entry(name.to_string())
-                        .or_insert_with(|| raw.to_string());
+
+                for caps in crate::analyzer::regexes::regex_rust_use().captures_iter(&stripped) {
+                    let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if raw.contains('{') && raw.contains('}') {
+                        if let Some((prefix, braces)) =
+                            crate::analyzer::rust::split_use_prefix_and_braces(raw)
+                        {
+                            for (source, _orig, alias) in
+                                crate::analyzer::rust::expand_use_brace_paths(prefix, braces)
+                            {
+                                if !alias.is_empty() && alias != "*" {
+                                    decls.use_imports.entry(alias).or_insert(source);
+                                }
+                            }
+                        }
+                    } else if let Some((path, alias)) = raw.split_once(" as ") {
+                        let alias = alias.trim();
+                        if !alias.is_empty() && alias != "_" {
+                            decls
+                                .use_imports
+                                .entry(alias.to_string())
+                                .or_insert_with(|| path.trim().to_string());
+                        }
+                    } else {
+                        let name = raw.rsplit("::").next().unwrap_or(raw).trim();
+                        if !name.is_empty() && name != "self" && name != "*" {
+                            decls
+                                .use_imports
+                                .entry(name.to_string())
+                                .or_insert_with(|| raw.to_string());
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    let arc = Arc::new(decls);
-    write_scan_cache(|cache| {
-        cache
-            .file_mod_decls
-            .insert(mod_file.to_path_buf(), Arc::clone(&arc));
-    });
-    arc
+            Arc::new(decls)
+        },
+    )
 }
 
 fn find_declaring_parent_and_name(
@@ -2398,135 +2412,127 @@ fn find_declaring_parent_and_name(
     crate_root: &Path,
 ) -> Option<(PathBuf, String)> {
     let file_canon = canonicalize_cached(file_path).unwrap_or_else(|| file_path.to_path_buf());
-    if let Some(cached) = read_scan_cache(|cache| cache.declaring_parents.get(&file_canon).cloned())
-    {
-        return cached;
-    }
-
-    let crate_root_canon =
-        canonicalize_cached(crate_root).unwrap_or_else(|| crate_root.to_path_buf());
-    let file_name = file_canon
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if file_canon.parent() == Some(crate_root_canon.as_path())
-        && matches!(file_name, "lib.rs" | "main.rs")
-    {
-        write_scan_cache(|cache| {
-            cache.declaring_parents.insert(file_canon, None);
-        });
-        return None;
-    }
-
-    let mut found: Option<(PathBuf, String)> = None;
-    let mut cur_dir = file_canon.parent().map(Path::to_path_buf);
-    while let Some(dir) = cur_dir {
-        let entries = get_dir_entries(&dir);
-        let mut files: Vec<&String> = entries
-            .files
-            .iter()
-            .filter(|f| f.ends_with(".rs"))
-            .collect();
-        files.sort_by_key(|f| {
-            let priority = match f.as_str() {
-                "lib.rs" => 0,
-                "main.rs" => 1,
-                "mod.rs" => 2,
-                _ => 3,
-            };
-            (priority, f.as_str())
-        });
-        for fname in files {
-            let candidate = dir.join(fname);
-            let candidate_canon = canonicalize_cached(&candidate).unwrap_or(candidate);
-            if candidate_canon == file_canon {
-                continue;
-            }
-            let decls = get_file_mod_declarations(&candidate_canon);
-            if let Some((mod_name, _)) = decls
-                .resolved_mods
-                .iter()
-                .find(|(_, target)| **target == file_canon)
+    let key = (file_canon.clone(), crate_root.to_owned());
+    memo(
+        |cache| &mut cache.declaring_parents,
+        key,
+        || {
+            let crate_root_canon =
+                canonicalize_cached(crate_root).unwrap_or_else(|| crate_root.to_path_buf());
+            let file_name = file_canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if file_canon.parent() == Some(crate_root_canon.as_path())
+                && matches!(file_name, "lib.rs" | "main.rs")
             {
-                found = Some((candidate_canon, mod_name.clone()));
-                break;
+                return None;
             }
-        }
-        if found.is_some() || dir == crate_root_canon {
-            break;
-        }
-        let Some(parent_dir) = dir.parent() else {
-            break;
-        };
-        if !parent_dir.starts_with(&crate_root_canon) && parent_dir != crate_root_canon {
-            break;
-        }
-        cur_dir = Some(parent_dir.to_path_buf());
-    }
 
-    if found.is_none()
-        && let Some(parent_dir) = file_canon.parent()
-    {
-        if file_name == "mod.rs" {
-            if let (Some(grandparent), Some(dir_name)) = (
-                parent_dir.parent(),
-                parent_dir.file_name().and_then(|n| n.to_str()),
-            ) {
-                for entry in ["lib.rs", "main.rs", "mod.rs"] {
-                    if has_case_exact_file(grandparent, entry) {
-                        let cand = canonicalize_cached(&grandparent.join(entry))
-                            .unwrap_or_else(|| grandparent.join(entry));
-                        found = Some((cand, dir_name.to_string()));
+            let mut found: Option<(PathBuf, String)> = None;
+            let mut cur_dir = file_canon.parent().map(Path::to_path_buf);
+            while let Some(dir) = cur_dir {
+                let mut files = rust_source_names(&dir);
+                link_inputs::observe_rust_files(&dir, &files);
+                files.sort_by_cached_key(|f| {
+                    let priority = match f.as_str() {
+                        "lib.rs" => 0,
+                        "main.rs" => 1,
+                        "mod.rs" => 2,
+                        _ => 3,
+                    };
+                    (priority, f.clone())
+                });
+                for fname in files {
+                    let candidate = dir.join(fname);
+                    let candidate_canon = canonicalize_cached(&candidate).unwrap_or(candidate);
+                    if candidate_canon == file_canon {
+                        continue;
+                    }
+                    let decls = get_file_mod_declarations(&candidate_canon);
+                    if let Some((mod_name, _)) = decls
+                        .resolved_mods
+                        .iter()
+                        .find(|(_, target)| **target == file_canon)
+                    {
+                        found = Some((candidate_canon, mod_name.clone()));
                         break;
                     }
                 }
-                if found.is_none()
-                    && let (Some(ggp), Some(gp_stem)) = (
-                        grandparent.parent(),
-                        grandparent.file_name().and_then(|n| n.to_str()),
-                    )
-                {
-                    let sibling = format!("{gp_stem}.rs");
-                    if has_case_exact_file(ggp, &sibling) {
-                        let cand = canonicalize_cached(&ggp.join(&sibling))
-                            .unwrap_or_else(|| ggp.join(&sibling));
-                        found = Some((cand, dir_name.to_string()));
-                    }
+                if found.is_some() || dir == crate_root_canon {
+                    break;
                 }
-            }
-        } else if let Some(stem) = file_canon.file_stem().and_then(|s| s.to_str()) {
-            for entry in ["mod.rs", "lib.rs", "main.rs"] {
-                if has_case_exact_file(parent_dir, entry) {
-                    let cand = canonicalize_cached(&parent_dir.join(entry))
-                        .unwrap_or_else(|| parent_dir.join(entry));
-                    if cand != file_canon {
-                        found = Some((cand, stem.to_string()));
-                        break;
-                    }
+                let Some(parent_dir) = dir.parent() else {
+                    break;
+                };
+                if !parent_dir.starts_with(&crate_root_canon) && parent_dir != crate_root_canon {
+                    break;
                 }
+                cur_dir = Some(parent_dir.to_path_buf());
             }
+
             if found.is_none()
-                && let (Some(grandparent), Some(dir_name)) = (
-                    parent_dir.parent(),
-                    parent_dir.file_name().and_then(|n| n.to_str()),
-                )
+                && let Some(parent_dir) = file_canon.parent()
             {
-                let owner_file = format!("{dir_name}.rs");
-                if has_case_exact_file(grandparent, &owner_file) {
-                    let cand = canonicalize_cached(&grandparent.join(&owner_file))
-                        .unwrap_or_else(|| grandparent.join(&owner_file));
-                    if cand != file_canon {
-                        found = Some((cand, stem.to_string()));
+                if file_name == "mod.rs" {
+                    if let (Some(grandparent), Some(dir_name)) = (
+                        parent_dir.parent(),
+                        parent_dir.file_name().and_then(|n| n.to_str()),
+                    ) {
+                        for entry in ["lib.rs", "main.rs", "mod.rs"] {
+                            if has_case_exact_file(grandparent, entry) {
+                                let cand = canonicalize_cached(&grandparent.join(entry))
+                                    .unwrap_or_else(|| grandparent.join(entry));
+                                found = Some((cand, dir_name.to_string()));
+                                break;
+                            }
+                        }
+                        if found.is_none()
+                            && let (Some(ggp), Some(gp_stem)) = (
+                                grandparent.parent(),
+                                grandparent.file_name().and_then(|n| n.to_str()),
+                            )
+                        {
+                            let sibling = format!("{gp_stem}.rs");
+                            if has_case_exact_file(ggp, &sibling) {
+                                let cand = canonicalize_cached(&ggp.join(&sibling))
+                                    .unwrap_or_else(|| ggp.join(&sibling));
+                                found = Some((cand, dir_name.to_string()));
+                            }
+                        }
+                    }
+                } else if let Some(stem) = file_canon.file_stem().and_then(|s| s.to_str()) {
+                    for entry in ["mod.rs", "lib.rs", "main.rs"] {
+                        if has_case_exact_file(parent_dir, entry) {
+                            let cand = canonicalize_cached(&parent_dir.join(entry))
+                                .unwrap_or_else(|| parent_dir.join(entry));
+                            if cand != file_canon {
+                                found = Some((cand, stem.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    if found.is_none()
+                        && let (Some(grandparent), Some(dir_name)) = (
+                            parent_dir.parent(),
+                            parent_dir.file_name().and_then(|n| n.to_str()),
+                        )
+                    {
+                        let owner_file = format!("{dir_name}.rs");
+                        if has_case_exact_file(grandparent, &owner_file) {
+                            let cand = canonicalize_cached(&grandparent.join(&owner_file))
+                                .unwrap_or_else(|| grandparent.join(&owner_file));
+                            if cand != file_canon {
+                                found = Some((cand, stem.to_string()));
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    write_scan_cache(|cache| {
-        cache.declaring_parents.insert(file_canon, found.clone());
-    });
-    found
+            found
+        },
+    )
 }
 
 pub(crate) fn find_declaring_parent_module(file_path: &Path, crate_root: &Path) -> Option<PathBuf> {
@@ -2602,117 +2608,110 @@ fn find_module_entry_file(dir: &Path) -> Option<PathBuf> {
 }
 
 fn get_pub_use_reexports(mod_file: &Path) -> Arc<Vec<(String, String)>> {
-    if let Some(cached) = read_scan_cache(|cache| cache.pub_use_reexports.get(mod_file).cloned()) {
-        return cached;
-    }
+    memo(
+        |cache| &mut cache.pub_use_reexports,
+        mod_file.to_path_buf(),
+        || {
+            let mut pairs = Vec::new();
+            if let Some(allowed_root) = mod_file.parent()
+                && let Ok(content) = link_inputs::read_to_string_within(allowed_root, mod_file)
+            {
+                let stripped = crate::semantic::rust::strip_comments(
+                    &crate::analyzer::rust::strip_string_spans(
+                        &crate::analyzer::rust::strip_cfg_test_modules(&content),
+                    ),
+                );
 
-    let mut pairs = Vec::new();
-    if let Some(allowed_root) = mod_file.parent()
-        && let Ok(content) = crate::fs_utils::read_to_string_within(allowed_root, mod_file)
-    {
-        let stripped =
-            crate::semantic::rust::strip_comments(&crate::analyzer::rust::strip_string_spans(
-                &crate::analyzer::rust::strip_cfg_test_modules(&content),
-            ));
-
-        for caps in crate::analyzer::regexes::regex_rust_pub_use().captures_iter(&stripped) {
-            let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-            if raw.is_empty() {
-                continue;
-            }
-
-            if raw.contains('{') && raw.contains('}') {
-                if let Some((prefix, braces)) =
-                    crate::analyzer::rust::split_use_prefix_and_braces(raw)
+                for caps in crate::analyzer::regexes::regex_rust_pub_use().captures_iter(&stripped)
                 {
-                    for (source, _orig, exported) in
-                        crate::analyzer::rust::expand_use_brace_paths(prefix, braces)
-                    {
-                        pairs.push((source, exported));
+                    let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+                    if raw.is_empty() {
+                        continue;
+                    }
+
+                    if raw.contains('{') && raw.contains('}') {
+                        if let Some((prefix, braces)) =
+                            crate::analyzer::rust::split_use_prefix_and_braces(raw)
+                        {
+                            for (source, _orig, exported) in
+                                crate::analyzer::rust::expand_use_brace_paths(prefix, braces)
+                            {
+                                pairs.push((source, exported));
+                            }
+                        }
+                    } else if let Some((path, alias)) = raw.split_once(" as ") {
+                        pairs.push((path.trim().to_string(), alias.trim().to_string()));
+                    } else {
+                        let name = raw.rsplit("::").next().unwrap_or(raw).trim();
+                        pairs.push((raw.to_string(), name.to_string()));
                     }
                 }
-            } else if let Some((path, alias)) = raw.split_once(" as ") {
-                pairs.push((path.trim().to_string(), alias.trim().to_string()));
-            } else {
-                let name = raw.rsplit("::").next().unwrap_or(raw).trim();
-                pairs.push((raw.to_string(), name.to_string()));
             }
-        }
-    }
 
-    let arc = Arc::new(pairs);
-    write_scan_cache(|cache| {
-        cache
-            .pub_use_reexports
-            .insert(mod_file.to_path_buf(), Arc::clone(&arc));
-    });
-    arc
+            Arc::new(pairs)
+        },
+    )
 }
 
 fn resolve_reexported_module_in_file(mod_file: &Path, seg: &str, depth: usize) -> Option<PathBuf> {
     if depth > 8 {
         return None;
     }
-    let cache_key = (mod_file.to_path_buf(), seg.to_string());
-    if let Some(cached) = read_scan_cache(|cache| cache.reexported_modules.get(&cache_key).cloned())
-    {
-        return cached;
-    }
-
-    let candidates = get_pub_use_reexports(mod_file);
-    let mut result = None;
-    for (target_path, exported_name) in candidates.iter() {
-        if exported_name != seg {
-            continue;
-        }
-        let resolved = if let Some(rem) = target_path.strip_prefix("crate::") {
-            find_rust_crate_root(mod_file)
-                .and_then(|cr| resolve_rust_module_path_inner(rem, &cr, true, depth))
-        } else if target_path.starts_with("super::") {
-            let mut rem = target_path.as_str();
-            let mut cur_file = Some(mod_file.to_path_buf());
-            let crate_root = find_rust_crate_root(mod_file);
-            while let Some(rest) = rem.strip_prefix("super::") {
-                cur_file = cur_file.and_then(|f| {
-                    crate_root
-                        .as_deref()
-                        .and_then(|cr| find_declaring_parent_module(&f, cr))
+    let key = (mod_file.to_path_buf(), seg.to_string(), depth);
+    memo(
+        |cache| &mut cache.reexported_modules,
+        key,
+        || {
+            let candidates = get_pub_use_reexports(mod_file);
+            let mut result = None;
+            for (target_path, exported_name) in candidates.iter() {
+                if exported_name != seg {
+                    continue;
+                }
+                let resolved = if let Some(rem) = target_path.strip_prefix("crate::") {
+                    find_rust_crate_root(mod_file)
+                        .and_then(|cr| resolve_rust_module_path_inner(rem, &cr, true, depth))
+                } else if target_path.starts_with("super::") {
+                    let mut rem = target_path.as_str();
+                    let mut cur_file = Some(mod_file.to_path_buf());
+                    let crate_root = find_rust_crate_root(mod_file);
+                    while let Some(rest) = rem.strip_prefix("super::") {
+                        cur_file = cur_file.and_then(|f| {
+                            crate_root
+                                .as_deref()
+                                .and_then(|cr| find_declaring_parent_module(&f, cr))
+                                .or_else(|| {
+                                    rust_file_module_dir(&f)
+                                        .and_then(|d| d.parent().map(Path::to_path_buf))
+                                        .and_then(|d| find_module_entry_file(&d))
+                                })
+                        });
+                        rem = rest;
+                    }
+                    cur_file
+                        .and_then(|f| rust_file_module_dir(&f))
+                        .and_then(|d| resolve_rust_module_path_inner(rem, &d, true, depth))
+                } else if let Some(rem) = target_path.strip_prefix("self::") {
+                    rust_file_module_dir(mod_file)
+                        .and_then(|d| resolve_rust_module_path_inner(rem, &d, true, depth))
+                } else {
+                    rust_file_module_dir(mod_file)
+                        .and_then(|d| resolve_rust_module_path_inner(target_path, &d, true, depth))
                         .or_else(|| {
-                            rust_file_module_dir(&f)
-                                .and_then(|d| d.parent().map(Path::to_path_buf))
-                                .and_then(|d| find_module_entry_file(&d))
+                            find_rust_crate_root(mod_file).and_then(|cr| {
+                                resolve_rust_module_path_inner(target_path, &cr, true, depth)
+                            })
                         })
-                });
-                rem = rest;
+                };
+                if resolved.is_some() {
+                    result = resolved;
+                    break;
+                }
             }
-            cur_file
-                .and_then(|f| rust_file_module_dir(&f))
-                .and_then(|d| resolve_rust_module_path_inner(rem, &d, true, depth))
-        } else if let Some(rem) = target_path.strip_prefix("self::") {
-            rust_file_module_dir(mod_file)
-                .and_then(|d| resolve_rust_module_path_inner(rem, &d, true, depth))
-        } else {
-            rust_file_module_dir(mod_file)
-                .and_then(|d| resolve_rust_module_path_inner(target_path, &d, true, depth))
-                .or_else(|| {
-                    find_rust_crate_root(mod_file).and_then(|cr| {
-                        resolve_rust_module_path_inner(target_path, &cr, true, depth)
-                    })
-                })
-        };
-        if resolved.is_some() {
-            result = resolved;
-            break;
-        }
-    }
 
-    if result.is_some() || depth <= 2 {
-        write_scan_cache(|cache| {
-            cache.reexported_modules.insert(cache_key, result.clone());
-        });
-    }
-
-    result
+            result
+        },
+    )
 }
 
 fn resolve_reexported_item_in_file(
@@ -2724,99 +2723,105 @@ fn resolve_reexported_item_in_file(
     if depth > 8 || item_name.is_empty() || item_name == "*" || item_name == "self" {
         return None;
     }
-    let cache_key = (mod_file.to_path_buf(), item_name.to_string());
-    if root.is_none()
-        && let Some(cached) =
-            read_scan_cache(|cache| cache.reexported_items.get(&cache_key).cloned())
-    {
-        return cached;
-    }
-
-    let candidates = get_pub_use_reexports(mod_file);
-    let crate_root = find_rust_crate_root(mod_file);
-    let mut result = None;
-    for (target_path, exported_name) in candidates.iter() {
-        if exported_name != item_name {
-            continue;
-        }
-        let orig_item = target_path
-            .rsplit("::")
-            .next()
-            .unwrap_or(target_path)
-            .split_once(" as ")
-            .map(|(s, _)| s.trim())
-            .unwrap_or_else(|| {
-                target_path
+    let key = (
+        mod_file.to_path_buf(),
+        item_name.to_string(),
+        root.map(Path::to_owned),
+        depth,
+    );
+    memo(
+        |cache| &mut cache.reexported_items,
+        key,
+        || {
+            let candidates = get_pub_use_reexports(mod_file);
+            let crate_root = find_rust_crate_root(mod_file);
+            let mut result = None;
+            for (target_path, exported_name) in candidates.iter() {
+                if exported_name != item_name {
+                    continue;
+                }
+                let orig_item = target_path
                     .rsplit("::")
                     .next()
                     .unwrap_or(target_path)
-                    .trim()
-            });
+                    .split_once(" as ")
+                    .map(|(s, _)| s.trim())
+                    .unwrap_or_else(|| {
+                        target_path
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(target_path)
+                            .trim()
+                    });
 
-        let resolved_file = if let Some(rem) = target_path.strip_prefix("crate::") {
-            crate_root
-                .as_deref()
-                .and_then(|cr| resolve_rust_module_path_inner(rem, cr, false, depth))
-        } else if target_path.starts_with("super::") {
-            let mut rem = target_path.as_str();
-            let mut cur_file = Some(mod_file.to_path_buf());
-            while let Some(rest) = rem.strip_prefix("super::") {
-                cur_file = cur_file.and_then(|f| {
+                let resolved_file = if let Some(rem) = target_path.strip_prefix("crate::") {
                     crate_root
                         .as_deref()
-                        .and_then(|cr| find_declaring_parent_module(&f, cr))
-                        .or_else(|| {
-                            rust_file_module_dir(&f)
-                                .and_then(|d| d.parent().map(Path::to_path_buf))
-                                .and_then(|d| find_module_entry_file(&d))
-                        })
-                });
-                rem = rest;
-            }
-            cur_file
-                .and_then(|f| rust_file_module_dir(&f))
-                .and_then(|d| resolve_rust_module_path_inner(rem, &d, false, depth))
-        } else if let Some(rem) = target_path.strip_prefix("self::") {
-            rust_file_module_dir(mod_file)
-                .and_then(|d| resolve_rust_module_path_inner(rem, &d, false, depth))
-        } else {
-            let cross = if let (Some(cr), Some(r)) = (crate_root.as_deref(), root) {
-                resolve_cross_crate_import(target_path, mod_file, cr, r).map(|rel| r.join(rel))
-            } else {
-                None
-            };
-            cross
-                .or_else(|| {
+                        .and_then(|cr| resolve_rust_module_path_inner(rem, cr, false, depth))
+                } else if target_path.starts_with("super::") {
+                    let mut rem = target_path.as_str();
+                    let mut cur_file = Some(mod_file.to_path_buf());
+                    while let Some(rest) = rem.strip_prefix("super::") {
+                        cur_file = cur_file.and_then(|f| {
+                            crate_root
+                                .as_deref()
+                                .and_then(|cr| find_declaring_parent_module(&f, cr))
+                                .or_else(|| {
+                                    rust_file_module_dir(&f)
+                                        .and_then(|d| d.parent().map(Path::to_path_buf))
+                                        .and_then(|d| find_module_entry_file(&d))
+                                })
+                        });
+                        rem = rest;
+                    }
+                    cur_file
+                        .and_then(|f| rust_file_module_dir(&f))
+                        .and_then(|d| resolve_rust_module_path_inner(rem, &d, false, depth))
+                } else if let Some(rem) = target_path.strip_prefix("self::") {
                     rust_file_module_dir(mod_file)
-                        .and_then(|d| resolve_rust_module_path_inner(target_path, &d, false, depth))
-                })
-                .or_else(|| {
-                    crate_root.as_deref().and_then(|cr| {
-                        resolve_rust_module_path_inner(target_path, cr, false, depth)
-                    })
-                })
-        };
+                        .and_then(|d| resolve_rust_module_path_inner(rem, &d, false, depth))
+                } else {
+                    let cross = if let (Some(cr), Some(r)) = (crate_root.as_deref(), root) {
+                        resolve_cross_crate_import(target_path, mod_file, cr, r)
+                            .map(|rel| r.join(rel))
+                    } else {
+                        None
+                    };
+                    cross
+                        .or_else(|| {
+                            rust_file_module_dir(mod_file).and_then(|d| {
+                                resolve_rust_module_path_inner(target_path, &d, false, depth)
+                            })
+                        })
+                        .or_else(|| {
+                            crate_root.as_deref().and_then(|cr| {
+                                resolve_rust_module_path_inner(target_path, cr, false, depth)
+                            })
+                        })
+                };
 
-        if let Some(next_file) = resolved_file {
-            let next_canon = canonicalize_cached(&next_file).unwrap_or_else(|| next_file.clone());
-            let mod_canon = canonicalize_cached(mod_file).unwrap_or_else(|| mod_file.to_path_buf());
-            if next_canon != mod_canon {
-                let chained =
-                    resolve_reexported_item_in_file(&next_canon, orig_item, root, depth + 1)
+                if let Some(next_file) = resolved_file {
+                    let next_canon =
+                        canonicalize_cached(&next_file).unwrap_or_else(|| next_file.clone());
+                    let mod_canon =
+                        canonicalize_cached(mod_file).unwrap_or_else(|| mod_file.to_path_buf());
+                    if next_canon != mod_canon {
+                        let chained = resolve_reexported_item_in_file(
+                            &next_canon,
+                            orig_item,
+                            root,
+                            depth + 1,
+                        )
                         .unwrap_or(next_canon);
-                result = Some(chained);
-                break;
+                        result = Some(chained);
+                        break;
+                    }
+                }
             }
-        }
-    }
 
-    if root.is_none() && (result.is_some() || depth <= 2) {
-        write_scan_cache(|cache| {
-            cache.reexported_items.insert(cache_key, result.clone());
-        });
-    }
-
-    result
+            result
+        },
+    )
 }
 
 /// Climb `times` `super` modules from `from_file`. The same fallback as
@@ -3010,13 +3015,11 @@ fn glob_targets(file: &Path, name: &str, root: &Path) -> Vec<PathBuf> {
 /// Fetch (or compute and cache) the converged export surface of `file`.
 fn cached_export_bindings(file: &Path, root: &Path) -> Arc<ExportBindingMap> {
     let key = (root.to_owned(), file.to_owned());
-    read_scan_cache(|cache| cache.glob_bindings.get(&key).cloned()).unwrap_or_else(|| {
-        let map = Arc::new(compute_export_bindings(file, root));
-        write_scan_cache(|cache| {
-            cache.glob_bindings.insert(key, map.clone());
-        });
-        map
-    })
+    memo(
+        |cache| &mut cache.glob_bindings,
+        key,
+        || Arc::new(compute_export_bindings(file, root)),
+    )
 }
 
 /// Resolve one item that `file` may export through glob re-exports, with a
@@ -3207,39 +3210,40 @@ fn compute_export_bindings(file: &Path, root: &Path) -> ExportBindingMap {
 }
 
 fn public_item_names(file: &Path, root: &Path) -> Arc<HashSet<String>> {
-    if let Some(names) = read_scan_cache(|cache| cache.public_items.get(file).cloned()) {
-        return names;
-    }
-    let mut names = HashSet::new();
-    if let Ok(source) = crate::fs_utils::read_to_string_within(root, file) {
-        let mut parser = tree_sitter::Parser::new();
-        if parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .is_ok()
-            && let Some(tree) = parser.parse(&source, None)
-        {
-            let node = tree.root_node();
-            let mut cursor = node.walk();
-            for item in node.named_children(&mut cursor) {
-                if item.kind() == "use_declaration" {
-                    continue;
-                }
-                let mut children = item.walk();
-                if item.named_children(&mut children).any(|n| {
-                    n.kind() == "visibility_modifier" && n.utf8_text(source.as_bytes()) == Ok("pub")
-                }) && let Some(name) = item.child_by_field_name("name")
-                    && let Ok(name) = name.utf8_text(source.as_bytes())
+    memo(
+        |cache| &mut cache.public_items,
+        (file.to_owned(), root.to_owned()),
+        || {
+            let mut names = HashSet::new();
+            if let Ok(source) = link_inputs::read_to_string_within(root, file) {
+                let mut parser = tree_sitter::Parser::new();
+                if parser
+                    .set_language(&tree_sitter_rust::LANGUAGE.into())
+                    .is_ok()
+                    && let Some(tree) = parser.parse(&source, None)
                 {
-                    names.insert(name.to_owned());
+                    let node = tree.root_node();
+                    let mut cursor = node.walk();
+                    for item in node.named_children(&mut cursor) {
+                        if item.kind() == "use_declaration" {
+                            continue;
+                        }
+                        let mut children = item.walk();
+                        if item.named_children(&mut children).any(|n| {
+                            n.kind() == "visibility_modifier"
+                                && n.utf8_text(source.as_bytes()) == Ok("pub")
+                        }) && let Some(name) = item.child_by_field_name("name")
+                            && let Ok(name) = name.utf8_text(source.as_bytes())
+                        {
+                            names.insert(name.to_owned());
+                        }
+                    }
                 }
             }
-        }
-    }
-    let names = Arc::new(names);
-    write_scan_cache(|cache| {
-        cache.public_items.insert(file.to_owned(), names.clone());
-    });
-    names
+
+            Arc::new(names)
+        },
+    )
 }
 
 pub(crate) fn resolve_rust_reexport_targets(
@@ -3476,49 +3480,53 @@ fn resolve_rust_module_path_inner(
 }
 
 pub(crate) fn find_rust_crate_root(file_path: &Path) -> Option<PathBuf> {
-    if let Some(cached) = read_scan_cache(|cache| cache.crate_roots.get(file_path).cloned()) {
-        return cached;
-    }
-
-    let resolved = find_rust_crate_root_uncached(file_path);
-    write_scan_cache(|cache| {
-        cache
-            .crate_roots
-            .insert(file_path.to_path_buf(), resolved.clone());
-    });
-    resolved
+    memo(
+        |cache| &mut cache.crate_roots,
+        file_path.to_path_buf(),
+        || find_rust_crate_root_uncached(file_path),
+    )
 }
 
 fn find_rust_crate_root_uncached(file_path: &Path) -> Option<PathBuf> {
     let mut current = file_path.parent()?;
-    loop {
+    let root = link_inputs::project_root().filter(|root| file_path.starts_with(root));
+    let manifest_path = loop {
+        if let Some(root) = root.as_deref()
+            && !current.starts_with(root)
+        {
+            break memo(
+                |cache| &mut cache.above_manifests,
+                root.to_owned(),
+                || link_inputs::config_above(root, true),
+            )?;
+        }
         if has_case_exact_file(current, "Cargo.toml") {
-            let manifest_path = current.join("Cargo.toml");
-            if let Some(manifest) = parse_crate_manifest_cached(&manifest_path) {
-                let file_canon =
-                    canonicalize_cached(file_path).unwrap_or_else(|| file_path.to_path_buf());
-                let mut target_roots: Vec<PathBuf> = manifest
-                    .targets
-                    .iter()
-                    .filter_map(|target| target.path.parent().map(Path::to_path_buf))
-                    .collect();
-                target_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-                for target_root in target_roots {
-                    let target_canon =
-                        canonicalize_cached(&target_root).unwrap_or_else(|| target_root.clone());
-                    if file_canon.starts_with(&target_canon) {
-                        return Some(target_root);
-                    }
-                }
-            }
-
-            if has_case_exact_dir(current, "src") {
-                return Some(current.join("src"));
-            }
-            return Some(current.to_path_buf());
+            break current.join("Cargo.toml");
         }
         current = current.parent()?;
+    };
+    let current = manifest_path.parent()?;
+    if let Some(manifest) = parse_crate_manifest_cached(&manifest_path) {
+        let file_canon = canonicalize_cached(file_path).unwrap_or_else(|| file_path.to_path_buf());
+        let mut target_roots: Vec<PathBuf> = manifest
+            .targets
+            .iter()
+            .filter_map(|target| target.path.parent().map(Path::to_path_buf))
+            .collect();
+        target_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+        for target_root in target_roots {
+            let target_canon =
+                canonicalize_cached(&target_root).unwrap_or_else(|| target_root.clone());
+            if file_canon.starts_with(&target_canon) {
+                return Some(target_root);
+            }
+        }
     }
+
+    if has_case_exact_dir(current, "src") {
+        return Some(current.join("src"));
+    }
+    Some(current.to_path_buf())
 }
 
 #[cfg(test)]
@@ -3989,6 +3997,21 @@ mod tests {
         fs::create_dir_all(dir.path().join("src/utils")).unwrap();
         fs::write(dir.path().join("src/utils/index.ts"), "").unwrap();
         assert!(resolve_with_extensions(dir.path().join("src/utils"), dir.path(), None).is_some());
+    }
+
+    #[test]
+    fn a_language_hint_refuses_other_languages_with_and_without_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("tool.ts"), "").unwrap();
+        let exts: HashSet<String> = ["py", "ts"].map(String::from).into();
+        let find =
+            |hint| resolve_with_extensions_hint(root.join("tool"), &root, Some(&exts), Some(hint));
+        for (hint, expected) in [("py", None), ("ts", Some("tool.ts"))] {
+            assert_eq!(find(hint).as_deref(), expected);
+            let (found, _) = link_inputs::capture_isolated(|| find(hint));
+            assert_eq!(found.as_deref(), expected);
+        }
     }
 
     #[test]

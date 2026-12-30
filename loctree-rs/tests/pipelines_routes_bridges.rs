@@ -1007,7 +1007,7 @@ pub async fn check_variable() {}
 
 #[tauri::command(
     rename_all = "snake_case",
-    /* public name */ rename = "env_read",
+    /* public /* nested */ name */ rename = "env_read",
 )]
 pub fn read_variable() {}
 

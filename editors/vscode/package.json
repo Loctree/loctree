@@ -2,7 +2,7 @@
   "name": "loctree",
   "displayName": "Loctree",
   "description": "One-shot full repository context for AI agents: literal occurrences, symbol bodies, context packs, and blast-radius navigation powered by loctree",
-  "version": "0.17.8",
+  "version": "0.17.9",
   "publisher": "libraxis",
   "license": "MIT",
   "repository": {
@@ -370,7 +370,7 @@
     "uuid": "^14.0.0",
     "encoding-sniffer": "^1.0.2",
     "brace-expansion": "^5.0.9",
-    "minimatch@^10.0.0": "^11.0.8",
+    "minimatch@^10.0.0": "^11.0.25",
     "ovsx": {
       "@vscode/vsce": "^4.0.0"
     }

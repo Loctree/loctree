@@ -37,8 +37,7 @@ let lspRuntimeState: LspRuntimeState = {
 const gateway = new LoctreeGateway(() => client, () => lspRuntimeState);
 
 const INITIALIZE_COMMAND = 'loctree.initialize';
-// DB-first (0.16): the authoritative publication is `checkouts/<id>/snapshot-v15.db`.
-const SNAPSHOT_DB_FILE = 'snapshot-v15.db';
+const SNAPSHOT_DB_NAME = /^snapshot-v[0-9]+\.db$/;
 
 // `loctree/refresh` is a fire-and-forget notification with no completion
 // signal, so give the server a moment to reload the snapshot before we
@@ -207,7 +206,7 @@ function isInsidePath(root: string, candidate: string): boolean {
     const relativePath = path.relative(normalizedRoot, normalizedCandidate);
     return (
         relativePath === '' ||
-        (!relativePath.startsWith('..') && !path.isAbsolute(relativePath))
+        (relativePath !== '..' && !relativePath.startsWith('..' + path.sep) && !path.isAbsolute(relativePath))
     );
 }
 
@@ -237,80 +236,56 @@ function safeChildPath(root: string, ...segments: string[]): string | null {
     return isInsidePath(normalizedRoot, child) ? child : null;
 }
 
-/**
- * Resolve the loctree global cache base directory, mirroring
- * `loctree-rs::snapshot::cache_base_dir`:
- *   1. `LOCT_CACHE_DIR` env override
- *   2. platform cache dir + "loctree"
- *   3. (Rust falls back to CWD `.loctree`; we just return null so the caller
- *      relies on the workspace `.loctree` check instead.)
- */
-function cacheBaseDir(): string | null {
-    const custom = process.env.LOCT_CACHE_DIR?.trim();
-    if (custom) {
-        return custom;
+function canonicalCachePath(candidate: string): string {
+    let current = path.resolve(candidate);
+    const missing: string[] = [];
+    for (;;) {
+        try {
+            return path.join(fs.realpathSync(current), ...missing.reverse());
+        } catch (error) {
+            if ((error as { code?: string }).code !== 'ENOENT') throw error;
+            const parent = path.dirname(current);
+            if (parent === current) throw error;
+            missing.push(path.basename(current));
+            current = parent;
+        }
     }
-    const home = os.homedir();
-    if (!home) {
-        return null;
-    }
-    if (process.platform === 'darwin') {
-        return path.join(home, 'Library', 'Caches', 'loctree');
-    }
-    if (process.platform === 'win32') {
-        const localAppData = process.env.LOCALAPPDATA?.trim();
-        const base = localAppData || path.join(home, 'AppData', 'Local');
-        return path.join(base, 'loctree');
-    }
-    // Linux / other unix: $XDG_CACHE_HOME/loctree, else ~/.cache/loctree
-    const xdg = process.env.XDG_CACHE_HOME?.trim();
-    const base = xdg || path.join(home, '.cache');
-    return path.join(base, 'loctree');
 }
 
-/**
- * Resolve the per-project cache dir, mirroring
- * `loctree-rs::snapshot::project_cache_dir`. project_id is the first 16 hex
- * chars of SHA-256(canonical_project_root). We approximate canonicalization
- * with `fs.realpathSync` (falls back to the raw path when it cannot resolve).
- */
-function projectBucketDir(root: string, bucket: 'projects' | 'checkouts'): string | null {
-    let canonical = root;
-    try {
-        canonical = fs.realpathSync(root);
-    } catch {
-        // keep raw root
-    }
-
-    const custom = process.env.LOCT_CACHE_DIR?.trim();
-    const projectId = crypto
-        .createHash('sha256')
-        .update(canonical)
-        .digest('hex')
-        .slice(0, 16);
-    if (!/^[0-9a-f]{16}$/.test(projectId)) {
-        return null;
-    }
-
+/** Resolve the same cache namespace used by the language server. */
+function cacheBaseDir(project: string): string {
+    const value = process.env.LOCT_CACHE_DIR;
+    const custom = value?.trim();
     if (custom) {
-        if (custom.includes('\0')) {
-            return null;
+        const hasParent = (process.platform === 'win32' ? custom.split(/[\\/]+/) : custom.split('/')).includes('..');
+        const hasVolume = process.platform !== 'win32' || path.parse(custom).root.length > 1;
+        if (!path.isAbsolute(custom) || !hasVolume || hasParent || custom.includes('\0')) {
+            throw new Error(`LOCT_CACHE_DIR=${JSON.stringify(value)} was refused. Set it to an absolute path without '..' outside the scanned checkout, or unset it.`);
         }
-        if (!path.isAbsolute(custom)) {
-            // Legacy probe keeps its historical relative-override shape;
-            // the checkout store always lives under `<cache>/checkouts/<id>`.
-            return bucket === 'projects'
-                ? safeChildPath(canonical, custom)
-                : safeChildPath(canonical, custom, bucket, projectId);
+        const base = canonicalCachePath(custom);
+        if (isInsidePath(project, base)) {
+            throw new Error(`LOCT_CACHE_DIR=${JSON.stringify(value)} resolves inside the scanned checkout. Set it to an absolute path outside it.`);
         }
-        return safeChildPath(custom, bucket, projectId);
+        return base;
     }
 
-    const base = cacheBaseDir();
-    if (!base) {
-        return null;
+    const home = os.homedir();
+    let base: string | undefined;
+    if (process.platform === 'darwin') {
+        if (home) base = path.join(home, 'Library', 'Caches');
+    } else if (process.platform === 'win32') {
+        base = process.env.LOCALAPPDATA || (home ? path.join(home, 'AppData', 'Local') : undefined);
+    } else {
+        const xdg = process.env.XDG_CACHE_HOME;
+        base = xdg && path.isAbsolute(xdg) ? xdg : (home ? path.join(home, '.cache') : undefined);
     }
-    return safeChildPath(base, bucket, projectId);
+    const user = process.env.USER ?? process.env.LOGNAME ?? process.env.USERNAME ?? '';
+    const tag = user.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'user';
+    const cache = canonicalCachePath(base ? path.join(base, 'loctree') : path.join(os.tmpdir(), `loctree-cache-${tag}`));
+    if (isInsidePath(project, cache)) {
+        throw new Error(`The default cache path ${cache} resolves inside the scanned checkout. Set LOCT_CACHE_DIR to an absolute path outside it.`);
+    }
+    return cache;
 }
 
 /**
@@ -321,8 +296,19 @@ function projectBucketDir(root: string, bucket: 'projects' | 'checkouts'): strin
  */
 export async function hasProjectSignal(
     workspaceFolder: vscode.Uri,
-    workspaceRoot: string
+    workspaceRoot: string,
+    reportCacheError?: (message: string) => void
 ): Promise<boolean> {
+    let canonical: string;
+    let base: string;
+    try {
+        canonical = canonicalCachePath(workspaceRoot);
+        base = cacheBaseDir(canonical);
+    } catch (error) {
+        reportCacheError?.(formatError(error));
+        return false;
+    }
+    const projectId = crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
     const loctreeFolder = vscode.Uri.joinPath(workspaceFolder, '.loctree');
     try {
         await vscode.workspace.fs.stat(loctreeFolder);
@@ -331,18 +317,25 @@ export async function hasProjectSignal(
         // no workspace-local .loctree
     }
 
-    // DB-first (0.16): the per-checkout SQLite store is the authoritative
-    // publication; probe it before the legacy snapshot.json layout.
-    function hasSnapshot(bucket: 'checkouts' | 'projects', file: string): boolean {
-        const dir = projectBucketDir(workspaceRoot, bucket);
-        const snapshot = dir && safeChildPath(dir, file);
+    const checkout = safeChildPath(base, 'checkouts', projectId);
+    if (checkout) {
         try {
-            return !!snapshot && fs.statSync(snapshot).isFile();
+            if (fs.readdirSync(checkout, { withFileTypes: true })
+                .some((entry) => entry.isFile() && SNAPSHOT_DB_NAME.test(entry.name))) {
+                return true;
+            }
         } catch {
-            return false;
+            // No readable checkout bucket.
         }
     }
-    return hasSnapshot('checkouts', SNAPSHOT_DB_FILE) || hasSnapshot('projects', 'snapshot.json');
+
+    const project = safeChildPath(base, 'projects', projectId);
+    const snapshot = project && safeChildPath(project, 'snapshot.json');
+    try {
+        return !!snapshot && fs.statSync(snapshot).isFile();
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -395,6 +388,7 @@ async function startLspClient(
     let resolutionSource: string | undefined;
     let runtimeWarning: string | undefined;
     try {
+        cacheBaseDir(canonicalCachePath(workspaceRoot));
         const runtime = await resolveServerBinary(context, outputChannel);
         resolvedServerCommand = runtime.command;
         resolvedServerVersion = runtime.version;
@@ -583,7 +577,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // via loctree.autoScanOnStartup. Otherwise stay inactive until the user runs
     // Loctree: Initialize/Scan.
     const autoScanOnStartup = config.get<boolean>('autoScanOnStartup', false);
-    const projectSignal = await hasProjectSignal(workspaceFolders[0].uri, workspaceRoot);
+    const projectSignal = await hasProjectSignal(
+        workspaceFolders[0].uri,
+        workspaceRoot,
+        (message) => outputChannel.appendLine(message)
+    );
 
     if (projectSignal || autoScanOnStartup) {
         outputChannel.appendLine(

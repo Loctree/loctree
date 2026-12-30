@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::panic;
+use std::process::ExitCode;
 
 use loctree::cli::entrypoint::{EntryOptions, run};
 
@@ -20,7 +21,7 @@ fn install_broken_pipe_handler() {
     }));
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> ExitCode {
     install_broken_pipe_handler();
 
     // Deprecation warning — stderr only, interactive only, suppressed in JSON/quiet mode.
@@ -39,12 +40,18 @@ fn main() -> std::io::Result<()> {
         eprintln!("\x1b[0m");
     }
 
-    run(&EntryOptions {
+    match run(&EntryOptions {
         binary_name: "loctree",
         deprecated: true,
         show_banner: false,
         usage: USAGE,
-    })
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 const USAGE: &str = "loctree (DEPRECATED - use `loct` instead)\n\n\

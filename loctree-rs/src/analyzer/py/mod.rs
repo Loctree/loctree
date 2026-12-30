@@ -10,6 +10,7 @@
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
+use super::link_inputs;
 mod concurrency;
 mod decorators;
 mod dynamic;
@@ -600,10 +601,10 @@ fn detect_pyproject_script_entrypoints(
     stdlib: &HashSet<String>,
 ) -> Vec<(String, String)> {
     let pyproject = root.join("pyproject.toml");
-    if !pyproject.exists() {
+    if !link_inputs::exists(&pyproject) {
         return Vec::new();
     }
-    let Ok(content) = std::fs::read_to_string(&pyproject) else {
+    let Ok(content) = link_inputs::read_source_file(&pyproject) else {
         return Vec::new();
     };
     let Ok(table) = content.parse::<toml::Table>() else {

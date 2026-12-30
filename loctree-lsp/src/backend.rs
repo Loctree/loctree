@@ -241,6 +241,13 @@ pub fn static_initialize_result() -> InitializeResult {
     initialize_result(LiveAstStore::new().capability_json(), false)
 }
 
+#[derive(Clone)]
+struct WatcherWake {
+    pending: PendingRescans,
+    wake: tokio::sync::mpsc::Sender<()>,
+    status_reload: bool,
+}
+
 /// Loctree LSP backend state
 pub struct Backend {
     /// LSP client for sending notifications/responses
@@ -289,7 +296,7 @@ pub struct Backend {
     /// watcher starts, dropped on `shutdown`.
     watcher_task: RwLock<Option<tokio::task::JoinHandle<()>>>,
     /// Feed observed publications into the same coalescer as filesystem events.
-    watcher_reload: RwLock<Option<(PendingRescans, tokio::sync::mpsc::Sender<()>)>>,
+    watcher_reload: RwLock<Option<WatcherWake>>,
     /// Dynamic filesystem subscription control. Used only after the watcher
     /// task starts; mega-root LRU transitions send their new resident scope.
     watcher_scope_tx: RwLock<Option<tokio_watch::Sender<BTreeSet<PathBuf>>>>,
@@ -377,39 +384,102 @@ impl Backend {
         &self.live_ast
     }
 
-    /// Resolve a `project` override to the snapshot it belongs to.
-    ///
-    /// `None` (or a path that canonicalizes to the LSP's root workspace)
-    /// returns the root [`SnapshotState`]. Anything else is looked up
-    /// in the discovered path inventory. Resident hits refresh LRU recency;
-    /// discovered misses hydrate on demand before the request continues.
-    /// Unknown paths still fall back to the root with a debug breadcrumb.
-    async fn routed_snapshot(&self, project: Option<&Path>) -> SnapshotState {
-        let Some(target) = self.canonicalize_project(project).await else {
-            return self.snapshot.clone();
-        };
-        let discovered = {
-            let mut registry = self.workspaces.write().await;
-            if let Some(state) = registry.touch(&target) {
-                return state;
-            }
-            registry.contains_discovered(&target)
-        };
-        if discovered {
-            if let Some(state) = self.hydrate_workspace(&target, false).await {
-                return state;
-            }
-            tracing::warn!(
-                "loctree/route: discovered project {:?} could not be hydrated",
-                target
-            );
-            return SnapshotState::new();
+    /// Select the root or a discovered workspace before consulting its graph.
+    async fn routed_snapshot(&self, project: Option<&Path>) -> Result<SnapshotState> {
+        if project.is_none() {
+            return Ok(self.root_query_snapshot().await);
         }
-        tracing::debug!(
-            "loctree/route: project {:?} not in discovered workspaces, falling back to root",
-            target
-        );
-        self.snapshot.clone()
+        let target = self.routed_root(project).await?;
+        let root = self.workspace_root_path().await;
+        let Some(target) = target.filter(|target| {
+            root.as_ref()
+                .is_none_or(|root| workspaces::canonicalize(root) != *target)
+        }) else {
+            return Ok(self.root_query_snapshot().await);
+        };
+        let resident = self.workspaces.write().await.touch(&target);
+        let state = match resident {
+            Some(state) => Some(state),
+            None => self.hydrate_workspace(&target, false).await,
+        };
+        match state {
+            Some(state) => Ok(self.query_snapshot(&target, state).await),
+            None => Ok(SnapshotState::new()),
+        }
+    }
+
+    async fn root_query_snapshot(&self) -> SnapshotState {
+        let state = self.snapshot.clone();
+        match self.workspace_root_path().await {
+            Some(root) => {
+                self.query_snapshot(&workspaces::canonicalize(&root), state)
+                    .await
+            }
+            None => state,
+        }
+    }
+
+    async fn query_snapshot(&self, root: &Path, state: SnapshotState) -> SnapshotState {
+        if !state.needs_query()
+            && let Some(watcher) = self.watcher_reload.read().await.clone()
+        {
+            let removed_store = |loaded: &crate::snapshot::LoadedSnapshot| {
+                loaded.snapshot.committed_revision().is_some()
+                    && !loctree::snapshot_db::checkout_dir(root)
+                        .join(loctree::snapshot_db::SNAPSHOT_DB_FILE)
+                        .is_file()
+            };
+            if watcher.pending.has_source_change(root)
+                || state
+                    .get()
+                    .await
+                    .is_some_and(|guard| guard.as_ref().is_some_and(removed_store))
+            {
+                state.require_query();
+            }
+        }
+        if !state.needs_query() {
+            return state;
+        }
+        let requested_at = state.start_load();
+        match run_scan(root).await {
+            Ok(completion) => {
+                if let Some(warning) = completion.snapshot.scan_warning() {
+                    self.client.log_message(MessageType::WARNING, warning).await;
+                    let reply = SnapshotState::new();
+                    let _ = reply
+                        .install_query(root, completion.snapshot, reply.start_load())
+                        .await;
+                    reply
+                } else {
+                    match state
+                        .install_query(root, completion.snapshot, requested_at)
+                        .await
+                    {
+                        Err(own) if state.needs_query() => {
+                            // The live graph is ahead of this scan but not yet
+                            // current. The scan still answers its own request.
+                            SnapshotState::owned_by_reader(*own)
+                        }
+                        Ok(()) if state.shares_state(&self.snapshot) => {
+                            self.refresh.request_reload(root.to_path_buf());
+                            self.spawn_refresh_worker().await;
+                            state
+                        }
+                        _ => state,
+                    }
+                }
+            }
+            Err(error) => {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!("loctree snapshot unavailable: {error}"),
+                    )
+                    .await;
+                SnapshotState::new()
+            }
+        }
     }
 
     /// Load one discovered subproject, insert it into the residency LRU, and
@@ -555,39 +625,43 @@ impl Backend {
         self.sync_watcher_scope().await;
     }
 
-    /// Resolve a `project` override to the workspace root path used
-    /// for filesystem operations (atlas paths, diff snapshots, …).
-    ///
-    /// Returns `None` only when the LSP has no workspace root yet
-    /// (pre-`initialized`). Unknown sub-projects fall back to the root.
-    async fn routed_root(&self, project: Option<&Path>) -> Option<PathBuf> {
-        let Some(target) = self.canonicalize_project(project).await else {
-            return self.workspace_root_path().await;
+    /// Route to the most specific known workspace containing this directory.
+    async fn routed_root(&self, project: Option<&Path>) -> Result<Option<PathBuf>> {
+        let root = self
+            .workspace_root_path()
+            .await
+            .map(|root| workspaces::canonicalize(&root));
+        let Some(project) = project else {
+            return Ok(root);
         };
-        if self.workspaces.read().await.contains_discovered(&target) {
-            return Some(target);
-        }
-        self.workspace_root_path().await
-    }
-
-    /// Canonicalize a `project` override and return it when it points
-    /// to a real, addressable workspace. `None` means "use the root";
-    /// the special-case is encoded by returning `None` here too.
-    async fn canonicalize_project(&self, project: Option<&Path>) -> Option<PathBuf> {
-        let project = project?;
-        let candidate = if project.is_absolute() {
+        let target = if project.is_absolute() {
             project.to_path_buf()
         } else {
-            // Resolve relative paths against the LSP root.
-            let root = self.workspace_root_path().await?;
-            root.join(project)
+            root.as_ref()
+                .map_or_else(|| project.to_path_buf(), |root| root.join(project))
         };
-        let canonical = workspaces::canonicalize(&candidate);
-        let root_path = self.workspace_root_path().await;
-        if root_path.as_ref() == Some(&canonical) {
-            return None; // routes to root
+        if let Ok(target) = target.canonicalize()
+            && target.is_dir()
+        {
+            let registry = self.workspaces.read().await;
+            if registry.contains_discovered(&target) {
+                return Ok(Some(target));
+            }
+            if let Some(known) = target
+                .ancestors()
+                .skip(1)
+                .find(|path| registry.contains_discovered(path))
+            {
+                return Ok(Some(known.to_path_buf()));
+            }
+            if root.as_ref().is_some_and(|root| target.starts_with(root)) {
+                return Ok(root);
+            }
         }
-        Some(canonical)
+        Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+            "Unknown project: {}",
+            project.display()
+        )))
     }
 
     async fn workspace_root_path(&self) -> Option<PathBuf> {
@@ -654,10 +728,10 @@ impl Backend {
     /// or returns a typed `unsupported_since` error for git revs
     /// (deferred to v2 — see [`crate::diff`] module docs).
     pub async fn diff(&self, params: DiffParams) -> Result<DiffResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let routed_root = self
             .routed_root(params.project.as_deref())
-            .await
+            .await?
             .ok_or_else(|| tower_lsp::jsonrpc::Error {
                 code: tower_lsp::jsonrpc::ErrorCode::ServerError(-32001),
                 message: "loctree-lsp has no workspace root yet — wait for `initialized`".into(),
@@ -736,7 +810,7 @@ impl Backend {
     /// `symbol_scope_unimplemented` response with a hint to use
     /// `scope = "file"` instead.
     pub async fn semantic(&self, params: SemanticParams) -> Result<SemanticResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -818,8 +892,8 @@ impl Backend {
     /// Always succeeds at the LSP-error level — if AICX is missing,
     /// the response carries `status = "aicx_unavailable"` with a hint.
     pub async fn aicx(&self, params: AicxParams) -> Result<AicxResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
-        let routed_root = self.routed_root(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
+        let routed_root = self.routed_root(params.project.as_deref()).await?;
 
         let guard = routed
             .get()
@@ -851,7 +925,7 @@ impl Backend {
     /// unsaved) tree-sitter tree, while closed files keep the on-disk
     /// path. Capability JSON advertises `liveDocumentCache: true`.
     pub async fn ast_query(&self, params: AstQueryParams) -> Result<AstQueryResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -875,89 +949,32 @@ impl Backend {
         .map_err(ast_query_handler::to_lsp_error)
     }
 
-    /// Load snapshot from workspace with auto-scan and staleness detection.
-    ///
-    /// Pattern from MCP server:
-    /// - If no snapshot exists → auto-scan → load
-    /// - If snapshot is stale (git HEAD changed) → rescan → reload
-    /// - Otherwise → use existing snapshot
+    /// Join the shared acquisition path during startup as soon as the root
+    /// is known. Editor graph requests can join the same scan.
     async fn load_snapshot(&self) {
-        let root = self.workspace_root.read().await.clone();
-        let Some(root_path) = root else { return };
-        let path = PathBuf::from(&root_path);
-
-        match self.snapshot.load(&path).await {
-            Ok(()) => {
-                // Check if loaded snapshot is stale
-                let stale = if let Some(guard) = self.snapshot.get().await {
-                    guard
-                        .as_ref()
-                        .map(|loaded| is_snapshot_stale(&loaded.snapshot, &path))
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                if stale {
-                    tracing::info!("Snapshot stale, rescanning {}", root_path);
+        let Some(path) = self.workspace_root_path().await else {
+            return;
+        };
+        self.snapshot.require_query();
+        let requested_at = self.snapshot.start_load();
+        match run_scan(&path).await {
+            Ok(completion) => {
+                if completion
+                    .install_committed(&self.snapshot, &self.client, &path, requested_at)
+                    .await
+                {
                     self.client
-                        .log_message(MessageType::INFO, "loctree: snapshot stale, rescanning...")
+                        .log_message(MessageType::INFO, "loctree snapshot loaded")
                         .await;
-                    if let Ok(completion) = run_scan(&path).await {
-                        let _ = self.snapshot.load(&path).await;
-                        drop(completion);
-                    }
                 }
-
-                tracing::info!("Loaded snapshot from {}", root_path);
-                self.client
-                    .log_message(MessageType::INFO, "loctree snapshot loaded")
-                    .await;
             }
-            Err(crate::snapshot::SnapshotError::NotFound(_)) => {
-                // No snapshot exists — auto-scan the project
-                tracing::info!("No snapshot found, scanning {}...", root_path);
+            Err(error) => {
+                tracing::warn!("Snapshot startup failed: {error}");
                 self.client
-                    .log_message(MessageType::INFO, "loctree: no snapshot, scanning...")
-                    .await;
-
-                let completion = match run_scan(&path).await {
-                    Ok(completion) => completion,
-                    Err(e) => {
-                        tracing::warn!("Auto-scan failed: {}", e);
-                        self.client
-                            .log_message(
-                                MessageType::WARNING,
-                                format!("loctree auto-scan failed: {}", e),
-                            )
-                            .await;
-                        return;
-                    }
-                };
-
-                match self.snapshot.load(&path).await {
-                    Ok(()) => {
-                        tracing::info!("Snapshot loaded after auto-scan for {}", root_path);
-                        self.client
-                            .log_message(
-                                MessageType::INFO,
-                                "loctree snapshot loaded (auto-scanned)",
-                            )
-                            .await;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to load after scan: {}", e);
-                        self.client
-                            .log_message(MessageType::WARNING, format!("{}", e))
-                            .await;
-                    }
-                }
-                drop(completion);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load snapshot: {}", e);
-                self.client
-                    .log_message(MessageType::WARNING, format!("{}", e))
+                    .log_message(
+                        MessageType::WARNING,
+                        format!("loctree snapshot unavailable: {error}"),
+                    )
                     .await;
             }
         }
@@ -983,17 +1000,19 @@ impl Backend {
             self.refresh.sync_store(&root, &[], false).await;
             // The store can advance before subscription or while the OS is
             // batching events. Wake the existing watcher without scanning.
-            if let Some((pending, wake)) = self.watcher_reload.read().await.clone()
-                && let Some(guard) = self.snapshot.get().await
-                && let Some(loaded) = guard.as_ref()
-                && loaded.generation != 0
-                && loaded.generation < self.refresh.status().generation
+            if let Some(watcher) = self.watcher_reload.read().await.clone()
+                && watcher.status_reload
+                && checkout_changed(&self.snapshot, &root).await
             {
-                pending.mark_reload_only(&root);
-                let _ = wake.try_send(());
+                watcher.pending.mark_reload_only(&root);
+                let _ = watcher.wake.try_send(());
             }
         }
-        Ok(self.refresh.status_json())
+        let mut status = self.refresh.status_json();
+        if self.snapshot.needs_query() {
+            status["stale"] = serde_json::Value::Bool(true);
+        }
+        Ok(status)
     }
 
     async fn spawn_refresh_worker(&self) {
@@ -1014,16 +1033,21 @@ impl Backend {
     }
 
     async fn resolved_blast_title(&self, file_path: &str) -> Option<(String, u64)> {
-        let guard = self.snapshot.get().await?;
+        let routed = self.root_query_snapshot().await;
+        let guard = routed.get().await?;
         let loaded = guard.as_ref()?;
+        Some(Self::blast_title(loaded, file_path))
+    }
+
+    fn blast_title(loaded: &crate::snapshot::LoadedSnapshot, file_path: &str) -> (String, u64) {
         let key = blast::normalize(file_path);
         if let Some(title) = loaded.blast_titles.get(&key) {
-            return Some((title.clone(), loaded.generation));
+            return (title.clone(), loaded.generation);
         }
         let summary = blast::summarize(&loaded.workspace_root, &loaded.snapshot, file_path, true);
         let title = blast::format_blast(&summary);
         loaded.blast_titles.insert(key, title.clone());
-        Some((title, loaded.generation))
+        (title, loaded.generation)
     }
 
     /// Long-lived editor processes have been observed at 3.9 GB RSS after
@@ -1119,6 +1143,7 @@ impl Backend {
         // baseline before the reload — the previous "current"
         // snapshot becomes the new lastScan baseline.
         let diff_sessions = self.diff_sessions.clone();
+        let refresh = self.refresh.clone();
         let root_for_task = root.clone();
         let initial_scope = {
             let mode = self.workspace_mode.read().await;
@@ -1220,20 +1245,33 @@ impl Backend {
             watched.extend(attached);
         }
 
-        if calm
+        let status_reload = calm
             && strict_root_watch
             && active_roots.contains(&root)
             && crate::watcher::should_trigger_rescan(
                 &loctree::snapshot_db::checkout_dir(&root)
                     .join(loctree::snapshot_db::SNAPSHOT_DB_FILE),
                 &config,
-            )
-        {
-            *self.watcher_reload.write().await = Some((pending.clone(), event_wake.clone()));
+            );
+        *self.watcher_reload.write().await = Some(WatcherWake {
+            pending: pending.clone(),
+            wake: event_wake.clone(),
+            status_reload,
+        });
+        // Changes made between the first load and the subscription above
+        // sent no event.
+        for watch_root in &active_roots {
+            if calm {
+                pending.mark_reload_only(watch_root);
+            } else {
+                pending.mark(watch_root, false);
+            }
         }
+        let _ = event_wake.try_send(());
         let (scope_tx, mut scope_rx) = tokio_watch::channel(initial_scope);
         *self.watcher_scope_tx.write().await = Some(scope_tx.clone());
 
+        self.spawn_refresh_worker().await;
         let task = tokio::spawn(async move {
             // Move the watcher into the task so its lifetime tracks the
             // task. When the task ends (shutdown), the watcher drops and
@@ -1342,6 +1380,7 @@ impl Backend {
 
                             if request.reload_only && !request.fresh {
                                 if let Err(err) = state.load(&scan_root).await {
+                                    state.require_query();
                                     tracing::warn!(
                                         "loctree-lsp: checkout reload failed for {}: {err}",
                                         scan_root.display()
@@ -1354,12 +1393,23 @@ impl Backend {
                                     pending.mark_reload_only(&scan_root);
                                     let _ = event_wake.try_send(());
                                 } else {
+                                    if scan_root == root_for_task && !state.needs_query() {
+                                        refresh.request_reload(scan_root.clone());
+                                    }
                                     successes = successes.saturating_add(1);
                                 }
                                 continue;
                             }
 
-                            let completion = match run_scan_for_event(&scan_root, request.fresh).await {
+                            let previous = if request.fresh {
+                                state.get().await
+                                    .and_then(|loaded| loaded.as_ref()?.snapshot.committed_revision().cloned())
+                            } else {
+                                None
+                            };
+                            state.require_query();
+                            let requested_at = state.start_load();
+                            let completion = match run_scan_for_event(&scan_root, request.fresh, previous).await {
                                 Ok(completion) => {
                                     combined.files_processed = combined
                                         .files_processed
@@ -1384,22 +1434,16 @@ impl Backend {
                                 }
                             };
 
-                            rotate_last_scan(&state, &diff_sessions, &scan_root).await;
-                            if let Err(err) = state.load(&scan_root).await {
-                                tracing::warn!(
-                                    "loctree-lsp: workspace reload failed for {}: {err}",
-                                    scan_root.display()
-                                );
-                                last_error = Some(err.to_string());
-                                last_reason = prefer_enospc(
-                                    last_reason,
-                                    RescanFailureReason::from_error(&err),
-                                );
-                                pending.mark(&scan_root, true);
-                                let _ = event_wake.try_send(());
+                            if completion.snapshot.scan_warning().is_none() {
+                                rotate_last_scan(&state, &diff_sessions, &scan_root).await;
+                            }
+                            if !completion.install_committed(&state, &client, &scan_root, requested_at).await {
+                                successes = successes.saturating_add(1);
                                 continue;
                             }
-                            drop(completion);
+                            if scan_root == root_for_task && !state.needs_query() {
+                                refresh.request_reload(scan_root.clone());
+                            }
                             inputs.write().unwrap_or_else(|error| error.into_inner()).insert(scan_root.clone(), Arc::new(WatcherInputs::new(&scan_root)));
                             successes = successes.saturating_add(1);
 
@@ -1477,14 +1521,13 @@ impl Backend {
 
     /// Custom request handler for `loctree/contextAtlas`.
     ///
-    /// Returns a typed pointer to the Context Atlas materialized at
-    /// `<workspace_root>/.loctree/context-atlas/manifest.json`. Cards
-    /// are surfaced as paths only — agents read content from disk.
+    /// Returns pointers to compatible Context Atlas cards in the checkout
+    /// cache. Card text is available through `loctree/contextPack`.
     /// When the atlas is missing, the response carries `status: "missing"`
-    /// and `next_action: "loct auto"` so the caller can decide.
+    /// and a command to regenerate it.
     pub async fn context_atlas(&self, params: ContextAtlasParams) -> Result<ContextAtlasResponse> {
         // route via `params.project` when present.
-        let routed = self.routed_root(params.project.as_deref()).await;
+        let routed = self.routed_root(params.project.as_deref()).await?;
         let workspace_root = routed.ok_or_else(|| tower_lsp::jsonrpc::Error {
             code: tower_lsp::jsonrpc::ErrorCode::ServerError(-32001),
             message: "loctree-lsp has no workspace root yet — wait for `initialized`".into(),
@@ -1499,10 +1542,10 @@ impl Backend {
     /// same cursor/card semantics as MCP HTTP `/context_pack`, but reuses the
     /// already-loaded routed LSP snapshot instead of shelling out or scanning.
     pub async fn context_pack(&self, params: ContextPackParams) -> Result<ContextPackResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let routed_root = self
             .routed_root(params.project.as_deref())
-            .await
+            .await?
             .ok_or_else(|| tower_lsp::jsonrpc::Error {
                 code: tower_lsp::jsonrpc::ErrorCode::ServerError(-32001),
                 message: "loctree-lsp has no workspace root yet — wait for `initialized`".into(),
@@ -1561,7 +1604,7 @@ impl Backend {
     /// - `ServerError(-32001)` when no snapshot has loaded yet.
     pub async fn health(&self, params: HealthParams) -> Result<HealthResponse> {
         // route to per-workspace snapshot when `project` is set.
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -1594,7 +1637,7 @@ impl Backend {
     /// Errors:
     /// - `ServerError(-32001)` when no snapshot has loaded yet.
     pub async fn follow(&self, params: FollowParams) -> Result<FollowResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -1641,7 +1684,7 @@ impl Backend {
     /// Errors:
     /// - `ServerError(-32001)` when no snapshot has loaded yet.
     pub async fn body(&self, params: BodyParams) -> Result<BodyResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -1677,7 +1720,7 @@ impl Backend {
     /// Errors:
     /// - `ServerError(-32001)` when no snapshot has loaded yet.
     pub async fn find(&self, params: FindParams) -> Result<FindResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -1698,7 +1741,7 @@ impl Backend {
         // file/line set is identical to `loct occurrences` and the MCP
         // `find(mode=literal)` for the same snapshot.
         if params.mode.eq_ignore_ascii_case("literal") {
-            let base = self.routed_root(params.project.as_deref()).await;
+            let base = self.routed_root(params.project.as_deref()).await?;
             let literal = self.literal_cache.get_or_scan(
                 &loaded.snapshot,
                 base.as_deref(),
@@ -1769,7 +1812,7 @@ impl Backend {
     /// Errors:
     /// - `ServerError(-32001)` when no snapshot has loaded yet.
     pub async fn impact(&self, params: ImpactParams) -> Result<ImpactResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -1801,7 +1844,7 @@ impl Backend {
     /// - `ServerError(-32001)` when no snapshot has loaded yet.
     /// - `InvalidParams` when the target file is not present in the current snapshot.
     pub async fn slice(&self, params: SliceParams) -> Result<SliceResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -1873,7 +1916,7 @@ impl Backend {
         &self,
         params: SymbolContextParams,
     ) -> Result<SymbolContextResponse> {
-        let routed = self.routed_snapshot(params.project.as_deref()).await;
+        let routed = self.routed_snapshot(params.project.as_deref()).await?;
         let guard = routed
             .get()
             .await
@@ -1950,7 +1993,7 @@ impl Backend {
                 next_offset: None,
             }
         } else {
-            let base = self.routed_root(params.project.as_deref()).await;
+            let base = self.routed_root(params.project.as_deref()).await?;
             let literal = self.literal_cache.get_or_scan(
                 &loaded.snapshot,
                 base.as_deref(),
@@ -1968,7 +2011,7 @@ impl Backend {
         };
 
         // 4. Parent context — best-effort from the live tree, never fatal.
-        let parent_context = match self.routed_root(params.project.as_deref()).await {
+        let parent_context = match self.routed_root(params.project.as_deref()).await? {
             Some(root) => Some(symbol_context::build_parent_context(
                 &self.live_ast,
                 &root,
@@ -2112,7 +2155,8 @@ impl Backend {
         tracing::debug!("Analyzing: {}", file_path);
 
         let policy = self.severity.read().await.clone();
-        let diags = diagnostics::collect_diagnostics(&self.snapshot, file_path, &policy).await;
+        let routed = self.root_query_snapshot().await;
+        let diags = diagnostics::collect_diagnostics(&routed, file_path, &policy).await;
 
         // Cache and publish
         self.cached_diagnostics.insert(uri.clone(), diags.clone());
@@ -2126,13 +2170,11 @@ impl Backend {
 
     /// File header or a top-level export line. Other positions stay quiet
     /// so this hover does not compete with the language server.
-    async fn blast_hover_position(&self, file_path: &str, position: Position) -> bool {
-        let Some(guard) = self.snapshot.get().await else {
-            return false;
-        };
-        let Some(loaded) = guard.as_ref() else {
-            return false;
-        };
+    fn blast_hover_position(
+        loaded: &crate::snapshot::LoadedSnapshot,
+        file_path: &str,
+        position: Position,
+    ) -> bool {
         let Some(file) = loaded
             .snapshot
             .files
@@ -2212,6 +2254,7 @@ async fn apply_refresh_batch(
     coordinator.sync_store(&root, &applied, batch.reload).await;
     if batch.reload {
         if let Err(err) = snapshot.load(&root).await {
+            snapshot.require_query();
             tracing::warn!("loctree-lsp: save-path reload failed: {err}");
         } else {
             uris.extend(documents.iter().map(|entry| entry.key().clone()));
@@ -2224,7 +2267,11 @@ async fn apply_refresh_batch(
             continue;
         }
         let file_path = uri.path().to_string();
-        let diags = diagnostics::collect_diagnostics(snapshot, &file_path, &policy).await;
+        // The next completed reload will refresh open documents.
+        let Some(diags) = diagnostics::current_diagnostics(snapshot, &file_path, &policy).await
+        else {
+            continue;
+        };
         // A queued save can outlive did_close. Keep removal ordered with
         // the cache write, but never hold a DashMap guard across an await.
         {
@@ -2379,6 +2426,16 @@ impl LanguageServer for Backend {
         params: ExecuteCommandParams,
     ) -> Result<Option<serde_json::Value>> {
         match params.command.as_str() {
+            "loctree.openReport" => {
+                let result = match self.workspace_root_path().await {
+                    Some(root) => actions::cached_report_path(&root),
+                    None => Err(actions::CachedReportError::Unavailable),
+                };
+                Ok(Some(match result {
+                    Ok(path) => serde_json::json!({"ok": true, "report_path": path}),
+                    Err(error) => serde_json::json!({"ok": false, "reason": error.reason()}),
+                }))
+            }
             cmd if cmd == actions::OPEN_ATLAS_CARD_COMMAND => {
                 let Some(workspace_root) = self.workspace_root_path().await else {
                     let mut error = tower_lsp::jsonrpc::Error::invalid_params(
@@ -2515,17 +2572,17 @@ impl LanguageServer for Backend {
         // Get document content for symbol detection
         let content = self.documents.get(&uri).map(|doc| doc.clone());
 
-        // Get cached diagnostics for this file
-        let diagnostics_in_range: Vec<Diagnostic> = self
-            .cached_diagnostics
-            .get(&uri)
-            .map(|d| {
-                d.iter()
-                    .filter(|diag| ranges_overlap(&diag.range, &range))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let routed = self.root_query_snapshot().await;
+        if !routed.is_loaded().await || routed.needs_query() {
+            return Ok(None);
+        }
+        let policy = self.severity.read().await.clone();
+        let diagnostics_in_range: Vec<_> =
+            diagnostics::collect_diagnostics(&routed, file_path, &policy)
+                .await
+                .into_iter()
+                .filter(|diag| ranges_overlap(&diag.range, &range))
+                .collect();
 
         // Get workspace root for quickfix actions
         let workspace_root = self.workspace_root.read().await;
@@ -2543,7 +2600,7 @@ impl LanguageServer for Backend {
                         }
 
                         // Get cycle info from snapshot and add cycle refactors
-                        let cycles = self.snapshot.cycles_for_file(file_path).await;
+                        let cycles = routed.cycles_for_file(file_path).await;
                         for cycle in cycles {
                             let cycle_actions = actions::cycle_refactors(file_path, &cycle.files);
                             for action in cycle_actions {
@@ -2586,7 +2643,7 @@ impl LanguageServer for Backend {
         drop(workspace_root);
 
         // Add file-level refactoring actions
-        let consumers = self.snapshot.find_references(file_path, None).await;
+        let consumers = routed.find_references(file_path, None).await;
         let file_actions = actions::file_refactors(&uri, file_path, consumers.len());
         for action in file_actions {
             code_actions.push(CodeActionOrCommand::CodeAction(action));
@@ -2597,10 +2654,7 @@ impl LanguageServer for Backend {
             && let Some(symbol) = get_word_at_position(content, range.start)
         {
             // Find how many files import this symbol
-            let references = self
-                .snapshot
-                .find_references(file_path, Some(&symbol))
-                .await;
+            let references = routed.find_references(file_path, Some(&symbol)).await;
             let symbol_actions = actions::export_refactors(&symbol, &uri, references.len());
             for action in symbol_actions {
                 code_actions.push(CodeActionOrCommand::CodeAction(action));
@@ -2620,9 +2674,9 @@ impl LanguageServer for Backend {
         tracing::debug!("code_lens: {}", file_path);
 
         let text = self.documents.get(&uri).map(|doc| doc.clone());
+        let routed = self.root_query_snapshot().await;
         let lenses =
-            code_lens::code_lens_for_file_with_text(&self.snapshot, file_path, text.as_deref())
-                .await;
+            code_lens::code_lens_for_file_with_text(&routed, file_path, text.as_deref()).await;
         if lenses.is_empty() {
             Ok(None)
         } else {
@@ -2642,6 +2696,8 @@ impl LanguageServer for Backend {
             return Ok(lens);
         };
         let Some((title, generation)) = self.resolved_blast_title(&path).await else {
+            lens.command = None;
+            lens.data = None;
             return Ok(lens);
         };
         if let Some(data) = lens.data.as_mut() {
@@ -2657,12 +2713,17 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let file_path = uri.path().to_string();
-        if !self.blast_hover_position(&file_path, position).await {
-            return Ok(None);
-        }
-        let Some((title, _)) = self.resolved_blast_title(&file_path).await else {
+        let routed = self.root_query_snapshot().await;
+        let Some(guard) = routed.get().await else {
             return Ok(None);
         };
+        let Some(loaded) = guard
+            .as_ref()
+            .filter(|loaded| Self::blast_hover_position(loaded, &file_path, position))
+        else {
+            return Ok(None);
+        };
+        let (title, _) = Self::blast_title(loaded, &file_path);
         Ok(Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::PlainText,
@@ -2739,7 +2800,11 @@ async fn workspace_info(state: &SnapshotState, root: &Path, is_root: bool) -> Wo
     let canonical = workspaces::canonicalize(root);
     let snapshot_age_seconds = workspaces::snapshot_age(&canonical);
 
-    let guard = state.get().await;
+    let guard = if state.needs_query() {
+        None
+    } else {
+        state.get().await
+    };
     let (has_snapshot, files, languages) = match guard {
         Some(g) => match g.as_ref() {
             Some(loaded) => {
@@ -2767,21 +2832,20 @@ async fn workspace_info(state: &SnapshotState, root: &Path, is_root: bool) -> Wo
 /// own scan. Probe just the committed generation before decoding a graph.
 async fn checkout_changed(state: &SnapshotState, root: &Path) -> bool {
     let project = root.to_path_buf();
-    let probe = tokio::task::spawn_blocking(move || {
-        loctree::snapshot_db::CheckoutStore::open_read_only(&project)?
-            .map(|store| store.generation())
-            .transpose()
-    })
-    .await;
+    let probe =
+        tokio::task::spawn_blocking(move || crate::snapshot::checkout_revision(&project)).await;
     match probe {
-        Ok(Ok(Some(generation))) => {
-            state
-                .get()
-                .await
-                .and_then(|guard| guard.as_ref().map(|loaded| loaded.generation))
-                != Some(generation)
-        }
-        Ok(Ok(None)) => false,
+        Ok(Ok(Some(revision))) => !state.get().await.is_some_and(|guard| {
+            guard
+                .as_ref()
+                .and_then(|loaded| loaded.snapshot.committed_revision())
+                == Some(&revision)
+        }),
+        Ok(Ok(None)) => state.get().await.is_some_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|loaded| loaded.snapshot.committed_revision().is_some())
+        }),
         // Let the normal load and backoff path handle read errors.
         Ok(Err(_)) | Err(_) => true,
     }
@@ -2801,58 +2865,74 @@ fn prefer_enospc(current: RescanFailureReason, next: RescanFailureReason) -> Res
 /// prevents stdout pollution (LSP uses stdio for JSON-RPC).
 struct ScanCompletion {
     stats: ScanStats,
-    _lease: loctree::snapshot::store::LeaseHandle,
+    snapshot: Snapshot,
 }
 
 impl ScanCompletion {
     fn from_snapshot(snapshot: Snapshot) -> Self {
         let total_files = snapshot.metadata.file_count.max(snapshot.files.len());
-        let completion = Self {
+        Self {
             stats: ScanStats {
                 files_processed: total_files,
                 total_files,
             },
-            _lease: snapshot.cache_lease.clone(),
-        };
-        // Keep only the generation lease while SnapshotState deserializes the
-        // replacement. Holding both full graphs here doubles peak memory.
-        drop(snapshot);
-        completion
+            snapshot,
+        }
+    }
+
+    async fn install_committed(
+        self,
+        state: &SnapshotState,
+        client: &Client,
+        root: &Path,
+        requested_at: u64,
+    ) -> bool {
+        if let Some(warning) = self.snapshot.scan_warning() {
+            client.log_message(MessageType::WARNING, warning).await;
+            drop(self);
+            crate::memory::release_unused_allocator_memory();
+            return false;
+        }
+        state
+            .install_query(root, self.snapshot, requested_at)
+            .await
+            .is_ok()
     }
 }
 
 async fn run_scan(project: &Path) -> anyhow::Result<ScanCompletion> {
-    run_scan_for_event(project, false).await
+    run_scan_for_event(project, false, None).await
 }
 
-async fn run_scan_for_event(project: &Path, fresh: bool) -> anyhow::Result<ScanCompletion> {
+async fn run_scan_for_event(
+    project: &Path,
+    fresh: bool,
+    previous: Option<loctree::snapshot_db::SnapshotRevision>,
+) -> anyhow::Result<ScanCompletion> {
     let project = project.to_path_buf();
+    let deadline = loctree::snapshot::snapshot_wait_deadline();
+    let request = loctree::snapshot::QueryScanRequest::observe(&project);
     tokio::task::spawn_blocking(move || {
         // LSP receives an explicit workspace root from the client. Treat that
         // path as authoritative so non-git folders do not fall back to the
         // daemon process CWD and write the snapshot under the wrong project id.
-        let snapshot = loctree::snapshot::acquire_snapshot(
+        let snapshot = loctree::snapshot::acquire_snapshot_for_request(
             std::slice::from_ref(&project),
             loctree::snapshot::SnapshotReusePolicy::Strict,
             &loctree::snapshot::AcquireOptions {
-                fresh,
+                fresh: fresh && previous.is_none(),
+                refresh_after: previous,
                 quiet: true,
                 print_scan_summary: false,
                 strategy: loctree::snapshot::SnapshotRootStrategy::Exact,
                 ..Default::default()
             },
+            deadline,
+            Some(&request),
+            || Ok(()),
         )
         .map_err(|e| anyhow::anyhow!("Scan failed: {}", e))?;
-        let completion = ScanCompletion::from_snapshot(snapshot);
-
-        let released = crate::memory::release_unused_allocator_memory();
-        if released > 0 {
-            tracing::debug!(
-                allocator_bytes_released = released,
-                "released unused allocator pages after workspace scan"
-            );
-        }
-        Ok(completion)
+        Ok(ScanCompletion::from_snapshot(snapshot))
     })
     .await?
 }
@@ -3061,6 +3141,53 @@ mod refresh_worker_tests {
         assert_eq!(backend.status(None).await.unwrap()["stale"], true);
     }
 
+    /// While a newer scan is still needed, the known problems stay on screen.
+    #[tokio::test]
+    async fn a_save_during_a_pending_scan_keeps_the_known_problems() {
+        use crate::refresh::{RefreshBatch, SavedFile, content_digest};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Snapshot::new(vec![root.display().to_string()])
+            .save(&root)
+            .unwrap();
+        let (service, _socket) =
+            tower_lsp::LspService::new(|client| Backend::with_root(client, root.clone()));
+        let backend = service.inner();
+        backend.snapshot.load(&root).await.unwrap();
+        let path = root.join("a.ts");
+        let uri = Url::from_file_path(&path).unwrap();
+        let known = vec![Diagnostic {
+            message: "known problem".into(),
+            ..Default::default()
+        }];
+        backend.documents.insert(uri.clone(), "text".into());
+        backend
+            .cached_diagnostics
+            .insert(uri.clone(), known.clone());
+        backend.snapshot.require_query();
+        apply_refresh_batch(
+            &backend.refresh,
+            &backend.snapshot,
+            &backend.client,
+            &backend.severity,
+            &backend.cached_diagnostics,
+            &backend.documents,
+            RefreshBatch {
+                files: vec![SavedFile {
+                    root: root.clone(),
+                    uri: uri.clone(),
+                    path,
+                    digest: content_digest("text"),
+                }],
+                reload: false,
+                root: Some(root.clone()),
+            },
+        )
+        .await;
+        let shown = backend.cached_diagnostics.get(&uri).unwrap().clone();
+        assert_eq!(shown, known);
+    }
+
     #[tokio::test]
     async fn worker_tracks_open_documents_and_updates_backend_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -3129,13 +3256,12 @@ mod capability_tests {
     #[test]
     #[cfg(unix)]
     fn scan_completion_keeps_disk_generation_pinned_after_graph_is_dropped() {
-        // A read-only legacy fixture exercises a real shared lease without
-        // changing process environment or writing to the global cache.
+        // A cached JSON fixture exercises the shared lease on the publication.
         let project = tempfile::tempdir().expect("project");
         let root = project.path().canonicalize().expect("canonical root");
-        let config = root.join(".loctree");
-        std::fs::create_dir(&config).expect("fixture config directory");
-        let path = config.join("snapshot.json");
+        let path = Snapshot::snapshot_path(&root);
+        std::fs::create_dir_all(path.parent().expect("cache bucket"))
+            .expect("fixture cache directory");
         let snapshot = Snapshot::new(vec![root.display().to_string()]);
         std::fs::write(
             &path,

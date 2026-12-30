@@ -138,7 +138,7 @@ DESCRIPTION:
                   child when its watcher parent exits.
       --report    Foreground watcher + in-process HTTP server on
                   `127.0.0.1:<--port>` (default 5075) serving
-                  `.loctree/report.html`. The report is re-rendered
+                  the checkout cache. The report is re-rendered
                   after every snapshot save; rapid file events are
                   naturally throttled by `loct report --output ...`
                   child concurrency.
@@ -413,6 +413,12 @@ DEFAULT vs --discover:
     Use `--regex` for real patterns (metacharacters). `--discover` opts into
     the broad symbol/parameter/semantic candidate engine.
 
+TEXT COVERAGE:
+    A zero with readable inputs exits 0 and applies to the scanned files.
+    Private, ignored and binary files are listed as intentional exclusions.
+    A zero with a read or UTF-8 decoding failure exits 1. In JSON, check
+    absence_trustworthy_for_scanned in literal_trust or regex_trust.
+
 OPTIONS:
     --literal            Explicit alias for default literal truth mode
     --preset cursor      Add cursor terms and a Swift surface audit; query optional
@@ -545,8 +551,8 @@ INSTEAD OF PIPES:
     grep PAT F          -> loct find PAT --file F
     grep -E PAT F       -> loct find PAT --file F --regex
 
-    -c counts identifier occurrences, not matching lines. --paths-only keeps
-    the header, coverage and counters, then prints each matching path once.
+    -c counts identifier occurrences, not matching lines. When there are hits,
+    --paths-only prints coverage and counters, then each matching path once.
     --limit/--offset page files instead of occurrences in --paths-only mode;
     --json adds files/files_page. --paths-only and -c are mutually exclusive.
     For a file-scoped query use find: regex --file scoping is supported.
@@ -1901,10 +1907,14 @@ CLEAN OPTIONS:
                            may be combined with --older-than or --max-size
     --project <DIR>        Only clean cache for a specific project
     --older-than <DAYS>d   Only remove entries older than N days (e.g., 7d, 30d)
-    --max-size <SIZE>      Cap total cache size across projects, checkouts, and blobs;
-                           keeps the newest indexes that fit
-                           (e.g., 1GB, 500MB, 250M, or plain bytes); fails
-                           closed if inventory, recency, or size is incomplete,
+    --max-size <SIZE>      Cap cache size across projects, checkouts, blobs, and objects.
+                           Keeps the newest indexes that fit. Sizes are decimal
+                           (1KB = 1000 bytes, 1MB = 1000KB, 1GB = 1000MB);
+                           e.g., 1GB, 500MB, 250M, or a plain byte count.
+                           Without --older-than, an unreachable budget removes
+                           every available index and reports what remains.
+                           Measures again after removal to verify the budget.
+                           Fails if inventory, recency, or size is incomplete,
                            or if a bucket lock cannot be acquired while a
                            concurrent scan/write holds the snapshot cache lock
     --force, -f            Skip confirmation prompt

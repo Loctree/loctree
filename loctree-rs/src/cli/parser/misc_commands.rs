@@ -787,10 +787,12 @@ CLEAN OPTIONS:
                            may be combined with --older-than or --max-size
     --project <DIR>        Only clean cache for a specific project
     --older-than <DAYS>d   Only remove entries older than N days (e.g., 7d, 30d)
-    --max-size <SIZE>      Cap total cache size across projects, checkouts, and blobs;
-                           keeps the newest indexes that fit
-                           (e.g., 1GB, 500MB, 250M, or plain bytes); fails
-                           closed if inventory, recency, or size is incomplete
+    --max-size <SIZE>      Cap cache size across projects, checkouts, blobs, and objects.
+                           Keeps the newest indexes that fit. Sizes are decimal
+                           (1KB = 1000 bytes, 1MB = 1000KB, 1GB = 1000MB);
+                           e.g., 1GB, 500MB, 250M, or a plain byte count.
+                           Measures again after removal to verify the budget.
+                           Fails if inventory, recency, or size is incomplete
     --force, -f            Skip confirmation prompt
 
 EXAMPLES:

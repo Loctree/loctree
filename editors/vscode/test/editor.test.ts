@@ -17,10 +17,13 @@ const commands = new Map<string, Handler>();
 let receive: Handler;
 let page: { rows: { path: string; line: number }[] };
 const opened: string[] = [];
+const externallyOpened: string[] = [];
+const errors: string[] = [];
 const lines: number[] = [];
 const settings = new Map<string, unknown>();
 const host = {
     commands: { registerCommand: (name: string, handler: Handler) => commands.set(name, handler) },
+    env: { openExternal: async (uri: vscode.Uri) => externallyOpened.push(uri.fsPath) },
     ViewColumn: { Beside: 2 },
     TextEditorRevealType: { InCenter: 1 },
     Position: class { constructor(public line: number) {} },
@@ -34,7 +37,9 @@ const host = {
                 postMessage(message: typeof page) { page = message; },
             },
         }),
-        showWarningMessage() {},
+        showWarningMessage: (message: string) => { errors.push(message); },
+        showErrorMessage: (message: string) => { errors.push(message); },
+        showInformationMessage() {},
         showInputBox: async () => '(function_item) @fn',
         showTextDocument: async () => ({
             revealRange: (range: vscode.Range) => lines.push(range.start.line),
@@ -71,31 +76,102 @@ const { createLanguageClient } = require('../src/client') as typeof import('../s
 loader._load = original;
 
 test('startup recognizes legacy cache after a database miss', async (t) => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'loctree-startup-')));
-    const cache = path.join(root, 'cache');
+    const fixture = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'loctree-startup-')));
+    const root = path.join(fixture, 'project');
+    const cache = path.join(fixture, 'cache');
+    fs.mkdirSync(root);
+    fs.mkdirSync(path.join(fixture, '.git'));
     const old = process.env.LOCT_CACHE_DIR;
     t.after(() => {
         if (old === undefined) delete process.env.LOCT_CACHE_DIR;
         else process.env.LOCT_CACHE_DIR = old;
-        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(fixture, { recursive: true, force: true });
     });
     process.env.LOCT_CACHE_DIR = cache;
     const id = createHash('sha256').update(root).digest('hex').slice(0, 16);
     const signal = () => hasProjectSignal(Uri.file(root), root);
     assert.equal(await signal(), false);
-    const db = path.join(cache, 'checkouts', id, 'snapshot-v15.db');
-    fs.mkdirSync(path.dirname(db), { recursive: true });
-    fs.writeFileSync(db, '');
-    assert.equal(await signal(), true);
-    fs.unlinkSync(db);
+    const checkout = path.join(cache, 'checkouts', id);
+    fs.mkdirSync(checkout, { recursive: true });
+    fs.writeFileSync(path.join(checkout, 'snapshot-v123.db-wal'), '');
+    assert.equal(await signal(), false);
+    for (const name of ['snapshot-v15.db', 'snapshot-v123.db']) {
+        const db = path.join(checkout, name);
+        fs.writeFileSync(db, '');
+        assert.equal(await signal(), true);
+        fs.unlinkSync(db);
+    }
     const legacy = path.join(cache, 'projects', id, 'snapshot.json');
     fs.mkdirSync(path.dirname(legacy), { recursive: true });
     fs.writeFileSync(legacy, '{}');
     assert.equal(await signal(), true);
-    process.env.LOCT_CACHE_DIR = 'custom';
     fs.mkdirSync(path.join(root, 'custom'));
     fs.writeFileSync(path.join(root, 'custom', 'snapshot.json'), '{}');
-    assert.equal(await signal(), true);
+    const messages: string[] = [];
+    for (const refused of ['custom', path.join(root, 'custom'), cache + '/../cache']) {
+        process.env.LOCT_CACHE_DIR = refused;
+        assert.equal(await hasProjectSignal(Uri.file(root), root, (message) => messages.push(message)), false);
+        assert.ok(messages.at(-1)?.includes(refused));
+    }
+});
+
+test('opening a report uses only the workspace server reply', async (t) => {
+    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'loctree-report-'));
+    t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+    const root = path.join(fixture, 'project');
+    const localDir = path.join(root, '.loctree');
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.writeFileSync(path.join(localDir, 'report.html'), '<h1>Project file</h1>');
+    let reportPath: string | undefined;
+    const gateway = {
+        report: async () => ({ ok: reportPath !== undefined, report_path: reportPath }),
+    };
+    registerCommands(
+        { subscriptions: [] } as unknown as vscode.ExtensionContext,
+        { appendLine() {} } as unknown as vscode.OutputChannel,
+        root, gateway as unknown as Parameters<typeof registerCommands>[3], () => {}
+    );
+
+    const openReport = commands.get('loctree.openReport')!;
+    await openReport(undefined);
+    assert.deepEqual(externallyOpened, []);
+
+    reportPath = path.join(fixture, 'cache', 'report.html');
+    await openReport(undefined);
+    assert.deepEqual(externallyOpened, [reportPath]);
+});
+
+test('a server without the report command gets a plain request to update', async () => {
+    const refusal = 'loctree-lsp does not handle executeCommand `loctree.openReport`';
+    const gateway = {
+        report: async () => { throw Object.assign(new Error(refusal), { code: -32602 }); },
+    };
+    registerCommands(
+        { subscriptions: [] } as unknown as vscode.ExtensionContext,
+        { appendLine() {} } as unknown as vscode.OutputChannel,
+        process.cwd(), gateway as unknown as Parameters<typeof registerCommands>[3], () => {}
+    );
+    errors.length = 0;
+    await commands.get('loctree.openReport')!(undefined);
+    assert.equal(errors.length, 1);
+    assert.doesNotMatch(errors[0], /executeCommand/);
+    assert.match(errors[0], /update|version/i);
+});
+
+test('a report from another version asks for matching CLI and server versions', async () => {
+    const gateway = {
+        report: async () => ({ ok: false, reason: 'version_mismatch' }),
+    };
+    registerCommands(
+        { subscriptions: [] } as unknown as vscode.ExtensionContext,
+        { appendLine() {} } as unknown as vscode.OutputChannel,
+        process.cwd(), gateway as unknown as Parameters<typeof registerCommands>[3], () => {}
+    );
+    errors.length = 0;
+    await commands.get('loctree.openReport')!(undefined);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /another version/);
+    assert.match(errors[0], /Update `loct` and the Loctree server/);
 });
 
 test('impact, slice and paged AST rows navigate within the requesting workspace', async (t) => {

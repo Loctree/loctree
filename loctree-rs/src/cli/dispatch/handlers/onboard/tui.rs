@@ -17,8 +17,8 @@ use super::integrations::{
     inspect_integrations, resolve_home_dir,
 };
 use crate::config::{
-    ConfigScope, OnboardingPreferences, parse_cache_age, parse_cache_size, render_onboarding_toml,
-    save_onboarding_config, user_config_dir,
+    ConfigScope, OnboardingPreferences, parse_cache_age, parse_cache_size,
+    render_scoped_onboarding_toml, save_scoped_onboarding_config, user_config_dir,
 };
 
 /// Choice returned by the first-run bare `loct` prompt.
@@ -284,7 +284,7 @@ pub fn run_tui_wizard(
                     Key::Char('b') => step = 1,
                     Key::Char('q') | Key::Escape => return Ok(TuiOutcome::Cancelled),
                     Key::Char('f') | Key::Char('F') => {
-                        match save_onboarding_config(target_path, &prefs, true) {
+                        match save_scoped_onboarding_config(scope, target_path, &prefs, true) {
                             Ok(toml) => {
                                 saved_config = Some((
                                     target_path.display().to_string(),
@@ -331,7 +331,7 @@ pub fn run_tui_wizard(
                     }
                     Key::Enter | Key::Char(' ') | Key::ArrowLeft | Key::ArrowRight => {
                         if selected_row == 6 {
-                            match save_onboarding_config(target_path, &prefs, true) {
+                            match save_scoped_onboarding_config(scope, target_path, &prefs, true) {
                                 Ok(toml) => {
                                     saved_config = Some((
                                         target_path.display().to_string(),
@@ -594,6 +594,9 @@ fn render_section_3(
         ConfigScope::User => format!("user ({user_path})"),
         ConfigScope::Project => format!("project ({project_path})"),
     };
+    if scope == ConfigScope::Project {
+        println!("  Cache retention applies only in user configuration.");
+    }
     let rows = [
         ("1. Config scope", scope_value),
         ("2. cache.auto_clean", prefs.auto_clean.to_string()),
@@ -643,7 +646,7 @@ fn render_section_3(
         println!("  {}", style(msg).red().bold());
     }
 
-    if let Ok(preview) = render_onboarding_toml(None, prefs, true) {
+    if let Ok(preview) = render_scoped_onboarding_toml(scope, None, prefs, true) {
         println!();
         println!("  {}", style("Live config.toml preview:").dim());
         for line in preview.lines() {

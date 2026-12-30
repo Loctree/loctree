@@ -18,11 +18,7 @@ use tempfile::TempDir;
 
 /// Example monorepo shape: root + apps/web + apps/api/src + packages/ui.
 ///
-/// Each `.loctree/` carries a `snapshot.json` marker so discovery
-/// treats the parent as a real addressable sub-project. Empty
-/// `.loctree/` markers are intentionally skipped — that contract is
-/// covered by `discover_skips_empty_loctree_marker_without_snapshot`
-/// in the workspaces module unit tests.
+/// Each `.loctree/` carries a config file so the parent is addressable.
 fn fake_monorepo() -> TempDir {
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path();
@@ -38,7 +34,7 @@ fn fake_monorepo() -> TempDir {
     ] {
         let dir = parent.join(".loctree");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("snapshot.json"), b"{}").unwrap();
+        std::fs::write(dir.join("config.toml"), b"").unwrap();
     }
     temp
 }
@@ -151,17 +147,14 @@ fn workspaces_response_serializes_root_first_then_subs() {
     assert_eq!(arr[1]["is_root"], false);
 }
 
-/// A real snapshot saved into a sub-project's `.loctree/` should be
-/// loadable independently — proves per-workspace ownership.
+/// A cached snapshot makes its sub-project discoverable and loadable.
 #[tokio::test]
 async fn subproject_snapshot_loads_independently() {
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path();
     let sub = root.join("apps/web");
-    std::fs::create_dir_all(sub.join(".loctree")).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
 
-    // Save a sub-project snapshot through the canonical Save API so
-    // it lands in the global cache keyed off `sub`.
     let mut snapshot = Snapshot::new(vec![sub.display().to_string()]);
     snapshot.files = vec![FileAnalysis {
         path: "src/lib.rs".into(),
@@ -169,6 +162,10 @@ async fn subproject_snapshot_loads_independently() {
     }];
     snapshot.save(&sub).expect("save sub snapshot");
 
+    assert_eq!(
+        discover_loctree_dirs(root, 4),
+        vec![sub.canonicalize().expect("canonical sub-project")]
+    );
     let loaded = Snapshot::load(&sub).expect("load sub snapshot");
     assert_eq!(loaded.files.len(), 1);
     assert_eq!(loaded.files[0].path, "src/lib.rs");

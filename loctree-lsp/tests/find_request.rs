@@ -861,6 +861,54 @@ fn scan_literal_matches_shared_scanner_on_disk() {
 }
 
 #[test]
+fn literal_coverage_reports_unreadable_snapshot_files() {
+    let dir = tempfile::tempdir().expect("temp project");
+    std::fs::write(dir.path().join("binary.rs"), [0, 0xff]).expect("binary fixture");
+    std::fs::write(dir.path().join("broken.rs"), [0xff]).expect("invalid UTF-8 fixture");
+    let mut snapshot = Snapshot::new(vec![dir.path().display().to_string()]);
+    for path in ["binary.rs", "broken.rs"] {
+        snapshot
+            .files
+            .push(serde_json::from_value(serde_json::json!({ "path": path })).unwrap());
+    }
+
+    let scan = || {
+        find::scan_literal(
+            &snapshot,
+            Some(dir.path()),
+            "absent_probe",
+            ScanOptions::default(),
+            FileScope::default(),
+        )
+    };
+    let incomplete = scan();
+    assert!(!incomplete.universe.scan_complete);
+    assert_eq!(incomplete.universe.indexed_files, 2);
+    assert_eq!(incomplete.universe.scanned_files, 0);
+    assert!(
+        incomplete
+            .coverage_line
+            .contains("Could not read: 1 file (broken.rs)")
+    );
+    assert!(
+        incomplete
+            .coverage_line
+            .contains("Not searched on purpose: 1 binary file (binary.rs)")
+    );
+    std::fs::write(dir.path().join("broken.rs"), "pub fn present() {}").unwrap();
+    let complete = scan();
+    assert!(complete.universe.scan_complete);
+    assert_eq!(complete.universe.scanned_files, 1);
+    let response = find::build_literal_response(complete, Vec::new(), &literal_params());
+    let json = serde_json::to_value(response).unwrap();
+    assert_eq!(
+        json["literal_trust"]["absence_trustworthy_for_scanned"],
+        true
+    );
+    assert_eq!(json["literal_trust"]["absolute_absence_trustworthy"], false);
+}
+
+#[test]
 fn literal_scan_cache_matches_direct_scan_and_invalidates_on_edit() {
     // The cache must (1) return the same result as a direct scan and a stable
     // result across repeated calls on unchanged disk, and (2) invalidate when

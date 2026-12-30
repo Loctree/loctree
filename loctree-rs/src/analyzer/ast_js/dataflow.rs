@@ -913,6 +913,25 @@ pub fn propagate_ipc_calls(
     }
     for (i, line, value, sink) in hits {
         let file = &mut analyses[i];
+        if let Some(inputs) = &mut file.scan_reuse {
+            match sink {
+                Sink::Invoke => {
+                    inputs
+                        .command_calls
+                        .get_or_insert_with(|| file.command_calls.clone());
+                }
+                Sink::Listen => {
+                    inputs
+                        .event_listens
+                        .get_or_insert_with(|| file.event_listens.clone());
+                }
+                Sink::Emit => {
+                    inputs
+                        .event_emits
+                        .get_or_insert_with(|| file.event_emits.clone());
+                }
+            }
+        }
         if sink == Sink::Invoke {
             let (plugin, name) = value
                 .strip_prefix("plugin:")

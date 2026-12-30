@@ -41,14 +41,6 @@ pub(crate) struct CfgTestExternalMod {
     pub(crate) name_offset: usize,
 }
 
-/// Names of external `#[cfg(test)] mod name;` declarations.
-pub(crate) fn cfg_test_external_module_names(content: &str) -> Vec<String> {
-    cfg_test_external_mod_decls(content)
-        .into_iter()
-        .map(|decl| decl.name)
-        .collect()
-}
-
 /// External `#[cfg(test)] mod name;` items, with the path that belongs to
 /// each one. `strip_cfg_test_modules` still removes the item from production
 /// text so that path cannot attach to the next declaration. This walk reads
@@ -214,7 +206,7 @@ fn skip_comment(content: &str, i: usize) -> Option<usize> {
                 j += 1;
             }
         }
-        return Some(j.min(bytes.len()));
+        return Some(if depth == 0 { j } else { bytes.len() });
     }
     None
 }
@@ -280,44 +272,43 @@ fn skip_rust_string(content: &str, i: usize) -> Option<usize> {
     None
 }
 
-fn skip_char_literal(content: &str, i: usize) -> Option<usize> {
-    let bytes = content.as_bytes();
-    if i >= bytes.len() || bytes[i] != b'\'' {
+pub(crate) fn skip_char_literal(content: &str, i: usize) -> Option<usize> {
+    let mut chars = content.get(i..)?.chars();
+    consume_char_literal(&mut chars)?;
+    Some(content.len() - chars.as_str().len())
+}
+
+fn consume_char_literal(chars: &mut impl Iterator<Item = char>) -> Option<()> {
+    if chars.next()? != '\'' {
         return None;
     }
-    let mut j = i + 1;
-    if j >= bytes.len() {
-        return None;
-    }
-    if bytes[j] == b'\\' {
-        j += 1;
-        if j >= bytes.len() {
-            return None;
-        }
-        if bytes[j] == b'u' && j + 1 < bytes.len() && bytes[j + 1] == b'{' {
-            j += 2;
-            while j < bytes.len() && bytes[j] != b'}' {
-                j += 1;
+    match chars.next()? {
+        '\\' => match chars.next()? {
+            'x' => {
+                if !chars.next()?.is_ascii_hexdigit() || !chars.next()?.is_ascii_hexdigit() {
+                    return None;
+                }
             }
-            if j < bytes.len() && bytes[j] == b'}' {
-                j += 1;
-            } else {
-                return None;
+            'u' if chars.next()? == '{' => {
+                // Underscores have no length limit. Consume only the escape's
+                // character run, without allocating or scanning past invalid input.
+                let mut digits = 0;
+                loop {
+                    match chars.next()? {
+                        '}' if digits > 0 => break,
+                        '_' => {}
+                        ch if ch.is_ascii_hexdigit() && digits < 6 => digits += 1,
+                        _ => return None,
+                    }
+                }
             }
-        } else {
-            j += 1;
-        }
-    } else if bytes[j] == b'\'' {
-        return None;
-    } else {
-        let ch = content[j..].chars().next()?;
-        j += ch.len_utf8();
+            '\'' | '"' | '\\' | 'n' | 'r' | 't' | '0' => {}
+            _ => return None,
+        },
+        '\'' | '\n' | '\r' | '\t' => return None,
+        _ => {}
     }
-    if j < bytes.len() && bytes[j] == b'\'' {
-        Some(j + 1)
-    } else {
-        None
-    }
+    (chars.next()? == '\'').then_some(())
 }
 
 fn skip_ws_and_comments(content: &str, mut i: usize) -> usize {
@@ -934,48 +925,27 @@ pub(super) fn strip_cfg_attributes(s: &str) -> String {
 
 /// Strip both line comments and block comments (/* */) from Rust source code.
 /// This prevents false positives where type names are mentioned in comments.
-pub(super) fn strip_comments(content: &str) -> String {
-    let mut result = String::new();
-    let mut chars = content.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '/' {
-            match chars.peek() {
-                Some('/') => {
-                    // Line comment - skip until newline
-                    chars.next(); // consume second '/'
-                    while let Some(&next) = chars.peek() {
-                        if next == '\n' {
-                            result.push('\n'); // preserve newline for line counting
-                            chars.next();
-                            break;
-                        }
-                        chars.next();
-                    }
-                    continue;
+/// Mask Rust comments while preserving literals, byte offsets and line breaks.
+pub(crate) fn strip_comments(content: &str) -> String {
+    let mut masked = content.as_bytes().to_vec();
+    let mut cursor = 0;
+    while cursor < masked.len() {
+        if let Some(end) = skip_comment(content, cursor) {
+            for byte in &mut masked[cursor..end] {
+                if *byte != b'\n' && *byte != b'\r' {
+                    *byte = b' ';
                 }
-                Some('*') => {
-                    // Block comment - skip until */
-                    chars.next(); // consume '*'
-                    let mut prev_star = false;
-                    for next in chars.by_ref() {
-                        if prev_star && next == '/' {
-                            break;
-                        }
-                        prev_star = next == '*';
-                        // Preserve newlines for line counting
-                        if next == '\n' {
-                            result.push('\n');
-                        }
-                    }
-                    continue;
-                }
-                _ => {}
             }
+            cursor = end;
+        } else if let Some(end) =
+            skip_rust_string(content, cursor).or_else(|| skip_char_literal(content, cursor))
+        {
+            cursor = end;
+        } else {
+            cursor += 1;
         }
-        result.push(ch);
     }
-    result
+    String::from_utf8(masked).expect("masking comments preserves UTF-8")
 }
 
 /// Replace string and raw-string literal BODIES with spaces, line-preserving.
@@ -1382,147 +1352,9 @@ pub(crate) fn strip_quote_macro_bodies(content: &str) -> String {
 /// anything that does not close this way — in particular a lifetime
 /// (`'a`, `'static`) never has a bare closing `'` and is left alone.
 pub(super) fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    if chars.get(i) == Some(&'\\') {
-        i += 1;
-        match chars.get(i) {
-            Some('u') if chars.get(i + 1) == Some(&'{') => {
-                i += 2;
-                while chars.get(i).is_some_and(|c| *c != '}') {
-                    i += 1;
-                }
-                if chars.get(i) == Some(&'}') {
-                    i += 1;
-                } else {
-                    return None;
-                }
-            }
-            Some(_) => i += 1,
-            None => return None,
-        }
-    } else {
-        i += 1;
-    }
-    if chars.get(i) == Some(&'\'') {
-        Some(i)
-    } else {
-        None
-    }
-}
-
-/// Drop Rust comments that sit outside string and character literals.
-///
-/// A comment is whitespace: it becomes one space so adjacent tokens do not
-/// glue together. Text inside literals is copied unchanged, including
-/// comment-like sequences and raw-string payloads. Lifetimes are not
-/// character literals and are left alone.
-pub(super) fn strip_rust_comments_outside_literals(content: &str) -> String {
-    let chars: Vec<char> = content.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(content.len());
-    let mut i = 0usize;
-    while i < n {
-        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
-            out.push(' ');
-            i += 2;
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
-            out.push(' ');
-            i += 2;
-            let mut depth = 1usize;
-            while i < n && depth > 0 {
-                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if let Some(end) = rust_literal_end(&chars, i) {
-            for &c in &chars[i..end] {
-                out.push(c);
-            }
-            i = end;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-/// Exclusive end of a string, raw string, byte string, or char literal
-/// starting at `start`. `None` for lifetimes and ordinary identifiers.
-fn rust_literal_end(chars: &[char], start: usize) -> Option<usize> {
-    let mut j = start;
-    if chars.get(j) == Some(&'b') {
-        j += 1;
-    }
-    if chars.get(j) == Some(&'r') {
-        let mut k = j + 1;
-        let mut hashes = 0usize;
-        while chars.get(k) == Some(&'#') {
-            hashes += 1;
-            k += 1;
-        }
-        if chars.get(k) == Some(&'"') {
-            let mut i = k + 1;
-            while i < chars.len() {
-                if chars[i] == '"' {
-                    let mut m = i + 1;
-                    let mut seen = 0usize;
-                    while seen < hashes && chars.get(m) == Some(&'#') {
-                        seen += 1;
-                        m += 1;
-                    }
-                    if seen == hashes {
-                        return Some(m);
-                    }
-                }
-                i += 1;
-            }
-            return Some(chars.len());
-        }
-    }
-    if chars.get(start) == Some(&'b') && chars.get(start + 1) == Some(&'"') {
-        return Some(scan_escaped_string(chars, start + 2));
-    }
-    if chars.get(start) == Some(&'"') {
-        return Some(scan_escaped_string(chars, start + 1));
-    }
-    if chars.get(start) == Some(&'\'') {
-        return char_literal_end(chars, start).map(|end| end + 1);
-    }
-    None
-}
-
-fn scan_escaped_string(chars: &[char], mut i: usize) -> usize {
-    let mut escaped = false;
-    while i < chars.len() {
-        let c = chars[i];
-        i += 1;
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if c == '"' {
-            return i;
-        }
-    }
-    chars.len()
+    let mut remaining = chars.get(start..)?.iter();
+    consume_char_literal(&mut remaining.by_ref().copied())?;
+    Some(chars.len() - remaining.len() - 1)
 }
 
 #[cfg(test)]
@@ -1588,14 +1420,23 @@ fn main() {}
     fn test_strip_comments_line() {
         let content = "let x = 1; // this is a comment\nlet y = 2;";
         let stripped = strip_comments(content);
-        assert_eq!(stripped, "let x = 1; \nlet y = 2;");
+        assert_eq!(
+            stripped,
+            format!(
+                "let x = 1; {}\nlet y = 2;",
+                " ".repeat("// this is a comment".len())
+            )
+        );
     }
 
     #[test]
     fn test_strip_comments_block() {
         let content = "let x = 1; /* block */ let y = 2;";
         let stripped = strip_comments(content);
-        assert_eq!(stripped, "let x = 1;  let y = 2;");
+        assert_eq!(
+            stripped,
+            format!("let x = 1; {} let y = 2;", " ".repeat("/* block */".len()))
+        );
     }
 
     #[test]
@@ -1749,16 +1590,20 @@ fn ok() { my_quote!(pub fn real_macro() {}); }
     }
 
     #[test]
-    fn strip_rust_comments_outside_literals_keeps_literal_text() {
-        let stripped = strip_rust_comments_outside_literals(
-            r##"concat!(/* event, chosen */ "phone-", "call-saved")"##,
+    fn strip_comments_keeps_literal_text() {
+        let stripped = strip_comments(r##"concat!(/* event, chosen */ "phone-", "call-saved")"##);
+        assert_eq!(
+            stripped,
+            format!(
+                r##"concat!({} "phone-", "call-saved")"##,
+                " ".repeat("/* event, chosen */".len())
+            )
         );
-        assert_eq!(stripped, r##"concat!(  "phone-", "call-saved")"##);
         let raw = r##"r#"/* event */ // still"#"##;
-        assert_eq!(strip_rust_comments_outside_literals(raw), raw);
+        assert_eq!(strip_comments(raw), raw);
         let ch = "let c = '('; let s = \"//\";";
-        assert_eq!(strip_rust_comments_outside_literals(ch), ch);
-        let life = strip_rust_comments_outside_literals("fn f<'a>(x: &'a str) {}");
+        assert_eq!(strip_comments(ch), ch);
+        let life = strip_comments("fn f<'a>(x: &'a str) {}");
         assert_eq!(life, "fn f<'a>(x: &'a str) {}");
     }
 }

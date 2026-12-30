@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::panic;
+use std::process::ExitCode;
 
 use loctree::cli::command::LOCT_USAGE;
 use loctree::cli::entrypoint::{EntryOptions, run};
@@ -22,13 +23,19 @@ fn install_broken_pipe_handler() {
     }));
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> ExitCode {
     install_broken_pipe_handler();
 
-    run(&EntryOptions {
+    match run(&EntryOptions {
         binary_name: "loct",
         deprecated: false,
         show_banner: true,
         usage: LOCT_USAGE,
-    })
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

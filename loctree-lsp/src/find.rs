@@ -149,11 +149,20 @@ pub struct FindResponse {
     /// so existing clients are unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub literal_matches: Option<OccurrenceResults>,
+    /// Coverage verdict for the language server's literal search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal_trust: Option<LiteralTrust>,
     /// **Literal mode only.** Fuzzy name-similarity hints kept strictly
     /// separate from `literal_matches` (provenance `"fuzzy"`). A suggestion is
     /// not evidence and is never promoted into the literal set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub literal_fuzzy: Option<Vec<FuzzySuggestion>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiteralTrust {
+    pub absence_trustworthy_for_scanned: bool,
+    pub absolute_absence_trustworthy: bool,
 }
 
 /// Filtered projection of `SymbolSearchResult` so we can drop matches
@@ -432,25 +441,14 @@ fn paginate_response(
         symbol_id_version: raw.symbol_id_version,
         // Non-literal modes never carry the literal truth layer.
         literal_matches: None,
+        literal_trust: None,
         literal_fuzzy: None,
     })
 }
 
-/// Scan the snapshot's files for literal identifier-boundary occurrences of
-/// `ident`, reading raw bytes from disk relative to `base`.
-///
-/// This is the LSP surface of the literal truth layer. It reuses the shared
-/// [`loctree::analyzer::occurrences::scan_files_for_literal_query`] path — the
-/// same multi-literal-aware engine `loct occurrences` / `loct find --literal`
-/// and the MCP `find(mode=literal)` use — so every surface reports the
-/// identical file/line set for a given snapshot (including agent pipe-OR
-/// `A|B`). Only the file-enumeration glue is mirrored from the CLI handler
-/// (`read_snapshot_contents`); there is no second scanner.
-/// The shared snapshot enrichment qualifies metadata before either consumer
-/// (`find` or `symbolContext`) ranks or pages the complete literal set.
-///
-/// Unreadable files (binary, deleted, permission) are skipped — they are simply
-/// not literal match sites, exactly as in the CLI.
+/// Scan the language server's snapshot files for literal occurrences.
+/// The shared scanner matches the CLI's literal rules and records the
+/// read outcome separately from snapshot selection.
 pub fn scan_literal(
     snapshot: &Snapshot,
     base: Option<&std::path::Path>,
@@ -472,39 +470,24 @@ fn scan_literal_raw(
     opts: ScanOptions,
     scope: FileScope<'_>,
 ) -> OccurrenceResults {
-    let contents: Vec<(String, String)> = snapshot
+    let mut coverage = base.map_or_else(Default::default, |root| {
+        let indexed = snapshot
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        loctree::text_universe::symbol_coverage(root, &indexed)
+    });
+    coverage.record_snapshot_private_paths(snapshot);
+    let roots = base.as_slice();
+    let contents: Vec<_> = snapshot
         .files
         .iter()
         .filter_map(|file| {
-            let snapshot_path = std::path::Path::new(&file.path);
-            let resolved = match base {
-                Some(root) => {
-                    if snapshot_path.is_absolute() {
-                        // Absolute snapshot paths are used only after validating
-                        // they exist; never silently fall back elsewhere.
-                        if snapshot_path.exists() {
-                            snapshot_path.to_path_buf()
-                        } else {
-                            return None;
-                        }
-                    } else {
-                        // Relative snapshot paths MUST resolve under the
-                        // workspace root. Do NOT fall back to a CWD-relative
-                        // path (a different LSP client / odd process CWD could
-                        // otherwise leak files outside the workspace). If the
-                        // workspace-relative file is absent, skip it.
-                        let joined = root.join(snapshot_path);
-                        if joined.exists() {
-                            joined
-                        } else {
-                            return None;
-                        }
-                    }
-                }
-                None => std::path::PathBuf::from(&file.path),
-            };
-            loctree::fs_utils::read_source_file(&resolved)
-                .ok()
+            let path = std::path::Path::new(&file.path);
+            let resolved = base.map_or_else(|| path.to_path_buf(), |root| root.join(path));
+            coverage
+                .read_indexed(&file.path, &resolved, roots)
                 .map(|text| (file.path.clone(), text))
         })
         .collect();
@@ -512,7 +495,9 @@ fn scan_literal_raw(
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect::<Vec<_>>();
-    scan_files_for_literal_query(&borrowed, ident, opts, scope)
+    let mut results = scan_files_for_literal_query(&borrowed, ident, opts, scope);
+    coverage.apply_to_text(&mut results, |path| scope.matches(path), false);
+    results
 }
 
 #[derive(PartialEq, Eq)]
@@ -558,6 +543,12 @@ fn file_set_fingerprint(snapshot: &Snapshot, base: Option<&std::path::Path>) -> 
         match std::fs::metadata(&resolved) {
             Ok(meta) => {
                 meta.len().hash(&mut hasher);
+                meta.permissions().readonly().hash(&mut hasher);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.mode().hash(&mut hasher);
+                }
                 if let Ok(mtime) = meta.modified()
                     && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
                 {
@@ -693,6 +684,11 @@ pub fn build_literal_response(
         total_matches,
         symbol_id: params.symbol_id.clone(),
         symbol_id_version: SymbolIdV1::VERSION,
+        literal_trust: Some(LiteralTrust {
+            absence_trustworthy_for_scanned: literal.universe.scan_complete
+                && (params.file.is_none() || literal.universe.scanned_files > 0),
+            absolute_absence_trustworthy: false,
+        }),
         literal_matches: Some(literal),
         literal_fuzzy: Some(fuzzy),
     }

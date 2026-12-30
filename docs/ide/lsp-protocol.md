@@ -44,6 +44,15 @@ its own severity. Overrides accept `error`, `warning`, `information` (or
 `initializationOptions.loctree.watcher` with `enabled`, `debounceMs`,
 `includePatterns` or `excludePatterns`. Restart the server to apply changes.
 
+Workspace startup, watcher refresh and graph requests during refresh use the
+same scan acquisition as CLI and MCP. Requests queued before a scan starts can
+share its graph. If files change during the scan, LSP logs a warning and uses
+the graph for eligible requests only. A transient context pack is returned as
+a single page without a saved atlas. The workspace keeps its previously
+committed graph for ordinary background editor work. Restart language servers
+from earlier versions after upgrading because both versions share the checkout
+lock file.
+
 ## Loctree requests
 
 Editors can use the following [custom requests](../../loctree-lsp/src/lib.rs)
@@ -55,5 +64,11 @@ in addition to standard LSP methods.
 | Inspect dependencies and changes | `loctree/impact`, `loctree/slice`, `loctree/diff`, `loctree/health` |
 | Search code | `loctree/find`, `loctree/follow`, `loctree/body`, `loctree/astQuery` |
 | Get context | `loctree/contextAtlas`, `loctree/symbolContext`, `loctree/contextPack`, `loctree/semantic`, `loctree/aicx` |
+
+For `loctree/find` in literal mode, inspect
+`literal_trust.absence_trustworthy_for_scanned` and
+`literal_matches.universe.exclusions`. The coverage describes the language
+server's indexed text. Binary and private paths can be intentionally omitted.
+A read or UTF-8 decoding failure makes a zero unreliable.
 
 See [server setup](../integrations/lsp-server.md) for startup options and editor guides.

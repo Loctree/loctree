@@ -247,6 +247,9 @@ pub enum AuthorityLabel {
 pub struct ContextPack {
     pub schema_version: String,
     pub project: ProjectIdentity,
+    /// Analysis generation of the snapshot supplying the pack's facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_generation: Option<String>,
     /// How many targets this pack selected versus the indexed universe.
     /// Silent `truncate(8)` without this field reads as whole-repo truth.
     #[serde(default)]
@@ -728,7 +731,7 @@ pub struct MemorySlice {
     /// intent layer for the bare path: typed theses from the
     /// cached `aicx overlay` emission, full-key identity, and an explicit
     /// freshness verdict. The bare render never waits for the producer —
-    /// this is always served from `.loctree/aicx-overlay.v1.json`, with the
+    /// this is always served from Loctree's checkout cache, with the
     /// detached refresh converging the cache between invocations. `None` on
     /// non-bare compositions and under `--no-aicx` / `--with-aicx` (the
     /// patient `entries` path above stays the forensic-recall surface).
@@ -812,6 +815,7 @@ impl ContextPack {
         Self {
             schema_version: CONTEXT_SCHEMA_VERSION.to_string(),
             project,
+            analysis_generation: None,
             coverage: PackCoverage::default(),
             scope: None,
             task: None,
@@ -1026,7 +1030,8 @@ pub(crate) fn compose_context_pack_and_snapshot(
 
     let aicx_client = build_context_aicx_client(&effective_opts);
 
-    let snapshot = try_load_snapshot_with_auto_scan(&effective_opts, global)?;
+    let snapshot = load_context_snapshot(&effective_opts, global)?;
+    pack.analysis_generation = Some(snapshot.metadata.analysis_generation.clone());
     pack.receipt = QueryReceipt::bind(&context_snapshot_root(&effective_opts), Some(&snapshot));
     // the bare path consumes the `aicx overlay` cache instead
     // of the budgeted `aicx intents` shell-out (which timed out on 100% of
@@ -1177,6 +1182,7 @@ pub fn compose_context_pack_from_snapshot(
     effective_opts.project = Some(project_root.to_path_buf());
 
     let mut pack = ContextPack::empty(project_identity(&effective_opts));
+    pack.analysis_generation = Some(snapshot.metadata.analysis_generation.clone());
     pack.receipt = QueryReceipt::bind(&context_snapshot_root(&effective_opts), Some(snapshot));
     let bare_context = is_bare_context(&effective_opts);
     let aicx_client = build_context_aicx_client(&effective_opts);
@@ -1418,7 +1424,17 @@ pub(crate) fn load_context_snapshot(
     opts: &ContextOptions,
     global: &GlobalOptions,
 ) -> Result<Snapshot, ContextLoadError> {
-    try_load_snapshot_with_auto_scan(opts, global)
+    let scan_allowed = !global.no_scan && !global.no_rescan && !global.fail_stale;
+    let snapshot = crate::snapshot::with_snapshot_wait_deadline(
+        crate::snapshot::snapshot_wait_deadline(),
+        || try_load_snapshot_with_auto_scan(opts, global),
+    )?;
+    if let Some(warning) = snapshot.scan_warning() {
+        eprintln!("[loct][context][warn] {warning}");
+    } else if scan_allowed {
+        crate::snapshot::auto_retire_checkout_stores(&context_snapshot_root(opts));
+    }
+    Ok(snapshot)
 }
 
 fn try_load_snapshot_with_auto_scan(
@@ -1436,6 +1452,25 @@ fn try_load_snapshot_with_auto_scan(
         )));
     }
 
+    let acquisition = if read_only {
+        None
+    } else {
+        let request = crate::snapshot::QueryScanRequest::observe(&root);
+        match crate::snapshot::wait_for_query(
+            &root,
+            &roots,
+            &request,
+            global.force_non_git,
+            global.fresh,
+            || Ok(()),
+        )
+        .map_err(ContextLoadError::ScanFailed)?
+        {
+            crate::snapshot::QueryTurn::Answer(snapshot) => return Ok(*snapshot),
+            crate::snapshot::QueryTurn::Writer(lock, ()) => Some(lock),
+        }
+    };
+    let lock = acquisition.as_ref();
     if global.fresh {
         if global.verbose && !global.quiet {
             eprintln!(
@@ -1443,17 +1478,18 @@ fn try_load_snapshot_with_auto_scan(
                 root.display()
             );
         }
-        let _lease = run_context_scan(&root, &roots, true, ScanKind::Fresh, global)?;
-        return load_snapshot_after_scan(&root);
+        return run_context_scan(&root, &roots, true, ScanKind::Fresh, global, lock);
     }
 
-    let cached = match Snapshot::load_with_options(&root, false, read_only) {
+    let cached = match Snapshot::load_for_acquisition(&root, false, read_only, lock) {
         Ok(snapshot) => Ok(Some(snapshot)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => load_latest_snapshot(&root, read_only),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            load_latest_snapshot(&root, read_only, lock)
+        }
         Err(err) => Err(err),
     };
     match cached {
-        Ok(Some(snapshot)) => ensure_fresh_with_mtime_check(snapshot, &root, &roots, global),
+        Ok(Some(snapshot)) => ensure_fresh_with_mtime_check(snapshot, &root, &roots, global, lock),
         Ok(None) => {
             if global.fail_stale {
                 return Err(ContextLoadError::StaleInCiMode {
@@ -1480,8 +1516,7 @@ fn try_load_snapshot_with_auto_scan(
                     root.display()
                 );
             }
-            let _lease = run_context_scan(&root, &roots, false, ScanKind::Initial, global)?;
-            load_snapshot_after_scan(&root)
+            run_context_scan(&root, &roots, false, ScanKind::Initial, global, lock)
         }
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
             if read_only {
@@ -1495,8 +1530,7 @@ fn try_load_snapshot_with_auto_scan(
             if global.verbose && !global.quiet {
                 eprintln!("[loct][context] incompatible snapshot cache; rebuilding from source...");
             }
-            let _lease = run_context_scan(&root, &roots, true, ScanKind::Full, global)?;
-            load_snapshot_after_scan(&root)
+            run_context_scan(&root, &roots, true, ScanKind::Full, global, lock)
         }
         Err(err) => Err(ContextLoadError::LatestSnapshotLoadFailed(err)),
     }
@@ -1507,6 +1541,7 @@ fn ensure_fresh_with_mtime_check(
     root: &Path,
     roots: &[PathBuf],
     global: &GlobalOptions,
+    lock: Option<&crate::snapshot::SnapshotCacheLock>,
 ) -> Result<Snapshot, ContextLoadError> {
     let read_flag = if global.no_rescan {
         Some("--no-rescan")
@@ -1532,8 +1567,7 @@ fn ensure_fresh_with_mtime_check(
         }
         let _prior_lease = snapshot.cache_lease.clone();
         drop(snapshot);
-        let _lease = run_context_scan(root, roots, true, ScanKind::Full, global)?;
-        return load_snapshot_after_scan(root);
+        return run_context_scan(root, roots, true, ScanKind::Full, global, lock);
     }
     let current_head = current_git_head(root).unwrap_or_default();
     let snapshot_head = snapshot.metadata.git_commit.clone().unwrap_or_default();
@@ -1567,15 +1601,13 @@ fn ensure_fresh_with_mtime_check(
         }
         let _prior_lease = snapshot.cache_lease.clone();
         drop(snapshot);
-        let _lease = run_context_scan(root, roots, true, ScanKind::Full, global)?;
-        return load_snapshot_after_scan(root);
+        return run_context_scan(root, roots, true, ScanKind::Full, global, lock);
     }
 
-    let changed_files = snapshot.files_changed_since_scan(root, 100).unwrap_or(0);
     let max_age = loct_cache_max_age();
     let age_stale = snapshot.is_older_than(max_age);
     let content_stale = snapshot.is_stale(root);
-    if changed_files == 0 && !age_stale && !content_stale {
+    if !age_stale && !content_stale {
         return Ok(snapshot);
     }
 
@@ -1589,10 +1621,6 @@ fn ensure_fresh_with_mtime_check(
         if content_stale {
             eprintln!(
                 "[loct][context] snapshot content differs from current source, but {flag} is in effect - using stale data. Surfaces may be inaccurate."
-            );
-        } else if changed_files > 0 {
-            eprintln!(
-                "[loct][context] snapshot has {changed_files} file(s) changed since last scan, but {flag} in effect - using stale data. Surfaces may be inaccurate."
             );
         } else {
             eprintln!(
@@ -1608,10 +1636,6 @@ fn ensure_fresh_with_mtime_check(
             eprintln!(
                 "[loct][context] snapshot content differs from current source; incremental rescan..."
             );
-        } else if changed_files > 0 {
-            eprintln!(
-                "[loct][context] {changed_files} file(s) changed since last scan, incremental rescan..."
-            );
         } else {
             eprintln!(
                 "[loct][context] snapshot older than {}, incremental rescan...",
@@ -1621,15 +1645,28 @@ fn ensure_fresh_with_mtime_check(
     }
     let _prior_lease = snapshot.cache_lease.clone();
     drop(snapshot);
-    let _lease = run_context_scan(root, roots, false, ScanKind::Incremental, global)?;
-    load_snapshot_after_scan(root)
+    run_context_scan(root, roots, false, ScanKind::Incremental, global, lock)
 }
 
-fn load_snapshot_after_scan(root: &Path) -> Result<Snapshot, ContextLoadError> {
-    let snapshot = match Snapshot::load(root) {
+fn load_snapshot_after_scan(
+    root: &Path,
+    lock: &crate::snapshot::SnapshotCacheLock,
+    snapshot: Snapshot,
+) -> Result<Snapshot, ContextLoadError> {
+    if snapshot.scan_warning().is_some() {
+        return Ok(snapshot);
+    }
+    if !crate::snapshot::legacy_json_publish_enabled() {
+        verify_post_scan_identity(&snapshot, root)?;
+        return Ok(snapshot);
+    }
+    let _lease = snapshot.cache_lease.clone();
+    drop(snapshot);
+    let lock = Some(lock);
+    let snapshot = match Snapshot::load_for_acquisition(root, false, false, lock) {
         Ok(snapshot) => snapshot,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            match load_latest_snapshot(root, false) {
+            match load_latest_snapshot(root, false, lock) {
                 Ok(Some(snapshot)) => snapshot,
                 Ok(None) => return Err(ContextLoadError::PostScanLoadFailed(err)),
                 Err(latest_err) => return Err(ContextLoadError::PostScanLoadFailed(latest_err)),
@@ -1671,7 +1708,17 @@ fn run_context_scan(
     full_scan: bool,
     kind: ScanKind,
     global: &GlobalOptions,
-) -> Result<crate::snapshot::store::LeaseHandle, ContextLoadError> {
+    lock: Option<&crate::snapshot::SnapshotCacheLock>,
+) -> Result<Snapshot, ContextLoadError> {
+    let owned_lock;
+    let lock = match lock {
+        Some(lock) => lock,
+        None => {
+            owned_lock = crate::snapshot::lock_snapshot_acquisition(root)
+                .map_err(ContextLoadError::ScanFailed)?;
+            &owned_lock
+        }
+    };
     let scan_roots = if roots.is_empty() {
         vec![root.to_path_buf()]
     } else {
@@ -1681,14 +1728,14 @@ fn run_context_scan(
     // the initial `loct` scan (detect-applied extensions + .loctignore).
     let verbose = global.verbose && !global.quiet;
     if kind != ScanKind::Fresh && scan_roots.len() == 1 {
-        match crate::snapshot::store::reuse_input(root, &scan_roots[0]) {
+        match crate::snapshot::store::reuse_input(root, &scan_roots[0], lock) {
             Ok(Some(snapshot)) => {
                 if verbose {
                     eprintln!(
                         "[loct][context] selected a shared snapshot for identical analysis inputs"
                     );
                 }
-                return Ok(snapshot.cache_lease.clone());
+                return load_snapshot_after_scan(root, lock, snapshot);
             }
             Ok(None) => {}
             Err(error) if verbose => {
@@ -1697,29 +1744,25 @@ fn run_context_scan(
             Err(_) => {}
         }
     }
-    let mut parsed = crate::snapshot::unified_scan_args(
-        scan_roots.first().map_or(root, |r| r.as_path()),
-        verbose,
-    );
-    parsed.root_list = scan_roots.clone();
-    parsed.full_scan = full_scan;
-    parsed.output = OutputMode::Human;
-    parsed.force_non_git = global.force_non_git;
-
     let scan_start = Instant::now();
-    let snapshot = crate::snapshot::build_snapshot_for_strategy(
-        &scan_roots,
-        &parsed,
-        true,
-        SnapshotRootStrategy::Project,
-        true,
-    )
-    .map_err(|err| match kind {
-        ScanKind::Incremental => ContextLoadError::IncrementalRescanFailed(err),
-        ScanKind::Initial | ScanKind::Full | ScanKind::Fresh => ContextLoadError::ScanFailed(err),
-    })?;
-    let lease = snapshot.cache_lease.clone();
-    drop(snapshot);
+    let snapshot =
+        crate::snapshot::build_query_snapshot(&scan_roots, true, root, lock, None, || {
+            let mut parsed = crate::snapshot::unified_scan_args(
+                scan_roots.first().map_or(root, |r| r.as_path()),
+                verbose,
+            );
+            parsed.root_list = scan_roots.clone();
+            parsed.full_scan = full_scan;
+            parsed.output = OutputMode::Human;
+            parsed.force_non_git = global.force_non_git;
+            parsed
+        })
+        .map_err(|err| match kind {
+            ScanKind::Incremental => ContextLoadError::IncrementalRescanFailed(err),
+            ScanKind::Initial | ScanKind::Full | ScanKind::Fresh => {
+                ContextLoadError::ScanFailed(err)
+            }
+        })?;
     let scan_duration = scan_start.elapsed();
     if verbose {
         eprintln!(
@@ -1732,16 +1775,20 @@ fn run_context_scan(
             "[loct][context] scan exceeded 30s; consider `loct scan --watch` during long development sessions"
         );
     }
-    Ok(lease)
+    load_snapshot_after_scan(root, lock, snapshot)
 }
 
-fn load_latest_snapshot(root: &Path, read_only: bool) -> io::Result<Option<Snapshot>> {
-    let path = match Snapshot::find_latest_snapshot_in_with_options(root, read_only) {
+fn load_latest_snapshot(
+    root: &Path,
+    read_only: bool,
+    lock: Option<&crate::snapshot::SnapshotCacheLock>,
+) -> io::Result<Option<Snapshot>> {
+    let path = match Snapshot::find_latest_cached_snapshot(root) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    Snapshot::load_file_with_options(root, &path, false, read_only).map(Some)
+    Snapshot::load_file_with_options(root, &path, false, read_only, lock).map(Some)
 }
 
 fn loct_cache_max_age() -> Duration {
@@ -3075,7 +3122,8 @@ fn compose_risk_slice_shared(
     let current_head = shared.git_head(&snapshot_root);
     let git_dirty = shared.git_dirty(&snapshot_root);
     let git_unknown = git_dirty.is_none();
-    let stale_snapshot = !snapshot.analysis_is_compatible()
+    let stale_snapshot = snapshot.scan_warning().is_some()
+        || !snapshot.analysis_is_compatible()
         || !snapshot.analysis_profile_matches(&context_roots(opts))
         || snapshot_commit_is_stale(snapshot, current_head);
     let dirty_worktree = git_dirty.unwrap_or(false);
@@ -3749,7 +3797,12 @@ pub fn aicx_project_bucket(opts: &ContextOptions) -> String {
         };
         if let Some(owner_repo) = remote
             .and_then(|name| repo.find_remote(name).ok())
-            .and_then(|remote| remote.url().and_then(crate::snapshot::parse_owner_repo))
+            .and_then(|remote| {
+                remote
+                    .url()
+                    .ok()
+                    .and_then(crate::snapshot::parse_owner_repo)
+            })
         {
             return owner_repo;
         }
@@ -5073,7 +5126,7 @@ fn get_changed_targets(opts: &ContextOptions, snapshot: &Snapshot) -> Vec<String
             if entry.status().is_ignored() {
                 continue;
             }
-            if let Some(path) = entry.path() {
+            if let Ok(path) = entry.path() {
                 changed_paths.insert(path.to_string());
             }
         }
@@ -7495,6 +7548,7 @@ mod tests {
                 no_scan: true,
                 ..Default::default()
             },
+            None,
         )
         .expect("explicit stale read");
         assert_eq!(stale.metadata.analysis_profile, "different-profile");
@@ -7510,6 +7564,7 @@ mod tests {
                 fail_stale: true,
                 ..Default::default()
             },
+            None,
         )
         .expect_err("CI profile refusal");
         assert!(matches!(
@@ -7525,6 +7580,7 @@ mod tests {
                 quiet: true,
                 ..Default::default()
             },
+            None,
         )
         .expect("profile rebuild");
         assert!(current.analysis_profile_matches(&roots));
@@ -7606,6 +7662,7 @@ mod tests {
                 quiet: true,
                 ..Default::default()
             },
+            None,
         )
         .expect("dirty refresh");
         assert!(current.files.iter().any(|file| {
@@ -7642,7 +7699,7 @@ mod tests {
         let checkout = other.path().join("parallel");
         repo.worktree("context-parallel", &checkout, None)
             .expect("worktree");
-        let _baton = run_context_scan(
+        let selected = run_context_scan(
             &checkout,
             std::slice::from_ref(&checkout),
             false,
@@ -7651,9 +7708,9 @@ mod tests {
                 quiet: true,
                 ..Default::default()
             },
+            None,
         )
         .expect("shared selection");
-        let selected = load_snapshot_after_scan(&checkout).expect("bound shared snapshot");
         assert_eq!(selected.metadata.roots.len(), 1);
         assert_eq!(
             Path::new(&selected.metadata.roots[0])

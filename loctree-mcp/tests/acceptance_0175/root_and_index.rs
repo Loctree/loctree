@@ -35,3 +35,27 @@ fn an_empty_index_is_an_error_and_not_a_clean_zero() {
         assert!(!raw.contains("\"complete\":true"), "{mode}: {raw}");
     }
 }
+
+/// The directory holds nothing but a repository that is not searched.
+#[test]
+fn a_directory_with_only_a_skipped_repository_is_not_complete() {
+    let repo = Repo::tracked(&[MANIFEST, ("src/lib.rs", "pub fn known() {}\n")]);
+    repo.write("vendor/library/lib.rs", "pub fn hidden_name() {}\n");
+    let nested = repo.path().join("vendor/library");
+    let done = std::process::Command::new("git")
+        .current_dir(&nested)
+        .args(["init", "-q"])
+        .status();
+    assert!(done.expect("git").success());
+    let mut client = repo.client();
+    for mode in ["literal", "regex"] {
+        for file in ["vendor", "vendor/library"] {
+            let raw = client.call(
+                "find",
+                json!({"name": "hidden_name", "mode": mode, "file": file}),
+            );
+            assert!(!raw.contains("\"complete\":true"), "{mode}, {file}: {raw}");
+            assert!(!raw.contains("; complete"), "{mode}, {file}: {raw}");
+        }
+    }
+}

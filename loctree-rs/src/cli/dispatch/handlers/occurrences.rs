@@ -142,13 +142,6 @@ pub fn handle_occurrences_command(
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
-    if contents.is_empty() {
-        eprintln!(
-            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
-            snapshot.files.len()
-        );
-        return DispatchResult::Exit(1);
-    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -214,15 +207,15 @@ pub fn handle_occurrences_command(
                 return DispatchResult::Exit(1);
             }
         }
+    } else if results.total == 0 {
+        print_zero_hit_absence(&results, false, zero_hit_ctx);
     } else if opts.paths_only {
-        print_paths_only(&occurrences_header(&results), &results, || {
-            print_human_zero_hit(&results, zero_hit_ctx)
-        });
+        print_paths_only(&occurrences_header(&results), &results);
     } else {
-        print_human(&results, opts.compact, zero_hit_ctx);
+        print_human(&results, opts.compact);
     }
 
-    DispatchResult::Exit(0)
+    DispatchResult::Exit(text_search_exit(&results))
 }
 
 /// Handle `loct occurrences <pattern> --regex` — pattern mode of the literal
@@ -271,13 +264,6 @@ fn handle_occurrences_regex(
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
-    if contents.is_empty() {
-        eprintln!(
-            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
-            snapshot.files.len()
-        );
-        return DispatchResult::Exit(1);
-    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -355,15 +341,15 @@ fn handle_occurrences_regex(
                 return DispatchResult::Exit(1);
             }
         }
+    } else if results.total == 0 {
+        print_zero_hit_absence(&results, false, zero_hit_ctx);
     } else if opts.paths_only {
-        print_paths_only(&occurrences_header(&results), &results, || {
-            print_human_zero_hit(&results, zero_hit_ctx)
-        });
+        print_paths_only(&occurrences_header(&results), &results);
     } else {
-        print_human(&results, opts.compact, zero_hit_ctx);
+        print_human(&results, opts.compact);
     }
 
-    DispatchResult::Exit(0)
+    DispatchResult::Exit(text_search_exit(&results))
 }
 
 /// Handle `loct find --literal <query>` — literal truth mode of `find`.
@@ -406,13 +392,6 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
-    if contents.is_empty() {
-        eprintln!(
-            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
-            snapshot.files.len()
-        );
-        return DispatchResult::Exit(1);
-    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -466,9 +445,10 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
         &overlay.text_universe_paths,
     );
     let file_scope_resolved = file_scope.as_ref().is_none_or(|scope| scope.resolved);
-    let file_scoped = file_scope.as_ref().is_some_and(|scope| scope.resolved);
+    let file_scoped = file_scope
+        .as_ref()
+        .is_some_and(FileScopeResolution::is_single_file);
     literal_matches.file_scope = file_scope;
-    rewrite_unresolved_file_scope_coverage(&mut literal_matches);
     let aicx_memory = opts.with_aicx.then(|| {
         let symbols =
             crate::analyzer::search::occurrence_memory_symbols(&snapshot, &literal_matches);
@@ -492,11 +472,7 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
         opts.paths_only,
     );
     apply_untracked_overlay(&mut literal_matches, overlay);
-    if opts.count_only && !global.json {
-        print_find_counts(&literal_matches, &literal_find_header(&literal_matches));
-        return DispatchResult::Exit(0);
-    }
-
+    rewrite_unresolved_file_scope_coverage(&mut literal_matches);
     // SECONDARY (strictly separate): fuzzy name-similarity hints, labeled
     // `source: "fuzzy"`. Never merged into `literal_matches`.
     // When a file/path scope is active, keep fuzzy suggestions inside that
@@ -538,6 +514,11 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
         literal_matches.total,
         named_zero_hit_exclusion(&literal_matches, zero_hit_ctx),
     );
+
+    if opts.count_only && !global.json && literal_matches.total > 0 {
+        print_find_counts(&literal_matches, &literal_find_header(&literal_matches));
+        return DispatchResult::Exit(0);
+    }
 
     let mut symbol_context = if !opts.literal_explicit
         && !opts.compact
@@ -612,27 +593,17 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
                 return DispatchResult::Exit(1);
             }
         }
+    } else if literal_matches.total == 0 {
+        print_zero_hit_absence(&literal_matches, looks_like_regex, zero_hit_ctx);
     } else if opts.paths_only {
-        print_paths_only(
-            &literal_find_header(&literal_matches),
-            &literal_matches,
-            || {
-                print_zero_hit_absence(
-                    &literal_matches,
-                    AbsenceMode::Literal,
-                    looks_like_regex,
-                    zero_hit_ctx,
-                )
-            },
-        );
+        print_paths_only(&literal_find_header(&literal_matches), &literal_matches);
     } else if opts.compact {
-        print_human(&literal_matches, true, zero_hit_ctx);
+        print_human(&literal_matches, true);
     } else {
         print_literal_find_human(
             display_query.as_str(),
             &literal_matches,
             &fuzzy_suggestions,
-            zero_hit_ctx,
             !opts.literal_explicit,
             symbol_context.as_ref(),
         );
@@ -645,7 +616,7 @@ pub fn handle_find_literal_command(opts: &FindOptions, global: &GlobalOptions) -
         }
     }
 
-    DispatchResult::Exit(0)
+    DispatchResult::Exit(text_search_exit(&literal_matches))
 }
 
 /// Scan one or more exact-literal patterns and merge (engine-shared path).
@@ -700,13 +671,6 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
 
     let base = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let (contents, overlay) = read_literal_contents(&snapshot, &base, opts.include_untracked);
-    if contents.is_empty() {
-        eprintln!(
-            "[loct][error] No searchable files ({} indexed). Check the project root and ignore rules, then run loct scan --fresh.",
-            snapshot.files.len()
-        );
-        return DispatchResult::Exit(1);
-    }
     let borrowed = contents
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
@@ -774,9 +738,10 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
         matches.exclude_test_hits(&snapshot);
     }
     let file_scope_resolved = file_scope.as_ref().is_none_or(|scope| scope.resolved);
-    let file_scoped = file_scope.as_ref().is_some_and(|scope| scope.resolved);
+    let file_scoped = file_scope
+        .as_ref()
+        .is_some_and(FileScopeResolution::is_single_file);
     matches.file_scope = file_scope;
-    rewrite_unresolved_file_scope_coverage(&mut matches);
     let aicx_memory = opts.with_aicx.then(|| {
         let symbols = crate::analyzer::search::occurrence_memory_symbols(&snapshot, &matches);
         crate::analyzer::search::resolve_find_memory(
@@ -799,15 +764,16 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
         opts.paths_only,
     );
     apply_untracked_overlay(&mut matches, overlay);
-    if opts.count_only && !global.json {
-        print_find_counts(&matches, &regex_find_header(pattern.trim(), &matches));
-        return DispatchResult::Exit(0);
-    }
-
+    rewrite_unresolved_file_scope_coverage(&mut matches);
     let zero_hit_ctx = ZeroHitCtx {
         project_root: Some(base.as_path()),
         snapshot_stale: snapshot.is_stale(&base),
     };
+    if opts.count_only && !global.json && matches.total > 0 {
+        print_find_counts(&matches, &regex_find_header(pattern.trim(), &matches));
+        return DispatchResult::Exit(0);
+    }
+
     let absence = absence_trust(
         &matches.universe,
         file_scope_resolved,
@@ -852,14 +818,12 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
                 return DispatchResult::Exit(1);
             }
         }
+    } else if matches.total == 0 {
+        print_zero_hit_absence(&matches, false, zero_hit_ctx);
     } else if opts.paths_only {
-        print_paths_only(
-            &regex_find_header(pattern.trim(), &matches),
-            &matches,
-            || print_zero_hit_absence(&matches, AbsenceMode::Regex, false, zero_hit_ctx),
-        );
+        print_paths_only(&regex_find_header(pattern.trim(), &matches), &matches);
     } else {
-        print_regex_find_human(pattern.trim(), &matches, zero_hit_ctx);
+        print_regex_find_human(pattern.trim(), &matches);
     }
 
     if !global.json {
@@ -869,7 +833,11 @@ pub fn handle_find_regex_command(opts: &FindOptions, global: &GlobalOptions) -> 
         }
     }
 
-    DispatchResult::Exit(0)
+    DispatchResult::Exit(text_search_exit(&matches))
+}
+
+fn text_search_exit(results: &OccurrenceResults) -> i32 {
+    i32::from(results.total == 0 && !results.universe.scan_complete)
 }
 
 /// Machine-readable absence trust for JSON surfaces (literal + regex).
@@ -898,13 +866,16 @@ fn absence_trust(
     total: usize,
     named_exclusion: Option<String>,
 ) -> AbsenceTrust {
-    let for_scanned =
-        file_scope_resolved && universe.scan_complete && (total > 0 || !looks_like_regex_literal);
+    let for_scanned = file_scope_resolved
+        && universe.searched_complete()
+        && (total > 0
+            || (!looks_like_regex_literal && named_exclusion.as_deref() != Some("stale snapshot")));
     // File-scoped resolved queries prove absence inside that one path.
     // Repo-wide queries cannot claim absolute absence while exclusion
     // boundaries remain (outside_snapshot always lists unindexed gaps).
     let absolute = for_scanned
         && named_exclusion.is_none()
+        && universe.text_coverage_notes().is_empty()
         && (file_scoped || !universe.has_exclusion_boundary());
     let scope = if !for_scanned {
         "untrustworthy"
@@ -921,7 +892,12 @@ fn absence_trust(
     } else if named_exclusion.is_some() {
         named_exclusion
     } else {
-        universe.absence_exclusion_caveat()
+        let notes = universe.text_coverage_notes();
+        if notes.is_empty() {
+            universe.absence_exclusion_caveat()
+        } else {
+            Some(notes.join(". "))
+        }
     };
     AbsenceTrust {
         for_scanned,
@@ -944,6 +920,12 @@ fn rewrite_unresolved_file_scope_coverage(results: &mut OccurrenceResults) {
         "file scope status={} requested=`{}` — selector did not resolve; this is not a scanned-0-of-0 empty universe",
         scope.status, scope.requested
     );
+    if !results.universe.scan_complete {
+        for note in results.universe.text_coverage_notes() {
+            results.coverage_line.push_str("; ");
+            results.coverage_line.push_str(&note);
+        }
+    }
 }
 
 fn file_scope_loctignore_hint(
@@ -961,14 +943,14 @@ fn file_scope_loctignore_hint(
 /// "absence is (not) trustworthy".
 fn zero_hit_absence_text(
     results: &OccurrenceResults,
-    mode: AbsenceMode,
     looks_like_regex: bool,
     ctx: ZeroHitCtx<'_>,
 ) -> String {
     let interpreted = format!("interpreted_as: {}", results.match_mode.interpreted_as());
     if !results.universe.scan_complete {
         return format!(
-            "not found — absence is NOT trustworthy because at least one indexed path could not be scanned ({interpreted})"
+            "Absence is not trustworthy. {}",
+            results.text_zero_summary()
         );
     }
 
@@ -992,7 +974,7 @@ fn zero_hit_absence_text(
         );
     }
 
-    if matches!(mode, AbsenceMode::Literal) && looks_like_regex {
+    if looks_like_regex {
         return format!(
             "0 exact-string matches — NOT a trustworthy absence: the query contains regex metacharacters and `--literal` matches literally, so a pattern was never evaluated. For a regex search use a pattern-aware tool. ({interpreted})"
         );
@@ -1004,37 +986,18 @@ fn zero_hit_absence_text(
         );
     }
 
-    let file_scoped = file_scope.is_some_and(|scope| scope.resolved);
-    if !file_scoped && let Some(caveat) = results.universe.absence_exclusion_caveat() {
-        let prefix = match mode {
-            AbsenceMode::Regex => "not found — pattern evaluated; ",
-            AbsenceMode::Literal => "not found — literal ",
-        };
-        return format!("{prefix}{caveat} ({interpreted})");
-    }
-    match mode {
-        AbsenceMode::Regex => {
-            format!("not found — pattern evaluated; absence is trustworthy ({interpreted})")
-        }
-        AbsenceMode::Literal => {
-            format!("not found — literal absence is trustworthy ({interpreted})")
-        }
-    }
+    results.text_zero_summary()
 }
 
 /// Human render for `find --regex`. Mirrors the literal printer's structure
 /// (coverage line, per-file rollup, page, per-hit role label) but labels the
 /// header as regex and never prints fuzzy suggestions (there are none).
-fn print_regex_find_human(pattern: &str, results: &OccurrenceResults, ctx: ZeroHitCtx<'_>) {
+fn print_regex_find_human(pattern: &str, results: &OccurrenceResults) {
     println!("{}", regex_find_header(pattern, results));
     if !results.coverage_line.is_empty() {
         println!("  {}", results.coverage_line);
     }
     print_file_scope(results);
-    if results.total == 0 {
-        print_zero_hit_absence(results, AbsenceMode::Regex, false, ctx);
-        return;
-    }
     print_file_rollup(results);
     print_page(results);
     print_role_summary(results);
@@ -1161,39 +1124,15 @@ fn print_occurrence_rows(occurrences: &[LiteralOccurrence], include_ignored: boo
     }
 }
 
-/// Whether the zero-hit line is for `--regex` or default/`--literal`.
-enum AbsenceMode {
-    Regex,
-    Literal,
-}
-
-/// Zero-hit human absence contract shared by regex and literal printers.
-///
-/// Absolute "absence is trustworthy" is forbidden for **repo-wide** queries
-/// when the universe declares exclusion boundaries: that was a false
-/// guarantee for gitignored / unindexed surfaces (e.g. generated FFI
-/// bindings outside the snapshot). A resolved `--file` scope is absolute
-/// for that one path.
 fn print_zero_hit_absence(
     results: &OccurrenceResults,
-    mode: AbsenceMode,
     looks_like_regex: bool,
     ctx: ZeroHitCtx<'_>,
 ) {
     println!(
-        "  ({})",
-        zero_hit_absence_text(results, mode, looks_like_regex, ctx)
+        "  {}",
+        zero_hit_absence_text(results, looks_like_regex, ctx)
     );
-    if results
-        .universe
-        .exclusions
-        .iter()
-        .any(|entry| entry.kind == "untracked")
-    {
-        println!(
-            "  (pass --include-untracked to scan fresh untracked files without a full rescan)"
-        );
-    }
 }
 
 fn named_zero_hit_exclusion(results: &OccurrenceResults, ctx: ZeroHitCtx<'_>) -> Option<String> {
@@ -1270,35 +1209,33 @@ fn literal_find_patterns(opts: &FindOptions) -> Vec<String> {
     expand_literal_patterns(&raw)
 }
 
-/// Read every snapshot file's content (best-effort: skip unreadable files
-/// silently — a binary/deleted file is simply not a literal match site).
-///
-/// Shared by `occurrences` and `find --literal` so both scan the exact same
-/// bytes from the exact same file set — the contract that keeps their literal
-/// results identical.
-fn read_snapshot_contents(snapshot: &Snapshot, base: &Path) -> Vec<(String, String)> {
+/// Attempt each indexed source once and keep the read outcomes for coverage.
+fn read_snapshot_contents(
+    snapshot: &Snapshot,
+    base: &Path,
+    coverage: &mut crate::text_universe::TrackedCoverage,
+) -> Vec<(String, String)> {
     let snapshot_root = snapshot
         .metadata
         .roots
         .first()
         .map(PathBuf::from)
         .filter(|path| path.is_dir());
-    let mut contents: Vec<(String, String)> = Vec::new();
-    for file in &snapshot.files {
-        let resolved = snapshot_root
-            .as_deref()
-            .map(|root| resolve_path(root, &file.path))
-            .filter(|path| path.exists())
-            .unwrap_or_else(|| resolve_path(base, &file.path));
-        if let Ok(text) = crate::fs_utils::read_to_string_within_any(
-            &[snapshot_root.as_deref().unwrap_or(base), base],
-            &resolved,
-        ) && !text.contains('\0')
-        {
-            contents.push((file.path.clone(), text));
-        }
-    }
-    contents
+    let roots = [snapshot_root.as_deref().unwrap_or(base), base];
+    snapshot
+        .files
+        .iter()
+        .filter_map(|file| {
+            let resolved = snapshot_root
+                .as_deref()
+                .map(|root| resolve_path(root, &file.path))
+                .filter(|path| path.exists())
+                .unwrap_or_else(|| resolve_path(base, &file.path));
+            coverage
+                .read_indexed(&file.path, &resolved, &roots)
+                .map(|text| (file.path.clone(), text))
+        })
+        .collect()
 }
 
 struct UntrackedOverlay {
@@ -1343,6 +1280,15 @@ fn declare_find_snapshot_universe(
         .as_ref()
         .map_or(0, |stats| stats.files_scanned);
     results.declare_snapshot_universe(snapshot, scan_scope);
+    if let Some(scope) = file_scope {
+        crate::text_universe::TrackedCoverage::record_snapshot_nested_repositories(
+            snapshot,
+            results,
+            FileScope {
+                file: Some(&scope.normalized),
+            },
+        );
+    }
     if !file_scope.is_some_and(|scope| scope.resolved) {
         return;
     }
@@ -1364,9 +1310,17 @@ fn apply_untracked_overlay(results: &mut OccurrenceResults, overlay: UntrackedOv
     let file_scope = results.file_scope.clone();
     let scope = file_scope
         .as_ref()
-        .map(FileScopeResolution::scan_scope)
-        .unwrap_or_default();
-    overlay.tracked.apply(results, scope);
+        .map_or_else(FileScope::default, |scope| {
+            if scope.status == "unresolved" {
+                // A supplemental file can fail before supplying text for the
+                // selector to resolve. Its read failure still belongs to this query.
+                FileScope {
+                    file: Some(&scope.normalized),
+                }
+            } else {
+                scope.scan_scope()
+            }
+        });
     if overlay.known {
         results.declare_untracked_overlay(
             overlay.count,
@@ -1375,6 +1329,9 @@ fn apply_untracked_overlay(results: &mut OccurrenceResults, overlay: UntrackedOv
             overlay.sample,
         );
     }
+    overlay
+        .tracked
+        .apply_to_text(results, |path| scope.matches(path), true);
 }
 
 /// Cap for the untracked path sample carried into universe accounting.
@@ -1389,7 +1346,8 @@ fn read_literal_contents(
     base: &Path,
     include_untracked: bool,
 ) -> (Vec<(String, String)>, UntrackedOverlay) {
-    let mut contents = read_snapshot_contents(snapshot, base);
+    let mut coverage = crate::text_universe::TrackedCoverage::default();
+    let mut contents = read_snapshot_contents(snapshot, base, &mut coverage);
     let snapshot_root = snapshot
         .metadata
         .roots
@@ -1423,11 +1381,22 @@ fn read_literal_contents(
     // ...) are part of the literal universe even though no analyzer indexes
     // them: `find --literal`, `occurrences` and `find --regex` all read through
     // this seam, so one append keeps their file sets identical.
-    let snapshot_paths = contents
+    let snapshot_paths = snapshot
+        .files
         .iter()
-        .map(|(path, _)| path.replace('\\', "/").trim_start_matches("./").to_owned())
+        .map(|file| {
+            file.path
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned()
+        })
         .collect();
-    let supplement = crate::text_universe::read_text_supplement(text_root, &snapshot_paths);
+    let mut supplement = crate::text_universe::read_text_supplement_with_coverage(
+        text_root,
+        &snapshot_paths,
+        coverage,
+    );
+    supplement.coverage.record_snapshot_private_paths(snapshot);
     let text_files: Vec<(String, String)> = supplement
         .contents
         .into_iter()
@@ -1475,7 +1444,7 @@ fn read_literal_contents(
     if include_untracked {
         for path in &extra {
             let resolved = resolve_path(text_root, path);
-            if let Ok(text) = crate::fs_utils::read_source_file(&resolved) {
+            if let Some(text) = supplement.coverage.read_overlay(path, &resolved, text_root) {
                 contents.push((path.clone(), text));
                 scanned += 1;
             }
@@ -1578,34 +1547,16 @@ fn regex_find_header(pattern: &str, results: &OccurrenceResults) -> String {
     )
 }
 
-/// Zero-hit tail of the `occurrences` human output, shared with paths-only.
-fn print_human_zero_hit(results: &OccurrenceResults, ctx: ZeroHitCtx<'_>) {
-    if results.source == "regex" {
-        // A compiled pattern that matched nothing is a trustworthy absence;
-        // the literal wording ("no exact occurrences") would understate it.
-        print_zero_hit_absence(results, AbsenceMode::Regex, false, ctx);
-    } else if results.file_scope.is_some() {
-        print_zero_hit_absence(results, AbsenceMode::Literal, false, ctx);
-    } else {
-        print_no_exact_occurrences(results, "  ");
-    }
-    print_suggested_next(results);
-}
-
 /// `--paths-only` human output: the mode header and coverage accounting stay
 /// (indented), then one unique matching path per line at column 0 — no
 /// `:line:col`, no context. One renderer for find literal/regex and
 /// occurrences so the shapes cannot drift apart.
-fn print_paths_only(header: &str, results: &OccurrenceResults, zero_hit: impl FnOnce()) {
+fn print_paths_only(header: &str, results: &OccurrenceResults) {
     println!("{header}");
     if !results.coverage_line.is_empty() {
         println!("  {}", results.coverage_line);
     }
     print_file_scope(results);
-    if results.total == 0 {
-        zero_hit();
-        return;
-    }
     let files = results.files.as_deref().unwrap_or_default();
     match &results.files_page {
         Some(page) => println!(
@@ -1630,9 +1581,9 @@ fn print_paths_only(header: &str, results: &OccurrenceResults, zero_hit: impl Fn
     }
 }
 
-fn print_human(results: &OccurrenceResults, compact: bool, ctx: ZeroHitCtx<'_>) {
+fn print_human(results: &OccurrenceResults, compact: bool) {
     if compact {
-        print_compact(results, ctx);
+        print_compact(results);
         return;
     }
     println!("{}", occurrences_header(results));
@@ -1640,10 +1591,6 @@ fn print_human(results: &OccurrenceResults, compact: bool, ctx: ZeroHitCtx<'_>) 
         println!("  {}", results.coverage_line);
     }
     print_file_scope(results);
-    if results.total == 0 {
-        print_human_zero_hit(results, ctx);
-        return;
-    }
     print_file_rollup(results);
     print_page(results);
     print_role_summary(results);
@@ -1754,16 +1701,8 @@ fn print_grouped_entity_row(group: &GroupedEntity) {
     }
 }
 
-fn print_compact(results: &OccurrenceResults, ctx: ZeroHitCtx<'_>) {
+fn print_compact(results: &OccurrenceResults) {
     print_file_scope(results);
-    if results.total == 0 {
-        if results.file_scope.is_some() {
-            print_zero_hit_absence(results, AbsenceMode::Literal, false, ctx);
-        } else {
-            print_no_exact_occurrences(results, "");
-        }
-        return;
-    }
     if results.slim {
         println!("occurrence list suppressed; total={}", results.total);
         return;
@@ -1771,23 +1710,6 @@ fn print_compact(results: &OccurrenceResults, ctx: ZeroHitCtx<'_>) {
     for occ in &results.occurrences {
         println!("{}:{} {}", occ.file, occ.line, occ.context);
     }
-}
-
-fn print_no_exact_occurrences(results: &OccurrenceResults, indent: &str) {
-    if results.near_matches.is_empty() {
-        println!("{}no exact occurrences of '{}'", indent, results.query);
-        return;
-    }
-    let symbols = results
-        .near_matches
-        .iter()
-        .map(|m| m.symbol.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    println!(
-        "{}no exact occurrences of '{}'; near-matches: {}",
-        indent, results.query, symbols
-    );
 }
 
 fn print_file_scope(results: &OccurrenceResults) {
@@ -1838,7 +1760,6 @@ fn print_literal_find_human(
     query: &str,
     literal: &OccurrenceResults,
     fuzzy: &[FuzzySuggestion],
-    ctx: ZeroHitCtx<'_>,
     entity_grouped: bool,
     symbol_context: Option<&find_context::SymbolContext>,
 ) {
@@ -1852,26 +1773,22 @@ fn print_literal_find_human(
         println!("  {}", literal.coverage_line);
     }
     print_file_scope(literal);
-    if literal.total == 0 {
-        print_zero_hit_absence(literal, AbsenceMode::Literal, looks_like_regex, ctx);
+    if looks_like_regex {
+        println!(
+            "  (note: matched as an exact string; `--literal` does not evaluate regex metacharacters)"
+        );
+    }
+    print_file_rollup(literal);
+    print_page(literal);
+    print_role_summary(literal);
+    print_hit_shape(literal);
+    print_file_context(literal);
+    if entity_grouped && print_grouped_summary(&literal.occurrences) {
+        // Default `find` is entity-first; the
+        // explicit `--literal` spelling keeps the flat per-hit contract.
+        print_rows_with_scope_collapse(&literal.occurrences, true);
     } else {
-        if looks_like_regex {
-            println!(
-                "  (note: matched as an exact string; `--literal` does not evaluate regex metacharacters)"
-            );
-        }
-        print_file_rollup(literal);
-        print_page(literal);
-        print_role_summary(literal);
-        print_hit_shape(literal);
-        print_file_context(literal);
-        if entity_grouped && print_grouped_summary(&literal.occurrences) {
-            // Default `find` is entity-first; the
-            // explicit `--literal` spelling keeps the flat per-hit contract.
-            print_rows_with_scope_collapse(&literal.occurrences, true);
-        } else {
-            print_occurrence_rows(&literal.occurrences, true);
-        }
+        print_occurrence_rows(&literal.occurrences, true);
     }
     print_suggested_next(literal);
 
@@ -2010,7 +1927,7 @@ fn print_file_context(results: &OccurrenceResults) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AbsenceMode, ZeroHitCtx, line_group_spans, more_cols_suffix, query_has_regex_metachars,
+        ZeroHitCtx, line_group_spans, more_cols_suffix, query_has_regex_metachars,
         rewrite_unresolved_file_scope_coverage, zero_hit_absence_text,
     };
     use crate::analyzer::occurrences::{FileScopeResolution, ScanOptions, scan_files_with_scope};
@@ -2202,7 +2119,6 @@ mod tests {
 
         let text = zero_hit_absence_text(
             &results,
-            AbsenceMode::Literal,
             false,
             ZeroHitCtx {
                 project_root: Some(root),
@@ -2232,7 +2148,6 @@ mod tests {
         );
         let unresolved_text = zero_hit_absence_text(
             &results,
-            AbsenceMode::Literal,
             false,
             ZeroHitCtx {
                 project_root: Some(root),
@@ -2250,7 +2165,6 @@ mod tests {
 
         let stale_text = zero_hit_absence_text(
             &results,
-            AbsenceMode::Literal,
             false,
             ZeroHitCtx {
                 project_root: Some(root),
@@ -2264,23 +2178,6 @@ mod tests {
         assert!(
             stale_text.contains("interpreted_as:"),
             "zero-hit must name query interpretation, got: {stale_text}"
-        );
-    }
-
-    #[test]
-    fn pipe_query_reports_interpretation() {
-        let mut results = scan_files_with_scope(
-            [("src/lib.rs", "fn present() {}\n")],
-            "absent_term",
-            ScanOptions::default(),
-            crate::analyzer::occurrences::FileScope::default(),
-        );
-        results.match_mode = crate::analyzer::occurrences::MatchMode::MultiLiteral;
-        let text =
-            zero_hit_absence_text(&results, AbsenceMode::Literal, false, ZeroHitCtx::default());
-        assert!(
-            text.contains("interpreted_as: multi_literal"),
-            "zero-hit must name multi_literal interpretation, got: {text}"
         );
     }
 
@@ -2448,13 +2345,12 @@ mod tests {
             hidden.total, 0,
             "without --include-untracked the fresh file must be a zero-hit"
         );
+        assert!(hidden.suggested_next.is_empty());
         assert!(
-            hidden
-                .suggested_next
-                .iter()
-                .any(|next| next.command.contains("--include-untracked")),
-            "zero-hit must suggest --include-untracked; got {:?}",
-            hidden.suggested_next
+            hidden.coverage_line.contains("Not searched on purpose:")
+                && hidden.coverage_line.contains("fresh.rs"),
+            "coverage must name the untracked omission: {}",
+            hidden.coverage_line
         );
         assert!(
             hidden.coverage_line.contains("untracked="),

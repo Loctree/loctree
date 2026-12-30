@@ -33,10 +33,14 @@ import io.loct.intellij.protocol.DiffParams
 import io.loct.intellij.protocol.FileQueryParams
 import io.loct.intellij.protocol.HealthParams
 import io.loct.intellij.protocol.HealthResponse
+import io.loct.intellij.protocol.OpenReportResponse
 import io.loct.intellij.protocol.Paginated
 import io.loct.intellij.protocol.PaginatedJsonType
 import io.loct.intellij.protocol.SemanticParams
 import io.loct.intellij.protocol.WorkspacesParams
+import org.eclipse.lsp4j.ExecuteCommandParams
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode
 import org.eclipse.lsp4j.services.LanguageServer
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -88,8 +92,27 @@ class LoctreeLspGateway(private val project: Project) {
     fun body(params: BodyParams): JsonElement? =
         rawRequest("body") { it.body(params) }
 
-    fun contextAtlas(params: ContextAtlasParams): Paginated<JsonElement>? =
-        paginatedRequest("contextAtlas") { it.contextAtlas(params) }
+    fun contextAtlas(params: ContextAtlasParams = ContextAtlasParams()): JsonElement? =
+        rawRequest("contextAtlas") { it.contextAtlas(params) }
+
+    fun report(): OpenReportResponse? {
+        val raw = rawRequest("openReport") { server ->
+            server.workspaceService.executeCommand(ExecuteCommandParams("loctree.openReport", emptyList()))
+                .handle { reply, failure ->
+                    if (failure == null) {
+                        gson.toJsonTree(reply)
+                    } else {
+                        val unsupported = generateSequence(failure) { it.cause }
+                            .filterIsInstance<ResponseErrorException>()
+                            .any { it.responseError.code == ResponseErrorCode.InvalidParams.value }
+                        if (!unsupported) throw failure
+                        gson.toJsonTree(OpenReportResponse(reason = "server_too_old"))
+                    }
+                }
+        } ?: return null
+        return runCatching { gson.fromJson(raw, OpenReportResponse::class.java) }
+            .onFailure { log.warn("invalid report response: ${it.message}") }.getOrNull()
+    }
 
     fun contextPack(params: ContextPackParams): JsonElement? =
         rawRequest("contextPack") { it.contextPack(params) }

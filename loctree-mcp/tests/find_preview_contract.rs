@@ -271,11 +271,8 @@ fn literal_preview_boundaries_zero_one_twenty_twentyone() {
             );
             let details = &details["matches"];
             assert!(details["occurrences"].as_array().is_some_and(Vec::is_empty));
-            assert!(
-                details["suggested_next"]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            );
+            // A trusted zero is the answer: it sends nobody to search again.
+            assert_eq!(details["suggested_next"], json!([]), "{details}");
         }
         if hits > PREVIEW_LINES {
             assert_eq!(matches["truncated"], true, "{raw}");

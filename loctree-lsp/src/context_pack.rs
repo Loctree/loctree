@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use loctree::ContextOptions;
 use loctree::atlas::{
-    ContextAtlasManifest, atlas_dir_for_project, compose_context_pack_from_snapshot,
-    materialize_context_atlas,
+    ContextAtlasManifest, checked_atlas_dir, compose_context_pack_from_snapshot,
+    materialize_context_atlas, render_context_markdown,
 };
 use loctree::snapshot::Snapshot;
 
@@ -127,8 +127,34 @@ pub fn compute(
 ) -> Result<ContextPackResponse, ContextPackError> {
     let project = validate_project_path(project)?;
 
+    if let Some(warning) = snapshot.scan_warning() {
+        if params.cursor.is_some() {
+            return Err(ContextPackError::Gone(format!(
+                "{warning} Restart pagination without a cursor."
+            )));
+        }
+        let pack = compose_pack(&project, snapshot, params)?;
+        return Ok(ContextPackResponse {
+            identity: ResponseIdentity::from_snapshot(
+                params.project.as_deref(),
+                &project,
+                snapshot,
+                snapshot.fingerprint(),
+            ),
+            section: 0,
+            card: "transient".into(),
+            title: "Context".into(),
+            content: format!(
+                "**Warning** {warning}\n\n{}",
+                render_context_markdown(&pack)
+            ),
+            total_sections: 1,
+            next_cursor: None,
+        });
+    }
+
     let manifest = if let Some(cursor) = params.cursor.as_deref() {
-        let manifest = load_manifest(&atlas_dir_for_project(&project).join("manifest.json"))?;
+        let manifest = load_manifest(&atlas_card_root(&project)?)?;
         validate_cursor_manifest(cursor, &project, manifest)?
     } else {
         materialize_manifest(&project, snapshot, params)?
@@ -196,6 +222,17 @@ fn materialize_manifest(
     snapshot: &Snapshot,
     params: &ContextPackParams,
 ) -> Result<ContextAtlasManifest, ContextPackError> {
+    let pack = compose_pack(project, snapshot, params)?;
+    materialize_context_atlas(&pack, project, None).map_err(|err| {
+        ContextPackError::Internal(format!("failed to materialize context atlas: {err}"))
+    })
+}
+
+fn compose_pack(
+    project: &Path,
+    snapshot: &Snapshot,
+    params: &ContextPackParams,
+) -> Result<loctree::ContextPack, ContextPackError> {
     let opts = ContextOptions {
         task: params.task.clone(),
         scopes: params.scope.clone().unwrap_or_default(),
@@ -205,12 +242,8 @@ fn materialize_manifest(
         full: true,
         ..ContextOptions::default()
     };
-    let pack = compose_context_pack_from_snapshot(&opts, project, snapshot).map_err(|err| {
-        ContextPackError::Internal(format!("failed to compose context pack: {err}"))
-    })?;
-    materialize_context_atlas(&pack, project, None).map_err(|err| {
-        ContextPackError::Internal(format!("failed to materialize context atlas: {err}"))
-    })
+    compose_context_pack_from_snapshot(&opts, project, snapshot)
+        .map_err(|err| ContextPackError::Internal(format!("failed to compose context pack: {err}")))
 }
 
 fn render_section(
@@ -284,18 +317,20 @@ fn validate_project_path(project: &Path) -> Result<PathBuf, ContextPackError> {
     Ok(canonical)
 }
 
-fn load_manifest(path: &Path) -> Result<ContextAtlasManifest, ContextPackError> {
-    let content = fs::read_to_string(path).map_err(|err| match err.kind() {
-        io::ErrorKind::NotFound => ContextPackError::NotFound(format!(
-            "context atlas manifest missing: {}",
-            path.display()
-        )),
-        _ => ContextPackError::Internal(format!(
-            "failed to read context atlas manifest {}: {err}",
-            path.display()
-        )),
-    })?;
-    serde_json::from_str(&content).map_err(|err| {
+fn load_manifest(dir: &Path) -> Result<ContextAtlasManifest, ContextPackError> {
+    let path = dir.join("manifest.json");
+    let manifest =
+        loctree::atlas::read_compatible_manifest(dir).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => ContextPackError::NotFound(format!(
+                "context atlas manifest missing: {}",
+                path.display()
+            )),
+            _ => ContextPackError::Internal(format!(
+                "failed to read context atlas manifest {}: {err}",
+                path.display()
+            )),
+        })?;
+    serde_json::from_value(manifest).map_err(|err| {
         ContextPackError::Internal(format!(
             "failed to parse context atlas manifest {}: {err}",
             path.display()
@@ -337,11 +372,9 @@ fn select_cards(
 }
 
 fn atlas_card_root(project: &Path) -> Result<PathBuf, ContextPackError> {
-    atlas_dir_for_project(project)
-        .canonicalize()
-        .map_err(|err| {
-            ContextPackError::NotFound(format!("context atlas directory missing: {err}"))
-        })
+    checked_atlas_dir(project).map_err(|err| {
+        ContextPackError::NotFound(format!("context atlas directory missing: {err}"))
+    })
 }
 
 fn read_card(atlas_dir: &Path, card_name: &str) -> Result<String, ContextPackError> {

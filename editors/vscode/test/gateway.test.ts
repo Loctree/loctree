@@ -58,6 +58,16 @@ function createGatewayWithState(state: LspRuntimeState, running = true) {
     };
 }
 
+test('LoctreeGateway asks the workspace server to resolve the cached report', async () => {
+    const { gateway, requests } = createGateway();
+    await gateway.report();
+
+    assert.deepEqual(requests[0], {
+        method: 'workspace/executeCommand',
+        params: { command: 'loctree.openReport', arguments: [] },
+    });
+});
+
 test('LoctreeGateway maps literal search options to loctree/find params', async () => {
     const { gateway, requests } = createGateway();
 

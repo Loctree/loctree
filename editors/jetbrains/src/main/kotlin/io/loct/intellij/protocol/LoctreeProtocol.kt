@@ -165,3 +165,10 @@ data class OpenAtlasCardResponse(
     @SerializedName("ok") val ok: Boolean = false,
     @SerializedName("card_path") val cardPath: String? = null,
 )
+
+/** Response shape for the `openReport` execute-command. */
+data class OpenReportResponse(
+    @SerializedName("ok") val ok: Boolean = false,
+    @SerializedName("report_path") val reportPath: String? = null,
+    @SerializedName("reason") val reason: String? = null,
+)

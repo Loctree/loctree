@@ -285,7 +285,7 @@ impl GitRepo {
         };
 
         let mut opts = DiffOptions::new();
-        opts.pathspec(file_path).disable_pathspec_match(true);
+        opts.pathspec(file_path)?.disable_pathspec_match(true);
 
         let diff =
             self.repo
@@ -718,7 +718,7 @@ pub struct BlameEntry {
     pub short_hash: String,
     /// Author name
     pub author: String,
-    /// Commit timestamp (ISO 8601)
+    /// Author timestamp (ISO 8601), or empty if the author signature is unavailable.
     pub date: String,
     /// The line content
     pub content: String,
@@ -765,13 +765,13 @@ impl GitRepo {
         // Iterate over hunks and expand each to individual line entries
         for hunk in blame.iter() {
             let oid = hunk.final_commit_id();
-            let sig = hunk.final_signature();
-
-            // Format timestamp
-            let timestamp = sig.when().seconds();
-            let date = format_git_timestamp(timestamp);
-
-            let author = sig.name().unwrap_or("Unknown").to_string();
+            let (author, date) = match hunk.final_signature() {
+                Some(signature) => (
+                    signature.name().unwrap_or("Unknown").to_string(),
+                    format_git_timestamp(signature.when().seconds()),
+                ),
+                None => ("Unknown".to_string(), String::new()),
+            };
             let commit_hash = oid.to_string();
             let short_hash: String = commit_hash.chars().take(7).collect();
 

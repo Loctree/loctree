@@ -19,12 +19,13 @@
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -35,8 +36,8 @@ use rmcp::model::ServerConfig;
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tokio::sync::{Mutex, RwLock, Semaphore};
+use tracing::{info, warn};
 
 mod args;
 mod auth;
@@ -866,6 +867,10 @@ struct FindPreview<'a> {
     complete: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absence_trustworthy_for_scanned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absolute_absence_trustworthy: Option<bool>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     skipped: std::collections::BTreeMap<&'a str, PreviewGap<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1031,6 +1036,8 @@ fn find_preview<'a>(
         total,
         complete,
         truncated,
+        absence_trustworthy_for_scanned: None,
+        absolute_absence_trustworthy: None,
         skipped,
         hint,
         exact_definition: None,
@@ -1116,7 +1123,12 @@ fn location_list(hits: &OccurrenceResults) -> String {
         }
         let _ = write!(
             text,
-            "; skipped {count} files ({}): {}",
+            "; {} {count} files ({}): {}",
+            if gap.is_read_failure() {
+                "could not read"
+            } else {
+                "not searched on purpose"
+            },
             gap.reason,
             gap.sample
                 .iter()
@@ -1180,6 +1192,9 @@ fn occurrence_preview(project: &Path, hits: &mut OccurrenceResults, params: &Fin
         limit,
         offset,
     );
+    preview.complete = !preview.truncated && hits.universe.scan_complete;
+    preview.absence_trustworthy_for_scanned = Some(hits.universe.searched_complete());
+    preview.absolute_absence_trustworthy = Some(false);
     if preview.truncated {
         preview.scope = hits.scope.as_ref();
         if !matches!(hits.match_mode, MatchMode::Regex) {
@@ -1323,22 +1338,30 @@ fn read_literal_universe_contents(
     snapshot: &Snapshot,
     base: &std::path::Path,
 ) -> loctree::text_universe::TextSupplement {
+    let mut coverage = loctree::text_universe::TrackedCoverage::default();
     let mut contents: Vec<_> = snapshot
         .files
         .iter()
         .filter_map(|file| {
             let path = base.join(&file.path);
-            loctree::fs_utils::read_to_string_within(base, &path)
-                .ok()
-                .filter(|text| !text.contains('\0'))
+            coverage
+                .read_indexed(&file.path, &path, &[base])
                 .map(|text| (file.path.clone(), text))
         })
         .collect();
-    let indexed = contents
+    let indexed = snapshot
+        .files
         .iter()
-        .map(|(path, _)| path.replace('\\', "/").trim_start_matches("./").to_owned())
+        .map(|file| {
+            file.path
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned()
+        })
         .collect();
-    let mut supplement = loctree::text_universe::read_text_supplement(base, &indexed);
+    let mut supplement =
+        loctree::text_universe::read_text_supplement_with_coverage(base, &indexed, coverage);
+    supplement.coverage.record_snapshot_private_paths(snapshot);
     contents.append(&mut supplement.contents);
     supplement.contents = contents;
     supplement
@@ -1375,9 +1398,6 @@ fn scan_literal_occurrences(
     opts: ScanOptions,
     params: &FindParams,
 ) -> OccurrenceResults {
-    // Best-effort read: a binary/deleted/unreadable file is simply not a literal
-    // match site, exactly as in the CLI handler. Same file set as the CLI:
-    // snapshot files plus tracked non-AST config/infra text files.
     let scope = FileScope {
         file: params.file.as_deref(),
     };
@@ -1436,10 +1456,14 @@ fn scan_literal_occurrences(
     if params.locations_only {
         restore_location_lines(&mut results, &input.contents);
     }
+    loctree::text_universe::TrackedCoverage::record_snapshot_nested_repositories(
+        snapshot,
+        &mut results,
+        scope,
+    );
     input
         .coverage
-        .apply_to(&mut results.universe, |path| in_find_scope(path, params));
-    results.refresh_coverage_line();
+        .apply_to_text(&mut results, |path| in_find_scope(path, params), false);
     results
 }
 
@@ -1511,10 +1535,14 @@ fn scan_regex_occurrences(
     if params.locations_only {
         restore_location_lines(&mut matches, &input.contents);
     }
+    loctree::text_universe::TrackedCoverage::record_snapshot_nested_repositories(
+        snapshot,
+        &mut matches,
+        scope,
+    );
     input
         .coverage
-        .apply_to(&mut matches.universe, |path| in_find_scope(path, params));
-    matches.refresh_coverage_line();
+        .apply_to_text(&mut matches, |path| in_find_scope(path, params), false);
     Ok(matches)
 }
 
@@ -1728,7 +1756,7 @@ fn extract_find_definitions(
 
 /// Run optional decision retrieval off the asynchronous MCP executor.
 async fn find_memory(
-    snapshot: Arc<Snapshot>,
+    snapshot: Arc<ServedSnapshot>,
     params: &FindParams,
     preset: Option<loctree::analyzer::cursor_surface::FindPreset>,
     symbols: Vec<String>,
@@ -2337,8 +2365,46 @@ fn snapshot_cache_weight(snapshot: &Snapshot, budget: usize) -> Option<usize> {
 }
 
 struct CachedSnapshot {
+    environment: String,
     snapshot: Arc<Snapshot>,
     weight: usize,
+}
+
+/// A request owns its disk lease independently of the resident graph.
+struct ServedSnapshot {
+    environment: String,
+    snapshot: Arc<Snapshot>,
+    _lease: loctree::snapshot::store::LeaseHandle,
+    warning: Option<&'static str>,
+}
+
+impl std::ops::Deref for ServedSnapshot {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        &self.snapshot
+    }
+}
+
+// Queued requests retain the same flight until each has obtained its answer.
+type SnapshotFlight = Mutex<Option<Arc<ServedSnapshot>>>;
+
+#[derive(Default)]
+struct ProjectFlight {
+    waiters: Weak<SnapshotFlight>,
+    serving: Weak<ServedSnapshot>,
+}
+
+const ACTIVE_SNAPSHOT_LIMIT: usize = 2;
+const SMALL_SNAPSHOT_FILE_LIMIT: usize = 2_000;
+
+struct SnapshotRequest {
+    deadline: Instant,
+    warning: Cell<Option<&'static str>>,
+}
+
+tokio::task_local! {
+    static SNAPSHOT_REQUEST: SnapshotRequest;
 }
 
 /// A bounded least-recently-used cache of project snapshots.
@@ -2348,6 +2414,8 @@ pub(crate) struct SnapshotCache {
     retained_weight: usize,
     entries: HashMap<PathBuf, CachedSnapshot>,
     recency: VecDeque<PathBuf>,
+    flights: HashMap<PathBuf, ProjectFlight>,
+    slots: Arc<Semaphore>,
 }
 
 impl SnapshotCache {
@@ -2359,7 +2427,31 @@ impl SnapshotCache {
             retained_weight: 0,
             entries: HashMap::new(),
             recency: VecDeque::new(),
+            flights: HashMap::new(),
+            slots: Arc::new(Semaphore::new(ACTIVE_SNAPSHOT_LIMIT)),
         }
+    }
+
+    fn flight(&mut self, project: &Path) -> Arc<SnapshotFlight> {
+        self.flights.retain(|_, flight| {
+            flight.waiters.strong_count() > 0 || flight.serving.strong_count() > 0
+        });
+        let entry = self.flights.entry(project.to_path_buf()).or_default();
+        if let Some(flight) = entry.waiters.upgrade() {
+            return flight;
+        }
+        // A request may still be rendering its result after the acquisition
+        // group ended. Share that graph even when it did not enter the LRU.
+        let flight = Arc::new(Mutex::new(entry.serving.upgrade()));
+        entry.waiters = Arc::downgrade(&flight);
+        flight
+    }
+
+    fn remember_served(&mut self, project: &Path, snapshot: &Arc<ServedSnapshot>) {
+        self.flights
+            .entry(project.to_path_buf())
+            .or_default()
+            .serving = Arc::downgrade(snapshot);
     }
 
     #[cfg(test)]
@@ -2372,8 +2464,21 @@ impl SnapshotCache {
 
     /// Return a cached snapshot and mark it most-recently-used, so a hit protects
     /// the entry from the next eviction.
+    #[cfg(test)]
     fn get(&mut self, project: &Path) -> Option<Arc<Snapshot>> {
-        let snapshot = Arc::clone(&self.entries.get(project)?.snapshot);
+        self.get_for_environment(project, None)
+    }
+
+    fn get_for_environment(
+        &mut self,
+        project: &Path,
+        environment: Option<&str>,
+    ) -> Option<Arc<Snapshot>> {
+        let entry = self.entries.get(project)?;
+        if environment.is_some_and(|environment| entry.environment != environment) {
+            return None;
+        }
+        let snapshot = Arc::clone(&entry.snapshot);
         self.mark_recent(project);
         Some(snapshot)
     }
@@ -2381,7 +2486,19 @@ impl SnapshotCache {
     /// Store a snapshot, evicting least-recently-used projects until both bounds
     /// hold. Return the first eviction for the caller's diagnostic. Oversized
     /// snapshots remain usable by the request, but are never retained here.
+    #[cfg(test)]
     fn insert(&mut self, project: PathBuf, snapshot: Arc<Snapshot>) -> Option<PathBuf> {
+        let weight = snapshot_cache_weight(&snapshot, self.weight_budget);
+        self.insert_weighted(project, snapshot, weight, String::new())
+    }
+
+    fn insert_weighted(
+        &mut self,
+        project: PathBuf,
+        snapshot: Arc<Snapshot>,
+        weight: Option<usize>,
+        environment: String,
+    ) -> Option<PathBuf> {
         if let Some(previous) = self.entries.remove(&project) {
             self.retained_weight -= previous.weight;
             self.recency.retain(|entry| entry != &project);
@@ -2389,8 +2506,7 @@ impl SnapshotCache {
         if self.capacity == 0 || self.weight_budget == 0 {
             return None;
         }
-
-        let Some(weight) = snapshot_cache_weight(&snapshot, self.weight_budget) else {
+        let Some(weight) = weight else {
             info!(
                 "Snapshot for {:?} exceeds estimated cache retention budget; serving without retention",
                 project
@@ -2411,8 +2527,14 @@ impl SnapshotCache {
             first_evicted.get_or_insert(evicted);
         }
         self.retained_weight += weight;
-        self.entries
-            .insert(project.clone(), CachedSnapshot { snapshot, weight });
+        self.entries.insert(
+            project.clone(),
+            CachedSnapshot {
+                environment,
+                snapshot,
+                weight,
+            },
+        );
         self.mark_recent(&project);
         first_evicted
     }
@@ -2508,7 +2630,7 @@ impl LoctreeServer {
             enforce_allowed_root(&canonical, Some(roots))?;
         }
         let git_root = find_git_root(&canonical);
-        loctree::snapshot::validate_cache_base_for_root(git_root.as_deref().unwrap_or(&canonical))?;
+        loctree::snapshot::validate_cache_base_for_root(&canonical)?;
         if !force_no_git && git_root.is_none() {
             anyhow::bail!(
                 "Project is not inside a git repository: {}. Pass force_no_git=true to opt out for scratch directories.",
@@ -2531,9 +2653,10 @@ impl LoctreeServer {
         &self,
         project: &Path,
         load_options: SnapshotLoadOptions,
-    ) -> Result<Arc<Snapshot>> {
-        // Compute the canonical scope identity once so cache lookup and
-        // post-load checks compare against the same shape the CLI uses.
+    ) -> Result<Arc<ServedSnapshot>> {
+        let deadline = SNAPSHOT_REQUEST
+            .try_with(|request| request.deadline)
+            .unwrap_or_else(|_| loctree::snapshot::snapshot_wait_deadline());
         let project_owned = project.to_path_buf();
         let strategy = if load_options.force_no_git {
             loctree::snapshot::SnapshotRootStrategy::Exact
@@ -2544,133 +2667,198 @@ impl LoctreeServer {
             std::slice::from_ref(&project_owned),
             strategy,
         );
-        let requested_roots =
-            normalize_roots_for_scope_compare(std::iter::once(project), &snapshot_root);
-        let scope_matches = |snap: &Snapshot| -> bool {
-            let snap_roots = normalize_roots_for_scope_compare(
-                snap.metadata.roots.iter().map(Path::new),
-                &snapshot_root,
+        let request = (!load_options.no_scan && !load_options.fail_stale)
+            .then(|| loctree::snapshot::QueryScanRequest::observe(&snapshot_root));
+        let flight = self.cache.write().await.flight(project);
+        let mut active = tokio::time::timeout_at(deadline.into(), Arc::clone(&flight).lock_owned())
+            .await
+            .with_context(|| {
+                let owner = loctree::snapshot::snapshot_lock_owner_pid(&snapshot_root).map_or_else(
+                    || {
+                        format!(
+                            "server PID {} is acquiring this checkout",
+                            std::process::id()
+                        )
+                    },
+                    |pid| format!("checkout lock held by PID {pid}"),
+                );
+                format!(
+                    "Timed out waiting for snapshot acquisition for {} ({owner})",
+                    project.display()
+                )
+            })?;
+
+        let runtime = tokio::runtime::Handle::current();
+        let cache = Arc::clone(&self.cache);
+        let served = tokio::task::spawn_blocking(move || {
+            // Keep the flight alive even if the request times out while the
+            // blocking worker is still running.
+            let _flight = flight;
+            let project = project_owned.as_path();
+            let requested_roots =
+                normalize_roots_for_scope_compare(std::iter::once(project), &snapshot_root);
+            let scope_matches = |snap: &Snapshot| {
+                normalize_roots_for_scope_compare(
+                    snap.metadata.roots.iter().map(Path::new),
+                    &snapshot_root,
+                ) == requested_roots
+            };
+            let environment = loctree::snapshot::store::query_environment(project, load_options.force_no_git);
+            let mut small = false;
+            if let Some(served) = active.as_ref().filter(|served| {
+                served.environment == environment && scope_matches(served)
+            }) {
+                small = served.files.len() < SMALL_SNAPSHOT_FILE_LIMIT;
+                if request.as_ref().is_some_and(|request| request.accepts(served, &environment, load_options.fresh))
+                    || (!load_options.fresh
+                        && served.warning.is_none()
+                        && !served.is_stale(&snapshot_root))
+                {
+                    return Ok(Arc::clone(served));
+                }
+            }
+
+            // Queries already rendering retain their own graph and lease.
+            *active = None;
+            let (cached, slots, weight_budget) = {
+                let mut cache = cache.blocking_write();
+                let weight_budget = if cache.capacity == 0 { 0 } else { cache.weight_budget };
+                (cache.get_for_environment(project, Some(&environment)), Arc::clone(&cache.slots), weight_budget)
+            };
+            if let Some(snapshot) = cached.filter(|cached| scope_matches(cached)) {
+                small |= snapshot.files.len() < SMALL_SNAPSHOT_FILE_LIMIT;
+                if !load_options.fresh {
+                    let stale = snapshot.is_stale(&snapshot_root);
+                    if stale && load_options.fail_stale {
+                        anyhow::bail!(
+                            "Snapshot is stale for {} and fail_stale=true (analysis generation {:?}, expected {:?}, compatible={}). Run 'loct scan' to refresh.",
+                            project.display(),
+                            snapshot.metadata.analysis_generation,
+                            loctree::snapshot::ANALYSIS_GENERATION,
+                            snapshot.analysis_is_compatible()
+                        );
+                    }
+                    if !stale || load_options.no_scan {
+                        let served = Arc::new(ServedSnapshot {
+                            environment,
+                            snapshot,
+                            _lease: loctree::snapshot::lease_cached_snapshot(&snapshot_root)?,
+                            warning: stale.then_some("Using a stale saved snapshot because no_scan=true."),
+                        });
+                        cache.blocking_write().remember_served(project, &served);
+                        *active = Some(Arc::clone(&served));
+                        return Ok(served);
+                    }
+                }
+            }
+
+            // Wait for this checkout's writer before occupying a server-wide
+            // slot. The permit ends when hydration or scanning returns.
+            info!("Loading snapshot for {:?}", project);
+            let result = loctree::snapshot::acquire_snapshot_for_request(
+                std::slice::from_ref(&project_owned),
+                loctree::snapshot::SnapshotReusePolicy::Strict,
+                &loctree::snapshot::AcquireOptions {
+                    fresh: load_options.fresh,
+                    no_scan: load_options.no_scan,
+                    fail_stale: load_options.fail_stale,
+                    quiet: false,
+                    no_scan_uses_stale: true,
+                    full_scan: load_options.fresh,
+                    strategy,
+                    force_non_git: load_options.force_no_git,
+                    ..Default::default()
+                },
+                deadline,
+                request.as_ref(),
+                || {
+                    if small {
+                        return Ok(None);
+                    }
+                    runtime.block_on(async {
+                        tokio::time::timeout_at(deadline.into(), Arc::clone(&slots).acquire_owned())
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    format!(
+                                        "Timed out waiting for a snapshot load or scan slot (held by PID {})",
+                                        std::process::id()
+                                    ),
+                                )
+                            })?
+                            .map(Some)
+                            .map_err(io::Error::other)
+                    })
+                },
             );
-            snap_roots == requested_roots
-        };
+            let mut snapshot = result.map_err(|e| {
+                if load_options.fail_stale {
+                    anyhow::anyhow!(
+                        "Snapshot unavailable for {} and fail_stale=true: {e}",
+                        project.display()
+                    )
+                } else if load_options.no_scan {
+                    anyhow::anyhow!(
+                        "Snapshot unavailable for {} and no_scan=true: {e}",
+                        project.display()
+                    )
+                } else {
+                    anyhow::anyhow!("Failed to load snapshot for {}: {e}", project.display())
+                }
+            })?;
+            let warning = snapshot.scan_warning().or_else(|| {
+                (load_options.no_scan
+                    && !load_options.fail_stale
+                    && snapshot.is_stale(&snapshot_root))
+                .then_some("Using a stale saved snapshot because no_scan=true.")
+            });
 
-        // Check cache first — but require matching scope, not just matching path key.
-        let cached_snapshot = {
-            let mut cache = self.cache.write().await;
-            cache.get(project)
-        };
-        if let Some(snapshot) = cached_snapshot {
-            if !scope_matches(&snapshot) {
-                debug!(
-                    "Cached snapshot scope mismatch for {:?}, will reload from disk",
-                    project
-                );
-            } else if load_options.fresh {
-                debug!("Fresh snapshot requested for {:?}", project);
-            } else if !Self::is_snapshot_stale(&snapshot, project) {
-                debug!("Using cached snapshot for {:?}", project);
-                return Ok(snapshot);
-            } else if load_options.fail_stale {
-                anyhow::bail!(
-                    "Snapshot is stale for {} and fail_stale=true (analysis generation {:?}, expected {:?}, compatible={}). Run 'loct scan' to refresh.",
-                    project.display(),
-                    snapshot.metadata.analysis_generation,
-                    loctree::snapshot::ANALYSIS_GENERATION,
-                    snapshot.analysis_is_compatible()
-                );
-            } else if load_options.no_scan {
-                debug!(
-                    "Using stale cached snapshot for {:?} because no_scan=true",
-                    project
-                );
-                return Ok(snapshot);
+            info!(
+                "Snapshot loaded: {} files, {} edges",
+                snapshot.files.len(),
+                snapshot.edges.len()
+            );
+
+            let unstable = snapshot.scan_warning().is_some();
+            // The transient graph has no persisted checkout lease. Keep
+            // its warning attached for the authority receipts.
+            let lease = snapshot.take_checkout_lease();
+            let weight = if unstable || weight_budget == 0 {
+                None
             } else {
-                debug!("Cached snapshot is stale for {:?}", project);
+                snapshot_cache_weight(&snapshot, weight_budget)
+            };
+            let served = Arc::new(ServedSnapshot {
+                environment,
+                snapshot: Arc::new(snapshot),
+                _lease: lease,
+                warning,
+            });
+            {
+                let mut cache = cache.blocking_write();
+                cache.remember_served(project, &served);
+                if !unstable
+                    && let Some(evicted) = cache.insert_weighted(
+                        project.to_path_buf(), Arc::clone(&served.snapshot), weight, served.environment.clone(),
+                    )
+                {
+                    info!(
+                        "Evicted snapshot for {:?} from bounded in-memory cache",
+                        evicted
+                    );
+                }
             }
+            *active = Some(Arc::clone(&served));
+            Ok(served)
+        })
+        .await
+        .context("Snapshot acquisition worker failed")??;
+
+        if let Some(warning) = served.warning {
+            let _ = SNAPSHOT_REQUEST.try_with(|request| request.warning.set(Some(warning)));
         }
-
-        // Need to load or create snapshot.
-        //
-        // Freshness decisions and the rescan file universe are owned by the
-        // snapshot freshness authority in the loctree lib — this is a thin
-        // call, not a parallel staleness implementation. `no_scan_uses_stale`
-        // preserves MCP semantics: with no_scan=true a stale snapshot is
-        // served instead of erroring.
-        info!("Loading snapshot for {:?}", project);
-
-        // A waiter checks disk freshness *after* the winner has published.
-        // Explicit no-scan readers may continue to use SQLite WAL.
-        let acquisition = if load_options.no_scan || load_options.fail_stale {
-            None
-        } else {
-            Some(snapshot_acquisition_guard(&snapshot_root).await?)
-        };
-        let snapshot = loctree::snapshot::acquire_snapshot(
-            std::slice::from_ref(&project_owned),
-            loctree::snapshot::SnapshotReusePolicy::Strict,
-            &loctree::snapshot::AcquireOptions {
-                fresh: load_options.fresh,
-                no_scan: load_options.no_scan,
-                fail_stale: load_options.fail_stale,
-                quiet: false,
-                print_scan_summary: false,
-                no_scan_uses_stale: true,
-                full_scan: load_options.fresh,
-                strategy,
-                // `force_no_git` must reach the scan guard, not just the root
-                // strategy above: an MCP client has no command line to pass
-                // `--force-non-git` on, so this field is the only way a caller
-                // can opt a scratch directory in. Leaving it to `Default` made
-                // the tool parameter silently half-wired — the root was pinned
-                // Exact while the scan itself was still refused.
-                force_non_git: load_options.force_no_git,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| {
-            if load_options.fail_stale {
-                anyhow::anyhow!(
-                    "Snapshot unavailable for {} and fail_stale=true: {e}",
-                    project.display()
-                )
-            } else if load_options.no_scan {
-                anyhow::anyhow!(
-                    "Snapshot unavailable for {} and no_scan=true: {e}",
-                    project.display()
-                )
-            } else {
-                anyhow::anyhow!("Failed to load snapshot for {}: {e}", project.display())
-            }
-        })?;
-
-        drop(acquisition);
-        info!(
-            "Snapshot loaded: {} files, {} edges",
-            snapshot.files.len(),
-            snapshot.edges.len()
-        );
-
-        let snapshot = Arc::new(snapshot);
-
-        // Update cache
-        {
-            let mut cache = self.cache.write().await;
-            if let Some(evicted) = cache.insert(project.to_path_buf(), Arc::clone(&snapshot)) {
-                info!(
-                    "Evicted snapshot for {:?} from bounded in-memory cache",
-                    evicted
-                );
-            }
-        }
-
-        Ok(snapshot)
-    }
-
-    /// Check if snapshot is stale (git HEAD changed OR dirty worktree).
-    /// Delegates to `Snapshot::is_stale()` — single source of truth shared
-    /// with CLI and LSP, covers both commit mismatch and uncommitted changes.
-    fn is_snapshot_stale(snapshot: &Snapshot, project: &Path) -> bool {
-        snapshot.is_stale(project)
+        Ok(served)
     }
 
     /// Validate file path: check if within project, return matched path from snapshot or error.
@@ -2856,18 +3044,20 @@ impl LoctreeServer {
     /// caller sees both the original miss and what the rescan found.
     async fn resolve_file_in_snapshot_or_refresh(
         &self,
-        snapshot: Arc<Snapshot>,
+        snapshot: Arc<ServedSnapshot>,
         project: &Path,
         file: &str,
         force_no_git: bool,
-    ) -> Result<(Arc<Snapshot>, String), String> {
+    ) -> Result<(Arc<ServedSnapshot>, String), String> {
         match Self::resolve_file_in_snapshot(&snapshot, project, file) {
             Ok(path) => Ok((snapshot, path)),
             Err(first_error) => {
-                if !Self::requested_file_exists(project, file) {
+                if snapshot.scan_warning().is_some() || !Self::requested_file_exists(project, file)
+                {
                     return Err(first_error);
                 }
 
+                drop(snapshot);
                 let refreshed = self
                     .get_snapshot(
                         project,
@@ -2939,8 +3129,10 @@ impl LoctreeServer {
             .collect();
 
         let bundle = bundle_diagnostic();
+        let warnings: Vec<_> = snapshot.analysis_generation_warning().into_iter().collect();
         serde_json::json!({
             "sections_loaded": loaded,
+            "warnings": warnings,
             "sections_skipped": if with_aicx { Vec::<&str>::new() } else { vec!["memory"] },
             "aicx": if with_aicx { "enabled" } else { "disabled" },
             "snapshot": authority,
@@ -3025,8 +3217,15 @@ impl LoctreeServer {
             clean_legacy_atlas: false,
         };
 
-        let pack = match compose_context_pack_from_snapshot(&opts, &project, &snapshot) {
-            Ok(pack) => pack,
+        let pack = tokio::task::spawn_blocking({
+            let project = project.clone();
+            let snapshot = Arc::clone(&snapshot);
+            move || compose_context_pack_from_snapshot(&opts, &project, &snapshot)
+        })
+        .await;
+        let pack = match pack {
+            Ok(Ok(pack)) => pack,
+            Ok(Err(err)) => return json_error(err),
             Err(err) => return json_error(err),
         };
 
@@ -3039,7 +3238,11 @@ impl LoctreeServer {
         );
         let context_has_aicx = params.with_aicx && !params.no_aicx;
 
-        let atlas = materialize_context_atlas(&pack, &project, None).ok();
+        let atlas = if snapshot.scan_warning().is_none() {
+            materialize_context_atlas(&pack, &project, None).ok()
+        } else {
+            None
+        };
 
         if matches!(params.format, ContextFormat::Markdown) {
             let full_markdown = render_context_markdown(&pack);
@@ -3090,7 +3293,7 @@ impl LoctreeServer {
                     "hint": page.next_section.map(|next| format!(
                         "Markdown paginated to stay under the MCP token cap. \
                         Call context(format=\"markdown\", section={next}) to continue, \
-                        or read the materialized cards under .loctree/context-atlas/. \
+                        or open the materialized cards from the atlas pointer. \
                         Raise LOCT_MCP_CONTEXT_MAX_CHARS for larger single responses."
                     )),
                 },
@@ -3119,7 +3322,7 @@ impl LoctreeServer {
                 &snapshot,
                 context_has_aicx
             ),
-            "advisory": "Context is complete in this response and also materialized as a Context Atlas. Use repo-view/focus/slice/find/impact/tree/follow for follow-up structural questions.",
+            "advisory": "Use repo-view/focus/slice/find/impact/tree/follow for follow-up structural questions.",
             "data": {
                 "schema_version": pack.schema_version,
                 "project": pack.project,
@@ -3757,9 +3960,10 @@ impl LoctreeServer {
                     );
                 }
             };
-            if snapshot.files.is_empty()
+            if regex_matches.universe.indexed_files == 0
                 && regex_matches.total == 0
                 && regex_matches.universe.scan_complete
+                && regex_matches.universe.text_coverage_notes().is_empty()
             {
                 if params.locations_only {
                     return "0 hits on 0 lines in 0 files; incomplete; 0 indexed files. Check the project root and ignore rules.".into();
@@ -3791,7 +3995,9 @@ impl LoctreeServer {
                 "matches": &regex_matches,
                 "regex_trust": {
                     "matched_as_regex": true,
-                    "absence_trustworthy": regex_matches.universe.scan_complete,
+                    "absence_trustworthy": regex_matches.universe.searched_complete(),
+                    "absence_trustworthy_for_scanned": regex_matches.universe.searched_complete(),
+                    "absolute_absence_trustworthy": false,
                 },
                 "scope": regex_matches.scope,
                 "total": total,
@@ -3821,9 +4027,10 @@ impl LoctreeServer {
                 },
                 &params,
             );
-            if snapshot.files.is_empty()
+            if literal_matches.universe.indexed_files == 0
                 && literal_matches.total == 0
                 && literal_matches.universe.scan_complete
+                && literal_matches.universe.text_coverage_notes().is_empty()
             {
                 if params.locations_only {
                     return "0 hits on 0 lines in 0 files; incomplete; 0 indexed files. Check the project root and ignore rules.".into();
@@ -3880,6 +4087,9 @@ impl LoctreeServer {
                 "literal_trust": {
                     "multi_literal": multi_literal,
                     "matched_as_exact_string": true,
+                    "absence_trustworthy": literal_matches.universe.searched_complete(),
+                    "absence_trustworthy_for_scanned": literal_matches.universe.searched_complete(),
+                    "absolute_absence_trustworthy": false,
                 },
                 "scope": literal_matches.scope,
                 "total": total
@@ -4455,8 +4665,13 @@ impl LoctreeServer {
         let base_project = project.clone();
         let since = params.since.clone();
         let target = params.to.clone();
+        let deadline = SNAPSHOT_REQUEST
+            .try_with(|request| request.deadline)
+            .unwrap_or_else(|_| loctree::snapshot::snapshot_wait_deadline());
         let acquired = tokio::task::spawn_blocking(move || {
-            loctree::git_snapshot::resolve_pair(&base_project, &since, target.as_deref())
+            loctree::snapshot::with_snapshot_wait_deadline(deadline, || {
+                loctree::git_snapshot::resolve_pair(&base_project, &since, target.as_deref())
+            })
         })
         .await;
         let (base, current) = match acquired {
@@ -4464,6 +4679,9 @@ impl LoctreeServer {
             Ok(Err(err)) => return json_error(err),
             Err(err) => return json_error(format!("diff worker failed: {err}")),
         };
+        if let Some(warning) = current.snapshot.scan_warning() {
+            let _ = SNAPSHOT_REQUEST.try_with(|request| request.warning.set(Some(warning)));
+        }
         let repo = match GitRepo::discover(&project) {
             Ok(repo) => repo,
             Err(err) => return json_error(err),
@@ -5376,14 +5594,26 @@ impl LoctreeServer {
             limit: params.limit.max(1),
         };
 
-        // Prism loads its own context snapshot outside get_snapshot.
-        let root = loctree::snapshot::resolve_snapshot_root(std::slice::from_ref(&project));
-        let _acquisition = match snapshot_acquisition_guard(&root).await {
-            Ok(guard) => guard,
+        let snapshot = match self
+            .get_snapshot(
+                &project,
+                SnapshotLoadOptions {
+                    force_no_git: params.force_no_git,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(snapshot) => snapshot,
             Err(error) => return json_error(error),
         };
-        let report = match loctree::run_prism(&opts) {
-            Ok(report) => report,
+        let report = match tokio::task::spawn_blocking(move || {
+            loctree::run_prism_from_snapshot(&opts, &snapshot)
+        })
+        .await
+        {
+            Ok(Ok(report)) => report,
+            Ok(Err(err)) => return json_error(err),
             Err(err) => return json_error(err),
         };
 
@@ -5469,6 +5699,48 @@ fn bundle_diagnostic() -> BundleDiagnostic<'static> {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for LoctreeServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        use rmcp::handler::server::tool::ToolCallContext;
+        use rmcp::model::{CallToolResponse, ContentBlock};
+
+        let state = SnapshotRequest {
+            deadline: loctree::snapshot::snapshot_wait_deadline(),
+            warning: Cell::new(None),
+        };
+        SNAPSHOT_REQUEST
+            .scope(state, async {
+                let mut response = self
+                    .tool_router
+                    .call(ToolCallContext::new(self, request, context))
+                    .await?;
+                if let CallToolResponse::Complete(result) = &mut response
+                    && let Some(warning) = SNAPSHOT_REQUEST.with(|request| request.warning.get())
+                {
+                    match result.content.first_mut() {
+                        Some(ContentBlock::Text(text)) => {
+                            match serde_json::from_str::<serde_json::Value>(&text.text) {
+                                Ok(serde_json::Value::Object(mut object)) => {
+                                    object.insert("snapshot_warning".to_owned(), warning.into());
+                                    text.text = serde_json::Value::Object(object).to_string();
+                                }
+                                Ok(_) => result.content.push(ContentBlock::text(warning)),
+                                Err(_) => {
+                                    text.text.insert_str(0, &format!("Warning: {warning}\n\n"))
+                                }
+                            }
+                        }
+                        _ => result.content.push(ContentBlock::text(warning)),
+                    }
+                }
+                Ok(response)
+            })
+            .await
+    }
+
     fn get_info(&self) -> ServerConfig {
         touch_activity();
         let mut capabilities = rmcp::model::ServerCapabilities::default();
@@ -5618,32 +5890,6 @@ fn wait_for_shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
             let _ = tokio::signal::ctrl_c().await;
         })
     }
-}
-
-/// Serialize the decision to scan as well as the scan. The store's own
-/// writer lock protects publication only and cannot prevent two cold builds.
-/// Keep the inode stable across waiters. Closing the handle releases the
-/// lock even when a client disappears. Never hold it while waiting on stdin.
-async fn snapshot_acquisition_guard(root: &Path) -> Result<std::fs::File> {
-    let dir = loctree::snapshot_db::checkout_dir(root);
-    std::fs::create_dir_all(&dir)?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("mcp-acquire-v15.lock"))?;
-    let start = Instant::now();
-    while !file.try_lock_exclusive()? {
-        if start.elapsed() >= Duration::from_secs(600) {
-            anyhow::bail!(
-                "Timed out waiting for snapshot acquisition for {}",
-                root.display()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(file)
 }
 
 fn lock_disabled() -> bool {
@@ -5798,7 +6044,6 @@ async fn run_server() -> Result<()> {
     if args.allow_expand_macros {
         tracing::warn!("--allow-expand-macros is ignored. Macro expansion is disabled in MCP.");
     }
-    loctree::snapshot::disable_legacy_snapshot_migration();
     payloads::spawn_payload_gc();
     if args
         .relay_url
@@ -8289,41 +8534,55 @@ pub fn page() {
     }
 
     #[tokio::test]
-    async fn incompatible_generation_is_stale_in_memory_and_fail_stale_refuses() {
+    async fn older_generation_warns_on_no_scan_and_rebuilds_on_normal_load() {
+        assert_incompatible_generation("loctree-structural-v1-older", "older").await;
+    }
+
+    #[tokio::test]
+    async fn newer_generation_warns_on_no_scan_and_rebuilds_on_normal_load() {
+        assert_incompatible_generation("loctree-structural-v999-newer", "newer").await;
+    }
+
+    async fn assert_incompatible_generation(generation: &str, direction: &str) {
         let project = fixture_project();
         let server = LoctreeServer::new();
         let mut snapshot = Snapshot::new(vec![project.path().display().to_string()]);
-        snapshot.metadata.analysis_generation = "future-generation".into();
+        snapshot.metadata.analysis_generation = generation.into();
         snapshot
             .save(project.path())
             .expect("persist incompatible facts");
+        for format in [ContextFormat::Json, ContextFormat::Markdown] {
+            let mut params = params_for(project.path());
+            params.no_scan = true;
+            params.no_aicx = true;
+            params.format = format;
+            let response: Value = serde_json::from_str(&server.context(Parameters(params)).await)
+                .expect("response JSON");
+            assert_eq!(response["receipt"]["snapshot"]["staleness"]["stale"], true);
+            assert_eq!(
+                response["receipt"]["snapshot"]["analysis_generation"],
+                generation
+            );
+            let warning = response["receipt"]["warnings"][0]
+                .as_str()
+                .expect("warning");
+            assert!(
+                warning.contains(&format!("{direction} generation {generation}"))
+                    && warning.contains("loct scan"),
+                "{warning}"
+            );
+        }
         let mut params = params_for(project.path());
         params.no_scan = true;
         params.no_aicx = true;
-        let stale: Value =
-            serde_json::from_str(&server.context(Parameters(params)).await).expect("stale JSON");
-        assert_eq!(stale["receipt"]["snapshot"]["analysis_compatible"], false);
-        assert_eq!(stale["receipt"]["snapshot"]["staleness"]["stale"], true);
-        assert_eq!(stale["data"]["risk"]["stale_snapshot"], true);
-        assert_ne!(stale["data"]["risk"]["snapshot_health"], "fresh");
-        let mut strict = params_for(project.path());
-        strict.no_scan = true;
-        strict.fail_stale = true;
+        params.fail_stale = true;
         let refused: Value =
-            serde_json::from_str(&server.context(Parameters(strict)).await).expect("refusal JSON");
+            serde_json::from_str(&server.context(Parameters(params)).await).expect("refusal JSON");
+        let error = refused["error"].as_str().expect("error");
         assert!(
-            refused["error"]
-                .as_str()
-                .expect("error")
-                .contains("analysis generation")
+            error.contains("analysis generation") && error.contains("loct scan"),
+            "{error}"
         );
-        assert!(
-            refused["error"]
-                .as_str()
-                .expect("error")
-                .contains("loct scan")
-        );
-        // The same resident obsolete snapshot must be rebuilt by an ordinary read.
         let fresh = server
             .get_snapshot(
                 project.path(),
@@ -9230,11 +9489,37 @@ pub fn page() {
             .expect("second server reuses shared snapshot");
 
         assert!(
-            Arc::ptr_eq(&snap_a, &snap_b),
+            Arc::ptr_eq(&snap_a.snapshot, &snap_b.snapshot),
             "second LoctreeServer sharing cache must reuse the exact Arc<Snapshot> without reloading"
         );
         let cache = shared_cache.read().await;
         assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_requests_share_a_graph_without_lru_retention() {
+        let project = fixture_project();
+        let server = LoctreeServer::with_cache_capacity(0);
+        let options = SnapshotLoadOptions {
+            force_no_git: true,
+            ..Default::default()
+        };
+        let (first, second) = tokio::join!(
+            server.get_snapshot(project.path(), options),
+            server.get_snapshot(project.path(), options),
+        );
+        let first = first.expect("first request");
+        let second = second.expect("waiting request");
+        assert!(Arc::ptr_eq(&first, &second));
+        let later = server
+            .get_snapshot(project.path(), options)
+            .await
+            .expect("request while previous answers are still using the graph");
+        assert!(Arc::ptr_eq(&first, &later));
+        let cache = server.cache.read().await;
+        assert!(cache.entries.is_empty());
+        // Answers that still hold the graph do not keep other projects waiting.
+        assert_eq!(cache.slots.available_permits(), ACTIVE_SNAPSHOT_LIMIT);
     }
 
     #[tokio::test]

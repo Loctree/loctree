@@ -25,6 +25,19 @@ pub async fn collect_diagnostics(
     file_path: &str,
     policy: &SeverityPolicy,
 ) -> Vec<Diagnostic> {
+    current_diagnostics(snapshot, file_path, policy)
+        .await
+        .unwrap_or_default()
+}
+
+pub(crate) async fn current_diagnostics(
+    snapshot: &SnapshotState,
+    file_path: &str,
+    policy: &SeverityPolicy,
+) -> Option<Vec<Diagnostic>> {
+    if snapshot.needs_query() {
+        return None;
+    }
     let mut diagnostics = Vec::new();
     diagnostics.extend(dead_export_diagnostics(snapshot, file_path, policy).await);
     diagnostics.extend(cycle_diagnostics(snapshot, file_path, policy).await);
@@ -39,5 +52,5 @@ pub async fn collect_diagnostics(
             policy,
         ));
     }
-    diagnostics
+    (!snapshot.needs_query()).then_some(diagnostics)
 }

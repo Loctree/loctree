@@ -10,8 +10,10 @@ use crate::test_env as env;
 use std::env;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// Scope for reading or writing `config.toml`.
@@ -292,6 +294,122 @@ fn read_toml_table(path: &Path) -> Option<toml::Table> {
     }
 }
 
+fn read_project_table(path: &Path) -> (toml::Table, Option<toml::Value>) {
+    let mut table = read_toml_table(path).unwrap_or_default();
+    let cache_section = table.remove("cache");
+    (table, cache_section)
+}
+
+/// Save only the section fingerprint, so unrelated settings do not rearm the
+/// notice and concurrent commands using the same cache claim it only once.
+fn record_cache_notice(root: &Path, fingerprint: &str) -> io::Result<bool> {
+    use crate::snapshot::{
+        cache_base_dir, canonicalize_existing_ancestor, project_cache_id,
+        validate_cache_base_for_root, validate_cache_path_for_root,
+    };
+
+    let base = cache_base_dir();
+    let notices = base.join(".notices");
+    if fingerprint.is_empty() && !notices.is_dir() {
+        return Ok(false);
+    }
+    validate_cache_base_for_root(root)?;
+    let dir = canonicalize_existing_ancestor(&notices);
+    if !dir.starts_with(canonicalize_existing_ancestor(&base)) {
+        return Err(io::Error::other("notice directory escapes the cache"));
+    }
+    validate_cache_path_for_root(root, &dir)?;
+    let marker = dir.join(format!("{}.cache-config", project_cache_id(root)));
+    if fingerprint.is_empty() && !marker.is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&dir)?;
+    if let Ok(metadata) = fs::symlink_metadata(&marker)
+        && !metadata.is_file()
+    {
+        return Err(io::Error::other("cache notice is not a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(!fingerprint.is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut state = options.open(marker)?;
+    match state.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(TryLockError::Error(err)) => return Err(err),
+    }
+    if !state.metadata()?.is_file() {
+        return Err(io::Error::other("cache notice is not a regular file"));
+    }
+    let mut recorded = Vec::new();
+    (&mut state).take(65).read_to_end(&mut recorded)?;
+    if recorded == fingerprint.as_bytes() {
+        return Ok(false);
+    }
+    state.rewind()?;
+    state.set_len(0)?;
+    state.write_all(fingerprint.as_bytes())?;
+    Ok(!fingerprint.is_empty())
+}
+
+fn notify_ignored_cache_section(
+    root: &Path,
+    project_path: &Path,
+    user_path: Option<&Path>,
+    section: Option<&toml::Value>,
+    effective: &CacheConfig,
+) {
+    let fingerprint = section
+        .map(|value| crate::snapshot::sha256_hex(Sha256::digest(value.to_string())))
+        .unwrap_or_default();
+    let should_notice = record_cache_notice(root, &fingerprint).unwrap_or_else(|_| {
+        // A read-only or unavailable cache can still show the notice once
+        // within this process.
+        use std::sync::Mutex;
+        static SEEN: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+        let Ok(mut seen) = SEEN.lock() else {
+            return false;
+        };
+        let project = crate::snapshot::cache_key_root(root);
+        if fingerprint.is_empty() {
+            seen.remove(&project);
+            return false;
+        }
+        let entry = seen.entry(project).or_default();
+        if *entry == fingerprint {
+            return false;
+        }
+        *entry = fingerprint;
+        true
+    });
+    if !should_notice {
+        return;
+    }
+    let user_path = user_path.unwrap_or_else(|| Path::new("~/.loctree/config.toml"));
+    let retention = if effective.auto_clean {
+        format!(
+            "Automatic cache cleaning is enabled (maximum size {}, maximum age {}).",
+            effective.max_size, effective.older_than
+        )
+    } else {
+        "Automatic cache cleaning is disabled in your user settings.".to_owned()
+    };
+    eprintln!(
+        "[loctree][notice] Ignoring [cache] in {}. Configure cache retention in {}. {retention}",
+        project_path.display(),
+        user_path.display(),
+    );
+}
+
 fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
     for (key, value) in overlay {
         match (base.get_mut(&key), value) {
@@ -322,32 +440,41 @@ impl LoctreeConfig {
     /// with project-level `.loctree/config.toml`.
     /// Returns default config if neither file exists or is valid.
     pub fn load(root: &Path) -> Self {
-        let user_table = user_config_path().and_then(|path| read_toml_table(&path));
+        let user_path = user_config_path();
+        let user_table = user_path.as_deref().and_then(read_toml_table);
         let project_path = project_config_path(root);
-        let project_table = read_toml_table(&project_path);
+        let (project_table, cache_section) = read_project_table(&project_path);
 
         let mut merged = user_table.unwrap_or_default();
-        if let Some(proj) = project_table {
-            merge_toml_tables(&mut merged, proj);
-        }
+        merge_toml_tables(&mut merged, project_table);
 
-        if merged.is_empty() {
-            return Self::default();
-        }
-
-        match toml::Value::Table(merged).try_into::<Self>() {
-            Ok(mut config) => {
-                validate_cache_retention(&mut config, &project_path.display().to_string());
-                config
+        let config = if merged.is_empty() {
+            Self::default()
+        } else {
+            match toml::Value::Table(merged).try_into::<Self>() {
+                Ok(mut config) => {
+                    if let Some(path) = &user_path {
+                        validate_cache_retention(&mut config, &path.display().to_string());
+                    }
+                    config
+                }
+                Err(_) => {
+                    eprintln!(
+                        "[loctree][warn] Failed to deserialize merged config for {}: invalid setting or type",
+                        project_path.display()
+                    );
+                    Self::load_user()
+                }
             }
-            Err(_) => {
-                eprintln!(
-                    "[loctree][warn] Failed to deserialize merged config for {}: invalid setting or type",
-                    project_path.display()
-                );
-                Self::default()
-            }
-        }
+        };
+        notify_ignored_cache_section(
+            root,
+            &project_path,
+            user_path.as_deref(),
+            cache_section.as_ref(),
+            &config.cache,
+        );
+        config
     }
 
     /// Load only user-level `~/.loctree/config.toml` (without project overrides).
@@ -359,7 +486,18 @@ impl LoctreeConfig {
 
     /// Load only project-level `.loctree/config.toml` (without user defaults).
     pub fn load_project_only(root: &Path) -> Self {
-        Self::load_from_path(&project_config_path(root))
+        let path = project_config_path(root);
+        let (table, _) = read_project_table(&path);
+        match toml::Value::Table(table).try_into::<Self>() {
+            Ok(config) => config,
+            Err(_) => {
+                eprintln!(
+                    "[loctree][warn] Invalid setting or type in {}",
+                    path.display()
+                );
+                Self::default()
+            }
+        }
     }
 
     /// Load config from a specific path.
@@ -453,7 +591,21 @@ pub fn render_onboarding_toml(
     prefs: &OnboardingPreferences,
     onboarding_completed: bool,
 ) -> std::io::Result<String> {
-    if prefs.auto_clean {
+    render_scoped_onboarding_toml(
+        ConfigScope::User,
+        existing_table,
+        prefs,
+        onboarding_completed,
+    )
+}
+
+pub(crate) fn render_scoped_onboarding_toml(
+    scope: ConfigScope,
+    existing_table: Option<toml::Table>,
+    prefs: &OnboardingPreferences,
+    onboarding_completed: bool,
+) -> std::io::Result<String> {
+    if scope == ConfigScope::User && prefs.auto_clean {
         if parse_cache_size(&prefs.max_size).is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -495,23 +647,25 @@ pub fn render_onboarding_toml(
         toml::Value::Boolean(prefs.library_mode),
     );
 
-    let mut cache_table = match root.remove("cache") {
-        Some(toml::Value::Table(t)) => t,
-        _ => toml::Table::new(),
-    };
-    cache_table.insert(
-        "auto_clean".to_string(),
-        toml::Value::Boolean(prefs.auto_clean),
-    );
-    cache_table.insert(
-        "max_size".to_string(),
-        toml::Value::String(prefs.max_size.trim().to_string()),
-    );
-    cache_table.insert(
-        "older_than".to_string(),
-        toml::Value::String(prefs.older_than.trim().to_string()),
-    );
-    root.insert("cache".to_string(), toml::Value::Table(cache_table));
+    if scope == ConfigScope::User {
+        let mut cache_table = match root.remove("cache") {
+            Some(toml::Value::Table(t)) => t,
+            _ => toml::Table::new(),
+        };
+        cache_table.insert(
+            "auto_clean".to_string(),
+            toml::Value::Boolean(prefs.auto_clean),
+        );
+        cache_table.insert(
+            "max_size".to_string(),
+            toml::Value::String(prefs.max_size.trim().to_string()),
+        );
+        cache_table.insert(
+            "older_than".to_string(),
+            toml::Value::String(prefs.older_than.trim().to_string()),
+        );
+        root.insert("cache".to_string(), toml::Value::Table(cache_table));
+    }
 
     let mut analyzer_table = match root.remove("analyzer") {
         Some(toml::Value::Table(t)) => t,
@@ -531,10 +685,13 @@ pub fn render_onboarding_toml(
         )
     })?;
     let rendered = format!("# Loctree configuration\n{body}");
-    let _parsed: LoctreeConfig = parse_toml(&rendered).map_err(|err| {
+    if scope == ConfigScope::Project {
+        root.remove("cache");
+    }
+    let _: LoctreeConfig = toml::Value::Table(root).try_into().map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("Rendered config failed LoctreeConfig validation: {err}"),
+            "Rendered config failed LoctreeConfig validation",
         )
     })?;
     Ok(rendered)
@@ -547,8 +704,17 @@ pub fn save_onboarding_config(
     prefs: &OnboardingPreferences,
     onboarding_completed: bool,
 ) -> std::io::Result<String> {
+    save_scoped_onboarding_config(ConfigScope::User, path, prefs, onboarding_completed)
+}
+
+pub(crate) fn save_scoped_onboarding_config(
+    scope: ConfigScope,
+    path: &Path,
+    prefs: &OnboardingPreferences,
+    onboarding_completed: bool,
+) -> std::io::Result<String> {
     let existing = read_toml_table(path);
-    let rendered = render_onboarding_toml(existing, prefs, onboarding_completed)?;
+    let rendered = render_scoped_onboarding_toml(scope, existing, prefs, onboarding_completed)?;
     write_atomic_config(path, &rendered)?;
     Ok(rendered)
 }
@@ -836,7 +1002,8 @@ parser = "ts"
             proj_loctree.join("config.toml"),
             r#"
 [cache]
-max_size = "5GB"
+max_size = 5
+auto_clean = true
 
 [tauri]
 command_macros = ["custom_cmd"]
@@ -848,7 +1015,7 @@ command_macros = ["custom_cmd"]
         assert!(merged.onboarding_completed);
         assert!(merged.library_mode);
         assert!(!merged.cache.auto_clean);
-        assert_eq!(merged.cache.max_size, "5GB");
+        assert_eq!(merged.cache.max_size, "2GB");
         assert_eq!(merged.cache.older_than, "14d");
         assert_eq!(merged.analyzer.parser, "ts");
         assert_eq!(merged.tauri.command_macros, vec!["custom_cmd"]);
@@ -913,8 +1080,14 @@ command_macros = ["custom_cmd"]
         assert!(!is_onboarding_completed(Some(project_dir.path())));
 
         let proj_cfg = project_config_path(project_dir.path());
-        save_onboarding_config(&proj_cfg, &OnboardingPreferences::default(), true)
-            .expect("save project config");
+        let written = save_scoped_onboarding_config(
+            ConfigScope::Project,
+            &proj_cfg,
+            &OnboardingPreferences::default(),
+            true,
+        )
+        .expect("save project config");
+        assert!(!written.contains("[cache]"));
         assert!(is_onboarding_completed(Some(project_dir.path())));
         assert!(!is_onboarding_completed(None));
 

@@ -856,9 +856,17 @@ pub fn handle_jq_query_command(opts: &JqQueryOptions, global: &GlobalOptions) ->
         None
     };
 
+    let checkout = crate::snapshot::Snapshot::find_loctree_root(Path::new("."))
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
     let artifacts_dir = match explicit_snapshot {
         Some(ref path) => path.parent().map(|p| p.to_path_buf()),
-        None => Some(artifacts_dir_for(Path::new("."))),
+        None => {
+            if let Err(e) = crate::snapshot::validate_cache_base_for_root(&checkout) {
+                eprintln!("[loct][error] {e}");
+                return DispatchResult::Exit(1);
+            }
+            Some(artifacts_dir_for(&checkout))
+        }
     };
 
     // Load the document the filter runs against.
@@ -868,7 +876,12 @@ pub fn handle_jq_query_command(opts: &JqQueryOptions, global: &GlobalOptions) ->
             return DispatchResult::Exit(1);
         };
         let path = dir.join(format!("{artifact_name}.json"));
-        let body = match crate::fs_utils::read_source_file(&path) {
+        let body = match if explicit_snapshot.is_some() {
+            crate::fs_utils::read_source_file(&path)
+        } else {
+            crate::snapshot::validate_cache_path_for_root(&checkout, &path)
+                .and_then(|()| crate::fs_utils::read_to_string_within(dir, &path))
+        } {
             Ok(body) => body,
             Err(e) => {
                 eprintln!(
@@ -892,7 +905,7 @@ pub fn handle_jq_query_command(opts: &JqQueryOptions, global: &GlobalOptions) ->
             }
         }
     } else {
-        let snapshot = if let Some(ref snapshot_path) = explicit_snapshot {
+        let mut snapshot = if let Some(ref snapshot_path) = explicit_snapshot {
             match std::fs::read_to_string(snapshot_path)
                 .map_err(std::io::Error::other)
                 .and_then(|content| {
@@ -916,7 +929,10 @@ pub fn handle_jq_query_command(opts: &JqQueryOptions, global: &GlobalOptions) ->
             }
         };
 
-        // Convert snapshot to JSON value for jaq
+        // Query the graph, without serializing internal scanner receipts.
+        for file in &mut snapshot.files {
+            file.scan_reuse = None;
+        }
         match serde_json::to_value(&snapshot) {
             Ok(v) => (v, "snapshot.json".to_string()),
             Err(e) => {

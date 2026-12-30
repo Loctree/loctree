@@ -14,12 +14,14 @@ use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
 use crate::cli::command::{DoctorOptions, GlobalOptions};
 use crate::snapshot::{
-    Snapshot, SnapshotMetadata, cache_base_dir, is_git_dirty, legacy_json_publish_enabled,
-    metadata_commit_is_stale, normalize_roots_for_scope_compare, project_cache_dir,
-    resolve_snapshot_root,
+    AnalysisGenerationMismatch, Snapshot, SnapshotMetadata, cache_base_dir, is_git_dirty,
+    legacy_json_publish_enabled, metadata_commit_is_stale, normalize_roots_for_scope_compare,
+    project_cache_dir, resolve_snapshot_root, validate_cache_base_for_root,
+    validate_cache_override,
 };
 use crate::snapshot_db::{
-    CHECKOUTS_DIR, CheckoutStore, SNAPSHOT_DB_FILE, StoreInspection, StoreStatus,
+    CHECKOUTS_DIR, CheckoutStore, SNAPSHOT_DB_FILE, StoreInspection, StoreStatus, checkout_dir,
+    snapshot_db_generation,
 };
 
 use super::super::DispatchResult;
@@ -41,7 +43,7 @@ const CACHE_WARNING_THRESHOLD_BYTES: u64 = 5_000_000_000;
 ///   `last_scan_commit`, `last_scan_mtime`, `cache_size_bytes`,
 ///   `scope_state`, `fix_command`
 /// - `scope_state` discriminator: `"Fresh" | "StaleCommit" | "DirtyWorktree"
-///   | "ScopeMismatch" | "Corrupt" | "NotFound"`
+///   | "ScopeMismatch" | "OtherVersion" | "Corrupt" | "NotFound"`
 /// - optional top-level `enumeration` (added in `"1.2"`, audit class H):
 ///   `scope` (`"project-local" | "global"`), `complete`, `notes` — declares
 ///   what was walked and whether any ceiling truncated the pass
@@ -103,6 +105,7 @@ pub enum ScopeState {
         expected: Vec<String>,
         actual: Vec<String>,
     },
+    OtherVersion,
     Corrupt(String),
     NotFound,
 }
@@ -134,6 +137,18 @@ impl EnumerationStats {
 }
 
 pub fn run(opts: &DoctorOptions, global: &GlobalOptions) -> DispatchResult {
+    let validation = if let Some(project) = opts.project.as_deref() {
+        validate_cache_base_for_root(project)
+    } else if opts.list {
+        validate_cache_override()
+    } else {
+        std::env::current_dir().and_then(|root| validate_cache_base_for_root(&root))
+    };
+    if let Err(err) = validation {
+        eprintln!("[loct][doctor] {err}");
+        return DispatchResult::Exit(2);
+    }
+
     if uses_legacy_doctor(opts, global) {
         return super::analysis::handle_doctor_command(opts, global);
     }
@@ -475,7 +490,7 @@ fn annotate_scope_with_diagnostics(
         let corrupt_reason = corrupt_reasons.get(&entry.project_id).map(String::as_str);
         let state = validate_scope_with_reason(entry, asked_root, corrupt_reason);
         if entry.canonical_root.is_none()
-            && matches!(state, ScopeState::NotFound)
+            && matches!(state, ScopeState::NotFound | ScopeState::OtherVersion)
             && let Some(root) = asked_root
         {
             entry.canonical_root = Some(root.display().to_string());
@@ -548,10 +563,45 @@ fn load_and_validate_scope(asked_root: &Path) -> ScopeState {
     // answer a scope question.
     let metadata = match Snapshot::load_metadata(asked_root) {
         Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ScopeState::NotFound,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return if has_index_from_another_version(asked_root) {
+                ScopeState::OtherVersion
+            } else {
+                ScopeState::NotFound
+            };
+        }
+        Err(err)
+            if err
+                .get_ref()
+                .is_some_and(|source| source.is::<AnalysisGenerationMismatch>()) =>
+        {
+            return ScopeState::OtherVersion;
+        }
         Err(err) => return ScopeState::Corrupt(format!("load failed: {err}")),
     };
     validate_loaded_metadata(&metadata, asked_root)
+}
+
+// A versioned filename is enough to identify an incompatible slot. Do not
+// open it: readers of older versions use its access time for cache retention.
+fn has_index_from_another_version(root: &Path) -> bool {
+    let dir = checkout_dir(root);
+    if dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .take(MAX_WALK_ENTRIES_PER_BUCKET as usize)
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            name.to_str().is_some_and(|name| {
+                name != SNAPSHOT_DB_FILE
+                    && (name == "snapshot.db" || snapshot_db_generation(name).is_some())
+            }) && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
 }
 
 fn validate_loaded_metadata(metadata: &SnapshotMetadata, asked_root: &Path) -> ScopeState {
@@ -592,7 +642,7 @@ fn fix_command_for(state: &ScopeState, project_root: &Path) -> Option<String> {
         }
         ScopeState::ScopeMismatch { .. } => Some(format!("loct doctor --fix --project {display}")),
         ScopeState::Corrupt(_) => Some(format!("manual: investigate {display}")),
-        ScopeState::NotFound => Some(format!("loct scan {display}")),
+        ScopeState::OtherVersion | ScopeState::NotFound => Some(format!("loct scan {display}")),
     }
 }
 
@@ -1205,6 +1255,9 @@ fn scope_hint(state: Option<&ScopeState>) -> Option<String> {
         ScopeState::ScopeMismatch { .. } => {
             Some("scope mismatch — fix with `loct doctor --fix --project <root>`".to_string())
         }
+        ScopeState::OtherVersion => Some(
+            "The cached index was made by another version of Loctree. Run `loct scan`.".to_string(),
+        ),
         ScopeState::Corrupt(reason) => Some(format!(
             "corrupt cache — manual investigation needed ({reason})"
         )),
@@ -1224,6 +1277,7 @@ fn format_scope_state(state: Option<&ScopeState>) -> String {
             expected.join(","),
             actual.join(",")
         ),
+        Some(ScopeState::OtherVersion) => "other-version".to_string(),
         Some(ScopeState::Corrupt(reason)) => format!("corrupt ({reason})"),
         Some(ScopeState::NotFound) => "not-found".to_string(),
     }
@@ -1310,8 +1364,7 @@ mod tests {
     // Scope validation tests
     // ------------------------------------------------------------------
 
-    /// Build a minimal but well-formed snapshot.json at the legacy path
-    /// (`<root>/.loctree/snapshot.json`). Returns the project root.
+    /// Write a minimal cached JSON snapshot.
     ///
     /// `roots` populates `metadata.roots`; `git_commit` populates
     /// `metadata.git_commit`. Both control which `ScopeState` the validator
@@ -1321,9 +1374,8 @@ mod tests {
         roots: Vec<String>,
         git_commit: Option<&str>,
     ) -> std::path::PathBuf {
-        let snapshot_dir = root.join(".loctree");
-        std::fs::create_dir_all(&snapshot_dir).expect("create snapshot dir");
-        let snapshot_path = snapshot_dir.join("snapshot.json");
+        let snapshot_path = crate::snapshot::Snapshot::snapshot_path(root);
+        std::fs::create_dir_all(snapshot_path.parent().unwrap()).expect("create snapshot dir");
         let body = serde_json::json!({
             "metadata": {
                 "schema_version": crate::snapshot::SNAPSHOT_SCHEMA_VERSION,
@@ -1464,10 +1516,9 @@ mod tests {
             .path()
             .canonicalize()
             .expect("canonicalize project root");
-        let snapshot_dir = canonical_root.join(".loctree");
-        std::fs::create_dir_all(&snapshot_dir).expect("create snapshot dir");
-        std::fs::write(snapshot_dir.join("snapshot.json"), "{ this is not json")
-            .expect("write malformed snapshot");
+        let snapshot_path = crate::snapshot::Snapshot::snapshot_path(&canonical_root);
+        std::fs::create_dir_all(snapshot_path.parent().unwrap()).expect("create snapshot dir");
+        std::fs::write(snapshot_path, "{ this is not json").expect("write malformed snapshot");
 
         let entry = entry_for(&canonical_root);
         let state = validate_scope(&entry, None);
@@ -1833,8 +1884,7 @@ mod tests {
         std::fs::create_dir_all(&flat_dir).expect("create cache bucket");
         let snapshot_path =
             write_snapshot_at(&canonical_root, vec![subtree.display().to_string()], None);
-        std::fs::copy(&snapshot_path, flat_dir.join("snapshot.json"))
-            .expect("copy cache flat snapshot");
+        assert_eq!(snapshot_path, flat_dir.join("snapshot.json"));
 
         let report = DoctorReport {
             schema_version: "1.0".to_string(),
@@ -2289,9 +2339,7 @@ mod tests {
             vec![canonical_root.display().to_string()],
             None,
         );
-        fs::copy(&written, &legacy_path).expect("copy legacy snapshot into cache");
-        // Remove project-local .loctree/snapshot.json so only the cached JSON remains.
-        fs::remove_dir_all(canonical_root.join(".loctree")).expect("remove local .loctree");
+        assert_eq!(written, legacy_path);
 
         let report = build_report(&DoctorOptions {
             cache: true,

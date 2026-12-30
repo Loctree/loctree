@@ -40,9 +40,8 @@ impl Checkout {
         assert!(status.success(), "git {args:?}");
     }
 
-    /// Both streams: an error text is output too.
-    fn run(&self, args: &[&str]) -> (String, String) {
-        let output = cargo_bin_cmd!("loct")
+    fn output(&self, args: &[&str]) -> std::process::Output {
+        cargo_bin_cmd!("loct")
             .current_dir(self.dir.path())
             .env("HOME", self.cache.path())
             .env("LOCT_AICX_BINARY", "/usr/bin/false")
@@ -51,7 +50,12 @@ impl Checkout {
             .args(args)
             .timeout(std::time::Duration::from_secs(120))
             .output()
-            .expect("run loct");
+            .expect("run loct")
+    }
+
+    /// Both streams: an error text is output too.
+    fn run(&self, args: &[&str]) -> (String, String) {
+        let output = self.output(args);
         (
             String::from_utf8_lossy(&output.stdout).into_owned(),
             String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -305,4 +309,80 @@ fn commands_reports_and_cards_hold_no_private_content() {
     );
     assert_eq!(holding(output.path(), SECRET), Vec::<String>::new());
     assert_eq!(holding(checkout.cache.path(), SECRET), Vec::<String>::new());
+}
+
+#[test]
+fn text_search_distinguishes_policy_exclusions_from_read_failures() {
+    let checkout = Checkout::new(&[
+        ("lib.rs", "pub fn known_probe() {}\n"),
+        ("second.rs", "pub fn second_probe() {}\n"),
+        (".env", "PRIVATE_MARKER=outside_probe\n"),
+        (".loctignore", "excluded/\n"),
+        ("excluded/tool.rs", "fn outside_probe() {}\n"),
+        ("data/blob.dat", "outside_probe\0binary\n"),
+    ]);
+    for (mode, trust) in [("--literal", "literal_trust"), ("--regex", "regex_trust")] {
+        let args = ["find", mode, "outside_probe", "--json"];
+        let output = checkout.output(&args);
+        assert!(output.status.success(), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).expect("find JSON");
+        assert_eq!(json["matches"]["total"], 0);
+        assert_eq!(json[trust]["absence_trustworthy_for_scanned"], true);
+        assert_eq!(json[trust]["absolute_absence_trustworthy"], false);
+        assert_eq!(json["matches"]["suggested_next"], serde_json::json!([]));
+        let human = checkout.output(&["find", mode, "outside_probe"]);
+        assert!(human.status.success());
+        let text = String::from_utf8(human.stdout).expect("find text");
+        for expected in [
+            "No matches",
+            "Not searched on purpose",
+            ".env",
+            "ignored",
+            "binary",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(!text.contains("PRIVATE_MARKER"), "{text}");
+        assert!(!text.contains("suggested next"), "{text}");
+    }
+
+    // Break the encoding after indexing. The snapshot still selects this
+    // path, so other readable files must not cover up the failed read.
+    fs::write(checkout.dir.path().join("second.rs"), [0xff]).expect("invalid UTF-8 fixture");
+    for (mode, trust) in [("--literal", "literal_trust"), ("--regex", "regex_trust")] {
+        let output = checkout.output(&["find", mode, "outside_probe", "--no-rescan", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).expect("find JSON");
+        assert_eq!(json[trust]["absence_trustworthy_for_scanned"], false);
+        let files = |key: &str| json["matches"]["universe"][key].as_u64().unwrap();
+        assert_eq!(files("indexed_files") - files("scanned_files"), 1, "{json}");
+        let excluded = json["matches"]["universe"]["exclusions"]
+            .as_array()
+            .unwrap();
+        assert!(
+            excluded.iter().any(|entry| {
+                entry["kind"] == "unreadable_or_non_utf8" && entry["sample"][0] == "second.rs"
+            }),
+            "{json}"
+        );
+        let (text, _) = checkout.run(&["find", mode, "outside_probe", "--no-rescan", "-c"]);
+        assert!(text.contains("Absence is not trustworthy"), "{text}");
+        assert!(
+            text.contains("Could not read: 1 file (second.rs)"),
+            "{text}"
+        );
+    }
+
+    fs::write(checkout.dir.path().join("broken.conf"), [0xff]).expect("invalid config fixture");
+    checkout.git(&["add", "broken.conf"]);
+    for mode in ["--literal", "--regex"] {
+        let output = checkout.output(&["find", mode, "outside_probe", "--file", "broken.conf"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains("Could not read: 1 file (broken.conf)"),
+            "{text}"
+        );
+    }
 }

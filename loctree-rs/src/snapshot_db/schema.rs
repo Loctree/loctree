@@ -84,10 +84,14 @@ pub(crate) const SECTION_EVENT_BRIDGES: &str = "event_bridges";
 pub(crate) const SECTION_BARRELS: &str = "barrels";
 pub(crate) const SECTION_SEMANTIC_FACTS: &str = "semantic_facts";
 pub(crate) const SECTION_SYMBOL_GRAPH: &str = "symbol_graph";
+pub(crate) const SECTION_LINK_INPUTS: &str = "link_inputs";
 pub(crate) const SECTION_SCAN_DIAGNOSTICS: &str = "scan_diagnostics";
 
 /// `meta` keys.
 pub(crate) const META_GENERATION: &str = "generation";
+/// Private handoff identity, bound to the generation in the same transaction.
+pub(crate) const META_INDEX_ID: &str = "index_id";
+pub(crate) const META_QUERY_SCAN: &str = "query_scan_v1";
 pub(crate) const META_SCHEMA_VERSION: &str = "snapshot_schema_version";
 pub(crate) const META_ANALYSIS_GENERATION: &str = "analysis_generation";
 pub(crate) const META_ROOT: &str = "root";
@@ -187,18 +191,21 @@ fn query_journal_mode(conn: &Connection, sql: &str) -> io::Result<String> {
 }
 
 /// Open an existing SQLite database strictly read-only without creating `.lease`,
-/// `-wal`, or `-shm` sidecar files. Used by dry-run cache inspection/pruning.
-pub(crate) fn open_readonly_no_create(db_path: &std::path::Path) -> io::Result<Option<Connection>> {
+/// `-wal`, or `-shm` sidecar files. Used by cache inventory and pruning, where
+/// a sidecar left or held by the inspection would count toward the measured size.
+pub(crate) fn open_readonly_for_inspection(
+    db_path: &std::path::Path,
+) -> io::Result<Option<Connection>> {
     use rusqlite::OpenFlags;
     use std::fs;
 
     match fs::symlink_metadata(db_path) {
-        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("SQLite store is not a regular file: {}", db_path.display()),
-            ));
+            return Err(io::Error::other(format!(
+                "SQLite store is not a regular file: {}",
+                db_path.display()
+            )));
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -223,36 +230,122 @@ pub(crate) fn open_readonly_no_create(db_path: &std::path::Path) -> io::Result<O
         user_version(&conn)?;
         return Ok(Some(conn));
     }
+    open_immutable(db_path).map(Some)
+}
+
+/// Queries may skip WAL and file locking only on a non-writable cache with
+/// no WAL file, even if the WAL would be empty.
+pub(crate) fn open_immutable_if_readonly(
+    db_path: &std::path::Path,
+) -> io::Result<Option<Connection>> {
+    let dir = db_path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing SQLite store directory"))?;
+    if !write_access_denied(dir) || !write_access_denied(db_path) {
+        return Ok(None);
+    }
+    let mut wal = db_path.as_os_str().to_owned();
+    wal.push("-wal");
+    match std::fs::symlink_metadata(wal) {
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    open_immutable(db_path).map(Some)
+}
+
+fn open_immutable(db_path: &std::path::Path) -> io::Result<Connection> {
+    use rusqlite::OpenFlags;
+
     let abs = if db_path.is_absolute() {
         db_path.to_path_buf()
     } else {
         std::env::current_dir()?.join(db_path)
     };
-    let uri = sqlite_immutable_ro_uri(&abs);
     let conn = Connection::open_with_flags(
-        uri,
+        sqlite_immutable_ro_uri(&abs),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(sql_err)?;
-    Ok(Some(conn))
+    Ok(conn)
+}
+
+fn write_access_denied(path: &std::path::Path) -> bool {
+    check_write_access(path).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        )
+    })
+}
+
+#[cfg(unix)]
+fn check_write_access(path: &std::path::Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: path is a NUL-terminated string valid for this access check.
+    let result =
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn check_write_access(path: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // This access bit is FILE_ADD_FILE for a directory and FILE_WRITE_DATA
+    // for a file. Opening an existing handle makes no changes.
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ERROR_WRITE_PROTECT: i32 = 19;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_DATA)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map(drop)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(ERROR_WRITE_PROTECT) {
+                io::Error::from(io::ErrorKind::ReadOnlyFilesystem)
+            } else {
+                error
+            }
+        })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn check_write_access(_path: &std::path::Path) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn sqlite_immutable_ro_uri(path: &std::path::Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let windows_path = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let raw = windows_path.as_bytes();
+    #[cfg(not(windows))]
+    let raw = path.as_os_str().as_encoded_bytes();
+
+    const HEX: &[u8] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(raw.len() + 32);
     encoded.push_str("file:");
-    if !raw.starts_with('/') {
+    if !raw.starts_with(b"/") {
         encoded.push('/');
     }
-    for ch in raw.chars() {
-        match ch {
-            '%' => encoded.push_str("%25"),
-            '?' => encoded.push_str("%3F"),
-            '#' => encoded.push_str("%23"),
-            ' ' => encoded.push_str("%20"),
-            _ => encoded.push(ch),
+    for &byte in raw {
+        if byte.is_ascii_alphanumeric() || b"/:._-~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
     }
     encoded.push_str("?mode=ro&immutable=1");

@@ -1206,6 +1206,8 @@ fn query_symbol_body_impl(
             continue;
         };
         analysis.path = candidate.file.clone();
+        // A re-export points at a body elsewhere and has none of its own.
+        analysis.exports.retain(|export| export.kind != "reexport");
         if let Some(fragment) = &mut analysis.symbol_fragment {
             // Keep paths in the same coordinate space as the caller's snapshot.
             for node in &mut fragment.symbols {
@@ -1360,9 +1362,9 @@ fn build_module_redirect(
             continue;
         }
         for export in &file.exports {
-            // Re-exports have no line and no body here — they point elsewhere,
-            // and pointing at a pointer is how this dead end started.
-            if export.line.is_none() {
+            // Re-exports have no body here — they point elsewhere, and
+            // pointing at a pointer is how this dead end started.
+            if export.line.is_none() || export.kind == "reexport" {
                 continue;
             }
             symbols.push(ModuleSymbol {
@@ -1520,9 +1522,9 @@ mod tests {
             export("CERTAIN_WEIGHT", "decl", Some(33)),
             export("HealthScore", "struct", Some(101)),
             export("calculate_health_score", "function", Some(178)),
-            // Re-exports point elsewhere and carry no line: they must not be
-            // offered as "symbols in this module that have bodies".
-            export("ReExported", "reexport", None),
+            // Re-exports point elsewhere: they must not be offered as
+            // "symbols in this module that have bodies".
+            export("ReExported", "reexport", Some(12)),
         ];
 
         let mut snapshot = Snapshot::new(vec![".".to_string()]);
@@ -1566,7 +1568,7 @@ mod tests {
         assert!(names.contains(&"HealthScore"), "{names:?}");
         assert!(
             !names.contains(&"ReExported"),
-            "line-less re-exports are pointers, not bodies: {names:?}"
+            "re-exports are pointers, not bodies: {names:?}"
         );
     }
 

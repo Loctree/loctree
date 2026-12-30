@@ -15,8 +15,8 @@ use std::sync::OnceLock;
 
 use crate::types::{FileAnalysis, ImportEntry, SignatureUse, SignatureUseKind};
 
+use super::offset_to_line;
 use super::preprocess::{strip_comments, strip_string_spans};
-use super::{index_lines, offset_to_line};
 
 /// Regex to match public function signatures in Rust code.
 /// Captures function name, parameters, and return type.
@@ -60,15 +60,14 @@ pub(super) fn extract_rust_type_tokens(segment: &str) -> Vec<String> {
 /// Scans for `pub fn` declarations and extracts types from parameters and return types.
 /// Records these as signature uses for dependency tracking.
 pub(super) fn collect_rust_signature_uses(content: &str, analysis: &mut FileAnalysis) {
-    let _lines = index_lines(content);
     for caps in regex_rust_pub_fn_signature().captures_iter(content) {
-        let fn_name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-        if fn_name.is_empty() {
+        let Some(name) = caps.get(1) else {
             continue;
-        }
+        };
+        let fn_name = name.as_str();
         let params = caps.name("params").map(|m| m.as_str()).unwrap_or("");
         let ret = caps.name("ret").map(|m| m.as_str()).unwrap_or("");
-        let line = offset_to_line(content, caps.get(0).map(|m| m.start()).unwrap_or(0));
+        let line = offset_to_line(content, name.start());
 
         for ty in extract_rust_type_tokens(params) {
             analysis.signature_uses.push(SignatureUse {
@@ -572,10 +571,38 @@ pub(super) fn extract_path_qualified_calls(content: &str, local_uses: &mut Vec<S
     }
 }
 
+/// Calls in a lexical block share the same visible imports.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct QualifiedCalls {
+    imports: Vec<String>,
+    scopes: Vec<Vec<usize>>,
+    calls: Vec<(Vec<String>, usize)>,
+}
+
+impl QualifiedCalls {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    pub(crate) fn calls(&self) -> impl Iterator<Item = (&[String], usize)> {
+        self.calls
+            .iter()
+            .map(|(path, scope)| (path.as_slice(), *scope))
+    }
+
+    pub(crate) fn visible_imports(&self, scope: usize) -> impl Iterator<Item = &str> + Clone {
+        self.scopes
+            .get(scope)
+            .into_iter()
+            .flatten()
+            .filter_map(move |index| self.imports.get(*index).map(String::as_str))
+    }
+}
+
 /// Call leaves and their complete paths, not arbitrary identifier mentions.
 /// Keep this separate from the broad liveness collector above: a module or
 /// type reference can keep a symbol alive without being a call to that name.
-pub(crate) fn qualified_call_paths(content: &str) -> Vec<(Vec<String>, Vec<String>)> {
+pub(crate) fn qualified_calls(content: &str) -> QualifiedCalls {
     use super::preprocess::{char_literal_end, strip_cfg_test_modules, strip_string_spans};
 
     let content = strip_comments(&strip_string_spans(&strip_cfg_test_modules(content)));
@@ -638,14 +665,17 @@ pub(crate) fn qualified_call_paths(content: &str) -> Vec<(Vec<String>, Vec<Strin
     }
     let scope_at = |offset: usize| {
         let index = scope_events.partition_point(|(start, _)| *start <= offset) - 1;
-        scope_events[index].1.clone()
+        scope_events[index].1.as_slice()
     };
     let import_scopes: Vec<_> = super::super::regexes::regex_rust_use()
         .captures_iter(&code)
         .filter_map(|import| import.get(1))
         .map(|import| (import.as_str().trim().to_string(), scope_at(import.start())))
         .collect();
-    let mut paths = Vec::new();
+    let mut calls = Vec::new();
+    let mut scopes = Vec::new();
+    let mut scope_ids = std::collections::HashMap::<&[usize], usize>::new();
+    let mut import_sets = std::collections::HashMap::<Vec<usize>, usize>::new();
     for path in pattern.find_iter(&code) {
         let before = code[..path.start()].trim_end();
         if before.ends_with([':', '.', '>'])
@@ -682,21 +712,41 @@ pub(crate) fn qualified_call_paths(content: &str) -> Vec<(Vec<String>, Vec<Strin
         }
         if tail.starts_with('(') {
             let call_scope = scope_at(path.start());
-            let visible_imports = import_scopes
-                .iter()
-                .filter(|(_, scope)| call_scope.starts_with(scope))
-                .map(|(source, _)| source.clone())
-                .collect();
-            paths.push((
+            let scope = *scope_ids.entry(call_scope).or_insert_with(|| {
+                let visible: Vec<_> = import_scopes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, scope))| call_scope.starts_with(scope))
+                    .map(|(index, _)| index)
+                    .collect();
+                let next = scopes.len();
+                *import_sets.entry(visible.clone()).or_insert_with(|| {
+                    scopes.push(visible);
+                    next
+                })
+            });
+            calls.push((
                 path.as_str()
                     .split("::")
                     .map(|part| part.trim().trim_start_matches("r#").to_string())
                     .collect(),
-                visible_imports,
+                scope,
             ));
         }
     }
-    paths
+    let imports = if calls.is_empty() {
+        Vec::new()
+    } else {
+        import_scopes
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect()
+    };
+    QualifiedCalls {
+        imports,
+        scopes,
+        calls,
+    }
 }
 
 /// Extract type alias qualified path usage patterns like `io::Result`, `fs::File`, etc.
@@ -1027,8 +1077,12 @@ pub(super) fn extract_struct_field_types(content: &str, local_uses: &mut Vec<Str
 /// Extract module-qualified paths (`crate::...`, `super::...`, `self::...`, or `pkg::...`)
 /// from struct and enum field type annotations so path-qualified field types
 /// produce module dependency edges without requiring a `use` statement.
-pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
-    fn collect_qualified_paths_from_annotation(annotation: &str, out: &mut Vec<String>) {
+pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<(String, usize)> {
+    fn collect_qualified_paths_from_annotation(
+        annotation: &str,
+        annotation_offset: usize,
+        out: &mut Vec<(String, usize)>,
+    ) {
         let bytes = annotation.as_bytes();
         let len = bytes.len();
         let mut i = 0;
@@ -1072,7 +1126,7 @@ pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
                         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                         && !matches!(first, "std" | "core" | "alloc" | "Self")
                     {
-                        out.push(normalized);
+                        out.push((normalized, annotation_offset + start));
                     }
                 }
             } else {
@@ -1081,7 +1135,11 @@ pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
         }
     }
 
-    fn parse_block_for_qualified_paths(block: &str, out: &mut Vec<String>) {
+    fn parse_block_for_qualified_paths(
+        block: &str,
+        block_offset: usize,
+        out: &mut Vec<(String, usize)>,
+    ) {
         let bytes = block.as_bytes();
         let len = bytes.len();
         let mut i = 0;
@@ -1119,7 +1177,11 @@ pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
                     i += 1;
                 }
                 if type_start < i {
-                    collect_qualified_paths_from_annotation(&block[type_start..i], out);
+                    collect_qualified_paths_from_annotation(
+                        &block[type_start..i],
+                        block_offset + type_start,
+                        out,
+                    );
                 }
             } else {
                 i += 1;
@@ -1169,9 +1231,9 @@ pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
                     }
                     if let Some(block) = stripped.get(block_start..i) {
                         if is_struct {
-                            parse_block_for_qualified_paths(block, &mut out);
+                            parse_block_for_qualified_paths(block, block_start, &mut out);
                         } else {
-                            collect_qualified_paths_from_annotation(block, &mut out);
+                            collect_qualified_paths_from_annotation(block, block_start, &mut out);
                         }
                     }
                     break;
@@ -1190,7 +1252,11 @@ pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
                         }
                     }
                     if let Some(tuple_content) = stripped.get(paren_start..i) {
-                        collect_qualified_paths_from_annotation(tuple_content, &mut out);
+                        collect_qualified_paths_from_annotation(
+                            tuple_content,
+                            paren_start,
+                            &mut out,
+                        );
                     }
                     break;
                 } else if ch == b';' {
@@ -1205,7 +1271,7 @@ pub(super) fn extract_struct_field_type_paths(content: &str) -> Vec<String> {
     }
 
     out.sort();
-    out.dedup();
+    out.dedup_by(|a, b| a.0 == b.0);
     out
 }
 
