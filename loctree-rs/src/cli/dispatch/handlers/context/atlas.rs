@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::aicx::overlay::{
     LocalTruth, OverlayAuthority, OverlayDoc, OverlayEntry, OverlayLifecycle, OverlayTarget,
-    OverlayVerification, load_cached_overlay, overlay_cache_path, refresh_command, short_revision,
-    staleness_reason,
+    OverlayVerification, checked_overlay_cache_path, load_cached_overlay, refresh_command,
+    short_revision, staleness_reason,
 };
 use crate::aicx::redact::redact_secrets;
 use crate::context_render::current_iso_timestamp;
@@ -23,6 +23,7 @@ use crate::pack::{
     MemorySkipReason, RiskCacheScope, RuntimeDispatchEdge, RuntimeEnvContract,
     RuntimeFrameworkHint, RuntimeSlice,
 };
+use crate::snapshot::ANALYSIS_GENERATION;
 
 pub const CONTEXT_ATLAS_PROTOCOL: &str = "loctree.context_atlas.v1";
 pub const CONTEXT_ATLAS_DIR: &str = "context-atlas";
@@ -72,6 +73,10 @@ pub struct ContextAtlasManifest {
     pub status: String,
     pub project: String,
     pub snapshot: String,
+    #[serde(default)]
+    pub analysis_generation: String,
+    #[serde(default)]
+    pub program_version: String,
     pub generated_at: String,
     pub atlas_dir: String,
     pub manifest: String,
@@ -142,6 +147,8 @@ impl ContextAtlasManifest {
             "status": self.status,
             "project": self.project,
             "snapshot": self.snapshot,
+            "analysis_generation": self.analysis_generation,
+            "program_version": self.program_version,
             "atlas_dir": self.atlas_dir,
             "manifest": self.manifest,
             "manifest_json": self.manifest_json,
@@ -247,6 +254,31 @@ pub fn atlas_dir_for_project(project_root: &Path) -> PathBuf {
     crate::snapshot_db::checkout_dir(project_root).join(CONTEXT_ATLAS_DIR)
 }
 
+/// Resolve the default atlas location within Loctree's checkout cache.
+pub fn checked_atlas_dir(project_root: &Path) -> io::Result<PathBuf> {
+    use crate::snapshot::{
+        cache_base_dir, canonicalize_existing_ancestor, project_cache_id,
+        validate_cache_base_for_root, validate_cache_path_for_root,
+    };
+
+    validate_cache_base_for_root(project_root)?;
+    let dir = atlas_dir_for_project(project_root);
+    let base = canonicalize_existing_ancestor(&cache_base_dir());
+    let resolved = canonicalize_existing_ancestor(&dir);
+    let expected = base
+        .join("checkouts")
+        .join(project_cache_id(project_root))
+        .join(CONTEXT_ATLAS_DIR);
+    if resolved != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The atlas directory must match this project's checkout cache",
+        ));
+    }
+    validate_cache_path_for_root(project_root, &resolved)?;
+    Ok(resolved)
+}
+
 /// Pre-0.16 in-tree location. Left in place when present; never deleted here.
 pub fn legacy_in_tree_atlas_dir(project_root: &Path) -> PathBuf {
     project_root.join(ATLAS_REPO_DIR).join(CONTEXT_ATLAS_DIR)
@@ -294,6 +326,7 @@ const KNOWN_LOCTREE_ATLAS_FILES: &[&str] = &[
     "manifest.md",
     "manifest.json",
     "manifest.full.json",
+    "receipt.json",
     ".atlas.lock",
     "00-core-map.md",
     "00-core-map.full.json",
@@ -464,6 +497,16 @@ pub fn materialize_context_atlas(
     project_root: &Path,
     atlas_dir: Option<&Path>,
 ) -> io::Result<ContextAtlasManifest> {
+    let compatible = match pack.analysis_generation.as_deref() {
+        Some(generation) => generation == ANALYSIS_GENERATION,
+        None => snapshot_missing(pack),
+    };
+    if !compatible {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Context Atlas cards require current analysis. Run `loct scan` to refresh.",
+        ));
+    }
     let identity = context_atlas_identity(pack);
     if let Some(atlas_dir) = atlas_dir {
         return materialize_context_atlas_at(
@@ -475,8 +518,14 @@ pub fn materialize_context_atlas(
         );
     }
 
-    let atlas_root = atlas_dir_for_project(project_root);
-    fs::create_dir_all(atlas_root.join(CONTEXT_ATLAS_RUNS_DIR))?;
+    let atlas_root = checked_atlas_dir(project_root)?;
+    let runs = atlas_root.join(CONTEXT_ATLAS_RUNS_DIR);
+    if runs.is_symlink() {
+        return Err(io::Error::other(
+            "The atlas runs directory cannot be a symbolic link",
+        ));
+    }
+    fs::create_dir_all(&runs)?;
     // Exclusive lock covers catalog reload + run-dir write + flat-root
     // mirror so concurrent scoped contexts cannot tear shared cards or
     // drop catalog identities (G-ATLAS-SHARED-MUTABLE).
@@ -492,9 +541,12 @@ pub fn materialize_context_atlas(
         Some(identity.atlas_id.as_str()),
         TASK_ATLAS_KEEP_LAST,
     )?;
-    let run_dir = atlas_root
-        .join(CONTEXT_ATLAS_RUNS_DIR)
-        .join(&identity.atlas_id);
+    let run_dir = runs.join(&identity.atlas_id);
+    if run_dir.is_symlink() {
+        return Err(io::Error::other(
+            "The atlas run directory cannot be a symbolic link",
+        ));
+    }
     let run_manifest =
         materialize_context_atlas_at(pack, project_root, run_dir, identity, known_atlases)?;
 
@@ -660,6 +712,11 @@ fn materialize_context_atlas_at(
         status: status.to_string(),
         project,
         snapshot,
+        analysis_generation: pack
+            .analysis_generation
+            .clone()
+            .unwrap_or_else(|| ANALYSIS_GENERATION.to_string()),
+        program_version: crate::BUILD_VERSION.to_string(),
         generated_at,
         atlas_dir: atlas_dir.display().to_string(),
         manifest: manifest_path.display().to_string(),
@@ -681,6 +738,8 @@ fn materialize_context_atlas_at(
             "generated_at": manifest.generated_at,
             "project": manifest.project,
             "snapshot": manifest.snapshot,
+            "analysis_generation": manifest.analysis_generation,
+            "program_version": manifest.program_version,
             "cards": manifest.cards.iter().map(|card| &card.path).collect::<Vec<_>>(),
             // Per-card FactSets: the base-fact ids each canonical payload
             // carries, so a downstream verifier can compare against the set it
@@ -745,45 +804,121 @@ fn upsert_atlas_reference(
 }
 
 fn load_retained_atlases(atlas_root: &Path) -> io::Result<Vec<ContextAtlasReference>> {
-    let manifest_path = atlas_root.join("manifest.json");
-    if !manifest_path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = crate::fs_utils::read_to_string_within(atlas_root, &manifest_path)?;
-    let manifest: ContextAtlasManifest = serde_json::from_str(&raw).map_err(io::Error::other)?;
-    if !manifest.atlases.is_empty() {
-        return Ok(manifest.atlases);
-    }
-    if !manifest.identity.atlas_id.is_empty() {
-        return Ok(vec![atlas_reference(&manifest)]);
-    }
-
-    // First run after the scope-keyed layout upgrade: preserve the existing
-    // flat atlas before replacing the compatibility view. Its old manifest
-    // has no scope contract, so label it honestly as legacy instead of
-    // guessing that it was project-wide.
-    let digest = payload_hash_hex(&raw);
-    let identity = ContextAtlasIdentity {
-        atlas_id: format!("legacy-{}", &digest[..16]),
-        kind: "legacy_unknown_scope".to_string(),
-        ..ContextAtlasIdentity::default()
+    let manifest = match crate::atlas::read_compatible_manifest(atlas_root) {
+        Ok(manifest) => manifest,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
     };
-    let legacy_dir = atlas_root
-        .join(CONTEXT_ATLAS_RUNS_DIR)
-        .join(&identity.atlas_id);
-    fs::create_dir_all(&legacy_dir)?;
-    copy_atlas_payload(&manifest, atlas_root, &legacy_dir)?;
+    let mut manifest: ContextAtlasManifest = serde_json::from_value(manifest)?;
+    retain_compatible_atlas_references(atlas_root, &mut manifest.atlases);
+    Ok(manifest.atlases)
+}
 
-    let mut archived = manifest;
-    archived.identity = identity;
-    archived.atlas_dir = legacy_dir.display().to_string();
-    archived.manifest = legacy_dir.join("manifest.md").display().to_string();
-    archived.manifest_json = legacy_dir.join("manifest.json").display().to_string();
-    archived.recommended_start = legacy_dir.join("00-core-map.md").display().to_string();
-    let reference = atlas_reference(&archived);
-    archived.atlases = vec![reference.clone()];
-    write_manifest_files(&archived)?;
-    Ok(vec![reference])
+/// Remove generated cards without a compatible manifest from a cache atlas.
+/// Preserve arbitrary files, links, directories and the publication lock.
+fn is_atlas_directory(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn checked_task_atlas_runs(atlas_root: &Path) -> io::Result<bool> {
+    if atlas_root.ancestors().skip(1).take(2).any(Path::is_symlink)
+        || !is_atlas_directory(atlas_root)?
+    {
+        return Ok(false);
+    }
+    is_atlas_directory(&atlas_root.join(CONTEXT_ATLAS_RUNS_DIR))
+}
+
+pub(crate) fn prune_incompatible_atlases(atlas_root: &Path) -> io::Result<usize> {
+    if !is_atlas_directory(atlas_root)? {
+        return Ok(0);
+    }
+    let runs = atlas_root.join(CONTEXT_ATLAS_RUNS_DIR);
+    if runs.is_symlink() {
+        return Ok(0);
+    }
+    let _lock = acquire_atlas_mirror_lock(atlas_root)?;
+    let mut removed = 0;
+    if !runs.is_symlink() && runs.is_dir() {
+        for entry in crate::fs_utils::read_dir_within(atlas_root, &runs)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let dir = entry.path();
+                removed += prune_incompatible_atlas_leaf(&dir)?;
+            }
+        }
+    }
+    removed += prune_incompatible_atlas_leaf(atlas_root)?;
+    if removed > 0
+        && let Ok(value) = crate::atlas::read_compatible_manifest(atlas_root)
+    {
+        let mut manifest: ContextAtlasManifest = serde_json::from_value(value)?;
+        retain_compatible_atlas_references(atlas_root, &mut manifest.atlases);
+        manifest.manifest = atlas_root.join("manifest.md").display().to_string();
+        manifest.manifest_json = atlas_root.join("manifest.json").display().to_string();
+        write_manifest_files(&manifest)?;
+    }
+    Ok(removed)
+}
+
+fn prune_incompatible_atlas_leaf(dir: &Path) -> io::Result<usize> {
+    match crate::atlas::read_compatible_manifest(dir) {
+        Ok(_) => return Ok(0),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) => {}
+        Err(err) => return Err(err),
+    }
+    let mut removed = 0;
+    for &name in KNOWN_LOCTREE_ATLAS_FILES
+        .iter()
+        .filter(|name| **name != ".atlas.lock")
+    {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                fs::remove_file(path)?;
+                removed += 1;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(removed)
+}
+
+fn retain_compatible_atlas_references(atlas_root: &Path, atlases: &mut Vec<ContextAtlasReference>) {
+    let runs = atlas_root.join(CONTEXT_ATLAS_RUNS_DIR);
+    atlases.retain(|reference| {
+        let id = Path::new(&reference.identity.atlas_id);
+        if !matches!(
+            (id.components().next(), id.components().nth(1)),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return false;
+        }
+        let dir = runs.join(id);
+        !runs.is_symlink()
+            && !dir.is_symlink()
+            && Path::new(&reference.atlas_dir) == dir
+            && Path::new(&reference.manifest) == dir.join("manifest.md")
+            && Path::new(&reference.manifest_json) == dir.join("manifest.json")
+            && crate::atlas::read_compatible_manifest(&dir).is_ok()
+    });
 }
 
 /// Drop `task-*` run directories past `keep_last` and remove them from
@@ -811,11 +946,11 @@ fn retain_task_atlas_runs(
         if !is_task_atlas_id(id) || !seen.insert(id.to_string()) {
             continue;
         }
-        if task_run_dir(&runs_dir, id).is_dir() || protect == Some(id) {
+        if is_atlas_directory(&task_run_dir(&runs_dir, id))? || protect == Some(id) {
             ranked.push(atlas.clone());
         }
     }
-    if runs_dir.is_dir() {
+    if is_atlas_directory(&runs_dir)? {
         for entry in fs::read_dir(&runs_dir)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -867,7 +1002,7 @@ fn retain_task_atlas_runs(
             continue;
         }
         let dir = task_run_dir(&runs_dir, id);
-        if dir.is_dir() {
+        if is_atlas_directory(&dir)? {
             fs::remove_dir_all(dir)?;
         }
     }
@@ -894,7 +1029,7 @@ fn task_run_dir(runs_dir: &Path, atlas_id: &str) -> PathBuf {
 /// rendered as RFC3339 so it shares an axis with catalog timestamps.
 /// The `SystemTime` is the tie-break.
 fn atlas_recency_key(runs_dir: &Path, reference: &ContextAtlasReference) -> (String, SystemTime) {
-    let mtime = fs::metadata(task_run_dir(runs_dir, &reference.identity.atlas_id))
+    let mtime = fs::symlink_metadata(task_run_dir(runs_dir, &reference.identity.atlas_id))
         .and_then(|meta| meta.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let generated = reference.generated_at.trim();
@@ -925,34 +1060,28 @@ fn format_system_time_rfc3339(mtime: SystemTime) -> String {
 /// checkouts.
 pub(crate) fn prune_project_task_atlases(project_root: &Path, keep_last: usize) -> io::Result<()> {
     let atlas_root = atlas_dir_for_project(project_root);
-    let runs_dir = atlas_root.join(CONTEXT_ATLAS_RUNS_DIR);
-    if !runs_dir.is_dir() {
+    if !checked_task_atlas_runs(&atlas_root)? {
         return Ok(());
     }
     let _lock = acquire_atlas_mirror_lock(&atlas_root)?;
     let manifest_path = atlas_root.join("manifest.json");
-    if manifest_path.is_file() {
-        let raw = fs::read_to_string(&manifest_path)?;
+    if manifest_path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file())
+    {
+        let raw = crate::fs_utils::read_to_string_within(&atlas_root, &manifest_path)?;
         let mut manifest: ContextAtlasManifest =
             serde_json::from_str(&raw).map_err(io::Error::other)?;
         retain_task_atlas_runs(&atlas_root, &mut manifest.atlases, None, keep_last)?;
+        manifest.atlas_dir = atlas_root.display().to_string();
+        manifest.manifest = atlas_root.join("manifest.md").display().to_string();
+        manifest.manifest_json = manifest_path.display().to_string();
         write_manifest_files(&manifest)?;
     } else {
         let mut atlases = Vec::new();
         retain_task_atlas_runs(&atlas_root, &mut atlases, None, keep_last)?;
     }
     Ok(())
-}
-
-fn atlas_reference(manifest: &ContextAtlasManifest) -> ContextAtlasReference {
-    ContextAtlasReference {
-        identity: manifest.identity.clone(),
-        snapshot: manifest.snapshot.clone(),
-        generated_at: manifest.generated_at.clone(),
-        atlas_dir: manifest.atlas_dir.clone(),
-        manifest: manifest.manifest.clone(),
-        manifest_json: manifest.manifest_json.clone(),
-    }
 }
 
 /// Resolve a manifest-supplied atlas directory and prove it stays under
@@ -1188,6 +1317,12 @@ impl Drop for AtlasMirrorLock {
 fn acquire_atlas_mirror_lock(atlas_root: &Path) -> io::Result<AtlasMirrorLock> {
     fs::create_dir_all(atlas_root)?;
     let lock_path = atlas_root.join(".mirror.lock");
+    if lock_path.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The atlas publication lock cannot be a symbolic link",
+        ));
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1231,6 +1366,14 @@ fn render_manifest(manifest: &ContextAtlasManifest) -> String {
     out.push_str("# Loctree Context Atlas\n\n");
     out.push_str(&format!("Project: `{}`\n", manifest.project));
     out.push_str(&format!("Snapshot: `{}`\n", manifest.snapshot));
+    out.push_str(&format!(
+        "Analysis generation: `{}`\n",
+        manifest.analysis_generation
+    ));
+    out.push_str(&format!(
+        "Loctree version: `{}`\n",
+        manifest.program_version
+    ));
     out.push_str(&format!("Generated: `{}`\n\n", manifest.generated_at));
     out.push_str(&format!(
         "Active identity: `{}` (`{}`)\n\n",
@@ -2167,7 +2310,8 @@ fn resolve_intent_card_source(pack: &ContextPack, project_root: &Path) -> Intent
         Err(err) => (None, Some(format!("cache rejected: {err}"))),
     };
     let raw = if doc.is_some() {
-        fs::read_to_string(overlay_cache_path(project_root))
+        checked_overlay_cache_path(project_root)
+            .and_then(fs::read_to_string)
             .ok()
             .and_then(|body| serde_json::from_str(&body).ok())
     } else {
@@ -2870,9 +3014,60 @@ mod tests {
         facts
     }
 
+    fn test_pack(project: ProjectIdentity) -> ContextPack {
+        let mut pack = ContextPack::empty(project);
+        pack.analysis_generation = Some(ANALYSIS_GENERATION.to_string());
+        pack
+    }
+
+    #[test]
+    fn older_analysis_cannot_replace_current_cards() {
+        let project = tempfile::tempdir().expect("project");
+        let dir = project.path().join("atlas");
+        let mut pack = test_pack(ProjectIdentity::default());
+        materialize_context_atlas(&pack, project.path(), Some(&dir)).expect("current atlas");
+        let manifest = fs::read(dir.join("manifest.json")).expect("read manifest");
+        pack.analysis_generation = Some("loctree-structural-v1".to_string());
+        assert!(materialize_context_atlas(&pack, project.path(), Some(&dir)).is_err());
+        assert_eq!(
+            fs::read(dir.join("manifest.json")).expect("read manifest"),
+            manifest
+        );
+    }
+
+    #[test]
+    fn pruning_removes_outdated_cards_and_preserves_current_runs() {
+        let tmp = tempfile::tempdir().expect("cache fixture");
+        let root = tmp.path().join("context-atlas");
+        let old = root.join("runs/old");
+        let current = root.join("runs/current");
+        for dir in [&root, &old, &current] {
+            fs::create_dir_all(dir).expect("atlas dir");
+            fs::write(dir.join("03-intent-map.md"), "# Intent\n").expect("card");
+            fs::write(dir.join("notes.txt"), "Other data").expect("other file");
+        }
+        fs::write(old.join("manifest.json"), "{}").expect("outdated manifest");
+        fs::write(
+            current.join("manifest.json"),
+            json!({
+                "analysis_generation": ANALYSIS_GENERATION,
+                "program_version": crate::BUILD_VERSION,
+            })
+            .to_string(),
+        )
+        .expect("current manifest");
+
+        assert_eq!(prune_incompatible_atlases(&root).expect("prune"), 3);
+        assert!(!root.join("03-intent-map.md").exists());
+        assert!(!old.join("03-intent-map.md").exists());
+        assert!(current.join("03-intent-map.md").is_file());
+        assert!(root.join("notes.txt").is_file());
+        assert!(old.join("notes.txt").is_file());
+    }
+
     #[test]
     fn runtime_card_lists_inventory_classes_without_env_values() {
-        let mut pack = ContextPack::empty(ProjectIdentity::default());
+        let mut pack = test_pack(ProjectIdentity::default());
         pack.runtime.env_contracts.push(RuntimeEnvContract {
             name: "VISIBLE_NAME".to_string(),
             used_in_files: vec!["src/main.rs".to_string()],
@@ -2919,7 +3114,7 @@ mod tests {
 
     #[test]
     fn runtime_card_splits_test_only_env_from_production_contracts() {
-        let mut pack = ContextPack::empty(ProjectIdentity::default());
+        let mut pack = test_pack(ProjectIdentity::default());
         pack.runtime.env_contracts.push(RuntimeEnvContract {
             name: "PROD_NAME".to_string(),
             used_in_files: vec!["src/main.rs".to_string()],
@@ -3016,7 +3211,7 @@ mod tests {
     /// edges (incl. a grouped importer dir), hubs, dispatch, env, entrypoints,
     /// unreachable surfaces, hotspots, gates, and likely tests.
     fn rich_pack(root: &Path) -> ContextPack {
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some(root.display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3094,7 +3289,7 @@ mod tests {
     fn materializes_manifest_and_named_cards_with_line_counts() {
         let tmp = TempDir::new().expect("temp dir");
         let atlas_dir = tmp.path().join("context-atlas");
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some(tmp.path().display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3166,7 +3361,7 @@ mod tests {
             fingerprint: &str,
             marker: &str,
         ) -> ContextPack {
-            let mut pack = ContextPack::empty(ProjectIdentity {
+            let mut pack = test_pack(ProjectIdentity {
                 canonical_root: Some(root.display().to_string()),
                 branch: Some("main".to_string()),
                 commit: Some("abc1234".to_string()),
@@ -3191,7 +3386,7 @@ mod tests {
         }
 
         let tmp = TempDir::new().expect("temp dir");
-        let mut project_pack = ContextPack::empty(ProjectIdentity {
+        let mut project_pack = test_pack(ProjectIdentity {
             canonical_root: Some(tmp.path().display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3271,7 +3466,7 @@ mod tests {
     fn task_atlases_keep_last_three_newest_and_catalog_matches_dirs() {
         let (_cache, _guard) = crate::snapshot::test_env::isolated_cache();
         fn task_pack(root: &Path, text: &str) -> ContextPack {
-            let mut pack = ContextPack::empty(ProjectIdentity {
+            let mut pack = test_pack(ProjectIdentity {
                 canonical_root: Some(root.display().to_string()),
                 branch: Some("main".to_string()),
                 commit: Some("abc1234".to_string()),
@@ -3287,7 +3482,7 @@ mod tests {
         }
 
         let tmp = TempDir::new().expect("temp dir");
-        let mut project_pack = ContextPack::empty(ProjectIdentity {
+        let mut project_pack = test_pack(ProjectIdentity {
             canonical_root: Some(tmp.path().display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3296,7 +3491,7 @@ mod tests {
         project_pack.action.next_safe_commands = vec!["PROJECT_KEEP".to_string()];
         materialize_context_atlas(&project_pack, tmp.path(), None).expect("project atlas");
 
-        let mut scope_pack = ContextPack::empty(ProjectIdentity {
+        let mut scope_pack = test_pack(ProjectIdentity {
             canonical_root: Some(tmp.path().display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3460,7 +3655,7 @@ mod tests {
 
     #[test]
     fn render_json_card_overflow_carries_full_payload_and_marker() {
-        let pack = ContextPack::empty(ProjectIdentity {
+        let pack = test_pack(ProjectIdentity {
             canonical_root: Some("/tmp/proj".to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3504,7 +3699,7 @@ mod tests {
 
     #[test]
     fn render_json_card_surfaces_stale_snapshot_in_header() {
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some("/tmp/proj".to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3536,7 +3731,7 @@ mod tests {
 
     #[test]
     fn render_json_card_surfaces_missing_snapshot_in_header() {
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some("/tmp/proj".to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3574,6 +3769,8 @@ mod tests {
     #[test]
     fn manifest_marks_partial_cards_and_points_to_full_artifact() {
         let manifest = ContextAtlasManifest {
+            analysis_generation: ANALYSIS_GENERATION.to_string(),
+            program_version: crate::BUILD_VERSION.to_string(),
             protocol: CONTEXT_ATLAS_PROTOCOL.to_string(),
             status: "atlas_ready".to_string(),
             project: "proj".to_string(),
@@ -3630,6 +3827,8 @@ mod tests {
     #[test]
     fn cli_summary_reports_partial_cards_with_materialized_and_full_payload_lines() {
         let manifest = ContextAtlasManifest {
+            analysis_generation: ANALYSIS_GENERATION.to_string(),
+            program_version: crate::BUILD_VERSION.to_string(),
             protocol: CONTEXT_ATLAS_PROTOCOL.to_string(),
             status: "atlas_ready".to_string(),
             project: "proj".to_string(),
@@ -3680,7 +3879,7 @@ mod tests {
     fn materialized_atlas_records_partial_card_full_payload_truth() {
         let tmp = TempDir::new().expect("temp dir");
         let atlas_dir = tmp.path().join("context-atlas");
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some(tmp.path().display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -3809,7 +4008,7 @@ mod tests {
     fn payload_hash_is_stable_across_regenerations() {
         let (_cache_dir, _cache_env) = crate::snapshot::test_env::isolated_cache();
         let tmp = TempDir::new().expect("temp dir");
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some(tmp.path().display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -4110,7 +4309,7 @@ mod tests {
     /// the six known cards.
     #[test]
     fn unknown_card_kind_falls_back_to_generic_json_card() {
-        let pack = ContextPack::empty(ProjectIdentity {
+        let pack = test_pack(ProjectIdentity {
             canonical_root: Some("/tmp/proj".to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -4128,7 +4327,7 @@ mod tests {
     /// JSON cards did — staleness is not allowed to get quieter in v4.
     #[test]
     fn dense_cards_surface_stale_snapshot_in_header() {
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some("/tmp/proj".to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -4150,7 +4349,7 @@ mod tests {
     /// the overlay seam landed — so the card must read them, not apologize.
     #[test]
     fn core_card_reads_intent_layer_revisions_from_the_pack() {
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some("/tmp/proj".to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -4198,7 +4397,7 @@ mod tests {
     /// the refresh instead of a stale-sounding excuse.
     #[test]
     fn core_card_names_the_refresh_when_the_intent_layer_is_cold() {
-        let pack = ContextPack::empty(ProjectIdentity {
+        let pack = test_pack(ProjectIdentity {
             canonical_root: Some("/tmp/proj".to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -4222,8 +4421,8 @@ mod tests {
     /// cache location so the intent card has a producer emission to
     /// consume without spawning anything.
     fn write_mock_overlay(root: &Path, snapshot_commit: &str) {
-        let dir = root.join(".loctree");
-        fs::create_dir_all(&dir).expect("cache dir");
+        let path = crate::aicx::overlay::overlay_cache_path(root);
+        fs::create_dir_all(path.parent().unwrap()).expect("cache dir");
         let doc = json!({
             "schema": "loctree.overlay.intent.v1",
             "repo_id": "mock-repo",
@@ -4292,7 +4491,7 @@ mod tests {
             ]
         });
         fs::write(
-            dir.join("aicx-overlay.v1.json"),
+            path,
             serde_json::to_string_pretty(&doc).expect("mock overlay json"),
         )
         .expect("mock overlay write");
@@ -4468,7 +4667,7 @@ mod tests {
     }
 
     fn pack_with_corpus_file(root: &Path) -> ContextPack {
-        let mut pack = ContextPack::empty(ProjectIdentity {
+        let mut pack = test_pack(ProjectIdentity {
             canonical_root: Some(root.display().to_string()),
             branch: Some("main".to_string()),
             commit: Some("abc1234".to_string()),
@@ -4566,6 +4765,8 @@ mod tests {
             })
             .collect();
         let manifest = ContextAtlasManifest {
+            analysis_generation: ANALYSIS_GENERATION.to_string(),
+            program_version: crate::BUILD_VERSION.to_string(),
             protocol: CONTEXT_ATLAS_PROTOCOL.to_string(),
             status: ATLAS_STATUS_READY.to_string(),
             project: "proj".to_string(),
@@ -4746,7 +4947,7 @@ mod tests {
     const OPT212_MARKER: &str = "OPT212-MARKER-unit";
 
     fn write_marker_overlay(root: &Path) -> std::path::PathBuf {
-        let path = root.join(".loctree").join("aicx-overlay.v1.json");
+        let path = crate::aicx::overlay::overlay_cache_path(root);
         fs::create_dir_all(path.parent().expect("cache parent")).expect("cache dir");
         fs::write(
             &path,

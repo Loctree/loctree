@@ -83,6 +83,14 @@ impl PendingRescans {
             .or_insert(request);
     }
 
+    pub(crate) fn has_source_change(&self, root: &Path) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(root)
+            .is_some_and(|request| !request.reload_only)
+    }
+
     pub fn take(&self) -> BTreeMap<PathBuf, RescanRequest> {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()))
     }
@@ -144,7 +152,9 @@ impl WatcherInputs {
             || relative == Path::new(".loctree/config.toml")
             || matches!(
                 path.file_name().and_then(|name| name.to_str()),
-                Some(".gitignore" | ".gitattributes" | ".loctignore" | ".loctreeignore")
+                Some(
+                    ".gitignore" | ".gitattributes" | ".loctignore" | ".loctreeignore" | "py.typed"
+                )
             )
             || matches!(
                 path.extension().and_then(|ext| ext.to_str()),
@@ -215,6 +225,9 @@ impl WatcherInputs {
             name.starts_with('.') && !loctree::fs_utils::is_allowed_hidden(&name)
         }) {
             return false;
+        }
+        if relative.file_name().is_some_and(|name| name == "py.typed") {
+            return true;
         }
         if loctree::fs_utils::should_ignore(path, &self.options, self.gitignore.as_ref()) {
             return false;
@@ -665,10 +678,8 @@ fn calm_relevant(
 }
 
 fn store_file(name: &str) -> bool {
-    matches!(
-        name,
-        loctree::snapshot_db::SNAPSHOT_DB_FILE | "snapshot-v15.db-wal"
-    )
+    loctree::snapshot_db::snapshot_db_generation(name.strip_suffix("-wal").unwrap_or(name))
+        .is_some()
 }
 
 fn calm_named_control(path: &Path) -> bool {
@@ -1047,7 +1058,7 @@ mod tests {
         let inputs = WatcherInputs::new(&root);
         let cfg = WatcherConfig::default();
         let dir = loctree::snapshot_db::checkout_dir(&root);
-        for name in ["snapshot-v15.db", "snapshot-v15.db-wal"] {
+        for name in ["snapshot-v15.db", "snapshot-v20.db", "snapshot-v123.db-wal"] {
             assert!(inputs.relevant(&dir.join(name), false, &cfg));
             assert!(!inputs.relevant(&dir.join("nested").join(name), false, &cfg));
             assert!(!inputs.relevant(&root.join(name), true, &cfg));
@@ -1076,7 +1087,7 @@ mod tests {
             EventKind::Modify(ModifyKind::Data(DataChange::Content)),
             EventKind::Remove(RemoveKind::File),
         ] {
-            for name in ["snapshot-v15.db", "snapshot-v15.db-wal"] {
+            for name in ["snapshot-v15.db", "snapshot-v20.db", "snapshot-v123.db-wal"] {
                 let event = Event::new(kind)
                     .add_path(dir.join("ignored.tmp"))
                     .add_path(dir.join(name));

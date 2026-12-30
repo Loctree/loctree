@@ -39,13 +39,24 @@ impl Client {
     }
 
     pub fn start_with(project: &Path, cache: &Path, env: &[(&str, &str)]) -> Self {
+        Self::start_with_args(project, cache, env, &[])
+    }
+
+    /// A variable with an empty value is removed, so that its default applies.
+    pub fn start_with_args(
+        project: &Path,
+        cache: &Path,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Self {
         let mut command = Command::new(binary());
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("LOCT_") {
                 command.env_remove(key);
             }
         }
-        let mut child = command
+        command
+            .args(args)
             .current_dir(project)
             .env("HOME", cache)
             .env("LOCT_AICX_BINARY", "/usr/bin/false")
@@ -54,9 +65,11 @@ impl Client {
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn loctree-mcp");
+            .stderr(Stdio::piped());
+        for (key, _) in env.iter().filter(|(_, value)| value.is_empty()) {
+            command.env_remove(key);
+        }
+        let mut child = command.spawn().expect("spawn loctree-mcp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
         let (sender, answers) = mpsc::channel();

@@ -518,7 +518,7 @@ pub(super) fn read_all_from_resolved(
         let p = PathBuf::from(path_str);
         if p.is_absolute() { p } else { root.join(p) }
     };
-    let content = crate::fs_utils::read_source_file(&candidate).ok()?;
+    let content = super::super::link_inputs::read_source_file(&candidate).ok()?;
     let names = parse_all_list(&content);
     if names.is_empty() { None } else { Some(names) }
 }

@@ -14,7 +14,7 @@ use crate::analyzer::cycles::find_cycles_classified_with_lazy;
 use crate::analyzer::dead_parrots::compute_dead_truth;
 use crate::analyzer::health_inputs::{canonical_exact_twins_with_sources, counts_as_dead_defect};
 use crate::analyzer::twins::{TwinSources, omit_from_duplicate_groups};
-use crate::atlas::atlas_dir_for_project;
+use crate::atlas::{checked_atlas_dir, read_compatible_manifest};
 use crate::metrics::{repository_metrics, top_hubs_by_importers_direct};
 use crate::snapshot::{Snapshot, SnapshotAuthority};
 use crate::suppressions::ReviewedView;
@@ -204,7 +204,8 @@ pub fn build_repo_view(snapshot: &Snapshot, project: &Path) -> RepoView {
 }
 
 fn build_context_atlas_status(project: &Path) -> Option<RepoViewContextAtlas> {
-    let atlas_dir = atlas_dir_for_project(project);
+    let atlas_dir = checked_atlas_dir(project).ok()?;
+    read_compatible_manifest(&atlas_dir).ok()?;
     let atlas_manifest = atlas_dir.join("manifest.md");
     if !atlas_manifest.exists() {
         return None;

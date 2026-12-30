@@ -6,6 +6,82 @@ See the [release downloads](https://github.com/Loctree/loctree/releases).
 
 ## [Unreleased]
 
+## [0.17.9] - 2026-12-30
+
+### Fixed
+
+- Incremental scans update imports, re-exports, Cargo targets and test status
+  when their dependencies change, including across worktrees.
+- Python indexes stay current when cache folders and other unrelated entries
+  appear. Worktrees can share analyses when neither inherits a configuration.
+- Scoped searches name skipped repositories even when only one file was
+  searched or the selected directory contains no indexed files.
+- Cache cleanup ages leftovers from older indexes and marks an index invalid
+  before removing its journals and database.
+- The editor keeps its diagnostics while a scan is pending and refreshes them
+  when the new index is ready.
+- Rust analysis handles Unicode character escapes with long underscore runs.
+- MCP limits concurrent snapshot loads and scans. Resident current graphs and
+  known small projects bypass the limit. Checkout lock waits and tool
+  responses leave those slots free.
+- Questions already waiting for a checkout can share one scan across CLI,
+  MCP and LSP, including when files change during the scan. Each recipient
+  gets the warning. A later question checks the current index or joins a
+  later scan.
+- Shared scans require matching settings. A request using `--fresh` can
+  share a full scan and cannot reuse an incremental reply.
+- The language server follows a recreated index after cache cleanup and uses
+  current graphs for hover, diagnostics and code actions. Requests naming an
+  unknown project return an error.
+- Added, restored, removed and renamed files invalidate the saved graph,
+  including untracked files that the scanner includes. This also works in
+  non-Git directories.
+- An edit to a tracked source file excluded by `.loctignore` no longer makes
+  every query scan again or marks a complete zero as untrustworthy.
+- One request waits at most 60 seconds for snapshot acquisition and reports
+  the lock holder on timeout. A saved index remains readable from a read-only
+  cache.
+- The first scan of each project after upgrading rebuilds its index once.
+- Restart servers from earlier versions after upgrading. The versions share
+  a checkout lock file, and earlier servers can time out during a longer scan.
+- Literal and regex searches distinguish intentional exclusions from read and
+  UTF-8 decoding failures. A complete zero reports the scanned scope and
+  known omissions, including nested repositories. An empty search cannot
+  establish absence. A zero with a read failure returns a nonzero CLI status.
+- Loctree versions keep separate checkout indexes per analysis generation.
+  Cache cleaning removes retired indexes before current indexes. Automatic
+  cleaning keeps retired indexes that are in use, were used in the past seven
+  days, or have no reliable last-use timestamp. Age-limited cleanup checks the
+  last use of an index of another version in both preview and execution.
+- Cleanup preserves shared data with live references, removes unfinished
+  unreferenced objects, and removes SQLite journals before their databases.
+  Context Atlas cleanup skips linked atlas and run directories.
+- Scans use analysis results from Loctree's own cache.
+- Context notes are read only from Loctree's own cache.
+- Context Atlas manifests record the analysis generation and program version.
+  Card readers require compatible manifests, and `cache clean --all` removes
+  outdated generated cards from the cache.
+- The language server rebuilds incompatible indexes on startup. JetBrains and
+  VS Code open cached reports through the language server and identify when
+  the server or report needs a version update.
+- `loct doctor` distinguishes indexes from another version from damaged indexes.
+- Cache cleaning can reclaim idle server indexes. Forced size-limited cleaning
+  removes available indexes even when active work or retained data prevents
+  meeting the limit and reports the verified remaining byte count.
+- CLI `--no-rescan` and MCP `no_scan` label readable snapshots from a different
+  analysis generation as stale and identify earlier and later generations.
+- `LOCT_CACHE_DIR` must be an absolute path outside the scanned checkout,
+  without `..` components. CLI diagnostics and the VS Code extension report
+  the refused setting.
+- Rust analysis excludes comment text and reports source lines for imports,
+  signatures and other facts below comments, blank lines and attributes.
+  Escaped character and byte literals preserve the boundaries of surrounding
+  Rust code.
+- Automatic cache retention uses the user configuration. A project-level
+  `[cache]` section prompts a notice once per project and section change.
+- Scans leave `.gitignore` unchanged. The CLI reports lock timeouts in plain
+  language.
+
 ## [0.17.8] - 2026-12-29
 
 ### Security

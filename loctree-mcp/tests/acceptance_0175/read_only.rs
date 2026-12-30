@@ -120,7 +120,7 @@ fn repo_with_old_snapshot() -> Repo {
     repo
 }
 
-/// An old snapshot is read in place, without a migration marker.
+/// Scans no longer read analysis results from files inside the scanned project.
 #[test]
 fn no_tool_migrates_an_old_snapshot_inside_the_checkout() {
     let repo = repo_with_old_snapshot();

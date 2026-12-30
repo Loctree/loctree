@@ -21,10 +21,14 @@ class LoctreeLspStartupActivityTest {
         fun signal() = startup.hasProjectSignal(root.toString(), cache.toString())
 
         assertFalse(signal())
-        val db = Files.createDirectories(cache.resolve("checkouts/$id")).resolve("snapshot-v15.db")
-        Files.createFile(db)
-        assertTrue(signal())
-        Files.delete(db)
+        val checkout = Files.createDirectories(cache.resolve("checkouts/$id"))
+        Files.createFile(checkout.resolve("snapshot-v123.db-wal"))
+        assertFalse(signal())
+        for (name in listOf("snapshot-v15.db", "snapshot-v123.db")) {
+            val db = Files.createFile(checkout.resolve(name))
+            assertTrue(signal())
+            Files.delete(db)
+        }
         val legacy = Files.createDirectories(cache.resolve("projects/$id")).resolve("snapshot.json")
         Files.createFile(legacy)
         assertTrue(signal())

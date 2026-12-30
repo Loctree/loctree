@@ -424,6 +424,9 @@ mod unix {
             );
             assert!(active.exists());
             assert!(busy.exists());
+            // Match the production lease guard. A descriptor inherited by a
+            // concurrently spawned process must not delay releasing the lock.
+            FileExt::unlock(&reader).expect("release reader lease");
             drop(reader);
             drop(busy_lock);
             assert!(

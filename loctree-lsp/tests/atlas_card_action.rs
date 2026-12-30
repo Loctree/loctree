@@ -28,10 +28,20 @@ fn diag_with_code(code: &str) -> Diagnostic {
 }
 
 fn write_card(workspace: &Path, filename: &str) {
-    let dir = workspace.join(".loctree").join("context-atlas");
+    let dir = loctree::atlas::atlas_dir_for_project(workspace);
     std::fs::create_dir_all(&dir).expect("create context atlas dir");
     std::fs::write(dir.join(filename), format!("# {filename}\n"))
         .expect("write context atlas card");
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::json!({
+            "analysis_generation": loctree::snapshot::ANALYSIS_GENERATION,
+            "program_version": loctree::BUILD_VERSION,
+            "cards": [{"path": filename}]
+        })
+        .to_string(),
+    )
+    .expect("write context atlas manifest");
 }
 
 #[test]
@@ -101,7 +111,7 @@ fn unknown_diagnostic_emits_no_action() {
 
 #[test]
 fn atlas_missing_emits_no_action() {
-    // No `.loctree/context-atlas/` exists in this tempdir — no action.
+    // This project has no cached atlas — no action.
     let temp = tempfile::tempdir().expect("create temp workspace");
     assert!(
         atlas_card_action(&diag_with_code("dead-export"), temp.path()).is_none(),
@@ -133,7 +143,7 @@ fn action_command_arguments_carry_card_path_and_uri() {
 fn validate_args_accepts_well_formed_payload() {
     let temp = tempfile::tempdir().expect("create temp workspace");
     write_card(temp.path(), "02-runtime-map.md");
-    let card_path = temp.path().join(".loctree/context-atlas/02-runtime-map.md");
+    let card_path = loctree::atlas::atlas_dir_for_project(temp.path()).join("02-runtime-map.md");
 
     let resolved = validate_open_atlas_card_args(
         &[serde_json::json!({

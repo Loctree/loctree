@@ -148,9 +148,8 @@ pub struct ParsedArgs {
     /// Explicit opt-in to scan a non-git directory
     /// (`--force-non-git-repository-snapshot`). Default false.
     pub force_non_git: bool,
-    /// When true, a first scan may append `.loctree/` to the repo `.gitignore`.
-    /// Perception paths (impact/slice/find/context auto-scan) leave this false;
-    /// explicit `loct scan` / `loct auto` / `loct watch` set it true.
+    /// Retained for callers constructing scan arguments. Scans keep project
+    /// ignore rules unchanged regardless of this value.
     pub allow_gitignore_mutation: bool,
 }
 

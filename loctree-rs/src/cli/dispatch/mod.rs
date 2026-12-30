@@ -15,7 +15,7 @@ pub use crate::pack::{
     compose_context_pack as compose_context_pack_dense, compose_context_pack_from_snapshot,
 };
 pub use handlers::context::atlas::{
-    ContextAtlasManifest, atlas_dir_for_project, materialize_context_atlas,
+    ContextAtlasManifest, atlas_dir_for_project, checked_atlas_dir, materialize_context_atlas,
 };
 pub use handlers::context::render_context_pack_markdown;
 // Cache/doctor resource contract: ceilings are re-exported so
@@ -132,8 +132,6 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             parsed.full_scan = opts.full_scan;
             parsed.scan_all = opts.scan_all;
             parsed.use_gitignore = true; // Auto mode respects gitignore by default
-            // Explicit write-scan: first-touch may append `.loctree/` to .gitignore.
-            parsed.allow_gitignore_mutation = true;
         }
 
         Command::Scan(opts) => {
@@ -146,7 +144,6 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             parsed.full_scan = opts.full_scan;
             parsed.scan_all = opts.scan_all;
             parsed.use_gitignore = true;
-            parsed.allow_gitignore_mutation = true;
         }
 
         Command::Watch(opts) => {
@@ -159,7 +156,6 @@ pub fn command_to_parsed_args(cmd: &Command, global: &GlobalOptions) -> ParsedAr
             parsed.full_scan = opts.full_scan;
             parsed.scan_all = opts.scan_all;
             parsed.use_gitignore = true;
-            parsed.allow_gitignore_mutation = true;
         }
 
         Command::Tree(opts) => {

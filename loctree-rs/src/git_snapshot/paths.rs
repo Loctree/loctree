@@ -415,7 +415,22 @@ pub(crate) fn snapshot_inputs_portable(snapshot: &Snapshot) -> bool {
                     })
             })
     };
+    if snapshot
+        .cache_lease
+        .link_inputs
+        .as_deref()
+        .is_none_or(|roots| roots.iter().any(|inputs| !inputs.is_portable()))
+    {
+        return false;
+    }
     for file in &snapshot.files {
+        if file
+            .scan_reuse
+            .as_ref()
+            .is_some_and(|inputs| !inputs.parse.is_portable())
+        {
+            return false;
+        }
         for import in &file.imports {
             if sensitive(&import.source_raw) || sensitive(&import.raw_path)
                 // Older snapshots may not preserve raw provenance. A derived

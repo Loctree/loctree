@@ -104,16 +104,21 @@ pub fn run(opts: &ContextOptions, global: &GlobalOptions) -> DispatchResult {
         }
     }
 
-    let write_human_html = should_write_context_html_artifacts(opts, human_status);
-    materialize_context_artifacts(
-        &pack,
-        &snapshot_root,
-        snapshot.as_ref(),
-        human_status,
-        write_human_html,
-        opts.atlas_dir.as_deref(),
-        opts.clean_legacy_atlas,
-    );
+    if snapshot
+        .as_ref()
+        .is_none_or(|snapshot| snapshot.scan_warning().is_none())
+    {
+        let write_human_html = should_write_context_html_artifacts(opts, human_status);
+        materialize_context_artifacts(
+            &pack,
+            &snapshot_root,
+            snapshot.as_ref(),
+            human_status,
+            write_human_html,
+            opts.atlas_dir.as_deref(),
+            opts.clean_legacy_atlas,
+        );
+    }
 
     // When the overlay cache is missing, stale, or beyond its
     // TTL, refresh it in a DETACHED process whose output lands in the cache
@@ -282,6 +287,10 @@ fn write_context_html_artifacts(
     snapshot: &Snapshot,
     quiet: bool,
 ) -> io::Result<Vec<String>> {
+    if let Some(warning) = snapshot.analysis_generation_warning() {
+        return Err(io::Error::other(warning));
+    }
+
     let mut loc_map = HashMap::new();
     let mut languages = HashSet::new();
     let mut dynamic_summary = Vec::new();
@@ -521,6 +530,16 @@ pub fn render_context_pack_markdown(pack: &ContextPack) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_does_not_render_old_analysis_into_a_current_report() {
+        let project = tempfile::tempdir().expect("project");
+        let mut snapshot = Snapshot::new(vec![project.path().display().to_string()]);
+        snapshot.metadata.analysis_generation = "loctree-structural-v1".into();
+        let err = write_context_html_artifacts(project.path(), &snapshot, true)
+            .expect_err("older analysis must be rebuilt before rendering");
+        assert!(err.to_string().contains("older generation"));
+    }
 
     // Keep the interactive context command responsive by skipping synchronous HTML rendering.
     #[test]

@@ -564,9 +564,10 @@ pub fn resolve_zig_import(spec: &str, file_path: &Path, root: &Path) -> Option<S
     } else {
         parent.join(spec)
     };
-    if candidate.exists() {
-        let canon = candidate.canonicalize().unwrap_or(candidate);
-        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if super::link_inputs::exists(&candidate) {
+        let canon = super::link_inputs::canonicalize(&candidate).unwrap_or(candidate);
+        let canon_root =
+            super::link_inputs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         // Indexed FileAnalysis paths are slash-normalized; keep edge targets
         // in the same alphabet on Windows.
         let rel = canon

@@ -48,41 +48,12 @@ fn seed_foreign_bucket(cache: &Path, bucket_id: &str, root: &str) {
         .expect("write filler artifact");
 }
 
-/// Minimal project the doctor can recognize: a `.loctree/` marker with a
-/// well-formed snapshot rooted at the project itself.
-fn seed_project(dir: &Path) {
-    let snapshot_dir = dir.join(".loctree");
-    fs::create_dir_all(&snapshot_dir).expect("create .loctree");
-    let body = json!({
-        "metadata": {
-            "schema_version": "0.14.0",
-            "generated_at": "2026-07-22T00:00:00Z",
-            "roots": [dir.display().to_string()],
-            "languages": [],
-            "file_count": 0,
-            "total_loc": 0,
-            "scan_duration_ms": 0,
-            "manifest_summary": [],
-            "entrypoints": [],
-            "entrypoint_drift": {
-                "declared_missing": [],
-                "declared_without_marker": [],
-                "code_only_entrypoints": [],
-                "declared_unresolved": []
-            }
-        },
-        "files": [],
-        "edges": [],
-        "export_index": {},
-        "command_bridges": [],
-        "event_bridges": [],
-        "barrels": []
-    });
-    fs::write(
-        snapshot_dir.join("snapshot.json"),
-        serde_json::to_string(&body).unwrap(),
-    )
-    .expect("write project snapshot");
+fn seed_project(dir: &Path, cache: &Path) {
+    fs::write(dir.join("entry.ts"), "export const entry = 1;\n").expect("fixture source");
+    loct(dir, cache)
+        .args(["scan", "--force-non-git-repository-snapshot"])
+        .assert()
+        .success();
 }
 
 /// The shape: doctor `--cache --scope` inside a project must inspect
@@ -92,7 +63,7 @@ fn doctor_cache_scope_is_project_local_by_default() {
     let cache = tempfile::tempdir().expect("cache tempdir");
     let project = tempfile::tempdir().expect("project tempdir");
     let project_root = project.path().canonicalize().expect("canonicalize project");
-    seed_project(&project_root);
+    seed_project(&project_root, cache.path());
     seed_foreign_bucket(cache.path(), "feedfacecafe0001", "/tmp/foreign-one");
     seed_foreign_bucket(cache.path(), "feedfacecafe0002", "/tmp/foreign-two");
 
@@ -214,7 +185,7 @@ fn cache_list_default_is_project_local() {
     let cache = tempfile::tempdir().expect("cache tempdir");
     let project = tempfile::tempdir().expect("project tempdir");
     let project_root = project.path().canonicalize().expect("canonicalize project");
-    seed_project(&project_root);
+    seed_project(&project_root, cache.path());
     seed_foreign_bucket(cache.path(), "feedfacecafe0006", "/tmp/foreign-six");
 
     let local = loct(&project_root, cache.path())
@@ -260,7 +231,6 @@ fn doctor_probe_stays_within_documented_ceilings() {
     let cache = tempfile::tempdir().expect("cache tempdir");
     let project = tempfile::tempdir().expect("project tempdir");
     let project_root = project.path().canonicalize().expect("canonicalize project");
-    seed_project(&project_root);
 
     // Multi-bucket cache with non-trivial snapshots: enough to prove the
     // streaming/bounded path, small enough for CI.

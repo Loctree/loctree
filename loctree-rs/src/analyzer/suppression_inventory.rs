@@ -17,6 +17,7 @@ use std::sync::LazyLock;
 
 use crate::analyzer::classify::is_test_file;
 use crate::analyzer::occurrences::occurrences_in_line;
+use crate::analyzer::rust::skip_char_literal;
 use crate::fs_utils::{
     GitIgnoreChecker, build_ignore_matchers, is_allowed_hidden, load_loctreeignore, should_ignore,
 };
@@ -568,7 +569,7 @@ fn rust_scan_line(line: &str, start: RustCarry, until: usize) -> (RustCarry, boo
                 // Char literal (consumed whole so `'"'` never toggles a string)
                 // or lifetime/label (consume only the leading quote).
                 if b == b'\'' {
-                    i += char_literal_len(bytes, i);
+                    i = skip_char_literal(line, i).unwrap_or(i + 1);
                     continue;
                 }
                 i += 1;
@@ -658,31 +659,6 @@ fn raw_string_close(bytes: &[u8], j: usize, hashes: usize) -> bool {
         return false;
     }
     bytes[j..j + hashes].iter().all(|&b| b == b'#')
-}
-
-/// Bytes to consume for a char literal or lifetime starting at the `'` at `i`.
-/// Char literals (`'a'`, `'\n'`, `'\''`, `'"'`) are consumed whole so their
-/// contents never toggle string state; lifetimes/labels (`'a`) consume only the
-/// leading quote.
-fn char_literal_len(bytes: &[u8], i: usize) -> usize {
-    let len = bytes.len();
-    // Escaped char literal: '\?...' — closing quote within a small window.
-    if i + 1 < len && bytes[i + 1] == b'\\' {
-        let mut j = i + 2;
-        while j < len && j <= i + 5 {
-            if bytes[j] == b'\'' {
-                return j - i + 1;
-            }
-            j += 1;
-        }
-        return 1; // malformed; treat as lifetime-ish
-    }
-    // Simple char literal: 'X'
-    if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\'' {
-        return 3;
-    }
-    // Lifetime or label.
-    1
 }
 
 /// Compute, for every line, the lexer carry state at its first byte. Index 0 is

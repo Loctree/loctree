@@ -10,7 +10,7 @@ mod usages;
 
 // Re-export public items
 pub use imports::CrateModuleMap;
-pub(crate) use usages::qualified_call_paths;
+pub(crate) use usages::{QualifiedCalls, qualified_calls};
 
 // Imports from submodules
 pub(crate) use imports::{
@@ -18,13 +18,12 @@ pub(crate) use imports::{
 };
 use naming::exposed_command_name;
 use preprocess::{
-    cfg_test_external_mod_decls, cfg_test_external_module_names, file_super_scope,
-    find_balanced_bracket, inline_mod_depth_at, retreat_inline_supers, strip_cfg_attributes,
-    strip_function_body_uses, strip_rust_comments_outside_literals,
+    cfg_test_external_mod_decls, file_super_scope, find_balanced_bracket, inline_mod_depth_at,
+    retreat_inline_supers, strip_cfg_attributes, strip_function_body_uses,
 };
 pub(crate) use preprocess::{
-    cfg_test_external_mod_decls as cfg_test_external_mod_declarations, strip_cfg_test_modules,
-    strip_quote_macro_bodies, strip_string_spans,
+    cfg_test_external_mod_decls as cfg_test_external_mod_declarations, skip_char_literal,
+    strip_cfg_test_modules, strip_comments, strip_quote_macro_bodies, strip_string_spans,
 };
 use tauri::{extract_plugin_identifier, extract_plugin_name};
 use usages::{
@@ -42,7 +41,7 @@ use super::regexes::{
     rust_pub_const_regexes, rust_pub_decl_regexes,
 };
 use super::{index_lines, offset_to_line};
-use crate::semantic::rust::{parse_impl_blocks, strip_comments};
+use crate::semantic::rust::parse_impl_blocks;
 use crate::types::{
     CommandRef, EventRef, ExportSymbol, FileAnalysis, ImplMethod, ImportEntry, ImportKind,
     LocalSymbol, LogLevel, LogMessage, ParamInfo, ReexportEntry, ReexportKind, SymbolUsage,
@@ -314,16 +313,14 @@ fn rust_log_level(macro_name: &str) -> LogLevel {
 }
 
 fn collect_impl_methods(content: &str) -> Vec<ImplMethod> {
-    let stripped = strip_comments(content);
-    let _lines = index_lines(&stripped);
     let mut out = Vec::new();
-    for block in parse_impl_blocks(&stripped) {
+    for block in parse_impl_blocks(content) {
         for method in block.methods {
             out.push(ImplMethod {
                 name: method.name,
                 qualifier: block.type_name.clone(),
                 trait_qualifier: block.trait_name.clone(),
-                line: Some(offset_to_line(&stripped, method.byte_offset)),
+                line: Some(offset_to_line(content, method.byte_offset)),
                 is_async: method.is_async,
                 visibility: method.visibility,
                 is_definition: true,
@@ -410,12 +407,10 @@ fn collect_rust_enum_variants(content: &str) -> Vec<LocalSymbol> {
         Regex::new(r#"(?m)^\s*(?:pub\s*(?:\([^)]*\)\s*)?)?enum\s+([A-Za-z_][A-Za-z0-9_]*)[^;{]*\{"#)
             .expect("valid rust enum head regex")
     });
-    let stripped = strip_comments(content);
-    let _lines = index_lines(&stripped);
-    let bytes = stripped.as_bytes();
+    let bytes = content.as_bytes();
     let mut variants = Vec::new();
 
-    for captures in enum_head.captures_iter(&stripped) {
+    for captures in enum_head.captures_iter(content) {
         let Some(owner) = captures.get(1) else {
             continue;
         };
@@ -424,7 +419,7 @@ fn collect_rust_enum_variants(content: &str) -> Vec<LocalSymbol> {
         };
         let body_start = head.end();
         let mut brace_depth = 1i32;
-        let mut body_end = stripped.len();
+        let mut body_end = content.len();
         for (offset, byte) in bytes.iter().enumerate().skip(body_start) {
             match byte {
                 b'{' => brace_depth += 1,
@@ -439,7 +434,7 @@ fn collect_rust_enum_variants(content: &str) -> Vec<LocalSymbol> {
             }
         }
 
-        let body = &stripped[body_start..body_end];
+        let body = &content[body_start..body_end];
         let mut segment_start = 0usize;
         let mut paren_depth = 0i32;
         let mut bracket_depth = 0i32;
@@ -461,7 +456,7 @@ fn collect_rust_enum_variants(content: &str) -> Vec<LocalSymbol> {
                         rust_enum_variant_name(&body[segment_start..offset])
                     {
                         let absolute_offset = body_start + segment_start + relative_offset;
-                        let line = offset_to_line(&stripped, absolute_offset);
+                        let line = offset_to_line(content, absolute_offset);
                         variants.push(LocalSymbol {
                             name: name.to_string(),
                             kind: "enum_variant".to_string(),
@@ -595,12 +590,21 @@ fn collect_symbol_usages_from_lines(
     usages
 }
 
+fn declaration_start(declaration: regex::Match<'_>) -> usize {
+    // The Rust use patterns accept whitespace across lines. Comments have
+    // been replaced by spaces, so the first token locates the declaration.
+    let text = declaration.as_str();
+    declaration.end() - text.trim_start().len()
+}
+
 pub(crate) fn analyze_rust_file(
     content: &str,
     relative: String,
     custom_command_macros: &[String],
 ) -> FileAnalysis {
-    let _content_lines = index_lines(content);
+    let uncommented = strip_comments(content);
+    let content = uncommented.as_str();
+    let _source_lines = index_lines(content);
     let mut analysis = FileAnalysis::new(relative.clone());
     let mut event_emits = Vec::new();
     let mut event_listens = Vec::new();
@@ -624,7 +628,7 @@ pub(crate) fn analyze_rust_file(
         }
         // Inside N inline `mod` blocks the first N `super` segments stay in
         // this file. A path that climbs only to the file itself is not an edge.
-        let at = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let at = declaration_start(caps.get(0).expect("matched Rust use declaration"));
         let Some(source_owned) = retreat_inline_supers(
             matched,
             inline_mod_depth_at(&production_content, at),
@@ -635,10 +639,7 @@ pub(crate) fn analyze_rust_file(
         let source = source_owned.as_str();
 
         let mut imp = ImportEntry::new(source.to_string(), ImportKind::Static);
-        imp.line = Some(offset_to_line(
-            &production_content,
-            caps.get(0).map(|m| m.start()).unwrap_or(0),
-        ));
+        imp.line = Some(offset_to_line(&production_content, at));
 
         // Track crate-internal import patterns for dead code detection
         imp.raw_path = source.to_string();
@@ -714,13 +715,14 @@ pub(crate) fn analyze_rust_file(
         if matched.is_empty() {
             continue;
         }
-        let at = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let at = declaration_start(caps.get(0).expect("matched Rust reexport declaration"));
         let Some(raw_owned) =
             retreat_inline_supers(matched, inline_mod_depth_at(content, at), &super_scope)
         else {
             continue;
         };
         let raw = raw_owned.as_str();
+        let line = Some(offset_to_line(content, at));
 
         if raw.contains('{') && raw.contains('}') {
             if let Some((prefix, braces)) = split_use_prefix_and_braces(raw) {
@@ -732,7 +734,7 @@ pub(crate) fn analyze_rust_file(
                     });
                     analysis
                         .exports
-                        .push(ExportSymbol::new(exported, "reexport", "named", None));
+                        .push(ExportSymbol::new(exported, "reexport", "named", line));
                 }
             }
         } else if raw.ends_with("::*") {
@@ -767,7 +769,7 @@ pub(crate) fn analyze_rust_file(
                 export_name.to_string(),
                 "reexport",
                 "named",
-                None,
+                line,
             ));
         }
     }
@@ -785,7 +787,7 @@ pub(crate) fn analyze_rust_file(
         if original.is_empty() {
             continue;
         }
-        let at = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let at = declaration_start(caps.get(0).expect("matched Rust use declaration"));
         let depth = inline_mod_depth_at(content, at);
         let Some(adjusted) = retreat_inline_supers(&original, depth, &super_scope) else {
             continue;
@@ -825,17 +827,21 @@ pub(crate) fn analyze_rust_file(
     // (e.g. `impl exampleapp_core::ai_formatting::FormattingAgent for MaxConsultation`)
     // reference modules without a separate `use` statement.
     let impl_blocks = if production_content.contains("impl") && production_content.contains("::") {
-        let impl_scan_content = strip_comments(&strip_string_spans(&production_content));
+        let impl_scan_content = strip_string_spans(&production_content);
         parse_impl_blocks(&impl_scan_content)
     } else {
         Vec::new()
     };
     for block in impl_blocks {
-        for path_str in block
+        for (path_str, offset) in block
             .trait_name
             .as_deref()
+            .zip(block.trait_offset)
             .into_iter()
-            .chain(std::iter::once(block.type_name.as_str()))
+            .chain(std::iter::once((
+                block.type_name.as_str(),
+                block.type_offset,
+            )))
         {
             if !path_str.contains("::")
                 || path_str.starts_with("std::")
@@ -868,6 +874,7 @@ pub(crate) fn analyze_rust_file(
                 continue;
             }
             let mut imp = ImportEntry::new(path_str.to_string(), ImportKind::Static);
+            imp.line = Some(offset_to_line(&production_content, offset));
             imp.raw_path = path_str.to_string();
             imp.is_crate_relative = path_str.starts_with("crate::");
             imp.is_super_relative = path_str.starts_with("super::");
@@ -933,6 +940,7 @@ pub(crate) fn analyze_rust_file(
     // is still a file the parent names, so it keeps a `mod` edge. The
     // cfg-test marker stays, and a later pass can mark that file test-only.
     for decl in cfg_test_external_mod_decls(content) {
+        let line = Some(offset_to_line(content, decl.name_offset));
         let source = if let Some(path) = &decl.path {
             format!("mod::path:{path}")
         } else {
@@ -940,7 +948,7 @@ pub(crate) fn analyze_rust_file(
         };
         let mut imp = ImportEntry::new(source.clone(), ImportKind::Static);
         imp.raw_path = source;
-        imp.line = Some(offset_to_line(content, decl.name_offset));
+        imp.line = line;
         imp.is_mod_declaration = true;
         imp.symbols.push(crate::types::ImportSymbol {
             name: decl.name.clone(),
@@ -948,17 +956,16 @@ pub(crate) fn analyze_rust_file(
             is_default: false,
         });
         analysis.imports.push(imp);
-    }
-    for name in cfg_test_external_module_names(content) {
-        let source = format!("cfg-test-mod::{name}");
+
+        let source = format!("cfg-test-mod::{}", decl.name);
         let mut imp = ImportEntry::new(source.clone(), ImportKind::Static);
+        imp.line = line;
         imp.raw_path = source;
         analysis.imports.push(imp);
     }
 
     // Extract include_str!, include_bytes!, include!, and build.rs reads
-    let stripped_for_includes = strip_comments(content);
-    let includes = includes::extract_rust_includes(&stripped_for_includes, &relative);
+    let includes = includes::extract_rust_includes(content, &relative);
     for inc in includes {
         if inc.is_dynamic {
             let mut imp = ImportEntry::new(inc.raw.clone(), ImportKind::Dynamic);
@@ -1131,14 +1138,15 @@ pub(crate) fn analyze_rust_file(
 
     collect_rust_signature_uses(&production_content, &mut analysis);
 
-    let qualified_type_paths: Vec<String> = extract_struct_field_type_paths(&production_content)
+    let qualified_type_paths: Vec<_> = extract_struct_field_type_paths(&production_content)
         .into_iter()
+        .map(|(path, offset)| (path, Some(offset_to_line(&production_content, offset))))
         .chain(
             analysis
                 .signature_uses
                 .iter()
-                .map(|s| s.type_name.clone())
-                .filter(|t| {
+                .map(|s| (s.type_name.clone(), s.line))
+                .filter(|(t, _)| {
                     t.starts_with("crate::")
                         || t.starts_with("super::")
                         || t.starts_with("self::")
@@ -1146,7 +1154,7 @@ pub(crate) fn analyze_rust_file(
                 }),
         )
         .collect();
-    for path_str in qualified_type_paths {
+    for (path_str, line) in qualified_type_paths {
         let Some(first_char) = path_str.chars().next() else {
             continue;
         };
@@ -1183,6 +1191,7 @@ pub(crate) fn analyze_rust_file(
             continue;
         }
         let mut imp = ImportEntry::new(path_str.clone(), ImportKind::Static);
+        imp.line = line;
         imp.raw_path = path_str.clone();
         imp.is_crate_relative = path_str.starts_with("crate::");
         imp.is_super_relative = path_str.starts_with("super::");
@@ -1209,7 +1218,7 @@ pub(crate) fn analyze_rust_file(
     // Inspect the call's code position using owned source masks, but resolve
     // its argument from the original text. Blanking all strings before regex
     // matching would also erase genuine literal event names.
-    let event_code = strip_comments(&strip_string_spans(&event_scan_content));
+    let event_code = strip_string_spans(&event_scan_content);
     // The masks are byte-length preserving (a masked char becomes as many
     // spaces as its UTF-8 length), so byte offsets in `event_code` are byte
     // offsets in `event_scan_content`. Zipping char streams instead would
@@ -1287,11 +1296,7 @@ pub(crate) fn analyze_rust_file(
     };
 
     let resolve_event = |token: &str| -> Option<(String, Option<String>, String, bool)> {
-        // Comments are whitespace. Strip them before classification so
-        // `/* event */ "ready"` is the literal, while `r#"/* event */"#`
-        // keeps the comment text as the event name.
-        let stripped = strip_rust_comments_outside_literals(token);
-        let trimmed = stripped.trim();
+        let trimmed = token.trim();
 
         // Fold string literals before the `format!` scan. A raw string whose
         // text happens to contain `format!` is still that literal, not a
@@ -1458,8 +1463,7 @@ pub(crate) fn analyze_rust_file(
         // Cross-file imported SCREAMING_SNAKE_CASE event const (e.g. `EVENT_LOCK_CHANGED`
         // imported via `use super::EVENT_LOCK_CHANGED`) resolves later against
         // snapshot-wide `event_consts`.
-        let clean_token_owned = strip_rust_comments_outside_literals(event_token);
-        let clean_token = clean_token_owned.trim();
+        let clean_token = event_token.trim();
         let imported_const_ref = if !analysis.event_consts.contains_key(clean_token)
             && clean_token.len() >= 3
             && clean_token.contains('_')
@@ -1525,18 +1529,13 @@ pub(crate) fn analyze_rust_file(
         }
     }
 
-    let tauri_scan = if content.contains("command") || content.contains("generate_handler") {
-        strip_comments(&decl_scan_content)
-    } else {
-        String::new()
-    };
-    for caps in regex_tauri_command_fn().captures_iter(&tauri_scan) {
+    let tauri_scan = decl_scan_content.as_str();
+    for caps in regex_tauri_command_fn().captures_iter(tauri_scan) {
         // The scan text has blank string bodies but the same byte offsets as
         // `content`. Values such as `rename = "..."` exist only in `content`.
         let attr_source = caps
             .get(1)
             .and_then(|m| content.get(m.range()))
-            .map(strip_comments)
             .unwrap_or_default();
         let attr_raw = attr_source.trim();
         let name_match = caps.get(2);
@@ -1623,7 +1622,7 @@ pub(crate) fn analyze_rust_file(
     // Tauri generate_handler! registrations
     // The generate_handler! macro may span multiple lines and contain #[cfg(...)] attributes.
     // We need to handle nested brackets by finding balanced pairs.
-    for caps in regex_tauri_generate_handler().captures_iter(&tauri_scan) {
+    for caps in regex_tauri_generate_handler().captures_iter(tauri_scan) {
         if let Some(list_match) = caps.get(1) {
             let start_pos = list_match.start();
             // Find the actual end by matching balanced brackets from the start
@@ -1710,22 +1709,14 @@ pub(crate) fn analyze_rust_file(
     // as field types within the same file - they count as "local uses" of those types
     extract_struct_field_types(content, &mut analysis.local_uses);
 
-    // `extract_identifier_usages` and `collect_identifier_mentions`
-    // are raw token scanners with no string-literal awareness (and only
-    // `collect_identifier_mentions` skips whole comment LINES — a `//!` doc
-    // comment sharing a line with code, or any string literal, still leaks
-    // through). Scan a comment+string-stripped, line-aligned twin of the
-    // full `content` instead: string-strip first (so a URL string's `//`
-    // can't be mistaken for a line comment by strip_comments), then strip
-    // comments. This is intentionally NOT `production_content` — we still
-    // need to scan function bodies for usages of exported symbols
-    // (constants, types, etc.), only with comments/strings scrubbed out.
-    let usage_scan_content = strip_comments(&string_stripped_content);
+    // Keep function bodies for usage detection. Comments and string contents
+    // are both blanked while preserving source locations.
+    let usage_scan_content = &string_stripped_content;
 
     // Detect identifiers used in expressions and variable declarations
     // This catches const/static usage like `create_buffer::<BUFFER_SIZE>()`
     // and type usage in let bindings like `let x: SomeType = ...`
-    extract_identifier_usages(&usage_scan_content, &mut analysis.local_uses);
+    extract_identifier_usages(usage_scan_content, &mut analysis.local_uses);
 
     // Detect identifiers used as function arguments like `func(CONST_NAME)`
     // This catches const/static usage passed as arguments to functions
@@ -1734,7 +1725,7 @@ pub(crate) fn analyze_rust_file(
     // Fallback: treat any identifier mention (excluding keywords) as a local use.
     // This plugs gaps where complex patterns (const tables, enum variants, nested types)
     // might not be caught by the structured extractors above.
-    collect_identifier_mentions(&usage_scan_content, &mut analysis.local_uses);
+    collect_identifier_mentions(usage_scan_content, &mut analysis.local_uses);
 
     // Remove standard library/common types from local uses to avoid false positives
     // in same-file usage checks.
@@ -1869,6 +1860,66 @@ fn is_plain_rust_ident(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_facts_keep_source_lines_after_attributes_and_trivia() {
+        let content = r#"#[allow(unused_imports)]
+
+/* public façade */
+pub use crate::api::{First, Second as Alias};
+
+#[cfg(test)]
+// Tests use a separate source file.
+mod fixtures;
+
+pub struct Public {
+    // Field dependencies can be indirect.
+    field: crate::fields::Field,
+}
+
+impl crate::contracts::Contract
+    for crate::models::Model {}
+
+#[inline]
+// Another comment between the attribute and the signature.
+pub fn from_input(input: crate::inputs::Input) {}
+"#;
+        let analysis = analyze_rust_file(content, "src/lib.rs".into(), &[]);
+        for (source, line) in [
+            ("crate::api", 4),
+            ("mod::fixtures", 8),
+            ("cfg-test-mod::fixtures", 8),
+            ("crate::fields::Field", 12),
+            ("crate::contracts::Contract", 15),
+            ("crate::models::Model", 16),
+            ("crate::inputs::Input", 20),
+        ] {
+            assert!(
+                analysis
+                    .imports
+                    .iter()
+                    .any(|import| import.source == source && import.line == Some(line)),
+                "expected {source} at line {line}: {:?}",
+                analysis.imports
+            );
+        }
+        for (name, line) in [
+            ("First", 4),
+            ("Alias", 4),
+            ("Public", 10),
+            ("from_input", 20),
+        ] {
+            assert!(
+                analysis
+                    .exports
+                    .iter()
+                    .any(|export| export.name == name && export.line == Some(line)),
+                "expected {name} at line {line}: {:?}",
+                analysis.exports
+            );
+        }
+        assert_eq!(analysis.signature_uses[0].line, Some(20));
+    }
 
     #[test]
     fn impl_method_extraction_records_inherent_trait_async_and_visibility() {

@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use loctree::atlas::{
-    ContextAtlasManifest, ContextOptions, atlas_dir_for_project,
-    compose_context_pack_from_snapshot, materialize_context_atlas,
+    ContextAtlasManifest, ContextOptions, checked_atlas_dir, compose_context_pack_from_snapshot,
+    materialize_context_atlas,
 };
 use loctree::snapshot::Snapshot;
 
@@ -240,12 +240,14 @@ fn validate_project_path(input: &str) -> Result<PathBuf, ContextPackError> {
 /// Return the project's atlas manifest, generating the atlas first when no
 /// manifest exists yet.
 fn load_or_materialize_manifest(project: &Path) -> Result<ContextAtlasManifest, ContextPackError> {
-    let atlas_dir = atlas_dir_for_project(project);
-    let manifest_path = atlas_dir.join("manifest.json");
-    if !manifest_path.exists() {
-        materialize_atlas(project)?;
+    let atlas_dir = atlas_card_root(project)?;
+    match load_manifest(&atlas_dir) {
+        Err(ContextPackError::NotFound(_)) => {
+            materialize_atlas(project)?;
+            load_manifest(&atlas_dir)
+        }
+        other => other,
     }
-    load_manifest(&manifest_path)
 }
 
 /// Scan the project, compose a full ContextPack, and write the atlas cards to
@@ -284,18 +286,20 @@ fn load_or_scan_snapshot(project: &Path) -> Result<Snapshot, ContextPackError> {
 
 /// Read and deserialize `manifest.json`, distinguishing a missing manifest
 /// (404) from an unreadable or malformed one (500).
-fn load_manifest(path: &Path) -> Result<ContextAtlasManifest, ContextPackError> {
-    let content = fs::read_to_string(path).map_err(|err| match err.kind() {
-        io::ErrorKind::NotFound => ContextPackError::NotFound(format!(
-            "context atlas manifest missing: {}",
-            path.display()
-        )),
-        _ => ContextPackError::Internal(format!(
-            "failed to read context atlas manifest {}: {err}",
-            path.display()
-        )),
-    })?;
-    serde_json::from_str(&content).map_err(|err| {
+fn load_manifest(dir: &Path) -> Result<ContextAtlasManifest, ContextPackError> {
+    let path = dir.join("manifest.json");
+    let manifest =
+        loctree::atlas::read_compatible_manifest(dir).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => ContextPackError::NotFound(format!(
+                "context atlas manifest missing: {}",
+                path.display()
+            )),
+            _ => ContextPackError::Internal(format!(
+                "failed to read context atlas manifest {}: {err}",
+                path.display()
+            )),
+        })?;
+    serde_json::from_value(manifest).map_err(|err| {
         ContextPackError::Internal(format!(
             "failed to parse context atlas manifest {}: {err}",
             path.display()
@@ -351,15 +355,13 @@ fn select_cards(
 
 /// Trusted atlas card root for an already-validated `project`.
 ///
-/// Derived from the project path via [`atlas_dir_for_project`] — never from the
+/// Derived from the project path via [`checked_atlas_dir`] — never from the
 /// manifest's own `atlas_dir` string. A tampered or attacker-pointed manifest
 /// therefore cannot redirect card reads outside the project's atlas directory.
 fn atlas_card_root(project: &Path) -> Result<PathBuf, ContextPackError> {
-    atlas_dir_for_project(project)
-        .canonicalize()
-        .map_err(|err| {
-            ContextPackError::NotFound(format!("context atlas directory missing: {err}"))
-        })
+    checked_atlas_dir(project).map_err(|err| {
+        ContextPackError::Internal(format!("context atlas directory unavailable: {err}"))
+    })
 }
 
 /// Read a single atlas card, confined to `atlas_dir`.

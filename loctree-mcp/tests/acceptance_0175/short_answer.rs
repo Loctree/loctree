@@ -102,7 +102,7 @@ fn following_the_hint_stays_short_and_reaches_every_hit() {
     }
 }
 
-/// One tracked file the text scan cannot read, next to one real hit.
+/// One binary file left out of the text scan, next to one real hit.
 fn repo_with_a_gap() -> Repo {
     Repo::tracked(&[
         MANIFEST,
@@ -221,12 +221,12 @@ fn plain_locations_list_every_hit() {
         let mut rows = raw.lines();
         let first = rows.next().unwrap_or_default();
         assert!(
-            first.starts_with(&format!("{header}; incomplete; skipped ")),
+            first.starts_with(&format!("{header}; complete; not searched on purpose ")),
             "{mode}: {first}"
         );
         for gap in [
-            "skipped 1 files (binary or non-UTF-8): data/blob.dat",
-            "skipped 1 files (protected filename): deploy/prod.env",
+            "not searched on purpose 1 files (binary file): data/blob.dat",
+            "not searched on purpose 1 files (protected filename): deploy/prod.env",
         ] {
             assert!(first.contains(gap), "{mode}: {gap} not in {first}");
         }
@@ -273,6 +273,50 @@ fn plain_locations_disclose_a_skipped_tracked_file() {
                 .unwrap_or_default()
                 .ends_with("; complete for text; 1 binary file not searched"),
             "{name}: the list hides that a tracked file was not read: {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn text_absence_trust_distinguishes_private_paths_and_decode_failures() {
+    let repo = Repo::tracked(&[
+        MANIFEST,
+        ("src/lib.rs", "pub fn present_probe() {}\n"),
+        ("deploy/.env", "PRIVATE_MARKER=outside_probe\n"),
+    ]);
+    let mut client = repo.client();
+    for mode in ["literal", "regex"] {
+        let reply = client.call_json("find", json!({"name": "outside_probe", "mode": mode}));
+        assert_eq!(reply["total"], 0, "{reply}");
+        assert_eq!(reply["complete"], true, "{reply}");
+        assert_eq!(reply["absence_trustworthy_for_scanned"], true, "{reply}");
+        assert_eq!(reply["absolute_absence_trustworthy"], false, "{reply}");
+        assert_eq!(
+            reply["skipped"]["private"]["example"], "deploy/.env",
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("PRIVATE_MARKER"), "{reply}");
+    }
+
+    // A tracked supplemental candidate must be accounted for even when its
+    // contents cannot be decoded and the rest of the snapshot is readable.
+    std::fs::write(repo.path().join("broken.conf"), [0xff]).unwrap();
+    repo.git(&["add", "broken.conf"]);
+    for mode in ["literal", "regex"] {
+        let reply = client.call_json(
+            "find",
+            json!({"name": "outside_probe", "mode": mode, "full": true}),
+        );
+        let trust = &reply[format!("{mode}_trust")];
+        assert_eq!(trust["absence_trustworthy_for_scanned"], false, "{reply}");
+        assert_eq!(
+            reply["matches"]["universe"]["scan_complete"], false,
+            "{reply}"
+        );
+        let coverage = reply["matches"]["coverage_line"].as_str().unwrap();
+        assert!(
+            coverage.contains("Could not read: 1 file (broken.conf)"),
+            "{reply}"
         );
     }
 }

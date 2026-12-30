@@ -533,16 +533,34 @@ export function registerCommands(
 
     // Open HTML report (resolved by loct in the per-project cache dir)
     reg('loctree.openReport', async () => {
-        const localReport = trustedChildPath(workspaceRoot, '.loctree', 'report.html');
-        if (fs.existsSync(localReport)) {
-            await vscode.env.openExternal(vscode.Uri.file(localReport));
-            outputChannel.appendLine(`Opened report: ${localReport}`);
+        const result = await runGatewayCall(outputChannel, 'open report', async () => {
+            try {
+                return await gateway.report();
+            } catch (error) {
+                if (typeof error === 'object' && error !== null && 'code' in error && error.code === -32602) {
+                    vscode.window.showWarningMessage('The Loctree server is older than this extension. Update the Loctree server.');
+                    return undefined;
+                }
+                throw error;
+            }
+        });
+        if (!result) {
             return;
         }
-        vscode.window.showInformationMessage(
-            'Loctree HTML report lives in the per-project cache. Run `loct context` to (re)generate it, ' +
-            'or use the Loctree views which read live data from the LSP.'
-        );
+        if (!result.ok || !result.report_path || !path.isAbsolute(result.report_path)) {
+            if (result.reason === 'version_mismatch') {
+                vscode.window.showWarningMessage(
+                    'This report was made by another version of Loctree. Update `loct` and the Loctree server to matching versions, then run `loct report`.'
+                );
+            } else if (result.reason === 'unavailable' || result.ok) {
+                vscode.window.showWarningMessage('Could not open the cached Loctree HTML report.');
+            } else {
+                vscode.window.showInformationMessage('No cached Loctree HTML report. Run `loct report` in this workspace.');
+            }
+            return;
+        }
+        await vscode.env.openExternal(vscode.Uri.file(result.report_path));
+        outputChannel.appendLine(`Opened report: ${result.report_path}`);
     });
 
     // Show health summary (real loctree/health, rendered)

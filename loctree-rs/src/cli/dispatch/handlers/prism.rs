@@ -117,34 +117,57 @@ fn run_prism_with_global(
     opts: &PrismOptions,
     global: &GlobalOptions,
 ) -> Result<PrismReport, String> {
+    validate_tasks(opts)?;
+    let project_root = prism_root(opts);
+    // All framings compose from one verified graph.
+    let snapshot = load_context_snapshot(&context_options(opts, &project_root, None), global)
+        .map_err(|err| format!("failed to load snapshot for prism: {err}"))?;
+    compose_prism(opts, &project_root, &snapshot)
+}
+
+/// Compose from the graph already held by a server request.
+pub fn run_prism_from_snapshot(
+    opts: &PrismOptions,
+    snapshot: &crate::snapshot::Snapshot,
+) -> Result<PrismReport, String> {
+    validate_tasks(opts)?;
+    compose_prism(opts, &prism_root(opts), snapshot)
+}
+
+fn validate_tasks(opts: &PrismOptions) -> Result<(), String> {
     if opts.tasks.len() < 2 {
         return Err("prism requires at least two task framings to compare".to_string());
     }
+    Ok(())
+}
 
-    let project_root = opts.project.clone().unwrap_or_else(|| PathBuf::from("."));
-    let project_root = project_root.canonicalize().unwrap_or(project_root);
+fn prism_root(opts: &PrismOptions) -> PathBuf {
+    let root = opts.project.clone().unwrap_or_else(|| PathBuf::from("."));
+    root.canonicalize().unwrap_or(root)
+}
 
-    let context_opts_for = |task: Option<&String>| ContextOptions {
+fn context_options(opts: &PrismOptions, root: &Path, task: Option<&String>) -> ContextOptions {
+    ContextOptions {
         task: task.cloned(),
         with_aicx: opts.with_aicx && !opts.no_aicx,
         no_aicx: opts.no_aicx,
-        project: Some(project_root.clone()),
+        project: Some(root.to_path_buf()),
         aicx_project_override: opts.aicx_project_override.clone(),
         json: true,
         full: true,
         ..Default::default()
-    };
+    }
+}
 
-    // One snapshot load for the whole run: every task framing composes its
-    // pack from the same in-memory snapshot instead of re-hydrating (and
-    // re-freshness-checking) `snapshot.db` once per task.
-    let snapshot = load_context_snapshot(&context_opts_for(None), global)
-        .map_err(|err| format!("failed to load snapshot for prism: {err}"))?;
-
+fn compose_prism(
+    opts: &PrismOptions,
+    project_root: &Path,
+    snapshot: &crate::snapshot::Snapshot,
+) -> Result<PrismReport, String> {
     let mut packs = Vec::with_capacity(opts.tasks.len());
     for task in &opts.tasks {
-        let context_opts = context_opts_for(Some(task));
-        match compose_context_pack_from_snapshot(&context_opts, &project_root, &snapshot) {
+        let context_opts = context_options(opts, project_root, Some(task));
+        match compose_context_pack_from_snapshot(&context_opts, project_root, snapshot) {
             Ok(pack) => packs.push((task.clone(), pack)),
             Err(err) => {
                 return Err(format!("failed to compose context for '{task}': {err}"));
@@ -153,7 +176,7 @@ fn run_prism_with_global(
     }
 
     Ok(build_report(
-        &project_root,
+        project_root,
         &opts.tasks,
         &packs,
         opts.limit.max(1),

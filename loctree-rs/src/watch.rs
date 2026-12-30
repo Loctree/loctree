@@ -34,7 +34,7 @@ pub struct WatchConfig {
     /// scan, incremental patch, fallback rescan).
     ///
     /// Used by long-lived co-processes that mirror the snapshot — `loct watch
-    /// --report` re-renders `.loctree/report.html` here, future MCP surfaces
+    /// --report` re-renders the cached report here, future MCP surfaces
     /// can push a `snapshot_updated` event from the same callback. The hook
     /// is owned by the watch loop, so it must be `Send` but does not need to
     /// be `Sync`; rate-limiting is the hook's own responsibility.
@@ -109,6 +109,11 @@ pub fn watch_and_rescan(mut config: WatchConfig, parsed_args: &ParsedArgs) -> an
     eprintln!("[watch] Initial scan...");
     let start = Instant::now();
     let mut infra = setup_scan_infra(&config.roots, parsed_args)?;
+    let snapshot_root = snapshot::resolve_snapshot_root_with_strategy(
+        &infra.all_roots_canon,
+        snapshot::SnapshotRootStrategy::Project,
+    );
+    let _activity = snapshot::acquire_checkout_activity(&snapshot_root, false)?;
     let mut snap = snapshot::build_snapshot_with_cache(
         &infra.all_roots_canon,
         parsed_args,
@@ -282,7 +287,6 @@ fn patch_snapshot(
     };
 
     let mut invalidated = HashSet::new();
-    let mut structural = false;
     let mut configuration = false;
     for path in changed_paths {
         // Compute relative path — try all roots for strip_prefix (multi-root support).
@@ -313,15 +317,9 @@ fn patch_snapshot(
         } else if path.is_file() {
             stats.added += 1;
         }
-        structural |= !existed || !path.is_file();
-        // Resolver/configuration inputs can change facts inside unchanged files.
-        configuration |= matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("json" | "jsonc" | "json5" | "toml" | "cfg" | "ini" | "yaml" | "yml")
-        ) || matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some(".gitignore" | ".loctignore" | ".loctreeignore" | "setup.py")
-        );
+        // The resolver receipts handle layout and resolver config changes.
+        // Changes to Loctree's parser settings still clear source-local facts.
+        configuration |= path.ends_with(".loctree/config.toml");
         invalidated.insert(canon);
     }
 
@@ -331,19 +329,16 @@ fn patch_snapshot(
             .lock()
             .map_err(|_| anyhow::anyhow!("raw analysis cache poisoned"))?;
         let before = cache.len();
-        cache.retain(|(_, path), analysis| {
-            !configuration && path.is_file()
+        cache.retain(|(_, path), _| {
+            !configuration
+                && path.is_file()
                 && !invalidated.iter().any(|changed| path.starts_with(changed))
-                // Parse-time import resolution depends on the file universe.
-                && !(structural && (!analysis.imports.is_empty() || !analysis.reexports.is_empty()
-                    || !analysis.cargo_targets.is_empty()))
         });
         if parsed_args.verbose {
             eprintln!(
-                "[watch] Invalidated {} parsed file(s); configuration={}, structural={}",
+                "[watch] Invalidated {} parsed file(s); parser configuration changed: {}",
                 before - cache.len(),
-                configuration,
-                structural
+                configuration
             );
         }
     }

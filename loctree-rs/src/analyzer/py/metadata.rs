@@ -7,6 +7,7 @@
 //!
 //! 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
+use super::super::link_inputs;
 use std::path::Path;
 
 use super::super::resolvers::has_py_typed_marker;
@@ -66,7 +67,9 @@ pub(super) fn check_namespace_package(path: &Path, root: &Path) -> bool {
     let mut current = path.parent();
     while let Some(dir) = current {
         // If there's an __init__.py, it's a traditional package
-        if dir.join("__init__.py").exists() || dir.join("__init__.pyi").exists() {
+        if link_inputs::exists(dir.join("__init__.py"))
+            || link_inputs::exists(dir.join("__init__.pyi"))
+        {
             return false;
         }
         // If we reach root without finding __init__.py, check if it's a valid namespace
@@ -75,15 +78,18 @@ pub(super) fn check_namespace_package(path: &Path, root: &Path) -> bool {
         }
         current = dir.parent();
     }
-    // True if we have .py files but no __init__.py found in hierarchy
-    path.parent().is_some_and(|p| {
-        p.read_dir().ok().is_some_and(|entries| {
-            entries.flatten().any(|e| {
-                e.path()
-                    .extension()
-                    .is_some_and(|ext| ext == "py" || ext == "pyi")
-            })
-        })
+    // The parsed file itself witnesses the presence of Python source.
+    if path
+        .extension()
+        .is_some_and(|ext| ext == "py" || ext == "pyi")
+        && link_inputs::is_file(path)
+    {
+        return true;
+    }
+    path.parent().is_some_and(|dir| {
+        let result = super::super::resolvers::directory_has_python_suffix(dir);
+        link_inputs::observe_python_suffix(dir, result);
+        result
     })
 }
 

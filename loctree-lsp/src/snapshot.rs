@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use loctree::analyzer::cycles::{CycleCompilability, find_cycles_classified_with_lazy};
 use loctree::analyzer::dead_parrots::{DeadFilterConfig, find_dead_exports};
@@ -21,6 +22,13 @@ use tokio::sync::RwLock;
 #[derive(Clone)]
 pub struct SnapshotState {
     inner: Arc<RwLock<Option<LoadedSnapshot>>>,
+    order: Arc<SnapshotOrder>,
+}
+
+#[derive(Default)]
+struct SnapshotOrder {
+    issued: AtomicU64,
+    pending: AtomicU64,
 }
 
 /// Loaded snapshot with metadata
@@ -32,6 +40,7 @@ pub struct LoadedSnapshot {
     /// Zero for legacy JSON. Cached titles live only as long as this graph.
     pub generation: u64,
     pub blast_titles: dashmap::DashMap<String, String>,
+    requested_at: u64,
 }
 
 impl SnapshotState {
@@ -39,13 +48,13 @@ impl SnapshotState {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(None)),
+            order: Arc::new(SnapshotOrder::default()),
         }
     }
 
     /// Load snapshot from workspace root using loctree library API.
     ///
-    /// Uses `Snapshot::load()` which handles global cache, branch@commit format,
-    /// legacy fallback, and schema migration automatically.
+    /// Scans no longer read analysis results from files inside the scanned project.
     ///
     /// The synchronous `Snapshot::load()` call runs on a blocking thread via
     /// `spawn_blocking` to avoid stalling the async LSP event loop.
@@ -65,32 +74,36 @@ impl SnapshotState {
     where
         F: FnOnce() -> usize,
     {
+        let requested_at = self.start_load();
+        let pending = self.needs_query();
         let root = workspace_root.to_path_buf();
-        let (snapshot, generation) = tokio::task::spawn_blocking({
+        let (snapshot, current) = tokio::task::spawn_blocking({
             let root = root.clone();
-            move || Snapshot::load_with_generation(&root)
+            move || {
+                let mut snapshot = Snapshot::load(&root)?;
+                let current = pending && !snapshot.is_stale(&root);
+                // Requests use the fully hydrated graph. Only reading it from
+                // disk needs to pin the checkout store.
+                drop(snapshot.take_checkout_lease());
+                Ok::<_, std::io::Error>((snapshot, current))
+            }
         })
         .await
         .map_err(|e| SnapshotError::ReadError(root.clone(), format!("task join error: {}", e)))?
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                SnapshotError::NotFound(root.join(".loctree"))
-            } else {
-                SnapshotError::ReadError(root.clone(), e.to_string())
-            }
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => SnapshotError::NotFound(Snapshot::snapshot_path(&root)),
+            std::io::ErrorKind::InvalidData => SnapshotError::InvalidCache(root.clone(), e),
+            _ => SnapshotError::ReadError(root.clone(), e.to_string()),
         })?;
 
         let loaded = LoadedSnapshot {
+            generation: snapshot.committed_generation().unwrap_or_default(),
             snapshot,
             workspace_root: root,
-            generation: generation.unwrap_or_default(),
             blast_titles: Default::default(),
+            requested_at,
         };
-
-        {
-            let mut guard = self.inner.write().await;
-            *guard = Some(loaded);
-        }
+        let _ = self.install(loaded, current).await;
 
         // The previous snapshot and all deserialization temporaries have been
         // dropped by this point. Reclaim only the allocator pages they left
@@ -104,6 +117,117 @@ impl SnapshotState {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn start_load(&self) -> u64 {
+        self.order.issued.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn require_query(&self) {
+        self.order
+            .pending
+            .fetch_max(self.start_load(), Ordering::Release);
+    }
+
+    pub(crate) fn shares_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(crate) fn needs_query(&self) -> bool {
+        self.order.pending.load(Ordering::Acquire) != 0
+    }
+
+    /// A graph that must not replace the live one goes back to the caller.
+    async fn install(
+        &self,
+        next: LoadedSnapshot,
+        current: bool,
+    ) -> Result<(), Box<LoadedSnapshot>> {
+        let mut guard = self.inner.write().await;
+        if !Self::may_replace(guard.as_ref(), &next).await {
+            return Err(Box::new(next));
+        }
+        let requested_at = next.requested_at;
+        *guard = Some(next);
+        // Later requests only raise the number, so a failed exchange means
+        // that a newer change still waits for its own scan.
+        let pending = self.order.pending.load(Ordering::Acquire);
+        if current && pending <= requested_at {
+            let _ = self.order.pending.compare_exchange(
+                pending,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        Ok(())
+    }
+
+    async fn may_replace(loaded: Option<&LoadedSnapshot>, next: &LoadedSnapshot) -> bool {
+        if let Some(loaded) = loaded {
+            let previous = loaded.snapshot.committed_revision();
+            let incoming = next.snapshot.committed_revision();
+            match (previous, incoming) {
+                (Some(previous), Some(incoming))
+                    if previous.index_id.is_some() && previous.index_id == incoming.index_id =>
+                {
+                    if previous.generation > incoming.generation
+                        || (previous.generation == incoming.generation
+                            && loaded.requested_at > next.requested_at)
+                    {
+                        return false;
+                    }
+                }
+                (_, Some(incoming)) if previous != Some(incoming) => {
+                    // Across indexes, check which index still owns the cache.
+                    // This path is only needed on replacement or legacy upgrade.
+                    let root = next.workspace_root.clone();
+                    let revision =
+                        tokio::task::spawn_blocking(move || checkout_revision(&root)).await;
+                    if !matches!(revision, Ok(Ok(Some(on_disk))) if &on_disk == incoming) {
+                        return false;
+                    }
+                }
+                _ if loaded.requested_at > next.requested_at => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// A state that belongs to one reader and never receives updates.
+    pub(crate) fn owned_by_reader(loaded: LoadedSnapshot) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Some(loaded))),
+            order: Arc::new(SnapshotOrder::default()),
+        }
+    }
+
+    /// Install a completed scan in the selected destination. A drifting
+    /// graph is only installed in a new state owned by its reader.
+    pub(crate) async fn install_query(
+        &self,
+        workspace_root: &Path,
+        mut snapshot: Snapshot,
+        requested_at: u64,
+    ) -> Result<(), Box<LoadedSnapshot>> {
+        let lease = snapshot.take_checkout_lease();
+        let generation = snapshot.committed_generation().unwrap_or_default();
+        let installed = self
+            .install(
+                LoadedSnapshot {
+                    snapshot,
+                    workspace_root: workspace_root.to_path_buf(),
+                    generation,
+                    blast_titles: Default::default(),
+                    requested_at,
+                },
+                true,
+            )
+            .await;
+        drop(lease);
+        crate::memory::release_unused_allocator_memory();
+        installed
     }
 
     /// Reload snapshot from disk using the stored workspace root.
@@ -549,6 +673,14 @@ fn paths_match(a: &str, b: &str) -> bool {
     a == b || a.ends_with(b) || b.ends_with(a)
 }
 
+pub(crate) fn checkout_revision(
+    root: &Path,
+) -> std::io::Result<Option<loctree::snapshot_db::SnapshotRevision>> {
+    loctree::snapshot_db::CheckoutStore::open_read_only(root)?
+        .map(|store| store.revision())
+        .transpose()
+}
+
 impl Default for SnapshotState {
     fn default() -> Self {
         Self::new()
@@ -577,6 +709,8 @@ pub struct CycleInfo {
 pub enum SnapshotError {
     /// Snapshot file not found
     NotFound(PathBuf),
+    /// Analysis from an incompatible generation or unreadable derived data.
+    InvalidCache(PathBuf, std::io::Error),
     /// Error reading snapshot file
     ReadError(PathBuf, String),
     /// Error parsing snapshot JSON
@@ -599,6 +733,9 @@ impl std::fmt::Display for SnapshotError {
             }
             SnapshotError::ReadError(path, e) => {
                 write!(f, "Error reading snapshot {:?}: {}", path, e)
+            }
+            SnapshotError::InvalidCache(path, e) => {
+                write!(f, "Invalid snapshot for {}: {e}", path.display())
             }
             SnapshotError::ParseError(path, e) => {
                 write!(f, "Error parsing snapshot {:?}: {}", path, e)
@@ -650,6 +787,29 @@ mod tests {
         let cache_dir = project_cache_dir(root);
         let _ = std::fs::remove_dir_all(cache_dir);
         let _ = std::fs::remove_dir_all(loctree::snapshot_db::checkout_dir(root));
+    }
+
+    #[tokio::test]
+    async fn a_refused_graph_still_answers_the_request_that_scanned_it() {
+        let state = SnapshotState::new();
+        let root = Path::new("/project");
+        let graph = |name: &str| Snapshot::new(vec![name.to_string()]);
+        let (slow, quick) = (state.start_load(), state.start_load());
+        assert!(
+            state
+                .install_query(root, graph("quick"), quick)
+                .await
+                .is_ok()
+        );
+        let own = state
+            .install_query(root, graph("slow"), slow)
+            .await
+            .expect_err("a slower request does not replace a later one");
+        assert_eq!(own.snapshot.metadata.roots, ["slow"]);
+        let reader = SnapshotState::owned_by_reader(*own);
+        assert!(!reader.needs_query() && reader.is_loaded().await);
+        let live = state.get().await.unwrap();
+        assert_eq!(live.as_ref().unwrap().snapshot.metadata.roots, ["quick"]);
     }
 
     #[tokio::test]

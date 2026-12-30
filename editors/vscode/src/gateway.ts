@@ -447,6 +447,13 @@ export class LoctreeGateway {
         });
     }
 
+    public report(): Promise<{ ok: boolean; report_path?: string; reason?: string }> {
+        return this.require().sendRequest('workspace/executeCommand', {
+            command: 'loctree.openReport',
+            arguments: [],
+        });
+    }
+
     public find(query: string, options: FindOptions = {}): Promise<FindResponse> {
         return this.require().sendRequest<FindResponse>('loctree/find', {
             query,

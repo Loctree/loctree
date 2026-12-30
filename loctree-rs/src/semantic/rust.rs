@@ -27,6 +27,7 @@ use std::collections::{BTreeSet, HashMap};
 use once_cell::sync::Lazy;
 use regex::Regex;
 
+pub(crate) use crate::analyzer::rust::strip_comments;
 use crate::semantic::{
     Classifier, IdiomRegistry, IdiomTag, ReachReason, RuntimeRole, RuntimeSemanticAnalyzer,
     SemanticFacts, SymbolId, TagSource,
@@ -390,8 +391,10 @@ pub(crate) struct ImplMethodInBlock {
 pub(crate) struct ImplBlock {
     /// Trait name when `impl Trait for Type`; None for inherent `impl Type`.
     pub(crate) trait_name: Option<String>,
+    pub(crate) trait_offset: Option<usize>,
     /// Type name (or full path tail).
     pub(crate) type_name: String,
+    pub(crate) type_offset: usize,
     /// Method names defined inside the block.
     pub(crate) method_names: Vec<String>,
     /// Method definitions with source offsets and signature metadata.
@@ -439,13 +442,12 @@ pub(crate) fn parse_impl_blocks(stripped: &str) -> Vec<ImplBlock> {
     for caps in RE_IMPL_HEAD.captures_iter(stripped) {
         let head_match = caps.get(0).expect("regex match has full capture");
         let head_end = head_match.end();
-        let first = caps.get(1).map(|m| m.as_str().to_string());
-        let second = caps.get(2).map(|m| m.as_str().to_string());
-
-        let (trait_name, type_name) = match (first, second) {
-            (Some(t), Some(ty)) => (Some(t), ty),
-            (Some(ty), None) => (None, ty),
-            _ => continue,
+        let Some(first) = caps.get(1) else {
+            continue;
+        };
+        let (trait_path, type_path) = match caps.get(2) {
+            Some(ty) => (Some(first), ty),
+            None => (None, first),
         };
 
         // Find matching close brace via depth tracking. The opening `{` is at
@@ -483,8 +485,10 @@ pub(crate) fn parse_impl_blocks(stripped: &str) -> Vec<ImplBlock> {
         }
 
         blocks.push(ImplBlock {
-            trait_name,
-            type_name,
+            trait_name: trait_path.map(|path| path.as_str().to_string()),
+            trait_offset: trait_path.map(|path| path.start()),
+            type_name: type_path.as_str().to_string(),
+            type_offset: type_path.start(),
             method_names: methods,
             methods: method_details,
         });
@@ -726,137 +730,6 @@ fn byte_offset_to_line(content: &str, offset: usize) -> usize {
     1 + content[..bound].bytes().filter(|b| *b == b'\n').count()
 }
 
-/// Strip `// ... ` line comments and `/* ... */` block comments, replacing
-/// stripped chars with spaces so BYTE-offset semantics are preserved: each
-/// stripped char becomes as many spaces as its UTF-8 byte length, so byte
-/// offsets into the stripped text are byte offsets into the original.
-///
-/// Naive but adequate after Layer 1 has already filtered non-Rust content:
-///   - Rust string literals and char literals are skipped intact.
-///   - Lifetimes (`'a`, `'static`) are not mistaken for char literals.
-///   - Raw strings (`r"..."`, `r#"..."#`) are NOT specifically supported; their
-///     contents are walked as if they were normal strings, which is safe for
-///     comment stripping (no `//` or `/*` introduced).
-///
-/// The scan iterates over `chars`, not raw bytes, so multi-byte UTF-8
-/// codepoints inside string literals or comments survive intact instead of
-/// being shredded into Latin-1 garbage by `byte as char`.
-pub(crate) fn strip_comments(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    let mut chars = content.chars().peekable();
-    let mut in_string = false;
-    let mut in_char = false;
-    let mut in_block_comment = false;
-
-    while let Some(c) = chars.next() {
-        if in_block_comment {
-            if c == '*' && chars.peek() == Some(&'/') {
-                chars.next();
-                out.push(' ');
-                out.push(' ');
-                in_block_comment = false;
-                continue;
-            }
-            if c == '\n' {
-                out.push(c);
-            } else {
-                out.push_str(&"    "[..c.len_utf8()]);
-            }
-            continue;
-        }
-
-        if in_string {
-            out.push(c);
-            if c == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-                continue;
-            }
-            if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        if in_char {
-            out.push(c);
-            if c == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-                continue;
-            }
-            if c == '\'' {
-                in_char = false;
-            }
-            continue;
-        }
-
-        // Comments.
-        if c == '/' && chars.peek() == Some(&'/') {
-            // First `/` and the second `/` we're about to consume both
-            // become spaces; then every char up to (not including) `\n`
-            // also becomes a space.
-            chars.next();
-            out.push(' ');
-            out.push(' ');
-            while let Some(&peeked) = chars.peek() {
-                if peeked == '\n' {
-                    break;
-                }
-                chars.next();
-                out.push_str(&"    "[..peeked.len_utf8()]);
-            }
-            continue;
-        }
-        if c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            in_block_comment = true;
-            out.push(' ');
-            out.push(' ');
-            continue;
-        }
-
-        // String start.
-        if c == '"' {
-            in_string = true;
-            out.push(c);
-            continue;
-        }
-
-        // Char vs lifetime: `'a` / `'static` (alphanumeric+underscore alpha
-        // suffix) is a lifetime, not a char literal. A char literal looks like
-        // `'x'` or `'\n'` — single token followed by closing quote.
-        if c == '\'' {
-            // Need 2-3 chars of lookahead. `Peekable<Chars>` is `Clone`, so
-            // we fork a copy and walk it without disturbing the main cursor.
-            let mut look = chars.clone();
-            let look1 = look.next();
-            let look2 = look.next();
-            let look3 = look.next();
-            let is_char_literal = if look1 == Some('\\') {
-                // `'\X'` escaped char.
-                look3 == Some('\'')
-            } else {
-                look2 == Some('\'')
-            };
-            if is_char_literal {
-                in_char = true;
-                out.push(c);
-                continue;
-            }
-            // Lifetime — copy verbatim.
-            out.push(c);
-            continue;
-        }
-
-        out.push(c);
-    }
-
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,12 +787,15 @@ mod tests {
         // Code line survives.
         assert_eq!(lines[1], "let x = 1;");
 
-        // Block comment with UTF-8 content.
-        let input = "let a = 1; /* zażółć */ let b = 2;";
+        // Nested block comment with UTF-8 content and a preserved newline.
+        let input = "let a = 1; /* outer /* zażółć */\nstill inside */ let b = 2;";
         let out = strip_comments(input);
-        assert!(out.contains("let a = 1;"));
-        assert!(out.contains("let b = 2;"));
-        assert!(!out.contains("zażółć"));
+        let expected = format!(
+            "let a = 1; {}\n{} let b = 2;",
+            " ".repeat("/* outer /* zażółć */".len()),
+            " ".repeat("still inside */".len())
+        );
+        assert_eq!(out, expected);
     }
 
     // ---- idiom classification ------------------------------------------------

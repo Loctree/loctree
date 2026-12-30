@@ -507,7 +507,10 @@ mod tests {
         let corrupt = b"{not-a-sqlite-database";
         std::fs::write(&path, corrupt).expect("corrupt");
         // Drop stale WAL sidecars so the corruption is what readers see.
-        for sidecar in ["snapshot-v15.db-wal", "snapshot-v15.db-shm"] {
+        for sidecar in [
+            crate::snapshot_db::SNAPSHOT_DB_WAL,
+            crate::snapshot_db::SNAPSHOT_DB_SHM,
+        ] {
             let _ = std::fs::remove_file(path.with_file_name(sidecar));
         }
         let corrupted = owned_namespace_map(cache.path());

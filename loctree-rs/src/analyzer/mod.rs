@@ -62,6 +62,8 @@ pub mod output;
 pub mod pipelines;
 pub mod policy;
 pub use pipelines::proxy_bridges;
+#[doc(hidden)]
+pub mod link_inputs;
 pub mod py;
 pub mod regexes;
 pub mod report;

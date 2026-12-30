@@ -235,8 +235,15 @@ fn compatible_schema_patch_and_producer_changes_do_not_invalidate_analysis() {
     // compatible warm read serializes on that lock before trusting the
     // snapshot. The pid is coordination metadata, not analysis cache
     // content, so it stays out of the "nothing was invalidated" comparison.
+    // These payloads carry no receipt of the links either. The first read
+    // records it once, later reads leave everything as it is.
+    json(run(root.path(), cache.path(), &["cycles", "--json"]));
     let scrub_locks = |mut files: BTreeMap<PathBuf, Vec<u8>>| {
-        files.retain(|path, _| !path.components().any(|part| part.as_os_str() == "locks"));
+        files.retain(|path, _| {
+            !path
+                .components()
+                .any(|part| part.as_os_str() == "locks" || part.as_os_str() == ".store.lock")
+        });
         files
     };
     let before = scrub_locks(contents(cache.path()));
@@ -244,6 +251,57 @@ fn compatible_schema_patch_and_producer_changes_do_not_invalidate_analysis() {
         json(run(root.path(), cache.path(), &["cycles", "--json"]));
     }
     assert_eq!(scrub_locks(contents(cache.path())), before);
+}
+
+#[test]
+fn another_producer_with_the_same_analysis_does_not_rebuild_the_store() {
+    let (root, cache) = fixture();
+    let read = || {
+        let output = cargo_bin_cmd!("loct")
+            .current_dir(root.path())
+            .env("LOCT_CACHE_DIR", cache.path())
+            .env_remove("LOCT_SNAPSHOT_JSON")
+            .args(["cycles", "--json"])
+            .output()
+            .expect("CLI");
+        json(output)
+    };
+    let expected = read();
+    let store = contents(cache.path())
+        .into_keys()
+        .find(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .expect("checkout store");
+    let metadata = || -> Value {
+        let text: String = rusqlite::Connection::open(&store)
+            .expect("store")
+            .query_row(
+                "SELECT payload_json FROM sections WHERE name = 'metadata'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("metadata");
+        serde_json::from_str(&text).expect("metadata JSON")
+    };
+    let mut other = metadata();
+    other["schema_version"] = "0.11.999".into();
+    other["producer_version"] = "a-different-cli-or-mcp-build".into();
+    {
+        let db = rusqlite::Connection::open(&store).expect("store");
+        db.execute(
+            "UPDATE sections SET payload_json = ?1 WHERE name = 'metadata'",
+            [other.to_string()],
+        )
+        .expect("other producer");
+        db.execute(
+            "UPDATE meta SET value = '0.11.999' WHERE key = 'snapshot_schema_version'",
+            [],
+        )
+        .expect("other schema patch");
+    }
+    for _ in 0..2 {
+        assert_eq!(read(), expected);
+        assert_eq!(metadata(), other, "the index was rebuilt");
+    }
 }
 
 #[test]

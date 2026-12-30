@@ -230,7 +230,7 @@ pub fn handle_scan_watch_command(opts: &ScanOptions, global: &GlobalOptions) -> 
 ///   * `--http` — foreground watcher + co-spawned `loctree-mcp` over
 ///     streamable-http on `--port` (default 5174).
 ///   * `--report` — foreground watcher + in-process HTTP server that
-///     serves `.loctree/report.html` on `--port` (default 5075) and
+///     serves the cached report on `--port` (default 5075) and
 ///     re-renders on every snapshot save.
 pub fn handle_watch_command(opts: &WatchOptions, global: &GlobalOptions) -> DispatchResult {
     use crate::cli::command::WatchMode;
@@ -496,7 +496,7 @@ type ReportRenderHook = Box<dyn FnMut() + Send>;
 type ReportServerHandle = (ReportRenderHook, std::thread::JoinHandle<()>);
 
 /// Bring up the `--report` HTTP server in-process and return:
-///   1. an `on_snapshot_updated` hook that re-renders `.loctree/report.html`
+///   1. an `on_snapshot_updated` hook that re-renders the cached report
 ///      via a child `loct report --output <path>` process. The hook stores
 ///      the most recent child so a slow render naturally throttles spammy
 ///      file-system events.
@@ -510,9 +510,11 @@ fn bring_up_report_server(
     use std::sync::{Arc, Mutex};
 
     let snapshot_root = crate::snapshot::resolve_snapshot_root(roots);
-    let report_dir = snapshot_root.join(".loctree");
-    std::fs::create_dir_all(&report_dir)?;
+    crate::snapshot::validate_cache_base_for_root(&snapshot_root)?;
+    let report_dir = crate::snapshot::project_cache_dir(&snapshot_root).join("watch-report");
     let report_path = report_dir.join("report.html");
+    crate::snapshot::validate_cache_path_for_root(&snapshot_root, &report_path)?;
+    std::fs::create_dir_all(&report_dir)?;
 
     // Render an initial report so the server has something to serve on
     // first request. Best-effort: failures fall back to "404 not found" on

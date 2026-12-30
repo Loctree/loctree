@@ -30,7 +30,9 @@ pub fn run(opts: &EntryOptions) -> std::io::Result<()> {
     use crate::analyzer::rust::expand::{EXPAND_MACROS_ENV, with_cli_macro_expansion};
 
     let enabled = std::env::var_os(EXPAND_MACROS_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
-    with_cli_macro_expansion(enabled, || run_inner(opts))
+    crate::snapshot::with_snapshot_wait_deadline(crate::snapshot::snapshot_wait_deadline(), || {
+        with_cli_macro_expansion(enabled, || run_inner(opts))
+    })
 }
 
 fn run_inner(opts: &EntryOptions) -> std::io::Result<()> {
@@ -203,7 +205,10 @@ fn run_inner(opts: &EntryOptions) -> std::io::Result<()> {
             if opts.show_banner {
                 print_animated_banner();
             }
-            snapshot::run_init(&root_list, &parsed)?
+            if let Err(err) = snapshot::run_init(&root_list, &parsed) {
+                eprintln!("[loct] {err}");
+                std::process::exit(1);
+            }
         }
         Mode::Slice => {
             let target = parsed.slice_target.as_ref().ok_or_else(|| {

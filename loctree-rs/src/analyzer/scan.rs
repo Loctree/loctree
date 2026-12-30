@@ -193,6 +193,21 @@ pub fn resolve_event_constants_across_files(analyses: &mut [FileAnalysis]) {
     unique.retain(|k, _| counts.get(k) == Some(&1));
 
     for analysis in analyses.iter_mut() {
+        if let Some(inputs) = &mut analysis.scan_reuse {
+            let from_identifier = |event: &crate::types::EventRef| {
+                event.raw_name.as_deref().is_some_and(is_ident_like)
+            };
+            if analysis.event_emits.iter().any(from_identifier) {
+                inputs
+                    .event_emits
+                    .get_or_insert_with(|| analysis.event_emits.clone());
+            }
+            if analysis.event_listens.iter().any(from_identifier) {
+                inputs
+                    .event_listens
+                    .get_or_insert_with(|| analysis.event_listens.clone());
+            }
+        }
         for ev in analysis
             .event_emits
             .iter_mut()
@@ -238,7 +253,7 @@ pub fn resolve_event_constants_across_files(analyses: &mut [FileAnalysis]) {
     }
 }
 
-/// Bundles the non-path parameters for [`analyze_file`].
+/// Bundles the non-path parameters for [`analyze_file_unbound`].
 pub(crate) struct AnalyzeContext<'a> {
     pub root_canon: &'a Path,
     pub extensions: Option<&'a HashSet<String>>,
@@ -411,7 +426,7 @@ pub fn ts_dispatch_js(content: &str, path: &Path, relative: String) -> FileAnaly
 /// Read a file as UTF-8 after re-asserting that its canonical form is a
 /// descendant of `allowed_root`.
 ///
-/// Path validation helper for [`analyze_file`]: callers have typically already
+/// Path validation helper for [`analyze_file_unbound`]: callers have typically already
 /// validated `path` against `allowed_root` upstream, but Semgrep's
 /// `tainted-path` analysis only follows local data-flow. The
 /// [`crate::fs_utils::SanitizedPath`] gate inside
@@ -444,7 +459,7 @@ pub(super) fn file_content_hash_within_root(root: &Path, path: &Path) -> io::Res
     Ok(crate::snapshot::sha256_hex(hash.finalize()))
 }
 
-pub(crate) fn analyze_file(path: &Path, ctx: &AnalyzeContext) -> io::Result<FileAnalysis> {
+pub(super) fn analyze_file_unbound(path: &Path, ctx: &AnalyzeContext) -> io::Result<FileAnalysis> {
     let canonical = path.canonicalize()?;
     if !canonical.starts_with(ctx.root_canon) {
         return Err(io::Error::new(
@@ -482,13 +497,31 @@ pub(crate) fn analyze_file(path: &Path, ctx: &AnalyzeContext) -> io::Result<File
         }
         Err(e) => return Err(e),
     };
-    analyze_source(canonical, &content, ctx)
+    analyze_source_unbound(canonical, &content, ctx)
+}
+
+#[cfg(test)]
+fn analyze_file(path: &Path, ctx: &AnalyzeContext) -> io::Result<FileAnalysis> {
+    let mut analysis = analyze_file_unbound(path, ctx)?;
+    let canonical = ctx.root_canon.join(&analysis.path);
+    bind_rust_and_cargo(&mut analysis, &canonical, ctx);
+    Ok(analysis)
 }
 
 /// Analyze exactly the supplied bytes. Body queries use this same scanner
 /// so definition coordinates and extracted text cannot come from different
 /// revisions of a file. The caller owns path validation and source reading.
 pub(crate) fn analyze_source(
+    canonical: PathBuf,
+    content: &str,
+    ctx: &AnalyzeContext,
+) -> io::Result<FileAnalysis> {
+    let mut analysis = analyze_source_unbound(canonical.clone(), content, ctx)?;
+    bind_rust_and_cargo(&mut analysis, &canonical, ctx);
+    Ok(analysis)
+}
+
+fn analyze_source_unbound(
     canonical: PathBuf,
     content: &str,
     ctx: &AnalyzeContext,
@@ -638,54 +671,12 @@ pub(crate) fn analyze_source(
     let class_generated = artifact_class(&analysis.path, None) == ArtifactClass::Generated;
     analysis.is_generated = analysis.is_generated || is_generated || class_generated;
 
-    if filename == "Cargo.toml" {
-        if let Ok(workspace) = parse_workspace_root(&canonical) {
-            for member in workspace.resolved_members {
-                analysis.cargo_targets.extend(member.targets);
-            }
-        } else if let Ok(manifest) = parse_crate_manifest(&canonical) {
-            analysis.crate_membership = Some(manifest.package_name);
-            analysis.cargo_targets = manifest.targets;
-        }
-    } else if ext == "rs"
-        && let Some(manifest_path) =
-            super::resolvers::find_nearest_crate_manifest_cached(&canonical, ctx.root_canon)
-        && let Some(manifest) = super::resolvers::parse_crate_manifest_cached(&manifest_path)
-    {
-        analysis.crate_membership = Some(manifest.package_name);
-    }
-
-    // Resolve Rust imports and reexports
+    let mut inputs = super::link_inputs::ScanReuse::default();
     if ext == "rs" {
-        let crate_root = find_rust_crate_root(&canonical);
-        let fallback_root = canonical.parent().unwrap_or(ctx.root_canon);
-        let crate_root_ref = crate_root.as_deref().unwrap_or(fallback_root);
-        // Resolve imports
-        for imp in analysis.imports.iter_mut() {
-            if imp.resolved_path.is_none() {
-                let spec = if (imp.source == "super" || imp.source.ends_with("::super"))
-                    && imp.raw_path.contains('{')
-                {
-                    &imp.raw_path
-                } else {
-                    &imp.source
-                };
-                imp.resolved_path =
-                    resolve_rust_import(spec, &canonical, crate_root_ref, ctx.root_canon);
-            }
-            if imp.resolved_path.is_some() {
-                imp.resolution = crate::types::ImportResolutionKind::Local;
-            }
-        }
-        // Resolve reexports (pub use statements)
-        // This is critical for dead code detection - reexported symbols are NOT dead
-        for re in analysis.reexports.iter_mut() {
-            if re.resolved.is_none() {
-                re.resolved =
-                    resolve_rust_import(&re.source, &canonical, crate_root_ref, ctx.root_canon);
-            }
-        }
+        inputs.rust_imports = analysis.imports.iter().map(|imp| imp.resolution).collect();
+        inputs.qualified_calls = super::rust::qualified_calls(content);
     }
+    analysis.scan_reuse = Some(Box::new(inputs));
 
     // Resolve other language imports (relative paths).
     // For shell/make/zig the source may or may not start with `.` — their
@@ -750,6 +741,77 @@ pub(crate) fn analyze_source(
     }
 
     Ok(analysis)
+}
+
+/// Rust syntax can be reused when the crate graph changes. Bind its original
+/// imports with the same resolver used for a fresh parse.
+pub(super) fn bind_rust_and_cargo(
+    analysis: &mut FileAnalysis,
+    canonical: &Path,
+    ctx: &AnalyzeContext,
+) {
+    let ext = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let cargo = canonical.file_name().and_then(|name| name.to_str()) == Some("Cargo.toml");
+    if !cargo && !ext.eq_ignore_ascii_case("rs") {
+        return;
+    }
+    analysis.cargo_targets.clear();
+    analysis.crate_membership = None;
+    if cargo {
+        if let Ok(workspace) = parse_workspace_root(canonical) {
+            for member in workspace.resolved_members {
+                analysis.cargo_targets.extend(member.targets);
+            }
+        } else if let Ok(manifest) = parse_crate_manifest(canonical) {
+            analysis.crate_membership = Some(manifest.package_name);
+            analysis.cargo_targets = manifest.targets;
+        }
+    } else if ext.eq_ignore_ascii_case("rs")
+        && let Some(manifest_path) =
+            super::resolvers::find_nearest_crate_manifest_cached(canonical, ctx.root_canon)
+        && let Some(manifest) = super::resolvers::parse_crate_manifest_cached(&manifest_path)
+    {
+        analysis.crate_membership = Some(manifest.package_name);
+    }
+
+    // Resolve Rust imports and reexports
+    if ext.eq_ignore_ascii_case("rs") {
+        let crate_root = find_rust_crate_root(canonical);
+        let fallback_root = canonical.parent().unwrap_or(ctx.root_canon);
+        let crate_root_ref = crate_root.as_deref().unwrap_or(fallback_root);
+        // Resolve imports
+        let rust_imports = analysis
+            .scan_reuse
+            .as_ref()
+            .map_or(&[][..], |inputs| inputs.rust_imports.as_slice());
+        for (imp, resolution) in analysis.imports.iter_mut().zip(rust_imports) {
+            imp.resolved_path = None;
+            imp.resolution = *resolution;
+            {
+                let spec = if (imp.source == "super" || imp.source.ends_with("::super"))
+                    && imp.raw_path.contains('{')
+                {
+                    &imp.raw_path
+                } else {
+                    &imp.source
+                };
+                imp.resolved_path =
+                    resolve_rust_import(spec, canonical, crate_root_ref, ctx.root_canon);
+            }
+            if imp.resolved_path.is_some() {
+                imp.resolution = crate::types::ImportResolutionKind::Local;
+            }
+        }
+        // Resolve reexports (pub use statements)
+        // This is critical for dead code detection - reexported symbols are NOT dead
+        for re in analysis.reexports.iter_mut() {
+            re.resolved =
+                resolve_rust_import(&re.source, canonical, crate_root_ref, ctx.root_canon);
+        }
+    }
 }
 
 /// Expand gather_files with gitignore handling. Returns the list of files and the visited set.

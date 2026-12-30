@@ -13,7 +13,7 @@ use crate::cli::command::{Command, OnboardMode, OnboardOptions, OnboardScope, Pa
 use crate::cli::tty::is_non_interactive_env_with;
 use crate::config::{
     ConfigScope, LoctreeConfig, OnboardingPreferences, is_onboarding_completed,
-    project_config_path, reset_onboarding_flag, save_onboarding_config, user_config_dir,
+    project_config_path, reset_onboarding_flag, save_scoped_onboarding_config, user_config_dir,
     user_config_path,
 };
 
@@ -115,7 +115,7 @@ pub fn run(opts: &OnboardOptions, global: &GlobalOptions) -> DispatchResult {
             }
         };
         let initial = build_initial_state(opts.scope, &project_root);
-        match save_onboarding_config(&target, &initial.prefs, true) {
+        match save_scoped_onboarding_config(initial.scope, &target, &initial.prefs, true) {
             Ok(written) => {
                 let home = resolve_home_dir();
                 let canonical_base = user_config_dir();

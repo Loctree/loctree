@@ -180,8 +180,19 @@ fn overlay_json(repo_id: &str, snapshot_commit: &str, acr: &str) -> String {
     )
 }
 
+fn fixture_overlay_path(root: &Path) -> std::path::PathBuf {
+    // The scan creates exactly one checkout directory in the isolated cache.
+    let mut buckets = fs::read_dir(fixture_cache_dir(root).join("checkouts"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_dir());
+    let checkout = buckets.next().expect("scanned checkout cache");
+    assert!(buckets.next().is_none());
+    checkout.path().join("aicx-overlay.v1.json")
+}
+
 fn plant_cache(root: &Path, raw: &str) {
-    let cache = root.join(".loctree").join("aicx-overlay.v1.json");
+    let cache = fixture_overlay_path(root);
     fs::create_dir_all(cache.parent().unwrap()).unwrap();
     fs::write(cache, raw).unwrap();
 }
@@ -292,7 +303,7 @@ fn detached_refresh_lands_fresh_data_for_the_next_call() {
     );
 
     // The refresh is detached — poll for its landing instead of waiting inline.
-    let cache = repo.path().join(".loctree").join("aicx-overlay.v1.json");
+    let cache = fixture_overlay_path(repo.path());
     let deadline = Instant::now() + Duration::from_secs(15);
     while !cache.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));

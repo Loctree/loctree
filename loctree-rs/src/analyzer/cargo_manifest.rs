@@ -1,5 +1,7 @@
+use super::link_inputs;
 use crate::types::{CargoTarget, TargetKind};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,8 +27,9 @@ pub(crate) struct CargoWorkspaceIndex {
 
 impl CargoWorkspaceIndex {
     pub(crate) fn build(root: &Path, authorized_root: &Path) -> Result<Self, String> {
-        let authorized_root = authorized_root.canonicalize().map_err(|e| e.to_string())?;
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let authorized_root =
+            link_inputs::canonicalize(authorized_root).map_err(|e| e.to_string())?;
+        let root = link_inputs::canonicalize(root).map_err(|e| e.to_string())?;
         let manifest = read_manifest(&root.join("Cargo.toml"))?;
         let workspace = manifest
             .get("workspace")
@@ -37,7 +40,7 @@ impl CargoWorkspaceIndex {
         let mut packages = BTreeMap::new();
         let mut dependencies = BTreeMap::new();
         while let Some(dir) = pending.pop() {
-            let Ok(dir) = dir.canonicalize() else {
+            let Ok(dir) = link_inputs::canonicalize(&dir) else {
                 continue;
             };
             if !dir.starts_with(&authorized_root) || dependencies.contains_key(&dir) {
@@ -70,7 +73,7 @@ impl CargoWorkspaceIndex {
                     let Some(path) = spec.get("path").and_then(toml::Value::as_str) else {
                         continue;
                     };
-                    let Ok(dep) = base.join(path).canonicalize() else {
+                    let Ok(dep) = link_inputs::canonicalize(base.join(path)) else {
                         continue;
                     };
                     if !dep.starts_with(&authorized_root) {
@@ -146,7 +149,7 @@ pub fn parse_workspace_root(path: &Path) -> Result<WorkspaceManifest, String> {
     let mut resolved_pairs = Vec::new();
     for member in &members {
         let member_manifest = member.join("Cargo.toml");
-        if member_manifest.exists()
+        if link_inputs::exists(&member_manifest)
             && let Ok(parsed) = parse_crate_manifest(&member_manifest)
         {
             resolved_pairs.push((member_manifest, parsed));
@@ -207,7 +210,9 @@ fn crate_from_value(root: &Path, value: &toml::Value) -> CrateManifest {
             .and_then(toml::Value::as_str)
             .map(|p| root.join(p))
             .unwrap_or_else(|| {
-                if !root.join("src/lib.rs").exists() && root.join("lib.rs").exists() {
+                if !link_inputs::exists(root.join("src/lib.rs"))
+                    && link_inputs::exists(root.join("lib.rs"))
+                {
                     root.join("lib.rs")
                 } else {
                     root.join("src/lib.rs")
@@ -223,9 +228,9 @@ fn crate_from_value(root: &Path, value: &toml::Value) -> CrateManifest {
     });
 
     if lib_name.is_none() {
-        let default_lib = if root.join("src/lib.rs").exists() {
+        let default_lib = if link_inputs::exists(root.join("src/lib.rs")) {
             Some(root.join("src/lib.rs"))
-        } else if root.join("lib.rs").exists() {
+        } else if link_inputs::exists(root.join("lib.rs")) {
             Some(root.join("lib.rs"))
         } else {
             None
@@ -278,7 +283,7 @@ fn crate_from_value(root: &Path, value: &toml::Value) -> CrateManifest {
     );
 
     if !targets.iter().any(|target| target.kind == TargetKind::Bin)
-        && root.join("src/main.rs").exists()
+        && link_inputs::exists(root.join("src/main.rs"))
     {
         targets.push(CargoTarget {
             name: package_name.clone(),
@@ -305,7 +310,8 @@ fn manifest_path(path: &Path) -> PathBuf {
 }
 
 fn read_manifest(path: &Path) -> Result<toml::Value, String> {
-    let raw = fs::read_to_string(path).map_err(|err| format!("{}: {}", path.display(), err))?;
+    let raw = link_inputs::read_source_file(path)
+        .map_err(|err| format!("{}: {}", path.display(), err))?;
     crate::config::parse_toml::<toml::Value>(&raw)
         .map_err(|err| format!("{}: {}", path.display(), err))
 }
@@ -318,19 +324,23 @@ fn resolve_member_pattern(root: &Path, pattern: &str) -> Vec<PathBuf> {
         return Vec::new();
     };
     let base = root.join(prefix.trim_end_matches('/'));
-    let Ok(entries) = fs::read_dir(base) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
+    let suffix = suffix.trim_start_matches('/');
+    let members = matching_member_dirs(&base, suffix);
+    link_inputs::observe_cargo_members(&base, suffix, &members);
+    members
+}
+
+pub(super) fn matching_member_dirs(base: &Path, suffix: &str) -> Vec<PathBuf> {
+    link_inputs::entries(base)
+        .into_iter()
+        .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_dir()
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(suffix))
+                && path.is_dir()
                 && path.join("Cargo.toml").exists()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(suffix.trim_start_matches('/')))
         })
         .collect()
 }
@@ -446,19 +456,19 @@ pub fn parse_path_dependencies(path: &Path) -> Vec<PathDependency> {
 }
 
 pub fn find_nearest_crate_manifest(path: &Path, root: &Path) -> Option<PathBuf> {
-    let root = root.canonicalize().ok()?;
-    let path = path.canonicalize().ok()?;
+    let root = link_inputs::canonicalize(root).ok()?;
+    let path = link_inputs::canonicalize(path).ok()?;
     if !path.starts_with(&root) {
         return None;
     }
-    let mut current = if path.is_file() {
+    let mut current = if link_inputs::is_file(&path) {
         path.parent()?.to_owned()
     } else {
         path
     };
     loop {
         let candidate = current.join("Cargo.toml");
-        if candidate.exists() {
+        if link_inputs::exists(&candidate) {
             return Some(candidate);
         }
         if current == root {

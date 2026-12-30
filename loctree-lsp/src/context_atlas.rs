@@ -1,7 +1,7 @@
 //! Custom LSP request: `loctree/contextAtlas`
 //!
 //! Returns a typed pointer to the materialized Context Atlas at
-//! `<workspace_root>/.loctree/context-atlas/manifest.json`.
+//! the checkout cache's `context-atlas/manifest.json`.
 //! Daemon-mode agents bootstrap from this in <1s — they get the card
 //! manifest + reading order over JSON-RPC and open cards on disk
 //! themselves. No 124 KB inline payload, no host-truncation risk.
@@ -72,7 +72,7 @@ impl ContextAtlasResponse {
             cards: Vec::new(),
             message:
                 "Atlas not materialized. Run `loct auto` (or any `loct context` command) to write \
-                 cards under `<repo>/.loctree/context-atlas/`."
+                 cards in Loctree's checkout cache."
                     .into(),
             next_action: Some("loct auto".into()),
         }
@@ -98,9 +98,7 @@ impl ContextAtlasResponse {
 
 /// Compute the manifest path for a workspace root.
 pub fn manifest_path_for(root: &Path) -> PathBuf {
-    root.join(".loctree")
-        .join("context-atlas")
-        .join("manifest.json")
+    loctree::atlas::atlas_dir_for_project(root).join("manifest.json")
 }
 
 /// Top-level entry: probe the atlas on disk and map into the LSP response.
@@ -109,20 +107,14 @@ pub fn compute(workspace_root: &Path, params: &ContextAtlasParams) -> ContextAtl
         .project
         .clone()
         .unwrap_or_else(|| workspace_root.to_path_buf());
-    let manifest_path = manifest_path_for(&project);
-
-    if !manifest_path.exists() {
-        return ContextAtlasResponse::missing();
-    }
-
-    let raw = match std::fs::read_to_string(&manifest_path) {
-        Ok(content) => content,
+    let value = match loctree::atlas::checked_atlas_dir(&project)
+        .and_then(|dir| loctree::atlas::read_compatible_manifest(&dir))
+    {
+        Ok(value) => value,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ContextAtlasResponse::missing();
+        }
         Err(err) => return ContextAtlasResponse::parse_failure(format!("read error: {err}")),
-    };
-
-    let value: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(err) => return ContextAtlasResponse::parse_failure(format!("json error: {err}")),
     };
 
     response_from_manifest(&value)
@@ -133,6 +125,9 @@ pub fn compute(workspace_root: &Path, params: &ContextAtlasParams) -> ContextAtl
 /// Public so integration tests can exercise the mapping with synthetic
 /// fixtures without touching the filesystem.
 pub fn response_from_manifest(value: &Value) -> ContextAtlasResponse {
+    if !loctree::atlas::manifest_is_compatible(value) {
+        return ContextAtlasResponse::missing();
+    }
     let cards = extract_cards(value);
     ContextAtlasResponse {
         status: "ready".into(),
@@ -188,7 +183,7 @@ mod tests {
         let path = manifest_path_for(root);
         assert_eq!(
             path,
-            PathBuf::from("/tmp/repo/.loctree/context-atlas/manifest.json")
+            loctree::atlas::atlas_dir_for_project(root).join("manifest.json")
         );
     }
 
@@ -205,7 +200,7 @@ mod tests {
     #[test]
     fn compute_returns_parse_failure_on_bad_json() {
         let temp = tempfile::tempdir().unwrap();
-        let manifest_dir = temp.path().join(".loctree/context-atlas");
+        let manifest_dir = loctree::atlas::atlas_dir_for_project(temp.path());
         std::fs::create_dir_all(&manifest_dir).unwrap();
         std::fs::write(manifest_dir.join("manifest.json"), "{not json").unwrap();
         let response = compute(temp.path(), &ContextAtlasParams::default());
@@ -216,15 +211,17 @@ mod tests {
     #[test]
     fn compute_returns_ready_with_cards_for_real_manifest() {
         let temp = tempfile::tempdir().unwrap();
-        let manifest_dir = temp.path().join(".loctree/context-atlas");
+        let manifest_dir = loctree::atlas::atlas_dir_for_project(temp.path());
         std::fs::create_dir_all(&manifest_dir).unwrap();
         let manifest = json!({
             "protocol": "loctree.context_atlas.v1",
+            "analysis_generation": loctree::snapshot::ANALYSIS_GENERATION,
+            "program_version": loctree::BUILD_VERSION,
             "status": "ready",
-            "atlas_dir": format!("{}/.loctree/context-atlas", temp.path().display()),
-            "manifest": format!("{}/.loctree/context-atlas/manifest.md", temp.path().display()),
-            "manifest_json": format!("{}/.loctree/context-atlas/manifest.json", temp.path().display()),
-            "recommended_start": format!("{}/.loctree/context-atlas/00-core-map.md", temp.path().display()),
+            "atlas_dir": manifest_dir,
+            "manifest": manifest_dir.join("manifest.md"),
+            "manifest_json": manifest_dir.join("manifest.json"),
+            "recommended_start": manifest_dir.join("00-core-map.md"),
             "cards": [
                 {
                     "id": "core",

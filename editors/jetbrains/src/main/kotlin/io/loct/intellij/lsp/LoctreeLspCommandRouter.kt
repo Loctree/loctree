@@ -37,6 +37,8 @@ internal object LoctreeLspCommandRouter {
         val id = command.command ?: return false
         if (!id.startsWith("loctree.")) return false
 
+        if (id == "loctree.openReport") return openReport(project)
+
         val workspaceRoot = project.basePath?.let { Path.of(it) }
         if (workspaceRoot == null) {
             LoctreeNotifier.warn(project, LoctreeBundle.message("notify.noFileSelected"))
@@ -59,7 +61,6 @@ internal object LoctreeLspCommandRouter {
             "loctree.checkDeadExports" -> routeFollow(project, "dead")
             "loctree.showCycles" -> routeFollow(project, "cycles")
             "loctree.analyzeCycle" -> routeFollow(project, "cycles")
-            "loctree.openReport" -> openReport(project, workspaceRoot)
             "loctree.showCycleDetails" -> {
                 log.info("loctree.showCycleDetails args=${args.size}")
                 true
@@ -112,14 +113,26 @@ internal object LoctreeLspCommandRouter {
         return true
     }
 
-    private fun openReport(project: Project, workspaceRoot: Path): Boolean {
-        val report = workspaceRoot.resolve(".loctree").resolve("report.html")
-        if (!report.toFile().isFile) {
-            LoctreeNotifier.warn(project, LoctreeBundle.message("notify.reportMissing"))
-            LoctreeLspGateway.getInstance(project).refresh()
-            return true
+    fun openReport(project: Project): Boolean {
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val gateway = LoctreeLspGateway.getInstance(project)
+            val result = gateway.report()
+            val report = result?.reportPath?.takeIf { result.ok }
+                ?.let { runCatching { Path.of(it) }.getOrNull() }
+                ?.takeIf(Path::isAbsolute)
+            if (report != null) {
+                ApplicationManager.getApplication().invokeLater { BrowserUtil.browse(report.toUri()) }
+            } else {
+                val message = when {
+                    result?.reason == "server_too_old" -> "notify.reportServerTooOld"
+                    result?.reason == "version_mismatch" -> "notify.reportVersionMismatch"
+                    !gateway.isRunning() -> "notify.lspNotRunning"
+                    result == null || result.ok || result.reason == "unavailable" -> "notify.reportUnavailable"
+                    else -> "notify.reportMissing"
+                }
+                LoctreeNotifier.warn(project, LoctreeBundle.message(message))
+            }
         }
-        BrowserUtil.browse(report.toUri())
         return true
     }
 

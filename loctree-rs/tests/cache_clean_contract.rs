@@ -297,13 +297,13 @@ fn retired_left(repo: &Repo) -> Vec<String> {
 
 /// The spelling of sizes in `loct cache` output.
 fn human(bytes: u64) -> String {
-    let kib = bytes as f64 / 1024.0;
-    if bytes < 1024 {
+    let kb = bytes as f64 / 1_000.0;
+    if bytes < 1_000 {
         format!("{bytes}B")
-    } else if kib < 1024.0 {
-        format!("{kib:.1}KB")
+    } else if kb < 1_000.0 {
+        format!("{kb:.1}KB")
     } else {
-        format!("{:.1}MB", kib / 1024.0)
+        format!("{:.1}MB", kb / 1_000.0)
     }
 }
 
@@ -616,6 +616,177 @@ fn all_removes_the_retired_family_and_nothing_with_a_similar_name() {
     removes_the_whole_retired_family_and_nothing_similar("all");
 }
 
+/// The index of another installed version, last used `days` ago.
+fn plant_other_version(repo: &Repo, days: u64) -> PathBuf {
+    let path = repo.bucket.join("snapshot-v15.db");
+    fs::copy(repo.db(), &path).unwrap();
+    let used = SystemTime::now() - Duration::from_secs(days * DAY);
+    let times = fs::FileTimes::new()
+        .set_modified(used - Duration::from_secs(60))
+        .set_accessed(used);
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    path
+}
+
+/// The preview announces a removal exactly when the forced run removes.
+fn other_version_after_cleaning(days: u64, args: &[&str]) -> bool {
+    let lab = Lab::new();
+    let repo = lab.repo("alpha");
+    let other = plant_other_version(&repo, days);
+    let preview = lab.clean(args);
+    assert!(other.is_file(), "a preview removes nothing");
+    let forced = lab.clean(&[args, &["--force"]].concat());
+    assert_eq!(
+        counted(&preview, "retired").unwrap_or(0),
+        counted(&forced, "retired").unwrap_or(0),
+        "{args:?}\npreview: {}\nforced: {}",
+        preview.text,
+        forced.text
+    );
+    other.is_file()
+}
+
+#[test]
+fn an_age_limit_keeps_a_recent_index_of_another_version() {
+    assert!(other_version_after_cleaning(0, &["--older-than", "30d"]));
+    assert!(other_version_after_cleaning(20, &["--older-than", "30d"]));
+}
+
+#[test]
+fn an_age_limit_removes_an_old_index_of_another_version() {
+    assert!(!other_version_after_cleaning(40, &["--older-than", "30d"]));
+}
+
+#[test]
+fn a_size_limit_previews_the_index_of_another_version() {
+    assert!(!other_version_after_cleaning(0, &["--max-size", "1GB"]));
+}
+
+#[test]
+fn a_full_clean_previews_the_index_of_another_version() {
+    assert!(!other_version_after_cleaning(0, &["--all"]));
+}
+
+/// Side files that an older version left without their database hold nothing.
+#[test]
+fn a_leftover_of_another_version_does_not_stay_forever() {
+    for rest in ["", "db-shm", "db-wal", "db.invalid", "reuse-fence"] {
+        let lab = Lab::new();
+        let repo = lab.repo("alpha");
+        let shared = lab
+            .cache()
+            .join("blobs/loctree-structural-v15-old/analyses.db");
+        fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        fs::copy(lab.seed_db(), &shared).unwrap();
+        age(&shared, 40);
+        let rest = (!rest.is_empty()).then(|| {
+            let path = put(repo.bucket.join(format!("snapshot-v15.{rest}")), 0);
+            age(&path, 40);
+            path
+        });
+        let ran = lab.clean(&["--older-than", "30d", "--force"]);
+        assert!(ran.ok, "{rest:?}: {}", ran.text);
+        assert!(!shared.exists(), "{rest:?}: {}", ran.text);
+        assert!(rest.iter().all(|path| !path.exists()), "{}", ran.text);
+        assert!(repo.db().is_file(), "{}", ran.text);
+    }
+}
+
+/// An interrupted older version can leave an object without its payload.
+#[test]
+fn an_unfinished_shared_object_does_not_stop_cleaning() {
+    let lab = Lab::new();
+    let repo = lab.repo("alpha");
+    let objects = lab.cache().join("objects");
+    let empty = objects.join("a".repeat(64));
+    fs::create_dir_all(&empty).unwrap();
+    let no_payload = objects.join("b".repeat(64));
+    put(no_payload.join("lease"), 0);
+    let ran = lab.clean(&["--all", "--force"]);
+    assert!(ran.ok, "{}", ran.text);
+    assert!(!repo.db().exists(), "{}", ran.text);
+    assert!(!empty.exists() && !no_payload.exists(), "{}", ran.text);
+    let again = lab.clean(&["--all", "--force"]);
+    assert!(again.ok, "{}", again.text);
+}
+
+/// Cleaning stays inside the cache, wherever a link in it leads.
+#[test]
+fn cleaning_does_not_follow_an_atlas_link_out_of_the_cache() {
+    for linked in ["context-atlas", "context-atlas/runs"] {
+        let lab = Lab::new();
+        let repo = lab.repo("alpha");
+        let outside = lab.dir.path().join("outside");
+        for task in 0..6 {
+            put(outside.join(format!("task-{task}/manifest.json")), 2);
+            put(outside.join(format!("runs/task-{task}/manifest.json")), 2);
+        }
+        let link = repo.bucket.join(linked);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        if link.exists() {
+            fs::remove_dir_all(&link).unwrap();
+        }
+        symlink(&outside, &link).unwrap();
+        let before = listing(&outside);
+        let root = repo.root.to_str().unwrap();
+        for args in [&["--project", root, "--force"][..], &["--all", "--force"]] {
+            let ran = lab.clean(args);
+            assert_eq!(listing(&outside), before, "{linked}: {}", ran.text);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn flag(value: &str, path: &Path) {
+    let done = Command::new("/usr/bin/chflags")
+        .arg(value)
+        .arg(path)
+        .status();
+    assert!(done.unwrap().success());
+}
+
+/// The removal stops at the database. What is left must not be read again,
+/// whether or not it was marked before.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_database_that_could_not_be_removed_is_marked_invalid() {
+    for marked in [false, true] {
+        let lab = Lab::new();
+        let repo = lab.repo("alpha");
+        let marker = repo.bucket.join(format!("{SNAPSHOT_DB_FILE}.invalid"));
+        if marked {
+            put(marker.clone(), 0);
+        }
+        flag("uchg", &repo.db());
+        let ran = lab.clean(&["--all", "--force"]);
+        let (kept, invalid) = (repo.db().is_file(), marker.is_file());
+        flag("nouchg", &repo.db());
+        assert!(!ran.ok && kept, "marked {marked}: {}", ran.text);
+        assert!(invalid, "marked {marked}: {}", ran.text);
+    }
+}
+
+/// A journal without its database would be applied to the next database of
+/// that name. So the database is the last file to go.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_database_stays_until_its_journal_is_gone() {
+    let lab = Lab::new();
+    let repo = lab.repo("alpha");
+    let journal = put(repo.bucket.join(format!("{SNAPSHOT_DB_FILE}-wal")), 0);
+    flag("uchg", &journal);
+    let ran = lab.clean(&["--all", "--force"]);
+    let kept = repo.db().is_file();
+    flag("nouchg", &journal);
+    assert!(!ran.ok, "the index was not removed: {}", ran.text);
+    assert!(kept, "only the journal is left: {}", ran.text);
+}
+
 fn cleans_a_checkout_with_only_a_retired_store(by_project: bool) {
     let lab = Lab::new();
     let repo = lab.repo("alpha");
@@ -708,10 +879,10 @@ fn all_keeps_a_retired_store_written_by_an_older_version() {
     keeps_a_retired_store_until_it_is_free("writer", "all");
 }
 
-// --- 2: removing something must help ---------------------------------------
+// --- 2: fixed cache contents -----------------------------------------------
 
 #[test]
-fn files_that_are_never_removed_do_not_cost_the_current_stores() {
+fn an_unreachable_size_limit_keeps_fixed_files_and_removes_free_stores() {
     let lab = Lab::new();
     let repos = [lab.repo("alpha"), lab.repo("beta")];
     lab.keep_only_checkouts();
@@ -720,18 +891,17 @@ fn files_that_are_never_removed_do_not_cost_the_current_stores() {
     // Without any store the cache would still be above this budget.
     let args = ["--max-size", "500KB"];
 
+    let before = listing(&lab.cache());
     let preview = lab.clean(&args);
+    assert_eq!(listing(&lab.cache()), before, "{}", preview.text);
     let forced = lab.clean(&["--max-size", "500KB", "--force"]);
 
-    for repo in &repos {
-        assert!(
-            repo.db().is_file(),
-            "removing it cannot meet the budget: {}",
-            forced.text
-        );
-    }
-    assert!(atlas.is_file() && unknown.is_file());
+    assert_eq!(kept(&repos), [false, false], "{}", forced.text);
+    assert_eq!(fs::read(atlas).unwrap(), vec![0; 600_000]);
+    assert_eq!(fs::read(unknown).unwrap(), vec![0; 600_000]);
     for ran in [preview, forced] {
+        assert_eq!(counted(&ran, "current"), Some(2), "{}", ran.text);
+        assert!(!ran.ok, "the size limit is missed: {}", ran.text);
         assert!(
             ran.text.to_lowercase().contains("atlas"),
             "the output names what fills the cache: {}",
@@ -1525,7 +1695,7 @@ fn blames_active_work(ran: &Ran) -> bool {
 }
 
 /// `used` adds views, seeds and sidecars, so that cleaning opens the stores.
-fn a_busy_retired_store_costs_no_current_store(holder: &str, force: bool, used: bool) {
+fn removes_free_stores_beside_a_busy_retired_store(holder: &str, force: bool, used: bool) {
     let lab = Lab::new();
     let repos = if used {
         used_checkouts(&lab, Left::Reader, &[40, 30, 20, 10])
@@ -1541,10 +1711,18 @@ fn a_busy_retired_store_costs_no_current_store(holder: &str, force: bool, used: 
     let args = ["--max-size", &limit, "--force"];
     let clean = || lab.clean(&args[..if force { 3 } else { 2 }]);
     let held = hold_as_older_version(&lab, &repos[2], holder);
+    let protected = listing(&repos[2].bucket);
 
     let ran = clean();
-    assert_eq!(kept(&repos), [true; 4], "{}", ran.text);
-    assert_eq!(counted(&ran, "current"), Some(0), "{}", ran.text);
+    let remaining = if force {
+        [false, false, true, false]
+    } else {
+        [true; 4]
+    };
+    assert_eq!(kept(&repos), remaining, "{}", ran.text);
+    assert_eq!(counted(&ran, "current"), Some(3), "{}", ran.text);
+    assert_eq!(counted(&ran, "retired"), Some(0), "{}", ran.text);
+    assert_eq!(listing(&repos[2].bucket), protected, "{}", ran.text);
     assert!(repos[2].retired().is_file(), "{}", ran.text);
     assert!(ran.names(&repos[2].id, BUSY), "{}", ran.text);
     assert!(blames_active_work(&ran), "{}", ran.text);
@@ -1552,7 +1730,7 @@ fn a_busy_retired_store_costs_no_current_store(holder: &str, force: bool, used: 
 
     release(held);
     let ran = clean();
-    assert_eq!(kept(&repos), [true; 4], "{}", ran.text);
+    assert_eq!(kept(&repos), remaining, "{}", ran.text);
     assert_eq!(counted(&ran, "retired"), Some(1), "{}", ran.text);
     assert_eq!(counted(&ran, "current"), Some(0), "{}", ran.text);
     assert_eq!(repos[2].retired().is_file(), !force, "{}", ran.text);
@@ -1564,43 +1742,43 @@ fn a_busy_retired_store_costs_no_current_store(holder: &str, force: bool, used: 
 }
 
 #[test]
-fn dry_run_spares_current_stores_while_an_older_version_reads() {
-    a_busy_retired_store_costs_no_current_store("reader", false, false);
+fn dry_run_plans_free_stores_while_an_older_version_reads() {
+    removes_free_stores_beside_a_busy_retired_store("reader", false, false);
 }
 
 #[test]
-fn dry_run_spares_used_current_stores_while_an_older_version_reads() {
-    a_busy_retired_store_costs_no_current_store("reader", false, true);
+fn dry_run_plans_used_free_stores_while_an_older_version_reads() {
+    removes_free_stores_beside_a_busy_retired_store("reader", false, true);
 }
 
 #[test]
-fn forced_run_spares_current_stores_while_an_older_version_reads() {
-    a_busy_retired_store_costs_no_current_store("reader", true, false);
+fn forced_run_removes_free_stores_while_an_older_version_reads() {
+    removes_free_stores_beside_a_busy_retired_store("reader", true, false);
 }
 
 #[test]
-fn forced_run_spares_used_current_stores_while_an_older_version_reads() {
-    a_busy_retired_store_costs_no_current_store("reader", true, true);
+fn forced_run_removes_used_free_stores_while_an_older_version_reads() {
+    removes_free_stores_beside_a_busy_retired_store("reader", true, true);
 }
 
 #[test]
-fn dry_run_spares_current_stores_while_an_older_version_writes() {
-    a_busy_retired_store_costs_no_current_store("writer", false, false);
+fn dry_run_plans_free_stores_while_an_older_version_writes() {
+    removes_free_stores_beside_a_busy_retired_store("writer", false, false);
 }
 
 #[test]
-fn dry_run_spares_used_current_stores_while_an_older_version_writes() {
-    a_busy_retired_store_costs_no_current_store("writer", false, true);
+fn dry_run_plans_used_free_stores_while_an_older_version_writes() {
+    removes_free_stores_beside_a_busy_retired_store("writer", false, true);
 }
 
 #[test]
-fn forced_run_spares_current_stores_while_an_older_version_writes() {
-    a_busy_retired_store_costs_no_current_store("writer", true, false);
+fn forced_run_removes_free_stores_while_an_older_version_writes() {
+    removes_free_stores_beside_a_busy_retired_store("writer", true, false);
 }
 
 #[test]
-fn forced_run_spares_used_current_stores_while_an_older_version_writes() {
-    a_busy_retired_store_costs_no_current_store("writer", true, true);
+fn forced_run_removes_used_free_stores_while_an_older_version_writes() {
+    removes_free_stores_beside_a_busy_retired_store("writer", true, true);
 }
 
 /// The busy old store fits into the budget if two current stores go.
@@ -1635,7 +1813,7 @@ fn a_reachable_budget_is_met_while_an_older_version_writes() {
 
 /// The same rule when a current store is what cannot be removed now.
 #[test]
-fn a_large_busy_current_store_does_not_cost_the_others() {
+fn a_large_busy_current_store_stays_while_the_free_stores_go() {
     let lab = Lab::new();
     let repos = aged_checkouts(&lab);
     let budget = lab.bytes() + 1024;
@@ -1644,36 +1822,51 @@ fn a_large_busy_current_store_does_not_cost_the_others() {
     let limit = budget.to_string();
     let _held = hold(&bucket_lock(&lab, &repos[2].id), false);
 
+    let protected = listing(&repos[2].bucket);
     let dry = lab.clean(&["--max-size", &limit]);
+    assert_eq!(kept(&repos), [true; 4], "{}", dry.text);
     let forced = lab.clean(&["--max-size", &limit, "--force"]);
 
-    assert_eq!(kept(&repos), [true; 4], "{}", forced.text);
-    assert_eq!(counted(&dry, "current"), Some(0), "{}", dry.text);
+    assert_eq!(kept(&repos), [false, false, true, false], "{}", forced.text);
+    assert_eq!(listing(&repos[2].bucket), protected, "{}", forced.text);
     for ran in [&dry, &forced] {
+        assert_eq!(counted(ran, "current"), Some(3), "{}", ran.text);
+        assert!(ran.names(&repos[2].id, BUSY), "{}", ran.text);
         assert!(blames_active_work(ran), "{}", ran.text);
+        assert!(!ran.ok, "the size limit is missed: {}", ran.text);
     }
 }
 
 /// The same rule when the shared seed rows cannot be removed now.
 #[test]
-fn a_large_busy_seed_store_does_not_cost_the_current_stores() {
+fn a_large_busy_seed_store_stays_while_the_free_stores_go() {
     let lab = Lab::new();
     let repos = used_checkouts(&lab, Left::Reader, &[40, 30, 20]);
     let budget = lab.bytes() + 1024;
-    put(sidecar(&lab.seed_db(), ".corrupt"), 2 * budget as usize);
+    let padding = put(sidecar(&lab.seed_db(), ".corrupt"), 2 * budget as usize);
     let limit = budget.to_string();
     let seeds = lab.seed_db();
     let generation = seeds.parent().unwrap().file_name().unwrap();
     let lock = format!("blobs-{}.lock", generation.to_str().unwrap());
     let _held = hold(&lab.cache().join("locks").join(lock), false);
+    let protected = seed_hashes(&lab);
 
     let dry = lab.clean(&["--max-size", &limit]);
+    assert_eq!(kept(&repos), [true; 3], "{}", dry.text);
     let forced = lab.clean(&["--max-size", &limit, "--force"]);
 
-    assert_eq!(kept(&repos), [true; 3], "{}", forced.text);
-    assert_eq!(counted(&dry, "current"), Some(0), "{}", dry.text);
+    assert_eq!(kept(&repos), [false; 3], "{}", forced.text);
+    assert_eq!(seed_hashes(&lab), protected, "{}", forced.text);
+    assert_eq!(fs::metadata(padding).unwrap().len(), 2 * budget);
     for ran in [&dry, &forced] {
+        assert_eq!(counted(ran, "current"), Some(3), "{}", ran.text);
+        assert!(
+            ran.names(generation.to_str().unwrap(), BUSY),
+            "{}",
+            ran.text
+        );
         assert!(blames_active_work(ran), "{}", ran.text);
+        assert!(!ran.ok, "the size limit is missed: {}", ran.text);
     }
 }
 
@@ -1935,7 +2128,7 @@ fn a_new_damaged_store_and_the_oldest_healthy_one_go() {
 /// Only the removal of a large unused seed row would meet the limit, and the
 /// busy unreadable store does not allow it.
 #[test]
-fn a_busy_unreadable_store_does_not_cost_healthy_ones() {
+fn a_busy_unreadable_store_keeps_seed_rows_while_free_stores_go() {
     for how in [Unreadable::Marker, Unreadable::Damaged] {
         let lab = Lab::new();
         let repos = used_checkouts(&lab, Left::Reader, &[40, 30, 20, 1]);
@@ -1950,15 +2143,25 @@ fn a_busy_unreadable_store_does_not_cost_healthy_ones() {
             .unwrap();
         let limit = (lab.bytes() - 1_000_000).to_string();
         let _held = hold(&bucket_lock(&lab, &repos[3].id), false);
+        let protected = seed_hashes(&lab);
 
         let dry = lab.clean(&["--max-size", &limit]);
+        assert_eq!(kept(&repos), [true; 4], "{how:?}: {}", dry.text);
         let forced = lab.clean(&["--max-size", &limit, "--force"]);
 
-        assert_eq!(kept(&repos), [true; 4], "{how:?}: {}", forced.text);
-        assert_eq!(counted(&dry, "current"), Some(0), "{how:?}: {}", dry.text);
-        assert!(!forced.ok, "{how:?}: {}", forced.text);
+        assert_eq!(
+            kept(&repos),
+            [false, false, false, true],
+            "{how:?}: {}",
+            forced.text
+        );
+        assert_eq!(seed_hashes(&lab), protected, "{how:?}: {}", forced.text);
         for ran in [&dry, &forced] {
+            assert_eq!(counted(ran, "current"), Some(3), "{how:?}: {}", ran.text);
+            assert_eq!(counted(ran, "orphaned"), Some(0), "{how:?}: {}", ran.text);
+            assert!(ran.names(&repos[3].id, BUSY), "{how:?}: {}", ran.text);
             assert!(blames_active_work(ran), "{how:?}: {}", ran.text);
+            assert!(!ran.ok, "{how:?}: {}", ran.text);
         }
     }
 }
@@ -2019,7 +2222,7 @@ fn a_new_store_larger_than_the_limit_goes_alone() {
 
     assert_eq!(kept(&repos), [true, true, true, false], "{}", forced.text);
     assert_eq!(counted(&dry, "current"), Some(1), "{}", dry.text);
-    assert!(lab.bytes() <= 600 * 1024, "{}", forced.text);
+    assert!(lab.bytes() <= 600_000, "{}", forced.text);
     assert!(forced.ok, "{}", forced.text);
 }
 
@@ -2199,7 +2402,7 @@ fn a_large_unused_seed_row_does_not_cost_current_stores() {
 
 /// The large row belongs to a busy store, so the others cannot free it.
 #[test]
-fn a_large_seed_row_in_use_does_not_cost_the_other_stores() {
+fn a_large_seed_row_in_use_stays_while_the_free_stores_go() {
     let (lab, repos) = with_seed_rows(
         "UPDATE analyses SET payload_json = hex(zeroblob(500000))
          WHERE rel_path = 'src/four.rs'",
@@ -2208,6 +2411,7 @@ fn a_large_seed_row_in_use_does_not_cost_the_other_stores() {
         .iter()
         .position(|repo| repo.root.ends_with("four"))
         .unwrap();
+    let protected = listed_hash(&repos[busy].db());
     let _held = hold(&bucket_lock(&lab, &repos[busy].id), false);
     let others: u64 = (0..4)
         .filter(|&index| index != busy)
@@ -2215,10 +2419,25 @@ fn a_large_seed_row_in_use_does_not_cost_the_other_stores() {
         .sum();
     let limit = (lab.bytes() - others - 300_000).to_string();
 
-    let ran = lab.clean(&["--max-size", &limit, "--force"]);
+    let dry = lab.clean(&["--max-size", &limit]);
+    assert_eq!(kept(&repos), [true; 4], "{}", dry.text);
+    let forced = lab.clean(&["--max-size", &limit, "--force"]);
 
-    assert_eq!(kept(&repos), [true; 4], "{}", ran.text);
-    assert!(!ran.ok, "the limit is missed: {}", ran.text);
+    let expected: Vec<_> = (0..repos.len()).map(|index| index == busy).collect();
+    assert_eq!(kept(&repos), expected, "{}", forced.text);
+    assert_eq!(
+        seed_hashes(&lab),
+        BTreeSet::from([protected]),
+        "{}",
+        forced.text
+    );
+    for ran in [&dry, &forced] {
+        assert_eq!(counted(ran, "current"), Some(3), "{}", ran.text);
+        assert_eq!(counted(ran, "orphaned"), Some(3), "{}", ran.text);
+        assert!(ran.names(&repos[busy].id, BUSY), "{}", ran.text);
+        assert!(blames_active_work(ran), "{}", ran.text);
+        assert!(!ran.ok, "the size limit is missed: {}", ran.text);
+    }
 }
 
 // --- the rule itself, on random caches ---------------------------------------
@@ -2614,8 +2833,16 @@ impl<'a> Built<'a> {
         let mut removed: BTreeSet<usize> = self.removable().into_iter().collect();
         let (base, minimum) = (self.bytes_after(&past_age), self.bytes_after(&removed));
         let mut sizes = vec![base, minimum];
-        if base <= budget || minimum > budget {
+        if base <= budget {
             return (past_age, sizes);
+        }
+        if minimum > budget {
+            let plan = if self.case.older_than.is_none() {
+                removed
+            } else {
+                past_age
+            };
+            return (plan, sizes);
         }
         for index in others {
             removed.remove(&index);
@@ -2879,7 +3106,21 @@ fn check_case(case: &Case, coverage: &mut Coverage) -> Result<(), String> {
             )
     };
     let base_fits = budget.is_none_or(|budget| built.bytes_after(&past_age) <= budget);
-    if !reachable || base_fits {
+    if !reachable && case.older_than.is_none() {
+        let expected = removable.into_iter().collect::<BTreeSet<_>>();
+        must(
+            removed == expected,
+            format!(
+                "(a) a size limit out of reach removes all free indexes: expected {expected:?}"
+            ),
+        );
+        for ran in [&dry, &forced] {
+            must(
+                ran.text.contains("Cannot meet --max-size"),
+                "(a) the run reports the unreachable quota".into(),
+            );
+        }
+    } else if !reachable || base_fits {
         let differ = past_age.symmetric_difference(&removed);
         must(
             differ.filter(|index| !unclear(index)).count() == 0,
@@ -2959,9 +3200,9 @@ fn check_case(case: &Case, coverage: &mut Coverage) -> Result<(), String> {
         forced.ok || explains(&forced),
         "(f) the forced run explains its exit code".into(),
     );
-    let planned = !removed.is_empty() || !retired.is_empty() || rows.len() < case.rows.len();
+    let has_plan = !removed.is_empty() || !retired.is_empty() || rows.len() < case.rows.len();
     must(
-        dry.ok || planned || explains(&dry),
+        dry.ok || has_plan || explains(&dry),
         "(f) the dry run explains its exit code".into(),
     );
     let met = budget.is_none_or(|budget| bytes <= budget);

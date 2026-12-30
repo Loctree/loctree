@@ -1032,6 +1032,11 @@ pub struct FileAnalysis {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swift_type_owners: Vec<(String, crate::symbols::TextRange)>,
 
+    /// Reuse receipts for the scanner. Missing legacy receipts require a parse.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_reuse: Option<Box<crate::analyzer::link_inputs::ScanReuse>>,
+
     /// True when this file is normally excluded by `.loctignore` and only
     /// surfaced because the caller passed `--include-ignored`. Default snapshots
     /// never contain such files, so this is `false` on every persisted snapshot;
@@ -1205,6 +1210,7 @@ impl FileAnalysis {
             crate_membership: None,
             symbol_fragment: None,
             swift_type_owners: Vec::new(),
+            scan_reuse: None,
             ignored: false,
         }
     }

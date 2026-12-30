@@ -172,7 +172,15 @@ pub fn handle_impact_command(
         &bridge_edges,
     );
     if global.json {
-        match serde_json::to_string_pretty(&result) {
+        let json = if let Some(warning) = snapshot.scan_warning() {
+            serde_json::to_value(&result).and_then(|mut value| {
+                value["snapshot_warning"] = serde_json::Value::String(warning.to_owned());
+                serde_json::to_string_pretty(&value)
+            })
+        } else {
+            serde_json::to_string_pretty(&result)
+        };
+        match json {
             Ok(json) => println!("{}", json),
             Err(e) => {
                 eprintln!("[loct][error] Failed to serialize: {}", e);

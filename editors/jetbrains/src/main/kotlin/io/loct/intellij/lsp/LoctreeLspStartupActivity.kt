@@ -74,14 +74,15 @@ class LoctreeLspStartupActivity : ProjectActivity {
         if (Files.isDirectory(base.resolve(LOCTREE_DIR))) {
             return true
         }
-        // DB-first (loctree >= 0.16): the per-checkout SQLite store is the
-        // authoritative publication; probe it before the legacy JSON layout.
-        fun hasSnapshot(bucket: String, file: String): Boolean {
-            val dir = projectBucketDir(base, bucket, cacheOverride) ?: return false
-            return Files.isRegularFile(dir.resolve(file))
-        }
-        return hasSnapshot(CHECKOUTS_DIR, SNAPSHOT_DB_FILE) ||
-            hasSnapshot(PROJECTS_DIR, "snapshot.json")
+        val checkout = projectBucketDir(base, CHECKOUTS_DIR, cacheOverride)
+        val hasDatabase = checkout != null && runCatching {
+            Files.newDirectoryStream(checkout).use { entries ->
+                entries.any { SNAPSHOT_DB_NAME.matches(it.fileName.toString()) &&
+                    Files.isRegularFile(it, java.nio.file.LinkOption.NOFOLLOW_LINKS) }
+            }
+        }.getOrDefault(false)
+        val legacy = projectBucketDir(base, PROJECTS_DIR, cacheOverride)?.resolve("snapshot.json")
+        return hasDatabase || (legacy != null && Files.isRegularFile(legacy))
     }
 
     /**
@@ -145,7 +146,7 @@ class LoctreeLspStartupActivity : ProjectActivity {
 
     companion object {
         private const val LOCTREE_DIR = ".loctree"
-        private const val SNAPSHOT_DB_FILE = "snapshot-v15.db"
+        private val SNAPSHOT_DB_NAME = Regex("""snapshot-v[0-9]+\.db""")
         private const val PROJECTS_DIR = "projects"
         private const val CHECKOUTS_DIR = "checkouts"
         private const val CACHE_NAME = "loctree"

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use report_leptos::types::{ContextAtlasCardInfo, ContextAtlasInfo};
@@ -10,6 +10,46 @@ use super::assets::{
     LAYOUT_BASE_JS,
 };
 
+const DOCTYPE: &str = "<!DOCTYPE html>\n";
+
+fn report_header() -> String {
+    format!(
+        "{DOCTYPE}<!-- loctree-report {} {} -->\n",
+        crate::snapshot::ANALYSIS_GENERATION,
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlReportStatus {
+    Current,
+    VersionMismatch,
+    Unrecognized,
+}
+
+/// Inspect just the report header, without loading the graph and card bodies.
+pub fn html_report_status(path: &Path) -> io::Result<HtmlReportStatus> {
+    let mut actual = Vec::new();
+    fs::File::open(path)?
+        .take(report_header().len() as u64)
+        .read_to_end(&mut actual)?;
+    Ok(if has_current_report_header(&actual) {
+        HtmlReportStatus::Current
+    } else if actual.starts_with(DOCTYPE.as_bytes()) {
+        HtmlReportStatus::VersionMismatch
+    } else {
+        HtmlReportStatus::Unrecognized
+    })
+}
+
+pub fn is_current_html_report(path: &Path) -> bool {
+    html_report_status(path).is_ok_and(|status| status == HtmlReportStatus::Current)
+}
+
+pub(super) fn has_current_report_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(report_header().as_bytes())
+}
+
 /// Resolve HTML Atlas identity solely from the section's explicit source root.
 /// Output location and manifest-supplied display paths are not authorities.
 /// This projection uses absolute, confined paths without changing the on-disk
@@ -19,17 +59,9 @@ fn load_atlas_info(source_root: &Path) -> Option<ContextAtlasInfo> {
         return None;
     }
     let source_root = source_root.canonicalize().ok()?;
-    // Same directory as `atlas_dir_for_project`: the checkout cache, not the
-    // worktree. Calling the CLI resolver from this module cycles through
-    // dispatch. An in-tree `.loctree/context-atlas` (including a symlink out
-    // of the repo) is stale and is not consulted.
-    let atlas_dir = crate::snapshot_db::checkout_dir(&source_root)
-        .join("context-atlas")
-        .canonicalize()
-        .ok()?;
+    let atlas_dir = crate::atlas::checked_atlas_dir(&source_root).ok()?;
     let manifest_json = resolve_atlas_path(&atlas_dir, Path::new("manifest.json"))?;
-    let content = fs::read_to_string(&manifest_json).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let value = crate::atlas::read_compatible_manifest(&atlas_dir).ok()?;
     // Older manifests have no project field; their exact source-local location
     // remains the identity. Reject a supplied identity for any other repository.
     if let Some(project) = value.get("project") {
@@ -185,7 +217,15 @@ pub(crate) fn render_html_report(path: &Path, sections: &[ReportSection]) -> io:
     let has_tauri = detect_tauri_for_report(path, sections);
 
     let html = report_leptos::render_report(&leptos_sections, &js_assets, has_tauri);
-    fs::write(path, html)
+    let body = html
+        .strip_prefix(DOCTYPE)
+        .ok_or_else(|| io::Error::other("HTML report is missing its doctype"))?;
+    let output_dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let mut report = tempfile::NamedTempFile::new_in(output_dir.unwrap_or(Path::new(".")))?;
+    report.write_all(report_header().as_bytes())?;
+    report.write_all(body.as_bytes())?;
+    report.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// Check if a Cargo.toml file declares `tauri` or `tauri-build` as a dependency.
@@ -500,6 +540,8 @@ mod tests {
         fs::write(
             atlas.join("manifest.json"),
             serde_json::json!({
+                "analysis_generation": crate::snapshot::ANALYSIS_GENERATION,
+                "program_version": crate::BUILD_VERSION,
                 "project": root.canonicalize().expect("canonical root"),
                 "atlas_dir": atlas,
                 "manifest": atlas.join("manifest.md"),
@@ -841,6 +883,7 @@ mod tests {
 
         render_html_report(&out_path, &[section]).expect("render html");
         let html = fs::read_to_string(&out_path).expect("read html");
+        assert!(super::is_current_html_report(&out_path));
 
         // Verify key parts exist in the Leptos-rendered output
         assert!(html.contains("<!DOCTYPE html>"));
@@ -934,6 +977,8 @@ mod tests {
         std::fs::write(
             atlas_dir.join("manifest.json"),
             serde_json::json!({
+                "analysis_generation": crate::snapshot::ANALYSIS_GENERATION,
+                "program_version": crate::BUILD_VERSION,
                 "atlas_dir": atlas_dir.display().to_string(),
                 "manifest": atlas_dir.join("manifest.md").display().to_string(),
                 "manifest_json": atlas_dir.join("manifest.json").display().to_string(),
@@ -984,6 +1029,8 @@ mod tests {
         std::fs::write(
             atlas_dir.join("manifest.json"),
             serde_json::json!({
+                "analysis_generation": crate::snapshot::ANALYSIS_GENERATION,
+                "program_version": crate::BUILD_VERSION,
                 "atlas_dir": atlas_dir.display().to_string(),
                 "manifest": atlas_dir.join("manifest.md").display().to_string(),
                 "manifest_json": atlas_dir.join("manifest.json").display().to_string(),

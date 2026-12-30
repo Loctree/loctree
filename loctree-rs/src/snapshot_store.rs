@@ -7,7 +7,7 @@ use crate::git_snapshot::snapshot_inputs_portable;
 use crate::git_snapshot::{SNAPSHOT_STORE_ROOT, rebind_cached_snapshot_root, rebind_snapshot_root};
 use std::io::Read;
 
-const VIEW: &str = "snapshot.view.json";
+pub(super) const VIEW: &str = "snapshot.view.json";
 const MAX_ENTRIES: usize = 100_000;
 const MAX_HINTS: usize = 4096;
 
@@ -45,9 +45,18 @@ impl Drop for SnapshotLease {
     }
 }
 
+pub(crate) type ProjectLinkInputs = Vec<crate::analyzer::link_inputs::LinkInputs>;
+
 /// Clones share an immutable lease, but each owner replaces its own slot.
 #[derive(Debug, Default)]
 pub struct LeaseHandle {
+    pub(super) scan_inputs_changed: bool,
+    pub(super) query_scan_id: Option<String>,
+    pub(super) committed_revision: Option<crate::snapshot_db::SnapshotRevision>,
+    pub(super) source_inventory: Option<String>,
+    pub(super) source_stamps: BTreeMap<String, String>,
+    pub(crate) link_inputs: Option<std::sync::Arc<ProjectLinkInputs>>,
+    activity: Option<std::sync::Arc<SnapshotCacheLock>>,
     held: std::sync::Mutex<Option<std::sync::Arc<SnapshotLease>>>,
 }
 impl Clone for LeaseHandle {
@@ -57,11 +66,22 @@ impl Clone for LeaseHandle {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         Self {
+            scan_inputs_changed: self.scan_inputs_changed,
+            query_scan_id: self.query_scan_id.clone(),
+            committed_revision: self.committed_revision.clone(),
+            source_inventory: self.source_inventory.clone(),
+            source_stamps: BTreeMap::new(),
+            link_inputs: self.link_inputs.clone(),
+            activity: self.activity.clone(),
             held: std::sync::Mutex::new(held),
         }
     }
 }
 impl LeaseHandle {
+    pub(super) fn set_activity(&mut self, lock: Option<SnapshotCacheLock>) {
+        self.activity = lock.map(std::sync::Arc::new);
+    }
+
     fn object_id(&self) -> io::Result<Option<String>> {
         Ok(self
             .held
@@ -90,6 +110,8 @@ struct View {
     mtimes: Vec<u64>,
     #[serde(default)]
     portable_inputs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_inputs: Option<ProjectLinkInputs>,
 }
 
 fn base(root: &Path) -> PathBuf {
@@ -140,7 +162,6 @@ pub(super) fn pin_path(
     if !view.try_exists()? {
         let file = File::open(path)?;
         lock_file_bounded(&file, path, true, LockRole::Reader)?;
-        // A legacy .loctree snapshot belongs to the checkout, not the cache.
         if !read_only && path.starts_with(project_cache_dir(root)) {
             let marker = path.with_file_name("snapshot.used");
             let recent = marker
@@ -229,6 +250,61 @@ pub(super) fn analysis_profile(
     let Some(root) = roots.first() else {
         return Ok(String::new());
     };
+    let settings = analysis_settings(root, parsed, config);
+    let mut hash = Sha256::new();
+    hash.update(b"loctree-analysis-profile-v1\0");
+    hash.update(serde_json::to_vec(&settings).map_err(io::Error::other)?);
+    // Resolver files have their own scoped receipts. A change to a JS
+    // config need not invalidate cached Rust syntax.
+    Ok(sha256_hex(hash.finalize()))
+}
+
+/// Only settings supplied by the program or user. Checkout files (including
+/// local configuration and resolver inputs) may change during a shared scan.
+pub fn query_environment(root: &Path, force_non_git: bool) -> String {
+    let config = crate::config::LoctreeConfig::load_user();
+    let parsed = ParsedArgs {
+        library_mode: config.library_mode,
+        library_example_globs: config.library_example_globs.clone(),
+        ..Default::default()
+    };
+    let settings = analysis_settings(root, &parsed, &config);
+    let mut hash = Sha256::new();
+    hash.update(settings.to_string().as_bytes());
+    hash.update([u8::from(
+        crate::analyzer::rust::expand::expansion_requested(),
+    )]);
+    hash.update([
+        u8::from(force_non_git),
+        u8::from(legacy_json_publish_enabled()),
+        u8::from(super::non_git_scan_allowed()),
+    ]);
+    for name in [
+        "LOCT_NO_GITIGNORE",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            let bytes = value.as_encoded_bytes();
+            hash.update(name.as_bytes());
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+    }
+    sha256_hex(hash.finalize())
+}
+
+fn analysis_settings(
+    root: &Path,
+    parsed: &ParsedArgs,
+    config: &crate::config::LoctreeConfig,
+) -> serde_json::Value {
     let canonical = canonicalize_existing_ancestor(root);
     let path = |value: &str| {
         let p = Path::new(value);
@@ -259,7 +335,7 @@ pub(super) fn analysis_profile(
     if let Some(values) = &mut ignore_symbols {
         values.sort();
     }
-    let settings = serde_json::json!({
+    serde_json::json!({
         // Older scanners require per-file raw fragments. A distinct profile
         // forces them to reparse rather than reuse fragment-free analyses.
         "symbol_storage": "snapshot-graph-replay-v1",
@@ -292,14 +368,7 @@ pub(super) fn analysis_profile(
         "deep_index_macos": cfg!(feature="deep-index-macos"),
         "indexstore": env::var("LOCTREE_INDEXSTORE_PATH").unwrap_or_default(),
         "indexstore_dump": env::var("LOCTREE_INDEXSTORE_DUMP").unwrap_or_default(),
-    });
-    let mut hash = Sha256::new();
-    hash.update(b"loctree-analysis-profile-v1\0");
-    hash.update(serde_json::to_vec(&settings).map_err(io::Error::other)?);
-    for root in roots {
-        hash_tsconfig_inputs(root, &mut hash)?;
-    }
-    Ok(sha256_hex(hash.finalize()))
+    })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -313,7 +382,9 @@ fn object_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
             "invalid snapshot object id",
         ));
     }
-    Ok(base(root).join("objects").join(id))
+    let path = base(root).join("objects").join(id);
+    validate_cache_path_for_root(root, &path)?;
+    Ok(path)
 }
 
 fn lease(root: &Path, id: &str) -> io::Result<SnapshotLease> {
@@ -457,7 +528,7 @@ pub(super) fn publish(snapshot: &Snapshot, root: &Path, path: &Path) -> io::Resu
     let id = payload_id(snapshot, root)?;
     let _store = store_lock(root)?;
     let dir = object_dir(root, &id)?;
-    let policy = crate::config::LoctreeConfig::load(root).cache;
+    let policy = crate::config::LoctreeConfig::load_user().cache;
     // Pin a reusable object before pressure cleanup. A no-op scan must not
     // evict and rewrite the very payload it is about to select.
     let existing = if dir.join(SNAPSHOT_FILE).try_exists()? {
@@ -532,6 +603,7 @@ pub(super) fn publish(snapshot: &Snapshot, root: &Path, path: &Path) -> io::Resu
         metadata: metadata.metadata,
         mtimes: snapshot.files.iter().map(|f| f.mtime).collect(),
         portable_inputs: snapshot_inputs_portable(snapshot),
+        link_inputs: snapshot.cache_lease.link_inputs.as_deref().cloned(),
     };
     // Readers hold the project lock across both aliases, so they never observe
     // a view for one generation with the facts of another.
@@ -591,6 +663,7 @@ pub(super) fn restore_view(
     }
     rebind_cached_snapshot_root(snapshot, &view.origin_root, &view.checkout_root)?;
     snapshot.metadata = view.metadata;
+    snapshot.cache_lease.link_inputs = view.link_inputs.map(std::sync::Arc::new);
     if snapshot.files.len() != view.mtimes.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -603,7 +676,8 @@ pub(super) fn restore_view(
     snapshot.cache_lease.replace(lease(root, &view.object)?)?;
     if !read_only {
         touch(&object_dir(root, &view.object)?)?;
-        if let Err(error) = auto_clean_locked(root, &crate::config::LoctreeConfig::load(root).cache)
+        if let Err(error) =
+            auto_clean_locked(root, &crate::config::LoctreeConfig::load_user().cache)
         {
             eprintln!("[loct][warn] Automatic cache cleanup skipped: {error}");
         }
@@ -677,6 +751,24 @@ fn hash_tsconfig_inputs(scope: &Path, hash: &mut Sha256) -> io::Result<()> {
 struct CapturedInputs {
     key: String,
     files: BTreeMap<String, (u64, Vec<u8>)>,
+    stamps: BTreeMap<String, String>,
+}
+
+impl CapturedInputs {
+    fn stamps_for(&self, snapshot: &Snapshot, scope: &Path) -> BTreeMap<String, String> {
+        snapshot
+            .files
+            .iter()
+            .filter_map(|file| {
+                let path = resolve_snapshot_file_path(scope, &file.path);
+                let relative = path.strip_prefix(scope).ok()?.to_str()?;
+                let stamp = self.stamps.get(relative)?;
+                let (_, digest) = self.files.get(relative)?;
+                (sha256_hex(digest) == file.content_hash)
+                    .then(|| (file.path.clone(), stamp.clone()))
+            })
+            .collect()
+    }
 }
 
 pub(super) fn input_key(root: &Path, scope: &Path) -> io::Result<String> {
@@ -706,7 +798,7 @@ fn capture_inputs(root: &Path, scope: &Path) -> io::Result<CapturedInputs> {
         return Err(io::Error::other("Git common directory unavailable"));
     }
     let mut hash = Sha256::new();
-    hash.update(b"loctree-shared-input-v1\0");
+    hash.update(b"loctree-shared-input-v2\0");
     hash.update(ANALYSIS_GENERATION.as_bytes());
     hash.update(common.stdout);
     hash.update(relative.to_string_lossy().as_bytes());
@@ -763,6 +855,16 @@ fn capture_inputs(root: &Path, scope: &Path) -> io::Result<CapturedInputs> {
     }
     let mut buffer = [0u8; 65536];
     let mut captured = BTreeMap::new();
+    #[cfg(unix)]
+    let mut stamps = BTreeMap::new();
+    #[cfg(not(unix))]
+    let stamps = BTreeMap::new();
+    #[cfg(unix)]
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(2);
     for path in files {
         let canon = path.canonicalize()?;
         if !canon.starts_with(&scope) {
@@ -774,7 +876,8 @@ fn capture_inputs(root: &Path, scope: &Path) -> io::Result<CapturedInputs> {
         hash.update(relative.to_string_lossy().as_bytes());
         hash.update([0]);
         let mut file = File::open(&path)?;
-        let length = file.metadata()?.len();
+        let before = file.metadata()?;
+        let length = before.len();
         hash.update(length.to_le_bytes());
         let mut content_hash = Sha256::new();
         let mut observed = 0u64;
@@ -783,25 +886,29 @@ fn capture_inputs(root: &Path, scope: &Path) -> io::Result<CapturedInputs> {
             if n == 0 {
                 break;
             }
-            hash.update(&buffer[..n]);
             content_hash.update(&buffer[..n]);
             observed = observed.saturating_add(n as u64);
         }
-        if observed != length || file.metadata()?.len() != length {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "source changed during input capture",
-            ));
+        let after = file.metadata()?;
+        if observed != length || after.len() != length {
+            return Err(scan_inputs_changed());
         }
-        captured.insert(
-            relative.to_string_lossy().into_owned(),
-            (length, content_hash.finalize().to_vec()),
-        );
+        let relative = relative.to_string_lossy().into_owned();
+        #[cfg(unix)]
+        if let Some(stamp) = super::stable_source_stamp(&before, cutoff)
+            && super::source_stamp(&after).as_ref() == Some(&stamp)
+        {
+            stamps.insert(relative.clone(), stamp);
+        }
+        let content_hash = content_hash.finalize();
+        hash.update(&content_hash[..]);
+        captured.insert(relative, (length, content_hash.to_vec()));
     }
     hash.update(default_profile(std::slice::from_ref(&scope))?.as_bytes());
     Ok(CapturedInputs {
         key: sha256_hex(hash.finalize()),
         files: captured,
+        stamps,
     })
 }
 
@@ -853,11 +960,119 @@ fn captured_fence(
             file.path
         ));
     }
-    Ok(format!(
+    let mut body = format!(
         "[REUSE_FENCE] {}:{}\n{rows}",
         REUSE_FENCE_ALGORITHM,
         sha256_hex(hash.finalize())
-    ))
+    );
+    snapshot.append_inventory_fence(&mut body);
+    Ok(body)
+}
+
+pub(super) fn has_replacement_for_inputs(
+    root: &Path,
+    scope: &Path,
+    previous: &crate::snapshot_db::SnapshotRevision,
+) -> io::Result<bool> {
+    if legacy_json_publish_enabled() {
+        return Ok(false);
+    }
+    let Some(store) = crate::snapshot_db::CheckoutStore::open_read_only(root)? else {
+        return Ok(false);
+    };
+    if store.revision()? == *previous {
+        return Ok(false);
+    }
+    let Some(key) = crate::snapshot_db::stored_input_key(root)? else {
+        return Ok(false);
+    };
+    Ok(input_key(root, scope).is_ok_and(|input| input == key))
+}
+
+pub(super) fn source_inventory(
+    roots: &[PathBuf],
+    parsed: &ParsedArgs,
+) -> io::Result<Vec<Vec<String>>> {
+    roots
+        .iter()
+        .map(|root| {
+            let root = root.canonicalize()?;
+            let paths = crate::analyzer::root_scan::scan_file_inventory(&root, parsed)?;
+            inventory_paths(&root, &paths)
+        })
+        .collect()
+}
+
+pub(super) fn inventory_paths(root: &Path, paths: &[PathBuf]) -> io::Result<Vec<String>> {
+    let mut paths = paths
+        .iter()
+        .map(|path| {
+            let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+            Ok(normalize_snapshot_path(&relative.to_string_lossy()))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+pub(super) fn inventory_digest(inventory: &[Vec<String>]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"loctree-source-paths-v1");
+    for paths in inventory {
+        hash.update((paths.len() as u64).to_le_bytes());
+        for path in paths {
+            hash.update((path.len() as u64).to_le_bytes());
+            hash.update(path.as_bytes());
+        }
+    }
+    sha256_hex(hash.finalize())
+}
+
+#[derive(Debug)]
+struct ScanInputDrift;
+
+impl std::fmt::Display for ScanInputDrift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Files changed during the scan.")
+    }
+}
+
+impl std::error::Error for ScanInputDrift {}
+
+pub(super) fn scan_inputs_changed() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, ScanInputDrift)
+}
+
+pub(super) fn is_scan_input_drift(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error
+            .get_ref()
+            .is_some_and(|source| source.is::<ScanInputDrift>())
+}
+
+pub(super) fn verify_scan_inputs(
+    snapshot: &Snapshot,
+    root: &Path,
+    scope: &Path,
+    expected_key: &str,
+) -> io::Result<BTreeMap<String, String>> {
+    let current = capture_inputs(root, scope)?;
+    if current.key != expected_key {
+        return Err(scan_inputs_changed());
+    }
+    if let Some(expected) = analysed_fence(snapshot)? {
+        match captured_fence(snapshot, scope, &current) {
+            Ok(observed) if observed != expected => return Err(scan_inputs_changed()),
+            Ok(_) => {}
+            // Some supported scan modes include special files outside the
+            // shared lookup's universe. Check their parser bytes directly.
+            Err(_) => {
+                snapshot.compute_reuse_fence_with_hashes(scope, true)?;
+            }
+        }
+    }
+    Ok(current.stamps_for(snapshot, scope))
 }
 
 pub(super) fn analysed_fence(snapshot: &Snapshot) -> io::Result<Option<String>> {
@@ -895,6 +1110,7 @@ pub(super) fn analysed_fence(snapshot: &Snapshot) -> io::Result<Option<String>> 
         &CapturedInputs {
             key: String::new(),
             files,
+            stamps: BTreeMap::new(),
         },
     )
     .map(Some)
@@ -920,20 +1136,31 @@ pub(super) fn register_legacy_input(root: &Path, key: &str, snapshot: &Snapshot)
     fs::create_dir_all(&dir)?;
     maintain_hints(
         &base(root),
-        &crate::config::LoctreeConfig::load(root).cache,
+        &crate::config::LoctreeConfig::load_user().cache,
         view.len() as u64,
     )?;
     write_atomic(&dir.join(format!("{key}.json")), view)
 }
 
-pub(crate) fn reuse_input(root: &Path, scope: &Path) -> io::Result<Option<Snapshot>> {
+pub(crate) fn reuse_input(
+    root: &Path,
+    scope: &Path,
+    _lock: &SnapshotCacheLock,
+) -> io::Result<Option<Snapshot>> {
+    validate_cache_base_for_root(scope)?;
+    let activity = acquire_checkout_activity(root, false)?;
     if !crate::snapshot::legacy_json_publish_enabled() {
-        return reuse_input_store(root, scope);
+        return reuse_input_store(root, scope).map(|snapshot| {
+            snapshot.map(|mut snapshot| {
+                snapshot.cache_lease.set_activity(activity);
+                snapshot
+            })
+        });
     }
     let key = input_key(root, scope)?;
-    let _project = acquire_snapshot_cache_lock(root)?;
     let _store = store_lock(root)?;
     let index = base(root).join("inputs").join(format!("{key}.json"));
+    validate_cache_path_for_root(root, &index)?;
     let bytes = match fs::read(index) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -945,6 +1172,7 @@ pub(crate) fn reuse_input(root: &Path, scope: &Path) -> io::Result<Option<Snapsh
     }
     let dir = object_dir(root, &view.object)?;
     let payload = dir.join(SNAPSHOT_FILE);
+    validate_cache_path_for_root(root, &payload)?;
     let bytes = match crate::fs_utils::read_within(&base(root), &payload) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -970,6 +1198,10 @@ pub(crate) fn reuse_input(root: &Path, scope: &Path) -> io::Result<Option<Snapsh
     metadata.git_commit = git.commit;
     metadata.git_scan_id = git.scan_id;
     snapshot.metadata = metadata.clone();
+    snapshot.cache_lease.link_inputs = view.link_inputs.clone().map(std::sync::Arc::new);
+    if !snapshot.link_inputs_match(&[scope.canonicalize()?], false) {
+        return Ok(None);
+    }
     view.metadata = metadata;
     view.checkout_root = root.to_path_buf();
     view.mtimes = snapshot
@@ -987,11 +1219,16 @@ pub(crate) fn reuse_input(root: &Path, scope: &Path) -> io::Result<Option<Snapsh
     for (file, mtime) in snapshot.files.iter_mut().zip(&view.mtimes) {
         file.mtime = *mtime;
     }
+    let parsed = unified_scan_args(scope, false);
+    let paths = source_inventory(&[scope.to_path_buf()], &parsed)?;
     let captured = capture_inputs(root, scope)?;
     if captured.key != key {
         return Ok(None);
     }
-    let fence = captured_fence(&snapshot, scope, &captured)?;
+    snapshot.cache_lease.source_inventory = Some(inventory_digest(&paths));
+    let mut fence = captured_fence(&snapshot, scope, &captured)?;
+    snapshot.cache_lease.source_stamps = captured.stamps_for(&snapshot, scope);
+    snapshot.append_source_stamps(&mut fence);
     let path = Snapshot::snapshot_path(root);
     let held = lease(root, &view.object)?;
     link_atomic(&payload, &path)?;
@@ -1005,13 +1242,14 @@ pub(crate) fn reuse_input(root: &Path, scope: &Path) -> io::Result<Option<Snapsh
     write_atomic(&snapshot.reuse_fence_path_for_snapshot(root), fence)?;
     Snapshot::refresh_latest_artifacts(root)?;
     touch(&dir)?;
-    let policy = crate::config::LoctreeConfig::load(root).cache;
+    let policy = crate::config::LoctreeConfig::load_user().cache;
     if let Err(error) = views::prune(root, &base(root), &policy, false) {
         eprintln!("[loct][warn] Historical cache view cleanup skipped: {error}");
     }
     if let Err(error) = auto_clean_locked(root, &policy) {
         eprintln!("[loct][warn] Automatic cache cleanup skipped: {error}");
     }
+    snapshot.cache_lease.set_activity(activity);
     Ok(Some(snapshot))
 }
 
@@ -1026,20 +1264,18 @@ fn reuse_input_store(root: &Path, scope: &Path) -> io::Result<Option<Snapshot>> 
     let Some(stored) = crate::snapshot_db::stored_input_key(root)? else {
         return Ok(None);
     };
+    let parsed = unified_scan_args(scope, false);
+    let paths = source_inventory(&[scope.to_path_buf()], &parsed)?;
     let captured = capture_inputs(root, scope)?;
     if stored != captured.key {
         return Ok(None);
     }
-    let _project = acquire_snapshot_cache_lock(root)?;
-    // Re-check under the lock: a concurrent save may have republished.
-    match crate::snapshot_db::stored_input_key(root)? {
-        Some(rechecked) if rechecked == captured.key => {}
-        _ => return Ok(None),
-    }
     let Some((mut snapshot, _)) = Snapshot::load_from_checkout_store(root, false)? else {
         return Ok(None);
     };
-    if !snapshot.analysis_profile_matches(&[scope.to_path_buf()]) {
+    if !snapshot.analysis_profile_matches(&[scope.to_path_buf()])
+        || !snapshot.link_inputs_match(&[scope.canonicalize()?], false)
+    {
         return Ok(None);
     }
     snapshot.require_compatible_analysis()?;
@@ -1051,7 +1287,10 @@ fn reuse_input_store(root: &Path, scope: &Path) -> io::Result<Option<Snapshot>> 
     // Content fence for the rebound scan_id, from the exact captured bytes.
     // DB-first saves do not materialize the legacy `projects/<id>/<scan_id>/`
     // directory the fence lives in, so create it before the atomic write.
-    let fence = captured_fence(&snapshot, scope, &captured)?;
+    snapshot.cache_lease.source_inventory = Some(inventory_digest(&paths));
+    let mut fence = captured_fence(&snapshot, scope, &captured)?;
+    snapshot.cache_lease.source_stamps = captured.stamps_for(&snapshot, scope);
+    snapshot.append_source_stamps(&mut fence);
     let fence_path = snapshot.reuse_fence_path_for_snapshot(root);
     if let Some(parent) = fence_path.parent() {
         fs::create_dir_all(parent)?;
@@ -1124,6 +1363,16 @@ fn bucket_views(bucket: &Path, count: &mut usize) -> io::Result<Vec<(PathBuf, Vi
     Ok(views)
 }
 
+/// Probe a lock without keeping it. The explicit unlock also covers copies of
+/// the descriptor in programs that another thread is just starting.
+pub(crate) fn lock_is_free(file: &File) -> io::Result<bool> {
+    let free = FileExt::try_lock_exclusive(file)?;
+    if free {
+        FileExt::unlock(file)?;
+    }
+    Ok(free)
+}
+
 /// Used by the established cache cleaner while its project lock is held.
 /// Error means unknown activity and must prevent destructive cleanup.
 pub fn bucket_is_active(bucket: &Path) -> io::Result<bool> {
@@ -1149,7 +1398,7 @@ pub fn bucket_is_active(bucket: &Path) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if !FileExt::try_lock_exclusive(&file)? {
+        if !lock_is_free(&file)? {
             return Ok(true);
         }
     }
@@ -1164,7 +1413,7 @@ pub fn bucket_is_active(bucket: &Path) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if !FileExt::try_lock_exclusive(&file)? {
+        if !lock_is_free(&file)? {
             return Ok(true);
         }
     }
@@ -1227,8 +1476,18 @@ fn maintain_hints(
 /// Drop only unreferenced, unleased shared objects after an explicit clean.
 /// Input lookups are hints, never retention pins. Returns unique payload bytes.
 pub fn sweep_orphan_objects(namespace: &Path) -> io::Result<u64> {
-    if !namespace.join("objects").try_exists()? {
-        return Ok(0);
+    let objects = namespace.join("objects");
+    match objects.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(io::Error::other("unsafe shared objects directory")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    }
+    if objects.join(".store.lock").is_symlink()
+        || namespace.join("projects").is_symlink()
+        || namespace.join("inputs").is_symlink()
+    {
+        return Err(io::Error::other("unsafe shared snapshot cache path"));
     }
     let _store = lock_base(namespace)?;
     let mut count = 0;
@@ -1249,7 +1508,7 @@ pub fn sweep_orphan_objects(namespace: &Path) -> io::Result<u64> {
         referenced.insert(view.object);
     }
     let mut victims = Vec::new();
-    for dir in entries(&namespace.join("objects"), &mut count)? {
+    for dir in entries(&objects, &mut count)? {
         let Some(id) = dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -1257,14 +1516,32 @@ pub fn sweep_orphan_objects(namespace: &Path) -> io::Result<u64> {
         else {
             continue;
         };
-        if referenced.contains(id) {
+        if referenced.contains(id) || !dir.symlink_metadata()?.is_dir() {
             continue;
         }
-        let file = File::open(dir.join("lease"))?;
-        if !FileExt::try_lock_exclusive(&file)? {
-            continue;
-        }
-        let metadata = fs::metadata(dir.join(SNAPSHOT_FILE))?;
+        // Older writers could stop before creating the lease or payload.
+        // Store publication and reference lookup both hold the store lock.
+        let lease = dir.join("lease");
+        let file = match lease.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                let file = File::open(lease)?;
+                if !FileExt::try_lock_exclusive(&file)? {
+                    continue;
+                }
+                Some(file)
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        let metadata = match dir.join(SNAPSHOT_FILE).symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                victims.push((dir, file, 0));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         #[cfg(unix)]
         let size = {
             use std::os::unix::fs::MetadataExt;
@@ -1392,10 +1669,16 @@ fn auto_clean_locked(root: &Path, policy: &crate::config::CacheConfig) -> io::Re
             if object != id {
                 continue;
             }
-            // Remove only cache-owned files in flat buckets; historical scan
-            // directories contain derived artifacts and may be retired whole.
+            // Flat buckets and views with a newer reuse fence may have
+            // files outside this generation's publication.
             if view_dir == &local
                 || view_dir.parent() == Some(base(root).join("projects").as_path())
+                || entries(view_dir, &mut count)?.iter().any(|entry| {
+                    entry
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(crate::snapshot_db::is_newer_reuse_fence)
+                })
             {
                 for name in [SNAPSHOT_FILE, VIEW] {
                     let _ = fs::remove_file(view_dir.join(name));
@@ -1576,7 +1859,11 @@ mod tests {
         // Import and other ordinary saves have no proof of the scan inputs.
         snapshot(root, "foreign").save(root).unwrap();
         assert_eq!(crate::snapshot_db::stored_input_key(root).unwrap(), None);
-        assert!(reuse_input(root, root).unwrap().is_none());
+        assert!(
+            reuse_input(root, root, &lock_snapshot_acquisition(root).unwrap())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1601,9 +1888,13 @@ mod tests {
         let key = input_key(project.path(), project.path()).expect("key");
         s.save_with_input_key(project.path(), Some(&key))
             .expect("save");
-        let shared = reuse_input(&worktree, &worktree)
-            .expect("lookup")
-            .expect("reused");
+        let shared = reuse_input(
+            &worktree,
+            &worktree,
+            &lock_snapshot_acquisition(&worktree).unwrap(),
+        )
+        .expect("lookup")
+        .expect("reused");
         assert_eq!(
             shared.metadata.roots,
             vec![worktree.to_string_lossy().into_owned()]
@@ -1611,9 +1902,13 @@ mod tests {
         assert_eq!(shared.files.len(), 1);
         fs::write(worktree.join("entry.ts"), "export const changed=9;").expect("dirty checkout");
         assert!(
-            reuse_input(&worktree, &worktree)
-                .expect("dirty lookup")
-                .is_none()
+            reuse_input(
+                &worktree,
+                &worktree,
+                &lock_snapshot_acquisition(&worktree).unwrap()
+            )
+            .expect("dirty lookup")
+            .is_none()
         );
     }
 
@@ -1964,9 +2259,13 @@ mod tests {
             input_key(&checkout, &checkout).expect("same text key")
         );
         assert!(
-            reuse_input(&checkout, &checkout)
-                .expect("portable guard")
-                .is_none()
+            reuse_input(
+                &checkout,
+                &checkout,
+                &lock_snapshot_acquisition(&checkout).unwrap()
+            )
+            .expect("portable guard")
+            .is_none()
         );
         assert!(
             !Snapshot::snapshot_path(&checkout).exists(),

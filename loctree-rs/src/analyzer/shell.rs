@@ -485,9 +485,9 @@ fn expand_variables(spec: &str, vars: &HashMap<String, String>) -> (String, bool
 }
 
 fn format_resolved_path(path: &Path, root: &Path) -> String {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canon = super::link_inputs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !root.as_os_str().is_empty() {
-        if let Ok(canon_root) = root.canonicalize()
+        if let Ok(canon_root) = super::link_inputs::canonicalize(root)
             && let Ok(rel) = canon.strip_prefix(&canon_root)
         {
             return rel.to_string_lossy().to_string();
@@ -530,12 +530,12 @@ pub fn resolve_shell_source(spec: &str, file_path: &Path, root: &Path) -> Option
         } else {
             PathBuf::from(clean_spec)
         };
-        if candidate.exists() {
+        if super::link_inputs::exists(&candidate) {
             return Some(format_resolved_path(&candidate, root));
         }
         if !root.as_os_str().is_empty() {
             let root_candidate = root.join(clean_spec);
-            if root_candidate.exists() {
+            if super::link_inputs::exists(&root_candidate) {
                 return Some(format_resolved_path(&root_candidate, root));
             }
         }
@@ -544,13 +544,14 @@ pub fn resolve_shell_source(spec: &str, file_path: &Path, root: &Path) -> Option
     // 2. Variable expansion from known variable assignments in file_path
     let mut expanded = clean_spec.to_string();
     if clean_spec.contains('$') {
-        let vars = if file_path.exists() && file_path.is_file() {
-            crate::fs_utils::read_source_file(file_path)
-                .map(|content| extract_variable_assignments(&content))
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let vars =
+            if super::link_inputs::exists(file_path) && super::link_inputs::is_file(file_path) {
+                crate::fs_utils::read_source_file(file_path)
+                    .map(|content| extract_variable_assignments(&content))
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
         let (exp, _) = expand_variables(clean_spec, &vars);
         expanded = exp;
 
@@ -563,12 +564,12 @@ pub fn resolve_shell_source(spec: &str, file_path: &Path, root: &Path) -> Option
             } else {
                 PathBuf::from(&expanded)
             };
-            if candidate.exists() {
+            if super::link_inputs::exists(&candidate) {
                 return Some(format_resolved_path(&candidate, root));
             }
             if !root.as_os_str().is_empty() {
                 let root_candidate = root.join(&expanded);
-                if root_candidate.exists() {
+                if super::link_inputs::exists(&root_candidate) {
                     return Some(format_resolved_path(&root_candidate, root));
                 }
             }
@@ -596,10 +597,14 @@ pub fn resolve_shell_source(spec: &str, file_path: &Path, root: &Path) -> Option
         return None;
     }
 
-    let search_root = if root.is_dir() {
+    let search_root = if super::link_inputs::is_dir(root) {
         root
     } else if let Some(p) = parent {
-        if p.is_dir() { p } else { Path::new(".") }
+        if super::link_inputs::is_dir(p) {
+            p
+        } else {
+            Path::new(".")
+        }
     } else {
         Path::new(".")
     };
@@ -621,6 +626,9 @@ pub fn resolve_shell_source(spec: &str, file_path: &Path, root: &Path) -> Option
         })
         .filter_map(|e| e.ok())
     {
+        if entry.file_type().is_dir() {
+            super::link_inputs::observe_directory(entry.path());
+        }
         if entry.file_type().is_file() && entry.file_name() == target_basename {
             matches.push(entry.into_path());
             if matches.len() > 1 {

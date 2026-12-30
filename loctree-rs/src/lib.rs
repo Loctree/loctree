@@ -68,7 +68,7 @@
 //! exist for backward compatibility, but new non-CLI code should not depend on
 //! them.
 
-#![doc(html_root_url = "https://docs.rs/loctree/0.17.8")]
+#![doc(html_root_url = "https://docs.rs/loctree/0.17.9")]
 #![doc(html_favicon_url = "https://loct.io/assets/loctree-logo.png")]
 #![doc(html_logo_url = "https://loct.io/assets/loctree-logo.png")]
 
@@ -502,7 +502,7 @@ pub use pack::compose_context_pack;
 /// `loctree-mcp` `prism` tool. Schema is `loctree.prism.v1.1`, pinned by
 /// `loctree-rs/tests/prism_schema_golden.rs`.
 pub use cli::dispatch::handlers::prism::{
-    PrismAxisScore, PrismOverlap, PrismReport, PrismTaskSummary, run_prism,
+    PrismAxisScore, PrismOverlap, PrismReport, PrismTaskSummary, run_prism, run_prism_from_snapshot,
 };
 
 // ============================================================================

@@ -252,24 +252,20 @@ class LoctreeFindingsPanel(private val project: Project) {
             } else {
                 null
             }
-            val disk = runCatching { FindingsReader.read(rootPath) }.getOrNull()
-            val data = when {
-                health != null -> FindingsReader.fromHealth(rootPath, health, disk)
-                disk != null -> disk
-                else -> null
-            }
-            val atlas = AtlasReader.read(rootPath, lspRunning = running)
+            val data = FindingsReader.fromResponse(rootPath, health)
+            val acceptedHealth = health.takeIf { data != null }
+            val atlas = AtlasReader.fromResponse(gateway.contextAtlas(), lspRunning = running)
             ApplicationManager.getApplication().invokeLater {
                 val nowRunning = gateway.isRunning()
-                lastHealth = health
-                healthHero.updateHealth(health)
-                updateChrome(atlas, lspRunning = nowRunning, healthScore = health?.healthScore)
+                lastHealth = acceptedHealth
+                healthHero.updateHealth(acceptedHealth)
+                updateChrome(atlas, lspRunning = nowRunning, healthScore = acceptedHealth?.healthScore)
                 if (data == null) {
                     lastFindings = null
                     metricStrip.update(zeroMetrics())
                     showStatus(LoctreeBundle.message("toolwindow.error"), ChipTone.DANGER)
                 } else {
-                    render(data, health?.healthScore)
+                    render(data, acceptedHealth?.healthScore)
                 }
             }
         }

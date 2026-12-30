@@ -1,28 +1,9 @@
 //! Content-addressed cross-worktree analysis seeds:
 //! `<cache>/blobs/<ANALYSIS_GENERATION>/analyses.db`.
 //!
-//! # Seed Soundness Rule
-//!
-//! `seed_key = sha256(ANALYSIS_GENERATION ‖ rel_path ‖ content_hash ‖ resolver_fingerprint)`
-//! (fields separated by a NUL byte so no two tuples share an encoding).
-//!
-//! A seeded `FileAnalysis` is accepted by a checkout ONLY when:
-//! 1. its seed key matches the current bytes (`content_hash` recomputed from
-//!    disk), path and resolver fingerprint;
-//! 2. every `resolved_path` (imports) and `resolved` (re-exports) it carries
-//!    names a file in the current checkout's file set; and
-//! 3. it holds zero unresolved relative imports (`./x`, `super::`, `self::`,
-//!    `crate::`, `mod x;`, or any import classified `Local` without a
-//!    resolved target).
-//!
-//! Anything else is re-analysed. The shared database is written only from
-//! clean-tree scans with `INSERT OR IGNORE`; every write fails open when the
-//! database is busy (a seed is an optimisation, never a dependency).
-//!
-//! Residual risk (documented, accepted): resolution *precedence* can change
-//! when a sibling checkout adds a higher-priority candidate (`foo/index.ts`
-//! beside `foo.ts`). The resolver fingerprint (the analysis profile, which
-//! hashes tsconfig inputs) and rule 2 bound but do not eliminate this.
+//! Keys identify the source bytes and scan settings. A matching row is only a
+//! candidate: the root scanner checks the resolver probes against the receiving
+//! tree before reusing links. Rust and Cargo bindings are made in that tree.
 
 use super::schema::{self, sql_err};
 use crate::snapshot::{ANALYSIS_GENERATION, Snapshot, sha256_hex};
@@ -77,7 +58,7 @@ pub fn analyses_db_path(root: &Path) -> PathBuf {
 /// worktrees produce the same fingerprint; absolute roots never enter it.
 pub fn resolver_fingerprint(analysis_profile: &str) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"loctree-resolver-fingerprint-v1\0");
+    hash.update(b"loctree-resolver-fingerprint-v2\0");
     hash.update(analysis_profile.as_bytes());
     sha256_hex(hash.finalize())
 }
@@ -95,7 +76,8 @@ pub fn seed_key(rel_path: &str, content_hash: &str, resolver_fingerprint: &str) 
     sha256_hex(hash.finalize())
 }
 
-/// Rules 2 and 3 of the Seed Soundness Rule.
+/// Store only useful seed candidates. Passing this filter does not authorize
+/// reuse: a higher-priority target can appear even if all old targets exist.
 pub fn seed_is_sound(analysis: &FileAnalysis, file_set: &HashSet<String>) -> bool {
     for import in &analysis.imports {
         match import.resolved_path.as_deref() {
@@ -140,6 +122,7 @@ fn import_is_relative(import: &ImportEntry) -> bool {
 pub(crate) fn record_clean_tree(root: &Path, snapshot: &Snapshot) -> io::Result<usize> {
     if snapshot.metadata.analysis_generation != ANALYSIS_GENERATION
         || snapshot.metadata.analysis_profile.is_empty()
+        || !matches!(snapshot.metadata.roots.as_slice(), [scope] if Path::new(scope) == root)
     {
         return Ok(0);
     }
@@ -195,7 +178,13 @@ fn record_into(
             )
             .map_err(sql_err)?;
         for file in &snapshot.files {
-            if file.content_hash.is_empty() || !seed_is_sound(file, file_set) {
+            if file.content_hash.is_empty()
+                || file
+                    .scan_reuse
+                    .as_ref()
+                    .is_none_or(|inputs| inputs.context_key.is_none())
+                || !seed_is_sound(file, file_set)
+            {
                 continue;
             }
             let key = seed_key(&file.path, &file.content_hash, fingerprint);
@@ -203,7 +192,23 @@ fn record_into(
             if exists.exists([key.as_str()]).map_err(sql_err)? {
                 continue;
             }
-            let payload = serde_json::to_string(file)
+            let mut parser = file.clone();
+            crate::analyzer::root_scan::restore_parse_projection(&mut parser);
+            parser.cargo_targets.clear();
+            parser.crate_membership = None;
+            if parser.language == "rs" {
+                if let Some(inputs) = parser.scan_reuse.as_ref() {
+                    for (import, resolution) in parser.imports.iter_mut().zip(&inputs.rust_imports)
+                    {
+                        import.resolved_path = None;
+                        import.resolution = *resolution;
+                    }
+                }
+                for export in &mut parser.reexports {
+                    export.resolved = None;
+                }
+            }
+            let payload = serde_json::to_string(&parser)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             inserted += insert
                 .execute(params![
@@ -223,10 +228,9 @@ fn record_into(
 /// Seed `cached_analyses` for a checkout that has no reusable analyses of
 /// its own, from analyses recorded by sibling worktrees.
 ///
-/// Returned entries passed all three soundness rules against the current
-/// checkout; their `mtime`/`size` are restamped from disk so the scanner's
-/// own reuse gate (`mtime`, `size`, then a full content-hash comparison)
-/// re-verifies them like any other cached analysis.
+/// Returned entries remain candidates until the scanner validates their link
+/// inputs. Restamp metadata from disk so the normal source check can verify
+/// them like any other cached analysis.
 pub(crate) fn seed_analyses(
     root: &Path,
     analysis_profile: &str,
@@ -236,7 +240,8 @@ pub(crate) fn seed_analyses(
         return Ok(seeded);
     }
     let db_path = analyses_db_path(root);
-    if !db_path.is_file() {
+    if !db_path.is_file() || crate::snapshot::validate_cache_path_for_root(root, &db_path).is_err()
+    {
         return Ok(seeded);
     }
     // Shared lease against a concurrent `loct cache clean` of this
@@ -289,8 +294,7 @@ pub(crate) fn seed_analyses(
             continue;
         }
         // Read a regular file under the scan root; symlinks and non-files are skipped above.
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(bytes) = crate::fs_utils::read_within(root, &path) else {
             continue;
         };
         let current_hash = sha256_hex(Sha256::digest(&bytes));
@@ -303,9 +307,22 @@ pub(crate) fn seed_analyses(
         let Ok(mut analysis) = serde_json::from_str::<FileAnalysis>(payload) else {
             continue;
         };
-        if analysis.path != *rel
-            || analysis.content_hash != current_hash
-            || !seed_is_sound(&analysis, &file_set)
+        if analysis.path != *rel || analysis.content_hash != current_hash {
+            continue;
+        }
+        let Some(inputs) = &analysis.scan_reuse else {
+            continue;
+        };
+        if !inputs.parse.is_portable()
+            || inputs.context_key.is_none()
+            || analysis.imports.iter().any(|import| {
+                Path::new(&import.source_raw).is_absolute()
+                    || Path::new(&import.source).is_absolute()
+            })
+            || analysis
+                .reexports
+                .iter()
+                .any(|export| Path::new(&export.source).is_absolute())
         {
             continue;
         }
@@ -446,10 +463,9 @@ pub(crate) fn analyses_db_footprint(db_path: &Path) -> u64 {
     total
 }
 
-/// Load `(rel_path, content_hash)` pairs from `analyses.db` strictly read-only
-/// without creating `-wal` or `-shm` sidecars.
+/// Load `(rel_path, content_hash)` pairs from `analyses.db` read-only.
 pub(crate) fn load_blob_entries_readonly(db_path: &Path) -> io::Result<Option<BlobEntriesIndex>> {
-    let Some(conn) = schema::open_readonly_no_create(db_path)? else {
+    let Some(conn) = schema::open_readonly_for_inspection(db_path)? else {
         return Ok(None);
     };
     let version = schema::user_version(&conn)?;

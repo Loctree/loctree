@@ -1167,8 +1167,8 @@ pub const GATHER_SAMPLE_CAP: usize = 50;
 pub struct GatherExclusionBucket {
     pub reason: GatherExclusionReason,
     pub count: usize,
-    /// First [`GATHER_SAMPLE_CAP`] excluded paths (scan-root-relative when
-    /// possible). Truncated by construction; compare against `count`.
+    /// Scan-root-relative paths, capped at [`GATHER_SAMPLE_CAP`] except for
+    /// nested repository boundaries, which are needed for scoped coverage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sample: Vec<String>,
 }
@@ -1197,7 +1197,10 @@ impl GatherDiagnostics {
         };
         let bucket = &mut self.buckets[idx];
         bucket.count += 1;
-        if bucket.sample.len() < GATHER_SAMPLE_CAP {
+        // Scoped searches need the actual nested repository boundaries.
+        if bucket.reason == GatherExclusionReason::NestedRepo
+            || bucket.sample.len() < GATHER_SAMPLE_CAP
+        {
             let display = path
                 .strip_prefix(scan_root)
                 .unwrap_or(path)
@@ -1223,7 +1226,9 @@ impl GatherDiagnostics {
                 Some(existing) => {
                     existing.count += bucket.count;
                     for path in bucket.sample {
-                        if existing.sample.len() >= GATHER_SAMPLE_CAP {
+                        if existing.reason != GatherExclusionReason::NestedRepo
+                            && existing.sample.len() >= GATHER_SAMPLE_CAP
+                        {
                             break;
                         }
                         existing.sample.push(path);
@@ -1294,6 +1299,24 @@ pub fn gather_files(
     visited: &mut HashSet<PathBuf>,
     files: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
+    gather_files_with_candidates(dir, options, depth, git_checker, visited, files, None)
+}
+
+#[derive(Default)]
+pub(crate) struct ScanCandidates {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) disappeared: bool,
+}
+
+pub(crate) fn gather_files_with_candidates(
+    dir: &Path,
+    options: &Options,
+    depth: usize,
+    git_checker: Option<&GitIgnoreChecker>,
+    visited: &mut HashSet<PathBuf>,
+    files: &mut Vec<PathBuf>,
+    candidates: Option<&mut ScanCandidates>,
+) -> io::Result<()> {
     let dir_canon = dir.canonicalize()?;
     let mut diagnostics = GatherDiagnostics::default();
     // First call: scan_root = dir_canon. Recursive calls pass it through.
@@ -1305,7 +1328,8 @@ pub fn gather_files(
         git_checker,
         visited,
         files,
-        &mut diagnostics,
+        Some(&mut diagnostics),
+        candidates,
     )?;
     if !diagnostics.is_empty()
         && let Ok(mut map) = gather_diagnostics_registry().lock()
@@ -1315,11 +1339,93 @@ pub fn gather_files(
     Ok(())
 }
 
+/// Enumerate scan candidates and nested checkout boundaries without opening
+/// source files. Extensionless candidates can need sniffing during the scan.
+pub(crate) fn gather_file_inventory(
+    root: &Path,
+    options: &Options,
+    git_checker: Option<&GitIgnoreChecker>,
+) -> io::Result<Vec<PathBuf>> {
+    let root = root.canonicalize()?;
+    let mut paths = Vec::new();
+    gather_files_inner(
+        &root,
+        &root,
+        options,
+        0,
+        git_checker,
+        &mut HashSet::new(),
+        &mut paths,
+        None,
+        None,
+    )?;
+    Ok(paths)
+}
+
+fn collect_scan_candidate(
+    path: &Path,
+    options: &Options,
+    files: &mut Vec<PathBuf>,
+    candidates: &mut Option<&mut ScanCandidates>,
+    inventory_only: bool,
+) -> bool {
+    let extensions = options.extensions.as_ref();
+    let matches = matches_extension(path, extensions);
+    let list_candidate = matches
+        || (path.extension().is_none()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| {
+                    !name.starts_with('.') || is_hidden_truth_config_filename(name)
+                }));
+    if list_candidate && let Some(candidates) = candidates {
+        candidates.paths.push(path.to_path_buf());
+    }
+    let include = if inventory_only {
+        list_candidate
+    } else {
+        matches
+            || matches_extensionless_source_shebang(path, extensions)
+            || matches_extensionless_text(path)
+    };
+    if include {
+        files.push(path.to_path_buf());
+    }
+    include
+}
+
+// A newly skipped checkout changes search coverage even if it contributed
+// no source before. Include its boundary in the same inventory fence.
+fn record_nested_boundary(
+    path: &Path,
+    files: &mut Vec<PathBuf>,
+    candidates: &mut Option<&mut ScanCandidates>,
+    inventory_only: bool,
+) {
+    if inventory_only {
+        files.push(path.to_path_buf());
+    } else if let Some(candidates) = candidates {
+        candidates.paths.push(path.to_path_buf());
+    }
+}
+
 /// Skip generated build directories and avoid indexing nested checkouts twice.
 fn is_nested_git_repo(dir: &Path) -> bool {
     // `.git` is a dir in normal checkouts and a file in submodules/worktrees;
     // either form marks a repo boundary.
     dir.join(".git").exists()
+}
+
+fn record_exclusion(
+    diagnostics: &mut Option<&mut GatherDiagnostics>,
+    reason: GatherExclusionReason,
+    path: &Path,
+    root: &Path,
+) {
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.record(reason, path, root);
+    }
 }
 
 // The walker's state is threaded explicitly through the recursion; folding it
@@ -1333,29 +1439,61 @@ fn gather_files_inner(
     git_checker: Option<&GitIgnoreChecker>,
     visited: &mut HashSet<PathBuf>,
     files: &mut Vec<PathBuf>,
-    diagnostics: &mut GatherDiagnostics,
+    mut diagnostics: Option<&mut GatherDiagnostics>,
+    mut candidates: Option<&mut ScanCandidates>,
 ) -> io::Result<()> {
-    let dir_canon = dir.canonicalize()?;
-    if !visited.insert(dir_canon.clone()) {
-        return Ok(());
-    }
+    let entries = (|| {
+        let dir_canon = dir.canonicalize()?;
+        if !dir_canon.starts_with(scan_root) || !visited.insert(dir_canon.clone()) {
+            return Ok(None);
+        }
+        fs::read_dir(dir_canon).map(Some)
+    })();
+    let entries = match entries {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return Ok(()),
+        Err(error) if depth > 0 && error.kind() == io::ErrorKind::NotFound => {
+            if let Some(candidates) = &mut candidates {
+                candidates.disappeared = true;
+                return Ok(());
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
 
-    let mut dir_entries: Vec<_> = fs::read_dir(&dir_canon)?
-        .filter_map(Result::ok)
+    let inventory_only = diagnostics.is_none();
+    let entries = if inventory_only {
+        entries.collect::<io::Result<Vec<_>>>()?
+    } else {
+        entries.filter_map(Result::ok).collect()
+    };
+    let mut dir_entries: Vec<_> = entries
+        .into_iter()
         .filter(|entry| {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
 
             // Skip common heavy directories unless --scan-all is set
             if !options.scan_all && is_heavy_dir_name(&name_str) {
-                diagnostics.record(GatherExclusionReason::HeavyDir, &entry.path(), scan_root);
+                record_exclusion(
+                    &mut diagnostics,
+                    GatherExclusionReason::HeavyDir,
+                    &entry.path(),
+                    scan_root,
+                );
                 return false;
             }
 
             let is_hidden = name_str.starts_with('.');
             let shown = options.show_hidden || !is_hidden || is_allowed_hidden(&name_str);
             if !shown {
-                diagnostics.record(GatherExclusionReason::Hidden, &entry.path(), scan_root);
+                record_exclusion(
+                    &mut diagnostics,
+                    GatherExclusionReason::Hidden,
+                    &entry.path(),
+                    scan_root,
+                );
             }
             shown
         })
@@ -1371,14 +1509,19 @@ fn gather_files_inner(
     for entry in dir_entries {
         let path = entry.path();
         if let Some(reason) = ignore_reason(&path, options, git_checker) {
-            diagnostics.record(reason, &path, scan_root);
+            record_exclusion(&mut diagnostics, reason, &path, scan_root);
             continue;
         }
 
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
             Err(_) => {
-                diagnostics.record(GatherExclusionReason::Unreadable, &path, scan_root);
+                record_exclusion(
+                    &mut diagnostics,
+                    GatherExclusionReason::Unreadable,
+                    &path,
+                    scan_root,
+                );
                 continue;
             }
         };
@@ -1389,7 +1532,12 @@ fn gather_files_inner(
             let target = match fs::canonicalize(&path) {
                 Ok(p) => p,
                 Err(_) => {
-                    diagnostics.record(GatherExclusionReason::Unreadable, &path, scan_root);
+                    record_exclusion(
+                        &mut diagnostics,
+                        GatherExclusionReason::Unreadable,
+                        &path,
+                        scan_root,
+                    );
                     continue; // broken symlink
                 }
             };
@@ -1401,19 +1549,35 @@ fn gather_files_inner(
             // scan root, not the current recursion dir, so intra-repo symlinks
             // like src/data -> ../shared/data still work.
             if !target.starts_with(scan_root) {
-                diagnostics.record(GatherExclusionReason::SymlinkEscape, &path, scan_root);
+                record_exclusion(
+                    &mut diagnostics,
+                    GatherExclusionReason::SymlinkEscape,
+                    &path,
+                    scan_root,
+                );
                 continue;
             }
             let meta = match fs::metadata(&path) {
                 Ok(m) => m,
                 Err(_) => {
-                    diagnostics.record(GatherExclusionReason::Unreadable, &path, scan_root);
+                    record_exclusion(
+                        &mut diagnostics,
+                        GatherExclusionReason::Unreadable,
+                        &path,
+                        scan_root,
+                    );
                     continue;
                 }
             };
             if meta.is_dir() && options.max_depth.is_none_or(|max| depth < max) {
                 if !options.scan_all && is_nested_git_repo(&target) {
-                    diagnostics.record(GatherExclusionReason::NestedRepo, &target, scan_root);
+                    record_exclusion(
+                        &mut diagnostics,
+                        GatherExclusionReason::NestedRepo,
+                        &target,
+                        scan_root,
+                    );
+                    record_nested_boundary(&target, files, &mut candidates, inventory_only);
                     continue;
                 }
                 gather_files_inner(
@@ -1424,18 +1588,21 @@ fn gather_files_inner(
                     git_checker,
                     visited,
                     files,
-                    diagnostics,
+                    diagnostics.as_deref_mut(),
+                    candidates.as_deref_mut(),
                 )?;
             } else if meta.is_dir() {
-                diagnostics.record(GatherExclusionReason::Depth, &target, scan_root);
+                record_exclusion(
+                    &mut diagnostics,
+                    GatherExclusionReason::Depth,
+                    &target,
+                    scan_root,
+                );
             } else if meta.is_file()
-                && (matches_extension(&target, options.extensions.as_ref())
-                    || matches_extensionless_source_shebang(&target, options.extensions.as_ref())
-                    || matches_extensionless_text(&target))
+                && !collect_scan_candidate(&target, options, files, &mut candidates, inventory_only)
             {
-                files.push(target);
-            } else if meta.is_file() {
-                diagnostics.record(
+                record_exclusion(
+                    &mut diagnostics,
                     GatherExclusionReason::UnsupportedExtension,
                     &target,
                     scan_root,
@@ -1446,13 +1613,10 @@ fn gather_files_inner(
 
         if path.is_file() {
             let canonical = path.canonicalize().unwrap_or(path.clone());
-            if matches_extension(&canonical, options.extensions.as_ref())
-                || matches_extensionless_source_shebang(&canonical, options.extensions.as_ref())
-                || matches_extensionless_text(&canonical)
+            if !collect_scan_candidate(&canonical, options, files, &mut candidates, inventory_only)
             {
-                files.push(canonical);
-            } else {
-                diagnostics.record(
+                record_exclusion(
+                    &mut diagnostics,
                     GatherExclusionReason::UnsupportedExtension,
                     &path,
                     scan_root,
@@ -1462,7 +1626,13 @@ fn gather_files_inner(
         }
         if path.is_dir() && options.max_depth.is_none_or(|max| depth < max) {
             if !options.scan_all && is_nested_git_repo(&path) {
-                diagnostics.record(GatherExclusionReason::NestedRepo, &path, scan_root);
+                record_exclusion(
+                    &mut diagnostics,
+                    GatherExclusionReason::NestedRepo,
+                    &path,
+                    scan_root,
+                );
+                record_nested_boundary(&path, files, &mut candidates, inventory_only);
                 continue;
             }
             gather_files_inner(
@@ -1473,10 +1643,16 @@ fn gather_files_inner(
                 git_checker,
                 visited,
                 files,
-                diagnostics,
+                diagnostics.as_deref_mut(),
+                candidates.as_deref_mut(),
             )?;
         } else if path.is_dir() {
-            diagnostics.record(GatherExclusionReason::Depth, &path, scan_root);
+            record_exclusion(
+                &mut diagnostics,
+                GatherExclusionReason::Depth,
+                &path,
+                scan_root,
+            );
         }
     }
 

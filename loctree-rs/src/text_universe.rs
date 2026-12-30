@@ -17,8 +17,8 @@
 //! - Tracked files only (`git ls-files`); without a git checkout a bounded
 //!   directory walk with the standard ignore set is used instead.
 //! - Real `.env` files are never part of the universe, only the example, sample and template names.
-//! - Files over [`MAX_TEXT_FILE_BYTES`] and non-UTF-8 files are skipped, not
-//!   truncated: a partial read would turn "no hit" into a lie.
+//! - Files over [`MAX_TEXT_FILE_BYTES`] and binary files are excluded by policy.
+//!   I/O and UTF-8 decoding failures make text coverage incomplete.
 //! - No structure is claimed. These files have no symbols, imports or
 //!   consumers; the universe gives exact text and line numbers, nothing more.
 //!
@@ -205,16 +205,166 @@ pub struct TextSupplement {
 pub struct TrackedCoverage {
     total: Option<usize>,
     skipped: Vec<(String, &'static str)>,
+    indexed_skipped: Vec<(String, &'static str)>,
+    overlay_skipped: Vec<(String, &'static str)>,
 }
 
 impl TrackedCoverage {
-    pub fn apply(
-        &self,
+    /// Record the outcome of an indexed source read before moving on to the
+    /// supplemental candidates. Each indexed path is counted exactly once.
+    pub fn read_indexed(
+        &mut self,
+        path: &str,
+        candidate: &Path,
+        roots: &[&Path],
+    ) -> Option<String> {
+        match read_search_text(candidate, roots) {
+            Ok(text) => Some(text),
+            Err(kind) => {
+                self.indexed_skipped.push((path.to_owned(), kind));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn read_overlay(
+        &mut self,
+        path: &str,
+        candidate: &Path,
+        root: &Path,
+    ) -> Option<String> {
+        match read_search_text(candidate, &[root]) {
+            Ok(text) => Some(text),
+            Err(kind) => {
+                self.overlay_skipped.push((path.to_owned(), kind));
+                None
+            }
+        }
+    }
+
+    /// The snapshot records some excluded names even when Git does not track
+    /// them. Private paths are absent from every text scan by policy.
+    pub fn record_snapshot_private_paths(&mut self, snapshot: &crate::snapshot::Snapshot) {
+        let Some(diagnostics) = &snapshot.scan_diagnostics else {
+            return;
+        };
+        let mut known: HashSet<_> = self
+            .skipped
+            .iter()
+            .chain(&self.indexed_skipped)
+            .map(|(path, _)| path.as_str())
+            .collect();
+        for path in diagnostics.buckets.iter().flat_map(|bucket| &bucket.sample) {
+            if crate::fs_utils::is_private_source(Path::new(path)) && known.insert(path) {
+                self.overlay_skipped.push((path.clone(), "private"));
+            }
+        }
+    }
+
+    pub fn record_snapshot_nested_repositories(
+        snapshot: &crate::snapshot::Snapshot,
         results: &mut crate::analyzer::occurrences::OccurrenceResults,
         scope: crate::analyzer::occurrences::FileScope<'_>,
     ) {
-        self.apply_to(&mut results.universe, |path| scope.matches(path));
+        let Some(bucket) = snapshot.scan_diagnostics.as_ref().and_then(|diagnostics| {
+            diagnostics
+                .buckets
+                .iter()
+                .find(|bucket| bucket.reason == crate::fs_utils::GatherExclusionReason::NestedRepo)
+        }) else {
+            return;
+        };
+        let paths = bucket.sample.iter().filter(|path| {
+            scope.matches(path)
+                || scope.file.is_some_and(|selector| {
+                    // A request inside the skipped checkout crosses the same boundary.
+                    let selector = selector.trim().replace('\\', "/");
+                    Path::new(selector.trim_start_matches("./")).starts_with(Path::new(path))
+                })
+        });
+        let count = if scope.file.is_none() {
+            bucket.count
+        } else {
+            paths.clone().count()
+        };
+        let sample = paths
+            .take(crate::fs_utils::GATHER_SAMPLE_CAP)
+            .cloned()
+            .collect();
+        results
+            .universe
+            .exclusions
+            .retain(|entry| entry.kind != "nested_repo");
+        if count > 0 {
+            results
+                .universe
+                .exclusions
+                .push(crate::analyzer::occurrences::UniverseExclusion {
+                    kind: bucket.reason.as_str().to_string(),
+                    files: Some(count),
+                    reason: bucket.reason.describe().to_string(),
+                    sample,
+                });
+        }
+    }
+
+    /// The CLI already has a snapshot denominator. Other callers start from
+    /// the scanner's successful reads and add back the indexed omissions.
+    pub fn apply_to_text(
+        &self,
+        results: &mut crate::analyzer::occurrences::OccurrenceResults,
+        in_scope: impl Fn(&str) -> bool,
+        has_snapshot_denominator: bool,
+    ) {
+        let universe = &mut results.universe;
+        if let Some(total) = self.total {
+            universe.tracked.files = Some(total);
+            universe.tracked.note = "git ls-files at scan root".into();
+            universe.tracked.inclusion = if self.skipped.iter().any(|(path, _)| in_scope(path)) {
+                crate::analyzer::occurrences::UniverseInclusion::Conditional
+            } else {
+                crate::analyzer::occurrences::UniverseInclusion::Included
+            };
+        }
+        let indexed_skipped = self
+            .indexed_skipped
+            .iter()
+            .filter(|(path, _)| in_scope(path));
+        let omitted = indexed_skipped.clone().count();
+        if has_snapshot_denominator {
+            universe.scanned_files = universe.indexed_files.saturating_sub(omitted);
+            // Replace the inferred deficit with the recorded read outcomes.
+            universe
+                .exclusions
+                .retain(|entry| entry.kind != "unreadable_or_non_utf8");
+        } else {
+            universe.indexed_files += omitted;
+        }
+
+        let tracked_skipped = self.skipped.iter().filter(|(path, _)| in_scope(path));
+        let overlay_skipped = self
+            .overlay_skipped
+            .iter()
+            .filter(|(path, _)| in_scope(path));
+        let tracked_count = self.total.map_or(0, |_| tracked_skipped.clone().count());
+        Self::add_exclusions(
+            universe,
+            indexed_skipped
+                .chain(overlay_skipped)
+                .chain(tracked_skipped),
+            tracked_count,
+        );
+        universe.scan_complete = !universe.exclusions.iter().any(|entry| {
+            entry.is_read_failure() || (universe.scanned_files == 0 && entry.kind == "nested_repo")
+        });
+        if results.total == 0 && universe.scan_complete {
+            results.suggested_next.clear();
+        }
         results.refresh_coverage_line();
+        for note in results.universe.text_coverage_notes() {
+            results.coverage_line.push_str("; ");
+            results.coverage_line.push_str(&note);
+        }
     }
 
     /// Keep the aggregate for existing clients. The other buckets partition
@@ -224,39 +374,49 @@ impl TrackedCoverage {
         universe: &mut crate::analyzer::occurrences::IndexedUniverse,
         in_scope: impl Fn(&str) -> bool,
     ) {
-        use crate::analyzer::occurrences::{UniverseExclusion, UniverseInclusion};
+        use crate::analyzer::occurrences::UniverseInclusion;
         let Some(total) = self.total else { return };
         universe.tracked.files = Some(total);
         universe.tracked.note = "git ls-files at scan root".into();
         universe.tracked.inclusion = UniverseInclusion::Included;
+        let skipped = self.skipped.iter().filter(|(path, _)| in_scope(path));
+        let count = skipped.clone().count();
+        if count > 0 {
+            universe.scan_complete = false;
+            universe.tracked.inclusion = UniverseInclusion::Conditional;
+            Self::add_exclusions(universe, skipped, count);
+        }
+    }
+
+    fn add_exclusions<'a>(
+        universe: &mut crate::analyzer::occurrences::IndexedUniverse,
+        skipped: impl Iterator<Item = &'a (String, &'static str)>,
+        tracked_count: usize,
+    ) {
+        use crate::analyzer::occurrences::UniverseExclusion;
+        if tracked_count > 0 {
+            universe.exclusions.push(UniverseExclusion {
+                kind: "tracked_not_scanned".into(),
+                files: Some(tracked_count),
+                reason: "Total across tracked exclusions listed below".into(),
+                sample: Vec::new(),
+            });
+        }
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-        for (path, reason) in &self.skipped {
-            if in_scope(path) {
-                groups.entry(*reason).or_default().push(path);
-            }
+        for (path, reason) in skipped {
+            groups.entry(*reason).or_default().push(path);
         }
-        if groups.is_empty() {
-            return;
-        }
-        universe.scan_complete = false;
-        universe.tracked.inclusion = UniverseInclusion::Conditional;
-        universe.exclusions.push(UniverseExclusion {
-            kind: "tracked_not_scanned".into(),
-            files: Some(groups.values().map(Vec::len).sum()),
-            reason: "Total across tracked exclusions listed below".into(),
-            sample: Vec::new(),
-        });
         for (kind, paths) in groups {
             let count = paths.len();
             let reason = match kind {
                 "private" => "protected filename",
                 "gitignored" => "matches Git ignore rules",
                 "excluded" => "excluded by scan rules",
-                "binary" => "binary or non-UTF-8",
+                "binary" => "binary file",
                 "too_large" => "over 2 MiB",
                 "non_regular" => "not a regular file",
                 "not_indexed" => "outside the structural index",
-                _ => "could not read file",
+                _ => "could not read or decode file",
             };
             universe.exclusions.push(UniverseExclusion {
                 kind: kind.into(),
@@ -329,12 +489,38 @@ fn read_candidate(
             "too_large"
         });
     }
-    match crate::fs_utils::read_to_string_within(root, &full) {
-        Ok(text) if text.contains('\0') => Err("binary"),
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err("binary"),
-        Err(_) => Err("unreadable"),
+    read_search_text(&full, &[root])
+}
+
+fn read_search_text(candidate: &Path, roots: &[&Path]) -> Result<String, &'static str> {
+    use crate::fs_utils::{SanitizedPath, is_private_source};
+    if is_private_source(candidate) {
+        return Err("private");
     }
+    let bytes = if roots.is_empty() {
+        let resolved = candidate.canonicalize().map_err(|_| "unreadable")?;
+        if is_private_source(&resolved) {
+            return Err("private");
+        }
+        std::fs::read(resolved)
+    } else {
+        let resolved = SanitizedPath::within_any(roots, candidate).map_err(|_| "unreadable")?;
+        if is_private_source(resolved.as_path()) {
+            return Err("private");
+        }
+        std::fs::read(resolved.as_path())
+    }
+    .map_err(|_| "unreadable")?;
+    if bytes.contains(&0) {
+        return Err("binary");
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        if binary_extension(candidate) {
+            "binary"
+        } else {
+            "unreadable_or_non_utf8"
+        }
+    })
 }
 
 /// Compare actual paths, not the size of a filtered result with all of Git.
@@ -364,11 +550,22 @@ pub fn symbol_coverage(root: &Path, indexed: &HashSet<&str>) -> TrackedCoverage 
 }
 
 pub fn read_text_supplement(root: &Path, already_read: &HashSet<String>) -> TextSupplement {
+    read_text_supplement_with_coverage(root, already_read, TrackedCoverage::default())
+}
+
+pub fn read_text_supplement_with_coverage(
+    root: &Path,
+    already_read: &HashSet<String>,
+    coverage: TrackedCoverage,
+) -> TextSupplement {
     // Match the walker: ignore prefixes and candidates must be in the
     // same canonical root even when the CLI was invoked on ".".
     let canonical = root.canonicalize();
     let root = canonical.as_deref().unwrap_or(root);
-    let mut result = TextSupplement::default();
+    let mut result = TextSupplement {
+        coverage,
+        ..Default::default()
+    };
     let mut paths = if let Some(paths) = git_tracked_paths(root) {
         result.coverage.total = Some(paths.len());
         paths

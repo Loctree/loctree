@@ -110,6 +110,10 @@ impl QueryReceipt {
                     snapshot.metadata.git_commit.as_deref(),
                 );
                 receipt.authority = authority;
+                if let Some(warning) = snapshot.scan_warning() {
+                    receipt.authority = ReceiptAuthority::Stale;
+                    receipt.diagnostics.push(warning.to_string());
+                }
                 if let Some(diagnostic) = diagnostic {
                     receipt.diagnostics.push(diagnostic);
                 }

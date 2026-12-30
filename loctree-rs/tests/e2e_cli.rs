@@ -5216,12 +5216,12 @@ mod management_commands {
     /// Mirrors the cache handler's human size spelling.
     #[cfg(unix)]
     fn human_size(bytes: u64) -> String {
-        if bytes < 1024 {
+        if bytes < 1_000 {
             format!("{bytes}B")
-        } else if bytes < 1024 * 1024 {
-            format!("{:.1}KB", bytes as f64 / 1024.0)
+        } else if bytes < 1_000_000 {
+            format!("{:.1}KB", bytes as f64 / 1_000.0)
         } else {
-            format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+            format!("{:.1}MB", bytes as f64 / (1_000_000.0))
         }
     }
 
@@ -8148,7 +8148,7 @@ mod occurrences_cli {
     }
 
     #[test]
-    fn occurrences_zero_results_explain_next_steps() {
+    fn occurrences_clean_zero_does_not_suggest_another_search() {
         let fixture = fixtures_path().join("occurrences_local_idents");
 
         let output = loctree()
@@ -8164,18 +8164,7 @@ mod occurrences_cli {
             serde_json::from_slice(&output).expect("occurrences --json must be valid JSON");
         assert_eq!(json["total"], 0);
         assert_eq!(json["query_kind"], "identifier");
-        let suggestions = json["suggested_next"]
-            .as_array()
-            .expect("zero-result suggested_next");
-        assert!(
-            suggestions.iter().any(|s| s["command"]
-                == "loct find --discover 'definitely_missing_symbol_zzz' --json"
-                && s["reason"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("without treating suggestions as evidence")),
-            "zero literal results must suggest broadening without pretending suggestions are evidence"
-        );
+        assert_eq!(json["suggested_next"], serde_json::json!([]), "{json}");
         assert!(
             json.get("near_matches")
                 .and_then(Value::as_array)
@@ -8606,12 +8595,12 @@ mod occurrences_cli {
 
         // Verify coverage line and scope stats
         let coverage_line = json["coverage_line"].as_str().expect("coverage_line field");
-        assert!(coverage_line.contains("scanned 3 of 3 indexed files"));
+        assert!(coverage_line.contains("scanned 2 of 2 indexed files"));
         assert!(coverage_line.contains("artifact-flagged: generated(1)"));
 
         let scope = &json["scope"];
-        assert_eq!(scope["files_in_universe"].as_u64(), Some(3));
-        assert_eq!(scope["files_scanned"].as_u64(), Some(3));
+        assert_eq!(scope["files_in_universe"].as_u64(), Some(2));
+        assert_eq!(scope["files_scanned"].as_u64(), Some(2));
         assert_eq!(scope["generated"].as_u64(), Some(1));
         assert_eq!(scope["vendored"].as_u64(), Some(0));
         assert_eq!(scope["fixtures"].as_u64(), Some(0));
@@ -8627,7 +8616,7 @@ mod occurrences_cli {
             .stdout
             .clone();
         let human_str = String::from_utf8_lossy(&output_human);
-        assert!(human_str.contains("scanned 3 of 3 indexed files; artifact-flagged: generated(1)"));
+        assert!(human_str.contains("scanned 2 of 2 indexed files; artifact-flagged: generated(1)"));
 
         // Query find --literal
         let output_find = loctree()
@@ -8657,12 +8646,12 @@ mod occurrences_cli {
         let coverage_line_find = literal_matches["coverage_line"]
             .as_str()
             .expect("coverage_line field");
-        assert!(coverage_line_find.contains("scanned 3 of 3 indexed files"));
+        assert!(coverage_line_find.contains("scanned 2 of 2 indexed files"));
         assert!(coverage_line_find.contains("artifact-flagged: generated(1)"));
 
         let scope_find = &literal_matches["scope"];
-        assert_eq!(scope_find["files_in_universe"].as_u64(), Some(3));
-        assert_eq!(scope_find["files_scanned"].as_u64(), Some(3));
+        assert_eq!(scope_find["files_in_universe"].as_u64(), Some(2));
+        assert_eq!(scope_find["files_scanned"].as_u64(), Some(2));
         assert_eq!(scope_find["generated"].as_u64(), Some(1));
 
         let output_find_human = loctree()
@@ -8676,7 +8665,7 @@ mod occurrences_cli {
             .clone();
         let human_find_str = String::from_utf8_lossy(&output_find_human);
         assert!(
-            human_find_str.contains("scanned 3 of 3 indexed files; artifact-flagged: generated(1)")
+            human_find_str.contains("scanned 2 of 2 indexed files; artifact-flagged: generated(1)")
         );
     }
 
@@ -9662,9 +9651,9 @@ mod find_shaping_cli {
         );
     }
 
-    /// Zero hits: header + coverage + not-found note, no path rows, exit 0.
+    /// Zero hits: a concise coverage statement, no path rows, exit 0.
     #[test]
-    fn paths_only_zero_hit_keeps_header_and_prints_no_paths() {
+    fn paths_only_zero_hit_reports_coverage_and_prints_no_paths() {
         let dir = shaping_fixture();
         let cache = TempDir::new().unwrap();
         for args in [
@@ -9673,24 +9662,12 @@ mod find_shaping_cli {
             &["occurrences", "zz_absent_probe", "--paths-only"][..],
         ] {
             let stdout = run_ok(&dir, &cache, args);
-            let (accounting, paths) = split_paths_only(&stdout);
+            assert_eq!(stdout.lines().count(), 1, "{stdout}");
             assert!(
-                paths.is_empty(),
-                "`{}` printed paths:\n{stdout}",
-                args.join(" ")
+                stdout.trim_start().starts_with("No matches in "),
+                "{stdout}"
             );
-            assert!(
-                accounting.iter().any(|l| l.contains("scanned")),
-                "`{}`:\n{stdout}",
-                args.join(" ")
-            );
-            assert!(
-                accounting
-                    .iter()
-                    .any(|l| l.contains("not found") || l.contains("no exact occurrences")),
-                "`{}` must say not-found:\n{stdout}",
-                args.join(" ")
-            );
+            assert!(stdout.contains("scanned files"), "{stdout}");
         }
         let json = run_json(
             &dir,
@@ -9715,7 +9692,7 @@ mod find_shaping_cli {
             "        1  src/beta.rs",
             "        1  docs/notes.md",
         ];
-        let cases: [(&[&str], &str, bool); 7] = [
+        let cases: [(&[&str], &str, bool); 5] = [
             (&["find", "widget_probe", "-c"], literal_header, false),
             (
                 &["find", "--literal", "widget_probe", "--count-only"],
@@ -9725,16 +9702,6 @@ mod find_shaping_cli {
             (
                 &["find", "--regex", "widget_pr[o]be", "-c"],
                 "Regex matches of /widget_pr[o]be/ (4 in 3 file(s)) [source: regex]",
-                false,
-            ),
-            (
-                &["find", "--literal", "widget_prob", "-c"],
-                "=== Literal Matches (0 in 0 file(s)) [source: literal] ===",
-                false,
-            ),
-            (
-                &["find", "--regex", "zz_absent_[p]robe", "-c"],
-                "Regex matches of /zz_absent_[p]robe/ (0 in 0 file(s)) [source: regex]",
                 false,
             ),
             (
@@ -9767,6 +9734,18 @@ mod find_shaping_cli {
                 want,
                 "`{}` must print counts and coverage only:\n{stdout}",
                 args.join(" ")
+            );
+        }
+
+        for args in [
+            &["find", "--literal", "widget_prob", "-c"][..],
+            &["find", "--regex", "zz_absent_[p]robe", "-c"][..],
+        ] {
+            let stdout = run_ok(&dir, &cache, args);
+            assert_eq!(stdout.lines().count(), 1, "{stdout}");
+            assert!(
+                stdout.trim_start().starts_with("No matches in "),
+                "{stdout}"
             );
         }
 
@@ -10443,20 +10422,14 @@ mod snapshot_authority_golden {
         }
     }
 
-    /// acceptance after the atlas left the worktree.
-    /// `LOCT_NO_GITIGNORE=1` suppresses the first-scan append. Scan artifacts,
-    /// including the context atlas, stay in the checkout cache, so read verbs
-    /// must not `[DRIFT]`-rescan and must not invent a `.gitignore`.
+    /// Cached artifacts must neither change the project nor trigger a rescan.
     #[test]
     fn zero_drift_without_gitignore_entry() {
         let temp = mixed_universe_repo();
         let cache = TempDir::new().expect("temp cache");
         let root = temp.path();
 
-        loct_in(root, cache.path())
-            .env("LOCT_NO_GITIGNORE", "1")
-            .assert()
-            .success();
+        loct_in(root, cache.path()).assert().success();
         assert!(
             !root.join(".loctree").join("context-atlas").exists(),
             "context atlas must stay out of the worktree"
@@ -10467,13 +10440,12 @@ mod snapshot_authority_golden {
         );
         assert!(
             !root.join(".gitignore").exists(),
-            "LOCT_NO_GITIGNORE=1 must suppress the gitignore append"
+            "auto must leave project ignore rules alone"
         );
 
         let mut drift_count = 0usize;
         for args in [["dead"], ["cycles"], ["twins"], ["health"]] {
             let output = loct_in(root, cache.path())
-                .env("LOCT_NO_GITIGNORE", "1")
                 .args(args)
                 .assert()
                 .success()
@@ -10493,47 +10465,19 @@ mod snapshot_authority_golden {
     }
 
     #[test]
-    fn first_scan_appends_loctree_gitignore_entry_loudly() {
+    fn explicit_scans_do_not_create_gitignore() {
         let temp = mixed_universe_repo();
         let cache = TempDir::new().expect("temp cache");
         let root = temp.path();
 
-        let output = loct_in(root, cache.path())
-            .assert()
-            .success()
-            .get_output()
-            .clone();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("Added '.loctree/' to .gitignore"),
-            "first scan must announce the gitignore append, stderr:\n{stderr}"
-        );
-        let gitignore =
-            fs::read_to_string(root.join(".gitignore")).expect(".gitignore created by first scan");
-        assert!(
-            gitignore.lines().any(|line| line.trim() == ".loctree/"),
-            "entry present after first scan: {gitignore:?}"
-        );
-
-        // Second explicit scan: snapshot exists, entry exists — no repeat
-        // announcement, no duplicate entry.
-        let output = loct_in(root, cache.path())
-            .args(["scan"])
-            .assert()
-            .success()
-            .get_output()
-            .clone();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !stderr.contains("Added '.loctree/' to .gitignore"),
-            "second scan must not re-announce, stderr:\n{stderr}"
-        );
-        let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read .gitignore");
-        assert_eq!(
-            gitignore.matches(".loctree/").count(),
-            1,
-            "no duplicate entry: {gitignore:?}"
-        );
+        for _ in 0..2 {
+            loct_in(root, cache.path())
+                .args(["scan"])
+                .assert()
+                .success();
+            assert!(!root.join(".gitignore").exists());
+            assert!(!root.join(".loctree").exists());
+        }
     }
 
     #[test]

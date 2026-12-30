@@ -42,13 +42,15 @@ fn missing_response_carries_next_action() {
 #[test]
 fn ready_response_lists_cards_in_reading_order() {
     let temp = tempfile::tempdir().unwrap();
-    let manifest_dir = temp.path().join(".loctree/context-atlas");
+    let manifest_dir = loctree::atlas::atlas_dir_for_project(temp.path());
     std::fs::create_dir_all(&manifest_dir).unwrap();
     let manifest = json!({
-        "atlas_dir": "/abs/.loctree/context-atlas",
-        "manifest": "/abs/.loctree/context-atlas/manifest.md",
-        "manifest_json": "/abs/.loctree/context-atlas/manifest.json",
-        "recommended_start": "/abs/.loctree/context-atlas/00-core-map.md",
+        "analysis_generation": loctree::snapshot::ANALYSIS_GENERATION,
+        "program_version": loctree::BUILD_VERSION,
+        "atlas_dir": manifest_dir,
+        "manifest": manifest_dir.join("manifest.md"),
+        "manifest_json": manifest_dir.join("manifest.json"),
+        "recommended_start": manifest_dir.join("00-core-map.md"),
         "cards": [
             { "id": "core",       "title": "Core Map",       "path": "00-core-map.md",       "lines": 226, "why": "Repo identity" },
             { "id": "structural", "title": "Structural Map", "path": "01-structural-map.md", "lines": 20,  "why": "Files + symbols" },
@@ -76,11 +78,13 @@ fn project_override_wins_over_workspace_root() {
     let other_project = tempfile::tempdir().unwrap();
 
     // workspace has an atlas; other_project does not.
-    let manifest_dir = workspace.path().join(".loctree/context-atlas");
+    let manifest_dir = loctree::atlas::atlas_dir_for_project(workspace.path());
     std::fs::create_dir_all(&manifest_dir).unwrap();
     std::fs::write(
         manifest_dir.join("manifest.json"),
         serde_json::to_string(&json!({
+            "analysis_generation": loctree::snapshot::ANALYSIS_GENERATION,
+            "program_version": loctree::BUILD_VERSION,
             "atlas_dir": "/x", "manifest": "/x/m.md", "manifest_json": "/x/m.json",
             "recommended_start": "/x/00.md", "cards": [], "message": "ok"
         }))
@@ -101,7 +105,7 @@ fn manifest_path_layout_matches_atlas_layout() {
     let path = context_atlas::manifest_path_for(&PathBuf::from("/repo"));
     assert_eq!(
         path,
-        PathBuf::from("/repo/.loctree/context-atlas/manifest.json")
+        loctree::atlas::atlas_dir_for_project(&PathBuf::from("/repo")).join("manifest.json")
     );
 }
 

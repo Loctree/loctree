@@ -73,7 +73,11 @@ fn full_true_returns_every_field_recorded_from_0174() {
     let observed = observed();
     let recorded: BTreeSet<String> = RECORDED.lines().map(str::to_owned).collect();
     assert!(recorded.len() > 500, "the recording is not empty");
-    let missing: Vec<_> = recorded.difference(&observed).collect();
+    let missing: Vec<_> = recorded
+        .difference(&observed)
+        // The array still exists; a complete zero contains no next search.
+        .filter(|row| !(row.contains(" absent_name ") && row.contains(".matches.suggested_next[]")))
+        .collect();
     assert!(
         missing.is_empty(),
         "missing {}: {missing:#?}",
