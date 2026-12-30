@@ -1,0 +1,82 @@
+name: windows-tests
+
+# Runs the workspace tests on Windows for a release candidate and for the
+# previous release, so that new failures can be told apart from old ones.
+on:
+  push:
+    branches: [ci/windows-tests]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: candidate
+            ref: 067093f701782abf56b6ad9c8d174c85467c17bc
+          - name: previous
+            ref: 526fdc5650d39e94068e7497ff62831986fd52fb
+    name: windows-${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+        with:
+          toolchain: stable
+      - name: Install protoc
+        run: command -v protoc || choco install protoc --yes --no-progress
+      - name: Build the programs
+        run: cargo build --locked --workspace --bins
+      - name: Run every test target on its own
+        shell: bash --noprofile --norc -o pipefail {0}
+        run: |
+          logs="$(cygpath -u "$RUNNER_TEMP")/test-logs"
+          mkdir -p "$logs"
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | .name as $p | .targets[] | select(.test) |
+              if .kind[0] == "test" then "\($p) --test \(.name)"
+              elif .kind[0] == "bin" then "\($p) --bin \(.name)"
+              elif (.kind | any(. == "lib" or . == "rlib" or . == "cdylib")) then "\($p) --lib"
+              else empty end' | tr -d '\r' | sort -u > "$logs/targets.txt"
+          echo "$(wc -l < "$logs/targets.txt") test targets"
+          while read -r package flag name; do
+            log="$logs/$package$flag${name:+-$name}.log"
+            start=$SECONDS
+            args=(test --locked -p "$package" "$flag")
+            [[ -n "$name" ]] && args+=("$name")
+            timeout 1200 cargo "${args[@]}" --no-fail-fast < /dev/null > "$log" 2>&1
+            code=$?
+            totals="$(awk '/^test result/{p+=$4;f+=$6;i+=$8}END{printf "%d passed, %d failed, %d ignored",p,f,i}' "$log")"
+            if grep -q 'could not compile' "$log"; then state=NOT-COMPILED
+            elif [[ $code -eq 124 ]]; then state=TIMEOUT
+            elif [[ $code -ne 0 ]]; then state=FAILED
+            else state=ok; fi
+            echo "$state | $package $flag $name | $totals | $((SECONDS - start)) s" | tee -a "$logs/summary.txt"
+          done < "$logs/targets.txt"
+          echo "== Failed tests"
+          grep -hE '^test .*FAILED' "$logs"/*.log | sort -u | tee "$logs/failed.txt" || true
+          if grep -qv '^ok ' "$logs/summary.txt"; then exit 1; fi
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-${{ matrix.name }}
+          path: ${{ runner.temp }}/test-logs
+          retention-days: 7
